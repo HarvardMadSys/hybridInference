@@ -174,10 +174,12 @@ def _limiter():
 @pytest.fixture
 def logged(monkeypatch) -> list[dict[str, Any]]:
     """Every log row the surface writes, in order."""
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
     rows: list[dict[str, Any]] = []
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs)
+    )
     return rows
 
 
@@ -245,6 +247,31 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
     assert as_json["request_id"] and f'request_id="{as_json["request_id"]}"' in plain
 
 
+@pytest.mark.parametrize(
+    ("read", "cloud_calls"),
+    [
+        pytest.param(b"event: message_st", 1, id="part-of-an-event"),
+        pytest.param(_event("ping", {}), 0, id="whole-event"),
+    ],
+)
+async def test_a_decline_goes_to_the_cloud_only_while_the_client_was_sent_nothing(
+    anthropic_test_client, nimbus, process, cloud, monkeypatch, read, cloud_calls
+):
+    """What has been read of an event that is not whole yet has not been sent."""
+
+    async def _declined_after(_body, **_kwargs):
+        yield read
+        raise EngineDeclined("declined_at_cutoff")
+
+    monkeypatch.setattr(process, "stream_messages", _declined_after)
+
+    _, answer = await _post(anthropic_test_client, stream=True)
+
+    assert cloud.reached == cloud_calls
+    assert (answer == "cloud") == bool(cloud_calls)
+    assert ("overloaded_error" in answer) == (not cloud_calls)
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
     anthropic_test_client,
@@ -272,9 +299,7 @@ async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         request = tasks.create_task(_post(anthropic_test_client, stream=stream))
         await waiting.wait()
-        registry.commit_router_strategy_change(
-            registry.prepare_router_strategy_change(MODEL, "fixed")
-        )
+        registry._cache[MODEL] = registry._shared_fixed
         assert isinstance(registry.get_router(MODEL), FixedRouter)
         release.set()
 

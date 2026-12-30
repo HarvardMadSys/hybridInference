@@ -46,8 +46,6 @@ async def _session(store, session_id: str, sid: str, *, user_id: str = USER, ttl
     await store.create_session(
         session_id=session_id,
         user_id=user_id,
-        refresh_token_hash=f"hash-{session_id}",
-        jti=f"jti-{session_id}",
         sid=sid,
         expires_at=datetime.now(UTC) + (ttl or timedelta(days=30)),
     )
@@ -64,6 +62,24 @@ async def test_a_session_is_live_until_it_is_revoked(store):
     await store.revoke_session("as-1")
 
     assert await store.session_is_live(USER, "sess_1") is False
+
+
+async def test_using_a_session_changes_when_it_was_last_used_and_nothing_else(store):
+    async def row() -> dict:
+        async with store._pool.acquire() as conn:
+            return dict(await conn.fetchrow("SELECT * FROM auth_sessions WHERE id = 'as-1'"))
+
+    await _session(store, "as-1", "sess_1")
+    created = await row()
+
+    await store.touch_session("as-1")
+
+    used = await row()
+    assert created.pop("last_used_at") is None
+    assert used.pop("last_used_at") >= created["created_at"]
+    assert used == created
+    # Two columns no query reads: one may not be NULL, so it holds the row's id.
+    assert (created["refresh_token_hash"], created["jti"]) == ("as-1", None)
 
 
 async def test_an_expired_session_is_not_live(store):

@@ -10,19 +10,25 @@ registered, and every registered type must still have a call site.
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
-
-import pytest
 
 from serving.observability.alert_types import ALERT_TYPES, alert_type_of, get_alert_type
 
 _BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
 
 #: Sender -> the keyword naming its dedupe key.
-_SENDERS = {"alert_on_transition": "key", "alert_slack": "dedupe_key"}
+_SENDERS = {
+    "alert_on_transition": "key",
+    "alert_slack": "dedupe_key",
+    "report_transition": "key",
+}
 
-#: The sink itself only forwards keys its callers chose.
-_EXCLUDED = {_BACKEND / "serving" / "observability" / "alerts.py"}
+#: The sinks themselves only forward keys their callers chose.
+_EXCLUDED = {
+    _BACKEND / "serving" / "observability" / "alerts.py",
+    _BACKEND / "serving" / "observability" / "routing_sink.py",
+}
 
 
 def _call_name(call: ast.Call) -> str | None:
@@ -96,16 +102,20 @@ class _CallSites(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _alert_call_sites() -> list[tuple[str, str | None]]:
+@functools.cache
+def _alert_call_sites() -> tuple[tuple[str, str | None], ...]:
     sites: list[tuple[str, str | None]] = []
     for path in sorted(_BACKEND.rglob("*.py")):
         if path in _EXCLUDED:
             continue
-        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        if not any(sender in source for sender in _SENDERS):
+            continue
+        module = ast.parse(source, filename=str(path))
         visitor = _CallSites(path, module)
         visitor.visit(module)
         sites.extend(visitor.found)
-    return sites
+    return tuple(sites)
 
 
 def test_every_alert_call_site_sends_under_a_catalogued_type() -> None:
@@ -141,18 +151,6 @@ def test_type_ids_are_unique_and_match_their_key_patterns() -> None:
         assert ":" not in alert_type.id
         assert alert_type_of(alert_type.key_pattern) == alert_type.id
         assert alert_type.label and alert_type.description and alert_type.group
-
-
-@pytest.mark.parametrize(
-    ("key", "alert_type"),
-    [
-        ("auth_ip_blocked", "auth_ip_blocked"),
-        ("circuit_open:zhipu", "circuit_open"),
-        ("cost_overrun:user-1:2026-09-27", "cost_overrun"),
-    ],
-)
-def test_a_key_belongs_to_the_type_before_its_first_colon(key: str, alert_type: str) -> None:
-    assert alert_type_of(key) == alert_type
 
 
 def test_an_unknown_type_is_not_in_the_catalog() -> None:

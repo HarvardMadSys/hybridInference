@@ -207,3 +207,9 @@ async def bump(conn: Any, model_ids: set[str]) -> None:
         """,
         sorted(model_ids),
     )
+
+
+async def refuse_pinned_key(op_store: Any, key_id: str) -> None:
+    """Raise ``NimbusRouteConflict`` while a Nimbus engine is bound to this database key."""
+    if key_id in pinned_keys(await load(op_store)):
+        raise NimbusRouteConflict("Unbind the API key from its Nimbus engine first")

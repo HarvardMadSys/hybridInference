@@ -157,13 +157,8 @@ async def test_gemini_stream_explicit_zero_cache_emits_cache_read():
 
     usage = None
     async for chunk in adapter.stream_chat_completion(_simple_messages()):
-        raw = chunk[6:] if chunk.startswith("data: ") else chunk
-        raw = raw.strip()
-        if not raw or raw == "[DONE]":
-            continue
-        obj = json.loads(raw)
-        if "usage" in obj:
-            usage = obj["usage"]
+        if isinstance(chunk, dict) and "usage" in chunk:
+            usage = chunk["usage"]
 
     assert usage is not None
     assert usage["cache_read_tokens"] == 0

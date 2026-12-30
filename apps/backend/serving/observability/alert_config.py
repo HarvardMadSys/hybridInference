@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from typing import Any, Literal
 
@@ -10,8 +9,6 @@ from pydantic import BaseModel, Field
 
 from serving.config.app_config import config_value
 from serving.config.app_config_registry import static_entry
-
-log = logging.getLogger(__name__)
 
 _ENV_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)(?::-([^}]*))?\}")
 
@@ -211,12 +208,12 @@ class ClientErrorBurstConfig(BaseModel):
     worst case for a noisy deployment is one message per hour.
 
     ``min_distinct_callers`` is how many callers the window's events must come
-    from, counted by the opaque ``caller`` the event carries (one per API key,
-    grant, or anonymous address). The default of 1 pages on one caller's burst,
-    which is the poisoned-conversation case above -- and which also lets any one
-    key, a free one included, page once per cooldown by sending malformed
-    requests. A deployment that hands out keys to the public and would rather
-    not be paged by one of them sets it to 2 or more, and then learns of a
+    from, counted by the opaque ``caller`` the event carries (one per account,
+    or per address for anonymous clients). The default of 1 pages on one caller's
+    burst, which is the poisoned-conversation case above -- and which also lets
+    any one account, a free one included, page once per cooldown by sending
+    malformed requests. A deployment that is open to the public and would rather
+    not be paged by one account sets it to 2 or more, and then learns of a
     single caller's loop only from the logs.
     """
 

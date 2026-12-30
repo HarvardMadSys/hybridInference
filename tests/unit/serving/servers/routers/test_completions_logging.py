@@ -114,6 +114,65 @@ def test_a_terminal_failure_reports_its_final_attempt_once(cl_logger):
     assert observed == [("m:b", False, False), ("m:a", False, True)]
 
 
+def test_routing_info_forwards_strategy_metadata_failed_attempts_and_cache_evidence(cl_logger):
+    from serving.servers.routers.routing_info import RoutingInfo
+
+    routing = RoutingInfo(
+        request_id="rid-info",
+        model="m",
+        provider="openrouter",
+        endpoint_id="m:winner",
+        strategy_metadata={"routewise": {"quota_committed": 1.0, "attempt_ttft_ms": 85.0}},
+        extra={
+            "failed_attempts": [
+                {
+                    "provider": "zai",
+                    "endpoint_id": "m:primary",
+                    "error_type": "TimeoutError",
+                    "error": "timed out",
+                    "status_code": 504,
+                    "uncharged": True,
+                }
+            ]
+        },
+    )
+    active_router = MagicMock()
+
+    cl_logger.record_routing_observation(
+        active_router,
+        "m",
+        routing,
+        request_id="rid-info",
+        ttft_ms=85.0,
+        total_latency_ms=210.0,
+        prompt_tokens=60,
+        completion_tokens=15,
+        success=True,
+        cached_tokens=0,
+    )
+
+    failed_call, winner_call = active_router.record_observation.call_args_list
+    failed_obs = failed_call.args[0]
+    winner_obs = winner_call.args[0]
+    assert (
+        failed_obs.endpoint_id,
+        failed_obs.terminal,
+        failed_obs.status_code,
+        failed_obs.uncharged,
+    ) == ("m:primary", False, 504, True)
+    assert (
+        winner_obs.endpoint_id,
+        winner_obs.terminal,
+        winner_obs.cached_tokens,
+        winner_obs.strategy_metadata,
+    ) == (
+        "m:winner",
+        True,
+        0,
+        {"routewise": {"quota_committed": 1.0, "attempt_ttft_ms": 85.0}},
+    )
+
+
 def test_a_failure_that_names_no_route_is_one_observation_of_an_unknown_endpoint(cl_logger):
     active_router = MagicMock()
 

@@ -8,8 +8,9 @@ circuit breaking), cost accounting and request logging apply to it unchanged:
 target             execution
 =================  ==========================================================
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
+``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
-``messages``       ``anthropic_messages.execute_messages``
+``messages``       ``surfaces.messages.execution.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
 =================  ==========================================================
 
@@ -30,6 +31,11 @@ provides around a route is provided here instead:
   constraints it was admitted under (served as written, on its model, under its
   stored ``anthropic-version``);
 * the serialization the route applies to the execution's answer.
+
+The answer leaves here as the JSON text its batch item stores
+(:class:`~serving.storage.batch_store.EncodedResponse`), so the decoded answer
+and its serialized copy, several times larger, are gone before the worker
+waits for the database to record it.
 
 The execution's own billing point reports what it charged
 (:mod:`serving.batch.attempts`); nothing here charges anything.
@@ -55,7 +61,7 @@ import anyio
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError, drop_tracebacks
 from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
@@ -66,7 +72,12 @@ from serving.config.batch_routes import (
     BATCH_ROUTE_PAUSED,
     BatchRoutesPaused,
 )
-from serving.exceptions import model_queued_cause, safe_detail_text, scrub_error_for_user
+from serving.exceptions import (
+    model_queued_cause,
+    safe_detail_text,
+    scrub_error_for_user,
+    upstreams_only_refused,
+)
 from serving.experiments.edge import batch_copy
 from serving.pricing import get_pricing_snapshot
 from serving.schemas import ChatCompletionResponse, EmbeddingRequest
@@ -74,9 +85,12 @@ from serving.servers.auth import publish_caller_role
 from serving.servers.deps import get_completions_logger, get_cost_tracker, get_pricing_lookup
 from serving.storage.batch_store import (
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
+    EncodedResponse,
+    encode_response,
 )
 from serving.storage.utils import json_safe
 from serving.surfaces.context import (
@@ -85,6 +99,14 @@ from serving.surfaces.context import (
     ClientOrigin,
     ExecutionContext,
     read_only,
+)
+from serving.surfaces.messages import execution as messages_execution
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesResponse,
+    MessagesServices,
+    MessagesStream,
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -154,7 +176,8 @@ _BATCH_CLIENT = ClientIpInfo(
 class DispatchResult:
     """How one attempt at a batch item went.
 
-    ``response`` is the target's response body on success. On failure,
+    ``response`` is the target's response body on success, encoded as the
+    item stores it (``usage`` holds the part of it the worker reads). On failure,
     ``error`` is ``{"code", "message", "status"}`` (plus ``"anthropic"``, the
     Anthropic error object, for a Messages item) and ``retryable`` says whether
     the same request may succeed if sent again. ``request_id`` is the
@@ -175,7 +198,7 @@ class DispatchResult:
     """
 
     status_code: int
-    response: dict[str, Any] | None = None
+    response: EncodedResponse | None = None
     error: dict[str, Any] | None = None
     retryable: bool = False
     prompt_tokens: int | None = None
@@ -215,7 +238,8 @@ async def dispatch_item(
             :func:`serving.servers.auth.authenticate_stored_key` returned it.
         body: The item's request body for *target*.
         batch_id: The item's batch, recorded in ``api_logs.batch_job_id``.
-        target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+        target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+            ``responses``.
         item_id: The item, recorded in the log row's metadata.
         attempt: The attempt number, recorded likewise.
         protocol_profile: The ``anthropic-version`` of a Messages item.
@@ -295,6 +319,8 @@ async def _dispatch(
     # The upstream may have run, and charged, without its billing point reporting it:
     # an attempt abandoned at its deadline, or one that crashed.
     uncertain = False
+    # Every provider asked refused the request without running it.
+    unbilled = False
     deadline = anyio.move_on_after(timeout_s)
     with observing() as observer:
         try:
@@ -345,8 +371,9 @@ async def _dispatch(
                 # retry-failed's reach.
                 outcome = _failure(
                     502,
-                    f"The model's provider refused this gateway's account (HTTP {refused}).",
+                    f"The model's provider refused this gateway's account (HTTP {refused.status}).",
                 )
+                unbilled = upstreams_only_refused(refused)
             elif _caused_by_timeout(exc):
                 # The surface answers its upstream call's own timeout with the
                 # status it finds on the exception, 500 when there is none, and
@@ -356,6 +383,7 @@ async def _dispatch(
                 outcome = _failure(503, _no_route_message(request_body))
             else:
                 outcome = _failure(exc.status_code, _detail_message(exc.detail, exc.status_code))
+            drop_tracebacks([exc])
         except Exception as exc:
             uncertain = True
             if deadline.cancel_called:
@@ -373,6 +401,7 @@ async def _dispatch(
             else:
                 try:
                     outcome = _completed(target, result)
+                    unbilled = target == TARGET_MESSAGES and _messages_refused_account(result)
                 except Exception as exc:
                     # Inference already returned (and may have been billed).
                     # Leaving this claim to its lease would run it again; the
@@ -396,6 +425,8 @@ async def _dispatch(
         if observer.billed:
             cost_status = "billed" if observer.cost_known else "unknown"
             cost_usd = observer.cost_usd
+        elif unbilled:
+            cost_status = "not_billed"
         elif uncertain or outcome.error is None or outcome.status_code in _UNCERTAIN_STATUSES:
             # Served (or perhaps served) but never priced by its billing point:
             # unknown, never zero. A gateway timeout or a broken connection
@@ -438,6 +469,33 @@ async def _run_chat(
     return outcome
 
 
+async def _run_completions(
+    services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
+) -> Any:
+    """Serve a text completion as ``/v1/completions`` serves one, with no runtime settings.
+
+    Its prompt reaches the engine untemplated, on the batch routes that serve a
+    text completion; the answer is a ``text_completion``.
+    """
+    from fastapi import HTTPException
+
+    from serving.protocols.text_completions import TextCompletionRequestError, chat_request
+    from serving.servers.routers.completions import ChatOptions, ChatStream, execute_chat
+
+    try:
+        chat_body, text = chat_request(body)
+    except TextCompletionRequestError as exc:
+        # Admitted when the batch was created; refused as the route refuses it.
+        raise HTTPException(400, exc.message) from None
+    outcome = await execute_chat(
+        chat_body, ctx, await _chat_services(services, app), ChatOptions.text(None, text)
+    )
+    if isinstance(outcome, ChatStream):
+        # Never expected (stream is forced off); closed here, answered as a 502.
+        await outcome.aclose()
+    return outcome
+
+
 async def _chat_services(services: Any, app: Any) -> Any:
     """The services the chat route would serve with, from the application's own."""
     from serving.servers.routers.completions import ChatServices
@@ -450,26 +508,34 @@ async def _chat_services(services: Any, app: Any) -> Any:
         completions_logger=await get_completions_logger(services),
         pricing_lookup=await get_pricing_lookup(services),
         cost_tracker=await get_cost_tracker(services),
-        # The services the route reads off its application: auto-mode config.
-        app_services=getattr(getattr(app, "state", None), "services", None),
+        # The services the route reads off its application: auto-mode config and
+        # live routing table.
+        app_services=getattr(getattr(app, "state", None), "services", None) or services,
     )
 
 
 async def _run_embeddings(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
+    from serving.routing_runtime.view import resolve_active_live_routing_table
     from serving.servers.routers.embeddings import EmbeddingServices, execute_embeddings
 
     try:
         payload = EmbeddingRequest.model_validate(body)
     except ValidationError as exc:
         raise HTTPException(400, "The request is not a valid embeddings request.") from exc
+    app_services = getattr(getattr(app, "state", None), "services", None) or services
+    embedding_adapters = (
+        {}
+        if resolve_active_live_routing_table(app_services, services.router) is not None
+        else (getattr(services, "embedding_adapters", None) or {})
+    )
     return await execute_embeddings(
         payload,
         body,
         ctx,
         EmbeddingServices(
-            embedding_adapters=getattr(services, "embedding_adapters", None) or {},
+            embedding_adapters=embedding_adapters,
             # The access gate recorded on the router (refusing a model without
             # one) and its runtime overrides apply as on /v1/embeddings.
             router=services.router,
@@ -478,6 +544,7 @@ async def _run_embeddings(
             completions_logger=await get_completions_logger(services),
             op_store=getattr(services, "operational_store", None),
             runtime_settings=None,
+            app_services=app_services,
         ),
     )
 
@@ -485,14 +552,7 @@ async def _run_embeddings(
 async def _run_messages(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
-    from serving.servers.routers.anthropic_messages import (
-        MessagesConstraints,
-        MessagesServices,
-        MessagesStream,
-        execute_messages,
-    )
-
-    outcome = await execute_messages(
+    outcome = await messages_execution.execute_messages(
         body,
         ctx,
         MessagesServices(
@@ -502,8 +562,8 @@ async def _run_messages(
             visibility=getattr(services, "model_visibility_resolver", None),
             completions_logger=await get_completions_logger(services),
             # The services the Messages route reads off its application: the
-            # auto-mode configuration and where a rejection row is written.
-            app_services=getattr(getattr(app, "state", None), "services", None),
+            # auto-mode configuration, live routing table, and rejection logging.
+            app_services=getattr(getattr(app, "state", None), "services", None) or services,
         ),
         # Served only by an adapter that takes the item as written, never
         # rerouted, under the anthropic-version the batch was created with.
@@ -536,13 +596,18 @@ async def _run_responses(
     )
     if isinstance(outcome, ResponsesStream):
         # Never expected (stream is forced off); closed here, answered as a 502.
-        await outcome.events.aclose()
+        try:
+            await outcome.events.aclose()
+        finally:
+            if outcome.chat_stream is not None:
+                await outcome.chat_stream.aclose()
     return outcome
 
 
 #: Each target's executor: its protocol's execution function, with no request.
 _EXECUTORS = {
     TARGET_CHAT: _run_chat,
+    TARGET_COMPLETIONS: _run_completions,
     TARGET_EMBEDDINGS: _run_embeddings,
     TARGET_MESSAGES: _run_messages,
     TARGET_RESPONSES: _run_responses,
@@ -604,12 +669,14 @@ def _error_code(status_code: int) -> str:
     return "upstream_error" if status_code >= 500 else "invalid_request"
 
 
-def _upstream_refused_account(exc: BaseException) -> int | None:
-    """The status of the upstream's refusal of the operator's account behind *exc*, if any.
+def _upstream_refused_account(exc: BaseException) -> aiohttp.ClientResponseError | None:
+    """The upstream's refusal of the operator's account behind *exc*, if any.
 
     One of ``_PROVIDER_ACCOUNT_STATUSES`` the provider answered (an
     ``aiohttp.ClientResponseError`` the route raised its ``HTTPException``
-    from), as opposed to a refusal the gateway answers itself.
+    from), as opposed to a refusal the gateway answers itself. Only by
+    ``__cause__``: the ``__context__`` of a fallback's error is the failure of
+    the route tried before it.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -618,9 +685,9 @@ def _upstream_refused_account(exc: BaseException) -> int | None:
             isinstance(current, aiohttp.ClientResponseError)
             and current.status in _PROVIDER_ACCOUNT_STATUSES
         ):
-            return current.status
+            return current
         seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        current = current.__cause__
     return None
 
 
@@ -735,19 +802,23 @@ def _no_route_message(body: dict[str, Any]) -> str:
     return "No provider is currently available for this model"
 
 
+def _messages_refused_account(result: Any) -> bool:
+    """Whether a Messages outcome is a provider's refusal of the account, with nothing run."""
+    return (
+        isinstance(result, MessagesError)
+        and result.upstream_status in _PROVIDER_ACCOUNT_STATUSES
+        and result.upstreams_only_refused
+    )
+
+
 def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     """``(status, body)`` of a Messages outcome, as the route would have sent it.
 
     The body goes through the JSON encoding the route's response applies, so
     the result stored is the one an online caller receives; a body that cannot
-    be encoded raises, as rendering it would have.
+    be encoded raises. That includes one with a lone surrogate, which the route
+    answers with its JSON escape but which PostgreSQL does not store.
     """
-    from serving.servers.routers.anthropic_messages import (
-        MessagesError,
-        MessagesResponse,
-        MessagesStream,
-    )
-
     if isinstance(result, MessagesError):
         if result.queued is not None:
             # The model waits for capacity upstream, as the other targets'
@@ -801,7 +872,7 @@ def _completed(target: str, result: Any) -> DispatchResult:
         result = _responses_completed(result)
         if isinstance(result, DispatchResult):
             return result
-    if target == TARGET_CHAT:
+    if target in (TARGET_CHAT, TARGET_COMPLETIONS):
         result = _chat_completed(result)
         if isinstance(result, DispatchResult):
             return result
@@ -817,6 +888,8 @@ def _completed(target: str, result: Any) -> DispatchResult:
         return _failure(502, "The upstream response had an unexpected shape.")
     if target == TARGET_MESSAGES and result.get("type") == "error":
         return _error_from_body(target, 502, result)
+    # A text completion is stored as the route answers it: the route has no
+    # response model to apply (``serving.protocols.text_completions``).
     response = _client_body(result) if target == TARGET_CHAT else json_safe(result)
     # Messages already passed its HTTP JSON/UTF-8 encoding above. The other
     # targets need the same Unicode guarantee before PostgreSQL or a JSONL
@@ -824,9 +897,13 @@ def _completed(target: str, result: Any) -> DispatchResult:
     if target != TARGET_MESSAGES and has_invalid_unicode(response):
         raise ValueError("The response contains invalid Unicode")
     usage = response.get("usage") if isinstance(response, dict) else None
+    # Encoded here, once, as the item stores it: the decoded answer and the
+    # copy serialized above are several times the size of the text (a long
+    # completion with top_logprobs decodes to tens of megabytes), and nothing
+    # past this point reads them, so neither waits for the item's write.
     return DispatchResult(
         status_code=200,
-        response=response,
+        response=encode_response(response),
         usage=usage if isinstance(usage, dict) else None,
     )
 

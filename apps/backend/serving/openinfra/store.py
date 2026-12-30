@@ -298,7 +298,7 @@ def _engine_rows(engine: EngineIngest) -> list[tuple[ServerIngest, str, dict[str
 
     Raises:
         IngestError: The engine sent neither metrics nor Prometheus text, nor
-            said it is idle.
+            said it is idle, or its text names too many models.
     """
     if engine.server.state == "idle":
         # Its server id's row: an idle engine is one model's, as the reporter's
@@ -378,7 +378,8 @@ class SnapshotWrite:
         those out of bounds.
 
         Raises:
-            IngestError: An engine sent neither metrics nor Prometheus text.
+            IngestError: An engine sent neither metrics nor Prometheus text, or
+                text naming too many models.
         """
         at = sample_time(snapshot.ts, now)
         bucket = at // SAMPLE_MS

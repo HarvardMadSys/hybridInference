@@ -24,7 +24,7 @@ class FakePool:
     async def acquire(self):
         class Conn:
             async def fetch(_self, sql, *args):
-                assert "status = 'scheduled'" in sql
+                assert "status = 'scheduled' OR retry_state = 'scheduled'" in sql
                 return self.rows
 
         yield Conn()
@@ -32,10 +32,10 @@ class FakePool:
 
 @pytest.fixture
 async def scheduler(monkeypatch):
-    fired: list[str] = []
+    fired: list[tuple[str, int]] = []
 
-    async def record(broadcast_id: str) -> None:
-        fired.append(broadcast_id)
+    async def record(broadcast_id: str, attempt: int) -> None:
+        fired.append((broadcast_id, attempt))
 
     monkeypatch.setattr(scheduler_mod, "execute_broadcast", record)
     scheduler_mod.start_scheduler(FakePool([]))
@@ -60,9 +60,9 @@ async def test_a_missed_broadcast_fires_now_and_a_future_one_is_rescheduled(sche
         "_db_pool",
         FakePool(
             [
-                {"id": "missed", "scheduled_at": now - timedelta(minutes=5)},
-                {"id": "unscheduled-time", "scheduled_at": None},
-                {"id": "later", "scheduled_at": later},
+                {"id": "missed", "scheduled_at": now - timedelta(minutes=5), "attempt": 0},
+                {"id": "unscheduled-time", "scheduled_at": None, "attempt": 1},
+                {"id": "later", "scheduled_at": later, "attempt": 2},
             ]
         ),
     )
@@ -70,9 +70,9 @@ async def test_a_missed_broadcast_fires_now_and_a_future_one_is_rescheduled(sche
     await scheduler_mod.rehydrate_scheduled_broadcasts()
     await _settle()
 
-    assert sorted(fired) == ["missed", "unscheduled-time"]
+    assert sorted(fired) == [("missed", 0), ("unscheduled-time", 1)]
     [job] = sched.get_jobs()
-    assert (job.id, job.args) == ("later", ("later",))
+    assert (job.id, job.args) == ("later:2", ("later", 2))
     assert job.next_run_time == later
 
 
@@ -80,7 +80,8 @@ async def test_rehydrating_twice_keeps_one_job_per_broadcast(scheduler, monkeypa
     """A second startup pass (or a re-run) must not schedule a second send."""
     sched, _fired = scheduler
     later = datetime.now(UTC) + timedelta(hours=1)
-    monkeypatch.setattr(scheduler_mod, "_db_pool", FakePool([{"id": "b1", "scheduled_at": later}]))
+    row = {"id": "b1", "scheduled_at": later, "attempt": 0}
+    monkeypatch.setattr(scheduler_mod, "_db_pool", FakePool([row]))
 
     await scheduler_mod.rehydrate_scheduled_broadcasts()
     await scheduler_mod.rehydrate_scheduled_broadcasts()
@@ -104,10 +105,15 @@ async def test_schedule_now_or_later_and_cancel(scheduler):
     scheduler_mod.schedule_broadcast("later", datetime.now(UTC) + timedelta(days=1))
     await _settle()
 
-    assert fired == ["now"]
+    assert fired == [("now", 0)]
     assert [job.id for job in sched.get_jobs()] == ["later"]
 
     scheduler_mod.cancel_broadcast_job("later")
+    # A cancel that lands after the next retry was scheduled leaves that one alone.
+    scheduler_mod.schedule_broadcast("retried", datetime.now(UTC) + timedelta(days=1), 2)
+    scheduler_mod.cancel_broadcast_job("retried", 1)
+    assert [job.id for job in sched.get_jobs()] == ["retried:2"]
+    scheduler_mod.cancel_broadcast_job("retried", 2)
     scheduler_mod.cancel_broadcast_job("never-scheduled")  # another replica's: a no-op
     assert sched.get_jobs() == []
 

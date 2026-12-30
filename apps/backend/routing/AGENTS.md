@@ -37,8 +37,18 @@ These invariants must survive implementation changes:
   compatible attempt-lifecycle contracts.
 - Correctness-critical lifecycle state must not depend only on ambient request
   context.
+- Routing imports no web framework, and from `serving` only the modules that
+  [test_layer_boundaries.py](../../../tests/unit/serving/routing_runtime/test_layer_boundaries.py)
+  allows. Serving injects configuration through typed settings, worker counts
+  through `RouterBuildDependencies` and request identity through
+  `RoutingRequestOptions`; do not widen the allowlist to reach them.
 - Serving code consumes typed routing contracts instead of duplicating router
   lifecycle rules in each request surface.
+- Runtime publication, per-model `PublishedModelBundle` leasing, and graceful
+  shutdown draining live in `apps/backend/serving/routing_runtime/`
+  (`LiveRoutingTable`). Serving surfaces check out a leased bundle or read
+  published views instead of keeping mutable per-model route mirrors outside
+  it; retired routers and adapters close only after their active leases drain.
 
 ## Work Guidance
 
@@ -78,6 +88,8 @@ Run the checks that apply, not every suite:
 - endpoint-health and circuit tests when health semantics change;
 - streaming, fallback or hedging tests when the attempt lifecycle changes;
 - serving integration tests when a change crosses the routing/serving boundary;
+- routing runtime publication, lease-drain, and shutdown tests when bundle
+  ownership or retirement changes;
 - the lint and format gates for every changed file.
 
 Record the exact commands and results in the PR.

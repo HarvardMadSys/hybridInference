@@ -50,14 +50,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import jwt
 
 from serving.config.app_config import config_value
+from serving.config.app_config_registry import ConfigEntry, register_config_entries
 from serving.config.settings import settings
 from serving.utils.identity_keys import (
     ALGORITHM,
@@ -71,8 +74,14 @@ if TYPE_CHECKING:
 
 #: The cloud agent's client id, and the ``aud`` of its tokens.
 CLOUD_AGENT_CLIENT_ID = "cloud-agent"
-#: The research platform's (openEval's) client id, and the ``aud`` of its tokens.
-OPENEVAL_CLIENT_ID = "openeval"
+
+#: The scope by which an account's owner lets the application they sign in to have
+#: an API key on the account (:mod:`serving.utils.application_accounts`).
+KEY_SCOPE = "api_key"
+
+#: The claim naming the application a :data:`KEY_SCOPE` was allowed to, by the
+#: host of its callback, with and without the port.
+KEY_APPLICATION_CLAIM = "key_application"
 
 #: Long enough to survive a redirect, short enough that a leaked code from a
 #: proxy log or browser history is almost certainly already dead.
@@ -86,25 +95,45 @@ CHALLENGE_METHOD = "S256"
 
 ENV_ISSUER = "IDENTITY_ISSUER"
 ENV_ALLOWED_REDIRECTS = "IDENTITY_ALLOWED_REDIRECTS"
-ENV_OPENEVAL_REDIRECTS = "IDENTITY_OPENEVAL_REDIRECTS"
+# Only trusted backend extensions may add a client. Configuration supplies
+# exact callbacks for registered clients, never a client or an email grant.
+_clients = {CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS}
+IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(_clients)
+_labels: dict[str, str] = {}
+EMAIL_CLIENTS: frozenset[str] = frozenset()
 
-#: The clients this gateway issues identity tokens for, each with the setting
-#: that lists its own callbacks. Adding a consumer is a deliberate act, a change
-#: here, not a configuration change: a client this table does not name gets no
-#: code, whatever the settings say.
-IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(
-    {
-        CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS,
-        OPENEVAL_CLIENT_ID: ENV_OPENEVAL_REDIRECTS,
-    }
-)
 
-#: The clients whose tokens also carry the account's verified email, as the
-#: ``email`` claim of an OpenID Connect ID token does: the research platform,
-#: whose reviewers need to know who applied. It learns an email only so, at
-#: that account's own sign-in; the research API never gives one out. The cloud
-#: agent's tokens carry the account id alone, as before.
-EMAIL_CLIENTS: frozenset[str] = frozenset({OPENEVAL_CLIENT_ID})
+def register_identity_client(
+    *, client_id: str, label: str, redirects_key: str, include_email: bool = False
+) -> None:
+    """Register an additional audience and its own guarded callback setting."""
+    global EMAIL_CLIENTS
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", client_id) or client_id in _clients:
+        raise ValueError("Invalid or duplicate identity client")
+    if not label.strip() or not re.fullmatch(r"IDENTITY_[A-Z0-9_]+_REDIRECTS", redirects_key):
+        raise ValueError("Invalid identity client label or callback key")
+    if type(include_email) is not bool:
+        raise TypeError("include_email must be a boolean")
+    register_config_entries(
+        [
+            ConfigEntry(
+                redirects_key,
+                "integrations",
+                f"Comma-separated exact callback URLs for {label} (identity client {client_id}). "
+                "Empty disables sign-in for this client.",
+                type="list",
+            )
+        ]
+    )
+    _clients[client_id] = redirects_key
+    _labels[client_id] = label.strip()
+    if include_email:
+        EMAIL_CLIENTS = EMAIL_CLIENTS | {client_id}
+
+
+def public_identity_clients() -> dict[str, str]:
+    """Additional application labels for the console, never their callbacks."""
+    return {key: label for key, label in _labels.items() if _configured_redirects(_clients[key])}
 
 
 class IdentityNotConfigured(Exception):
@@ -269,8 +298,55 @@ def expires_at(*, seconds: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
 
 
+def _applications_at(redirect: str) -> tuple[str, ...]:
+    """The names of the application a callback belongs to: its host, with and without the port."""
+    parts = urlsplit(redirect)
+    return tuple(dict.fromkeys(name for name in (parts.netloc.lower(), parts.hostname) if name))
+
+
+def client_of(application: str) -> str | None:
+    """The identity client whose configured callback is on *application*'s host, if any.
+
+    An application is named by the host of its callbacks, with or without a port.
+    """
+    for client_id, setting in IDENTITY_CLIENTS.items():
+        for redirect in _configured_redirects(setting):
+            if application in _applications_at(redirect):
+                return client_id
+    return None
+
+
+def account_allowing_keys(token: str, *, client_id: str, application: str) -> str | None:
+    """The account whose owner let *application* have a key on it, as *token* proves.
+
+    The token is one this gateway signed for that client moments ago, at a
+    sign-in whose page asked for :data:`KEY_SCOPE` and that went back to a
+    callback of *application*: several applications can share one client, and a
+    permission given to one is not another's. ``None`` for any other token.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key().public_key(),
+            algorithms=[ALGORITHM],
+            audience=client_id,
+            issuer=issuer(),
+            options={"require": ["iss", "aud", "sub", "iat", "exp"]},
+        )
+    except jwt.InvalidTokenError:
+        return None
+    if claims.get("scope") != KEY_SCOPE:
+        return None
+    return claims["sub"] if application in claims.get(KEY_APPLICATION_CLAIM, ()) else None
+
+
 def mint_identity_token(
-    *, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID, email: str | None = None
+    *,
+    user_id: str,
+    client_id: str = CLOUD_AGENT_CLIENT_ID,
+    email: str | None = None,
+    scope: str | None = None,
+    redirect_uri: str | None = None,
 ) -> str:
     """Mint the identity token handed to the consuming service.
 
@@ -281,6 +357,9 @@ def mint_identity_token(
         email: The account's email, if it is verified. Carried as ``email``
             only for a client in :data:`EMAIL_CLIENTS`; any other client's token
             never carries it.
+        scope: What the account's owner allowed beside the sign-in, if anything.
+        redirect_uri: The callback the sign-in went back to, whose application
+            is the one *scope* was allowed to.
 
     Returns:
         A signed RS256 JWT.
@@ -302,6 +381,9 @@ def mint_identity_token(
     }
     if email and client_id in EMAIL_CLIENTS:
         claims["email"] = email
+    if scope:
+        claims["scope"] = scope
+        claims[KEY_APPLICATION_CLAIM] = list(_applications_at(redirect_uri or ""))
     return jwt.encode(
         claims,
         signing_key(),

@@ -40,6 +40,7 @@ import {
   type ConsoleBatchPage,
   type ModelQueue,
 } from '@/lib/api/batches';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 /** Open batches read at once: every one, as far as the list API goes (it refuses more). */
@@ -208,37 +209,9 @@ export function BatchesTab({ initialBatchId = '' }: { initialBatchId?: string })
   }, [loadSummary]);
 
   // What the open batches' requests do changes by the second: read them as
-  // often as the health state they are shown against, and at once on coming
-  // back to the page after longer, as the health state is. Never while a read
-  // is out, whoever asked for it: were every read slower than the timer, the
-  // timer would replace each one and none would land.
-  const reloadOpen = openBatches.reload;
-  const openLoading = useRef(openBatches.loading);
-  openLoading.current = openBatches.loading;
-  useEffect(() => {
-    let askedAt = Date.now();
-    const read = () => {
-      askedAt = Date.now();
-      void reloadOpen();
-    };
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden' && !openLoading.current) read();
-    }, BATCH_HEALTH_REFRESH_MS);
-    const onVisible = () => {
-      if (
-        document.visibilityState !== 'hidden' &&
-        !openLoading.current &&
-        Date.now() - askedAt >= BATCH_HEALTH_REFRESH_MS
-      ) {
-        read();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
-  }, [reloadOpen]);
+  // often as the health state they are shown against, and not while a read
+  // someone else asked for is out.
+  useVisiblePolling(openBatches.reload, BATCH_HEALTH_REFRESH_MS, !openBatches.loading);
 
   useEffect(() => {
     if (initialBatchId) setOpenId(initialBatchId);

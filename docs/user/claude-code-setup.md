@@ -14,10 +14,16 @@ Add this to `~/.claude/settings.json`
   "model": "<gateway-model-id>",
   "env": {
     "ANTHROPIC_BASE_URL": "https://your-gateway.example/anthropic",
-    "ANTHROPIC_AUTH_TOKEN": "<your-api-key>"
+    "ANTHROPIC_AUTH_TOKEN": "<your-api-key>",
+    "ANTHROPIC_API_KEY": ""
   }
 }
 ```
+
+Keep the blank `ANTHROPIC_API_KEY`. Without it, Claude Code also sends the
+gateway any Anthropic key that your shell exports. If this file already holds
+an Anthropic key, save a copy somewhere else first. If it sets `apiKeyHelper`,
+remove it: Claude Code would send the gateway that key too.
 
 Claude Code then calls `/anthropic/v1/messages` and
 `/anthropic/v1/messages/count_tokens` (also served at `/v1/messages`).
@@ -237,6 +243,7 @@ unless stated; the requests are in
 
 ## Uninstall
 
-Remove `model`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and any
-`ANTHROPIC_DEFAULT_*_MODEL` keys from `~/.claude/settings.json` to go back to
-Anthropic.
+Remove `model`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_API_KEY` and any `ANTHROPIC_DEFAULT_*_MODEL` keys from
+`~/.claude/settings.json` to go back to Anthropic. A blank `ANTHROPIC_API_KEY`
+left behind would switch off an Anthropic key that your shell exports.

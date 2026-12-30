@@ -6,12 +6,18 @@ without constructing storage clients.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
 import re
 from bisect import bisect_left
 from collections import Counter
+
+try:
+    from _collections import _count_elements as _c_count_elements
+except ImportError:  # pragma: no cover - non-CPython fallback
+    _c_count_elements = None
 from typing import Any
 
 from serving.accounting import Money, get_accounting_policy
@@ -171,13 +177,18 @@ def _is_genuine_user_turn(message: dict[str, Any]) -> bool:
         return False
     if _QUEUED_USER_MSG_MARKER in text:
         return True
+    if "<" not in text:
+        lead = text.lstrip()
+        if not lead:
+            return False
+        return not (lead[0] in "[Cc" and any(pat.match(lead) for pat in _INJECTED_LEAD_RES))
     stripped = _strip_injected_blocks(text)
     lead = stripped.lstrip()
-    if any(pat.match(lead) for pat in _INJECTED_LEAD_RES):
+    if not lead:
         return False
-    if _INJECTED_OPEN_LEAD_RE.match(lead):
+    if lead[0] in "[Cc" and any(pat.match(lead) for pat in _INJECTED_LEAD_RES):
         return False
-    return bool(lead)
+    return _INJECTED_OPEN_LEAD_RE.match(lead) is None
 
 
 def conversation_shape(
@@ -356,20 +367,107 @@ def _message_text(content: Any) -> str | None:
     return None
 
 
-def _shannon_entropy(text: str) -> float:
+#: Characters counted between two turns of the event loop: a few milliseconds.
+_COUNT_SLICE_CHARS = 64 * 1024
+
+
+#: Upper bounds for the ``set(text) + text.count`` shortcut so worst-case work stays bounded.
+_SHORT_ENTROPY_MAX_CHARS = 512
+_SHORT_ENTROPY_MAX_UNIQUE = 48
+
+
+def _shannon_entropy_sync(text: str) -> float:
+    """Return Shannon entropy synchronously for short slices (<= ``_COUNT_SLICE_CHARS``)."""
+    if not text:
+        return 0.0
+    n = len(text)
+    log2 = math.log2
+    if n <= _SHORT_ENTROPY_MAX_CHARS and text.isascii():
+        unique = set(text)
+        if len(unique) <= _SHORT_ENTROPY_MAX_UNIQUE:
+            count = text.count
+            acc = 0.0
+            for ch in unique:
+                c = count(ch)
+                acc += c * log2(c)
+            entropy = log2(n) - acc / n
+            return 0.0 if entropy <= 0.0 else entropy
+    if _c_count_elements is not None:
+        counts: dict[str, int] = {}
+        _c_count_elements(counts, text)
+        values = counts.values()
+    else:
+        values = Counter(text).values()
+    acc = 0.0
+    for c in values:
+        acc += c * log2(c)
+    entropy = log2(n) - acc / n
+    return 0.0 if entropy <= 0.0 else entropy
+
+
+async def _shannon_entropy(text: str) -> float:
     """Return the Shannon entropy (bits per character) of ``text``.
 
     ``0.0`` for empty text. A single repeated character is ``0.0``; varied
     natural-language text runs ~4 bits/char, so a low value flags structured or
     repetitive machine-generated content.
+
+    Counting takes some 40 ms per million characters and holds the GIL, so a
+    thread would not free the event loop either. The text is counted in slices,
+    and the loop gets a turn between them.
     """
     if not text:
         return 0.0
     n = len(text)
-    return -sum((c / n) * math.log2(c / n) for c in Counter(text).values())
+    if n <= _COUNT_SLICE_CHARS:
+        return _shannon_entropy_sync(text)
+    counts: Counter[str] = Counter()
+    for start in range(0, n, _COUNT_SLICE_CHARS):
+        if start:
+            await asyncio.sleep(0)
+        counts.update(text[start : start + _COUNT_SLICE_CHARS])
+    inv_n = 1.0 / n
+    log2 = math.log2
+    return -sum((c * inv_n) * log2(c * inv_n) for c in counts.values())
 
 
-def user_message_stats(
+def _latest_user_message_normalized(
+    prompt: list[dict[str, Any]] | str | None,
+) -> str | None:
+    if not isinstance(prompt, list):
+        return None
+    text: str | None = None
+    for message in reversed(prompt):
+        if isinstance(message, dict) and message.get("role") == "user":
+            text = _message_text(message.get("content"))
+            break
+    if not text:
+        return None
+    return text.strip() or None
+
+
+def user_message_stats_if_short(
+    prompt: list[dict[str, Any]] | str | None,
+) -> tuple[int | None, float | None, int | None] | None:
+    """Compute :func:`user_message_stats` synchronously when within ``_COUNT_SLICE_CHARS``.
+
+    Returns ``None`` only when the newest user message exceeds ``_COUNT_SLICE_CHARS``
+    and requires yielding slices via ``await user_message_stats(prompt)``.
+    """
+    normalized = _latest_user_message_normalized(prompt)
+    if normalized is None:
+        return None, None, None
+    if len(normalized) > _COUNT_SLICE_CHARS:
+        return None
+    digest = hashlib.blake2b(normalized.encode("utf-8", "ignore"), digest_size=8).digest()
+    return (
+        len(normalized),
+        _shannon_entropy_sync(normalized),
+        int.from_bytes(digest, "big", signed=True),
+    )
+
+
+async def user_message_stats(
     prompt: list[dict[str, Any]] | str | None,
 ) -> tuple[int | None, float | None, int | None]:
     """Derive ``(chars, entropy, hash)`` for the latest user message in a prompt.
@@ -387,20 +485,16 @@ def user_message_stats(
     Returns ``(None, None, None)`` when ``prompt`` is not a chat-style messages
     list or carries no non-empty user message (e.g. embeddings, raw completions).
     """
-    if not isinstance(prompt, list):
-        return None, None, None
-    text: str | None = None
-    for message in reversed(prompt):
-        if isinstance(message, dict) and message.get("role") == "user":
-            text = _message_text(message.get("content"))
-            break
-    if not text:
-        return None, None, None
-    normalized = text.strip()
-    if not normalized:
+    normalized = _latest_user_message_normalized(prompt)
+    if normalized is None:
         return None, None, None
     digest = hashlib.blake2b(normalized.encode("utf-8", "ignore"), digest_size=8).digest()
-    return len(normalized), _shannon_entropy(normalized), int.from_bytes(digest, "big", signed=True)
+    entropy = (
+        _shannon_entropy_sync(normalized)
+        if len(normalized) <= _COUNT_SLICE_CHARS
+        else await _shannon_entropy(normalized)
+    )
+    return len(normalized), entropy, int.from_bytes(digest, "big", signed=True)
 
 
 def _first_sentence(text: str) -> str:
@@ -653,6 +747,15 @@ def clamp_int32(value: Any) -> int | None:
     return max(-_INT32_MAX, min(_INT32_MAX, number))
 
 
+def float_or_none(value: Any) -> float | None:
+    """*value* as a FLOAT column takes it, None when it is no finite number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _clean_string(text: str, null_byte: str = "") -> str:
     """*text* with *null_byte* for each null byte and U+FFFD for each unpaired surrogate."""
     text = text.replace("\x00", null_byte)
@@ -706,6 +809,53 @@ def strip_null_bytes(value: Any, _depth: int = 0) -> Any:
     return value
 
 
+def sanitize_for_json(value: Any, _depth: int = 0) -> Any:
+    """Fused :func:`strip_null_bytes` + :func:`json_safe` in a single pass.
+
+    Strips null bytes, replaces unpaired surrogates with U+FFFD, caps nesting
+    at :data:`MAX_STORED_DEPTH`, converts tuples to lists, and replaces
+    non-finite floats with ``None`` without walking containers twice.
+    """
+    t = type(value)
+    if t is str:
+        return _clean_string(value)
+    if t is float:
+        return value if math.isfinite(value) else None
+    if value is None or t is int or t is bool:
+        return value
+    if t is dict:
+        if _depth >= MAX_STORED_DEPTH:
+            return DEPTH_ELIDED
+        return {
+            (
+                _clean_string(k)
+                if type(k) is str
+                else (k if not isinstance(k, str) else _clean_string(k))
+            ): sanitize_for_json(v, _depth + 1)
+            for k, v in value.items()
+        }
+    if t is list or t is tuple:
+        if _depth >= MAX_STORED_DEPTH:
+            return DEPTH_ELIDED
+        return [sanitize_for_json(v, _depth + 1) for v in value]
+    if isinstance(value, str):
+        return _clean_string(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        if _depth >= MAX_STORED_DEPTH:
+            return DEPTH_ELIDED
+        return {
+            (_clean_string(k) if isinstance(k, str) else k): sanitize_for_json(v, _depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        if _depth >= MAX_STORED_DEPTH:
+            return DEPTH_ELIDED
+        return [sanitize_for_json(v, _depth + 1) for v in value]
+    return value
+
+
 def command_tag_count(status: Any) -> int:
     """The rows a statement affected, from its command tag (``DELETE 3``); 0 for no such tag."""
     try:
@@ -750,15 +900,6 @@ def billable_output_tokens(
         prompt_plus_completion = prompt_tokens + completion_tokens
         if math.isclose(total_tokens, prompt_plus_completion, rel_tol=0.0, abs_tol=1e-9):
             return completion_tokens
-
-        prompt_plus_completion_plus_reasoning = prompt_plus_completion + reasoning_tokens
-        if math.isclose(
-            total_tokens,
-            prompt_plus_completion_plus_reasoning,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        ):
-            return completion_tokens + reasoning_tokens
 
     return completion_tokens + reasoning_tokens
 

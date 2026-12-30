@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -117,6 +116,17 @@ describe('Header', () => {
       .map((node) => node.textContent?.trim())
       .filter((label) => ['Stats', 'OpenInfra', 'Example Project'].includes(label ?? ''));
     expect(labels).toEqual(['Stats', 'OpenInfra', 'Example Project']);
+  });
+
+  it('links guests to the docs assistant only where visitors may ask it', () => {
+    featuresOverride = { rag: true, ragPublic: false };
+    const { unmount } = render(<Header />);
+    expect(screen.queryByRole('link', { name: 'Docs Assistant' })).not.toBeInTheDocument();
+    unmount();
+
+    featuresOverride = { rag: true, ragPublic: true };
+    render(<Header />);
+    expect(screen.getByRole('link', { name: 'Docs Assistant' })).toHaveAttribute('href', '/chat');
   });
 
   it('offers the links under a Menu button for a phone', () => {

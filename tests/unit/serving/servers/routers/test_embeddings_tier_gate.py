@@ -15,6 +15,7 @@ runtime visibility overrides applied).
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -325,15 +326,6 @@ async def test_required_role_admits_sufficient_role():
 
 
 @pytest.mark.asyncio
-async def test_alias_held_to_model_rules():
-    app = _build_app(_gated_router("pro"), _CapturingLogger(), user_role="free")
-
-    resp = await _post(app, "emb-pro-alias")
-
-    assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_admin_only_gate_denies_free_caller():
     exe = FixedRouter()
     exe.register_embedding_route("emb-pro", [(_FakeAdapter(), 1.0)], admin_only=True)
@@ -388,7 +380,7 @@ async def test_visibility_override_wins_over_baseline():
 
 
 @pytest.mark.asyncio
-async def test_router_without_gate_fails_closed():
+async def test_router_without_gate_fails_closed(caplog):
     """A router with no embedding_routes table at all refuses the request.
 
     The gate is mandatory, not best-effort: an adapter that dispatches
@@ -401,13 +393,16 @@ async def test_router_without_gate_fails_closed():
         def __init__(self) -> None:
             self.routes = {}
 
+    caplog.set_level(logging.ERROR, logger="serving.servers.routers.embeddings")
     logger = _CapturingLogger()
     app = _build_app(_LegacyRouter(), logger, user_role="free")
 
     resp = await _post(app, "emb-pro")
 
     assert resp.status_code == 404
+    assert "policy" not in resp.text.lower()
     # The refusal is loud internally, silent to the caller.
+    assert any("embedding_access_policy_missing" in r.message for r in caplog.records)
     assert len(logger.calls) == 1
     assert logger.calls[0][1]["status_code"] == 404
 
@@ -499,20 +494,45 @@ async def test_an_inference_grant_admits_only_its_models(allowed_models, status)
 
 
 @pytest.mark.asyncio
-async def test_missing_gate_error_names_model_internally(caplog):
-    """The internal error names the gap and the model id; the caller's 404
-    body never mentions authorization details."""
-    import logging
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_reserved_embedding_fallback_checks_each_attempt_and_send(monkeypatch, authorized):
+    """An application reservation covers both backends, but only for that application."""
+    from serving import reserved_models
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
+    from serving.utils import context as req_ctx
 
-    caplog.set_level(logging.ERROR, logger="serving.servers.routers.embeddings")
-    app = _build_app(FixedRouter(), _CapturingLogger(), user_role="free")
+    monkeypatch.setattr(
+        reserved_models, "reserved_models", lambda: {"emb-pro": frozenset({"example"})}
+    )
+    gate = RoutingSecurityGate()
+    gate.observe_local_role_tightening("emb-pro", "pro")
+    attempts = []
 
-    resp = await _post(app, "emb-pro")
+    class Backend(_FakeAdapter):
+        async def embeddings(self, input_data, **params):
+            req_ctx.validate_upstream_send(self)
+            attempts.append((self.config.endpoint_id, params))
+            if self is primary:
+                raise TimeoutError("primary unavailable")
+            return await super().embeddings(input_data, **params)
 
-    assert resp.status_code == 404
-    assert any("embedding_access_policy_missing" in r.message for r in caplog.records)
-    assert "embedding" not in resp.text.lower() or "not found" in resp.text.lower()
-    # The external detail is the standard unavailable-model message, same as
-    # the chat surface's denial — no authorization wording leaks.
-    assert "authorization" not in resp.text.lower()
-    assert "policy" not in resp.text.lower()
+    primary, secondary = Backend(), Backend()
+    primary.config.endpoint_id = "emb-pro:primary"
+    secondary.config.endpoint_id = "emb-pro:secondary"
+    router = FixedRouter(dispatch_gate=gate)
+    router.register_embedding_route(
+        "emb-pro", [(primary, 1.0), (secondary, 1.0)], required_role="pro"
+    )
+    chain = FallbackEmbeddingAdapter([primary, secondary], dispatch_gate=gate, model_id="emb-pro")
+    app = _build_app(router, _CapturingLogger(), user_role="free")
+    app.dependency_overrides[get_embedding_adapters] = lambda: {"emb-pro": chain}
+    caller = app.dependency_overrides[verify_api_key]()
+    caller[reserved_models.KEY_APPLICATION_KEY] = "example" if authorized else "other"
+    app.dependency_overrides[verify_api_key] = lambda: caller
+
+    with req_ctx.push(**{req_ctx.USER_ROLE: caller["role"]}):
+        resp = await _post(app, "emb-pro")
+
+    assert resp.status_code == (200 if authorized else 404), resp.text
+    assert attempts == ([("emb-pro:primary", {}), ("emb-pro:secondary", {})] if authorized else [])

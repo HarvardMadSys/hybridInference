@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-import math
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,12 +13,12 @@ from serving.config.routewise_model_settings import (
     ROUTEWISE_SETTING_KEYS,
     ResolvedRouteWiseSetting,
     RouteWiseSettingsResolver,
-    apply_routewise_settings_to_router,
     model_routewise_setting_key,
 )
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
     RuntimeSettings,
+    check_setting,
     get_runtime_settings,
 )
 from serving.schemas_admin import (
@@ -79,21 +79,6 @@ SERVED_PROVIDER_TYPE_SQL = (
 )
 
 
-def _serialize_existing_value(raw: str | None, expected_type: str) -> Any:
-    if raw is None:
-        return None
-    if expected_type == "bool":
-        return raw.lower() in ("true", "1", "yes") if isinstance(raw, str) else raw
-    try:
-        if expected_type == "int":
-            return int(raw)
-        if expected_type == "float":
-            return float(raw)
-    except (TypeError, ValueError):
-        return raw
-    return raw
-
-
 def _routewise_setting_entry(key: str) -> dict[str, Any]:
     if key not in ROUTEWISE_KEYS:
         raise HTTPException(status_code=404, detail=f"Unknown setting: {key}")
@@ -105,42 +90,10 @@ def _routewise_setting_entry(key: str) -> dict[str, Any]:
 
 def _validate_routewise_setting_value(key: str, value: Any) -> dict[str, Any]:
     entry = _routewise_setting_entry(key)
-    expected_type = entry["type"]
-    if expected_type == "bool" and not isinstance(value, bool):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a boolean value")
-    if expected_type == "int" and (not isinstance(value, int) or isinstance(value, bool)):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects an integer value")
-    if expected_type == "float" and (
-        not isinstance(value, (int, float)) or isinstance(value, bool)
-    ):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a numeric value")
-    if expected_type == "str" and not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=f"Setting '{key}' expects a string value")
-
-    if expected_type == "float":
-        try:
-            is_finite = math.isfinite(float(value))
-        except (OverflowError, TypeError, ValueError):
-            is_finite = False
-        if not is_finite:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' expects a finite numeric value",
-            )
-
-    if expected_type in ("int", "float"):
-        lo = entry.get("min")
-        hi = entry.get("max")
-        if lo is not None and value < lo:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is below min ({lo})",
-            )
-        if hi is not None and value > hi:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Setting '{key}' value {value} is above max ({hi})",
-            )
+    try:
+        check_setting(key, value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return entry
 
 
@@ -163,9 +116,23 @@ async def _routewise_settings_resolver(
 
     resolver = services.routewise_settings_resolver
     if resolver is None:
-        resolver = RouteWiseSettingsResolver(op_store, rt, registry)
+        resolver = RouteWiseSettingsResolver(
+            op_store,
+            rt,
+            registry,
+            live_table=getattr(services, "live_routing_table", None),
+            app_services=services,
+        )
         await resolver.load_all()
         services.routewise_settings_resolver = resolver
+    elif (
+        getattr(resolver, "_live_table", None) is None
+        or getattr(resolver, "_app_services", None) is None
+    ) and hasattr(resolver, "attach_live_table"):
+        resolver.attach_live_table(
+            getattr(resolver, "_live_table", None) or getattr(services, "live_routing_table", None),
+            app_services=services,
+        )
     return resolver
 
 
@@ -199,6 +166,45 @@ def _routewise_routers(
     model_id: str | None,
 ) -> list[RouteWiseRouter]:
     """Return unique live RouteWise routers, optionally scoped to one model."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        seen: set[int] = set()
+        routers: list[RouteWiseRouter] = []
+        if model_id:
+            bundle = active_table.resolve(model_id)
+            bundles = (
+                [bundle]
+                if bundle is not None and not active_table.is_model_retired(bundle.model_id)
+                else []
+            )
+        else:
+            bundles = [
+                b
+                for b in active_table.all_bundles().values()
+                if not active_table.is_model_retired(b.model_id)
+            ]
+        for bundle in bundles:
+            if bundle.model_type == "embedding":
+                continue
+            strategy = bundle.strategy
+            owner = bundle.router
+            router_obj = routewise_router_for(owner)
+            if strategy not in ("routewise", "nimbus") and router_obj is None:
+                continue
+            if router_obj is None:
+                if strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False):
+                    raise TypeError(
+                        f"{strategy} strategy returned {type(owner).__name__} for model {bundle.model_id!r}"
+                    )
+                continue
+            if id(router_obj) in seen:
+                continue
+            routers.append(router_obj)
+            seen.add(id(router_obj))
+        return routers
+
     registry = services.model_router_registry
     if registry is None:
         return []
@@ -214,8 +220,8 @@ def _routewise_routers(
             )
         )
     )
-    seen: set[int] = set()
-    routers: list[RouteWiseRouter] = []
+    seen = set()
+    routers = []
     for active_model_id in model_ids:
         strategy = registry.get_router_name(active_model_id)
         if strategy not in ("routewise", "nimbus"):
@@ -235,35 +241,75 @@ def _routewise_routers(
     return routers
 
 
+def _model_uses_live_routewise(services: AppServices, canonical_model_id: str) -> bool:
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(canonical_model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return False
+        if routewise_router_for(bundle.router) is not None:
+            return True
+        if bundle.strategy == "routewise":
+            return True
+        if bundle.strategy == "nimbus":
+            if (
+                isinstance(bundle.nimbus_params, Mapping)
+                and bundle.nimbus_params.get("routewise") is not None
+            ):
+                return True
+            registry = services.model_router_registry
+            if registry is not None and registry.nimbus_uses_routewise(bundle.model_id):
+                return True
+        return False
+    registry = services.model_router_registry
+    if registry is None:
+        return False
+    return routewise_router_for(registry.get_cached_router(canonical_model_id)) is not None
+
+
 async def _refresh_live_routewise_routers(
     services: AppServices,
     rt: RuntimeSettings,
     op_store: Any,
 ) -> None:
     """Re-resolve every live model without overriding scoped or YAML values."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
     registry = services.model_router_registry
     if registry is None:
         return
     resolver = await _routewise_settings_resolver(services, op_store, rt)
     await resolver.load_all()
+    reconciler = services.routing_reconciler
 
-    model_ids = [*registry.configured_model_ids(), *registry.registered_models()]
-    seen: set[str] = set()
-    for model_id in model_ids:
-        canonical_model_id = registry.canonical_model_id(model_id)
-        if canonical_model_id in seen:
-            continue
-        seen.add(canonical_model_id)
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        canonical_ids = [
+            b.model_id
+            for b in active_table.all_bundles().values()
+            if b.model_type != "embedding" and not active_table.is_model_retired(b.model_id)
+        ]
+    else:
+        canonical_ids = list(
+            dict.fromkeys(
+                registry.canonical_model_id(mid)
+                for mid in [*registry.configured_model_ids(), *registry.registered_models()]
+            )
+        )
+    for canonical_model_id in canonical_ids:
         async with model_router_transition_lock(services, canonical_model_id):
-            router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-            if router_obj is None:
+            if not _model_uses_live_routewise(services, canonical_model_id):
                 continue
-            await apply_routewise_settings_to_router(
-                resolver,
-                registry,
+            await reconciler.reconcile_after_committed_write(
                 canonical_model_id,
-                router_obj,
-                refresh_probe_task=True,
+                op_store=op_store,
+                already_locked=True,
             )
 
 
@@ -314,15 +360,10 @@ async def update_routewise_setting_endpoint(
     entry = _validate_routewise_setting_value(key, value)
     expected_type = entry["type"]
 
-    old_row = await op_store.get_setting(key)
-    if old_row is not None:
-        old_value = _serialize_existing_value(old_row.get("value"), expected_type)
-    else:
-        from serving.config.settings import get_settings
-
-        old_value = getattr(get_settings(), key, entry["default"])
-
+    old_value = await rt.stored_value(key)
     await op_store.set_setting(key, str(value), expected_type, admin_id)
+    for rw_key in ROUTEWISE_KEYS:
+        rt.invalidate_key(rw_key)
     try:
         await _refresh_live_routewise_routers(services, rt, op_store)
     except Exception:
@@ -420,27 +461,14 @@ async def update_model_routewise_setting_endpoint(
         )
         resolver.set_override(canonical_model_id, key, value)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-        if router_obj is not None:
-            try:
-                await apply_routewise_settings_to_router(
-                    resolver,
-                    registry,
-                    canonical_model_id,
-                    router_obj,
-                    refresh_probe_task=True,
-                )
-            except Exception:
-                # The persisted value is authoritative. Rolling it back here
-                # would race a newer write made by another worker and could
-                # overwrite that worker's value. The reconciler retries this
-                # router from the durable snapshot.
-                logger.exception(
-                    "Failed to immediately apply RouteWise model setting "
-                    "model=%s key=%s; background reconciliation will retry",
-                    canonical_model_id,
-                    key,
-                )
+        if _model_uses_live_routewise(services, canonical_model_id):
+            # The persisted value is authoritative: when it cannot be applied now
+            # the reconciler logs that and has the routing refresh try again.
+            await services.routing_reconciler.reconcile_after_committed_write(
+                canonical_model_id,
+                op_store=op_store,
+                already_locked=True,
+            )
 
     # The model is the target; its id is not a user's, so target_user_id stays
     # NULL (legacy rows of this action hold the model id there).
@@ -491,23 +519,12 @@ async def reset_model_routewise_setting_endpoint(
         await op_store.delete_setting(setting_key)
         resolver.clear_override(canonical_model_id, key)
         resolved = await resolver.get_resolved(canonical_model_id, key)
-        router_obj = routewise_router_for(registry.get_cached_router(canonical_model_id))
-        if router_obj is not None:
-            try:
-                await apply_routewise_settings_to_router(
-                    resolver,
-                    registry,
-                    canonical_model_id,
-                    router_obj,
-                    refresh_probe_task=True,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to immediately apply RouteWise model setting reset "
-                    "model=%s key=%s; background reconciliation will retry",
-                    canonical_model_id,
-                    key,
-                )
+        if _model_uses_live_routewise(services, canonical_model_id):
+            await services.routing_reconciler.reconcile_after_committed_write(
+                canonical_model_id,
+                op_store=op_store,
+                already_locked=True,
+            )
 
     await _log_admin_action_best_effort(
         op_store,
@@ -632,9 +649,8 @@ async def get_routewise_decisions_endpoint(
     each bucket's ``counts`` attribute each request to the endpoint that actually
     served it, so a hedge backup win counts toward its backup endpoint
     (``backup_provider``) rather than the primary ``final_endpoint``.
-    ``total_requests`` counts every attributed and unattributed row;
-    ``unattributed_requests`` counts rows with no served endpoint (error paths)
-    and are excluded from ``selection_share`` and each bucket's ``counts``. A
+    ``total_requests`` counts every row; those with no served endpoint (error
+    paths) are left out of ``selection_share`` and each bucket's ``counts``. A
     bucket appears when it holds at least one routewise row, and its ``hedge``
     breakdown covers every such row. ``hedge_summary`` reports the window hedge
     rate (over all requests) and backup win rate (over hedged requests).
@@ -646,8 +662,8 @@ async def get_routewise_decisions_endpoint(
         pool: General database connection pool.
 
     Returns:
-        The aggregated decision counts, LP status mix, per-endpoint selection
-        share, window hedge KPIs, and per-bucket selection and hedge counts.
+        The aggregated decision counts, per-endpoint selection share, window
+        hedge KPIs, and per-bucket selection and hedge counts.
     """
     pool = require_db_pool(pool)
 
@@ -655,45 +671,20 @@ async def get_routewise_decisions_endpoint(
 
     async with pool.acquire() as conn:
         counts_row = await conn.fetchrow(
-            f"""
+            """
             SELECT
                 COUNT(*) AS total_requests,
-                COUNT(*) FILTER (
-                    WHERE ({SERVED_ENDPOINT_SQL}) IS NULL
-                ) AS unattributed_requests,
                 COUNT(*) FILTER (
                     WHERE (metadata->'routewise'->>'hedged') = 'true'
                 ) AS hedged,
                 COUNT(*) FILTER (
                     WHERE (metadata->'routewise'->>'hedged') = 'true'
                       AND (metadata->'routewise'->>'hedge_winner') = 'backup'
-                ) AS backup_won,
-                percentile_cont(0.5) WITHIN GROUP (
-                    ORDER BY (metadata->'routewise'->>'hedge_delay_ms')::double precision
-                ) FILTER (
-                    WHERE (metadata->'routewise'->>'hedged') = 'true'
-                      AND (metadata->'routewise'->>'hedge_delay_ms') IS NOT NULL
-                ) AS median_hedge_delay_ms
+                ) AS backup_won
             FROM api_logs
             WHERE model_id = $1
               AND timestamp >= NOW() - ($2::int * interval '1 second')
               AND metadata ? 'routewise'
-            """,
-            model_id,
-            window_seconds,
-        )
-
-        lp_status_rows = await conn.fetch(
-            """
-            SELECT
-                metadata->'routewise'->>'lp_status' AS lp_status,
-                COUNT(*) AS cnt
-            FROM api_logs
-            WHERE model_id = $1
-              AND timestamp >= NOW() - ($2::int * interval '1 second')
-              AND metadata ? 'routewise'
-              AND (metadata->'routewise'->>'lp_status') IS NOT NULL
-            GROUP BY 1
             """,
             model_id,
             window_seconds,
@@ -771,21 +762,15 @@ async def get_routewise_decisions_endpoint(
         )
 
     total_requests = int(counts_row["total_requests"] or 0) if counts_row else 0
-    unattributed_requests = int(counts_row["unattributed_requests"] or 0) if counts_row else 0
     hedged = int(counts_row.get("hedged") or 0) if counts_row else 0
     backup_won = int(counts_row.get("backup_won") or 0) if counts_row else 0
-    median_delay_raw = counts_row.get("median_hedge_delay_ms") if counts_row else None
-    median_hedge_delay_ms = float(median_delay_raw) if median_delay_raw is not None else None
 
     hedge_summary = RoutewiseHedgeSummary(
         hedged=hedged,
         hedge_rate=(hedged / total_requests) if total_requests else 0.0,
         backup_won=backup_won,
         backup_win_rate=(backup_won / hedged) if hedged else 0.0,
-        median_hedge_delay_ms=median_hedge_delay_ms,
     )
-
-    lp_status_counts = {str(row["lp_status"]): int(row["cnt"] or 0) for row in lp_status_rows}
 
     selection_share = [
         RoutewiseSelectionShareItem(
@@ -823,8 +808,6 @@ async def get_routewise_decisions_endpoint(
         range=range,
         bucket_seconds=bucket_seconds,
         total_requests=total_requests,
-        unattributed_requests=unattributed_requests,
-        lp_status_counts=lp_status_counts,
         selection_share=selection_share,
         hedge_summary=hedge_summary,
         buckets=buckets,

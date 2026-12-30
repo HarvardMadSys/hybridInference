@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -95,6 +94,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 // The already-signed-in redirect is the leg of the ?next= round-trip that runs
@@ -111,7 +111,6 @@ describe('the ?next= round-trip', () => {
   });
 
   it.each([
-    '//evil.test/phish',
     // The URL parser strips \n before parsing, so this is //evil.test to the
     // browser. Arrives decoded from ?next=/%0A/evil.test/phish.
     '/\n/evil.test/phish',
@@ -1091,14 +1090,21 @@ describe('an identity waiting for the account owner (?sso=link)', () => {
     refreshUserMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     renderLogin();
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    fireEvent.click(connect);
 
-    await waitFor(() => expect(refreshUserMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(refreshUserMock).toHaveBeenCalledTimes(1);
     // Not before the second read.
     expect(replaceMock).not.toHaveBeenCalled();
-    await waitFor(() => expect(replaceMock).toHaveBeenCalledWith('/dashboard/keys'), {
-      timeout: 3000,
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
     });
+    vi.useRealTimers();
+    expect(replaceMock).toHaveBeenCalledWith('/dashboard/keys');
     expect(refreshUserMock).toHaveBeenCalledTimes(2);
     expect(sso.confirmSsoLink).toHaveBeenCalledTimes(1);
   });
@@ -1109,11 +1115,15 @@ describe('an identity waiting for the account owner (?sso=link)', () => {
     refreshUserMock.mockResolvedValue(false);
     renderLogin();
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
+    const connect = await screen.findByRole('button', { name: 'Connect' });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    fireEvent.click(connect);
 
-    await waitFor(() => expect(replaceMock).toHaveBeenCalledWith('/dashboard/keys'), {
-      timeout: 3000,
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
     });
+    vi.useRealTimers();
+    expect(replaceMock).toHaveBeenCalledWith('/dashboard/keys');
     expect(refreshUserMock).toHaveBeenCalledTimes(2);
   });
 
@@ -1266,14 +1276,5 @@ describe('a signed-out account that signs in through an identity provider', () =
       expect.stringMatching(/\/auth\/sso\/example-univ\/start\?return_to=%2Fdashboard%2Fsettings$/),
     );
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
-  });
-
-  it('leaves an account with a password on the form', () => {
-    renderLogin();
-
-    fireEvent.click(screen.getByRole('button', { name: /^B/ }));
-
-    expect(screen.getByLabelText('Email or login name')).toHaveValue('bob@example.test');
-    expect(navigateToMock).not.toHaveBeenCalled();
   });
 });

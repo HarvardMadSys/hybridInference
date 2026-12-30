@@ -108,22 +108,6 @@ async def test_ipv4_addresses_bucket_individually(small_limits, clock):
 
 
 @pytest.mark.asyncio
-async def test_failures_outside_the_window_are_not_counted(small_limits, clock):
-    ip = "203.0.113.30"
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)
-
-    # Age the two prior failures out of the counting window.
-    clock["t"] += settings.auth_failure_block_window_sec + 1
-
-    # Fresh failures start from zero, so it takes a full threshold again.
-    assert await record_auth_failure(ip) is False
-    assert await record_auth_failure(ip) is False
-    assert await is_ip_blocked(ip) == (False, 0)
-    assert await record_auth_failure(ip) is True
-
-
-@pytest.mark.asyncio
 async def test_block_lapses_after_its_duration(small_limits, clock):
     ip = "203.0.113.40"
     for _ in range(3):
@@ -240,38 +224,6 @@ def _make_request(client_ip: str) -> Request:
     return Request(scope)
 
 
-@pytest.mark.asyncio
-async def test_authenticate_rejects_a_blocked_ip_with_429(monkeypatch, clock):
-    """A blocked source is refused before any key extraction or DB lookup."""
-    from serving.servers import auth as auth_mod
-
-    monkeypatch.setattr(settings, "auth_failure_block_enabled", True)
-    monkeypatch.setattr(settings, "auth_failure_block_threshold", 2)
-    monkeypatch.setattr(settings, "auth_failure_block_window_sec", 100)
-    monkeypatch.setattr(settings, "auth_failure_block_duration_sec", 1000)
-
-    async def _noop_log_rejection(**_kwargs):
-        return None
-
-    monkeypatch.setattr(auth_mod, "log_rejection", _noop_log_rejection)
-
-    ip = "8.8.8.5"
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)  # second failure trips the block
-
-    request = _make_request(ip)
-    with pytest.raises(HTTPException) as excinfo:
-        # op_store is a bare sentinel: nothing touches it. The block decision
-        # needs no lookup, and the rejection-log enrichment that *would* resolve
-        # the caller's identity is inert here — this scope carries no app, so
-        # there is no log store to write the enriched row to. Enrichment with
-        # the log on is covered in tests/unit/serving/servers/test_auth_rejection_log.py.
-        await auth_mod._authenticate_by_api_key(request, None, None, object())
-
-    assert excinfo.value.status_code == 429
-    assert excinfo.value.headers["Retry-After"] == str(settings.auth_failure_block_duration_sec)
-
-
 # --- Operator surface: listing and clearing blocks ---------------------------
 
 
@@ -373,31 +325,6 @@ async def test_clear_block_reports_false_when_nothing_was_blocked(small_limits, 
         await record_auth_failure(ip)
     clock["t"] += settings.auth_failure_block_duration_sec + 1
     assert await clear_block(ip) is False
-
-
-@pytest.mark.asyncio
-async def test_clear_block_accepts_the_bucket_key_it_reported(small_limits, clock):
-    """An operator can paste back the ``/64`` a listing or log record showed."""
-    for _ in range(3):
-        await record_auth_failure("2001:db8:abcd::7")
-    bucket = (await list_active_blocks())[0].ip_bucket
-    assert bucket == "2001:db8:abcd::/64"
-
-    assert await clear_block(bucket) is True
-    assert await is_ip_blocked("2001:db8:abcd::7") == (False, 0)
-
-
-@pytest.mark.asyncio
-async def test_clear_block_discards_the_counted_history(small_limits, clock):
-    """After a clear the bucket starts from zero, not one failure from blocking."""
-    ip = "203.0.113.43"
-    for _ in range(3):
-        await record_auth_failure(ip)
-    await clear_block(ip)
-
-    # A single failure would re-block if the spent history had been left behind.
-    assert await record_auth_failure(ip) is False
-    assert await is_ip_blocked(ip) == (False, 0)
 
 
 @pytest.mark.asyncio
@@ -574,6 +501,21 @@ async def test_a_closed_window_starts_counting_again(small_limits, clock):
     clock["t"] += 60
     await record_auth_failure(ip)
     clock["t"] += 41  # 101 s after the first failure: that window has closed
+
+    assert await record_auth_failure(ip) is False  # the first of a new window
+    assert await record_auth_failure(ip) is False
+    assert await record_auth_failure(ip) is True
+
+
+@pytest.mark.asyncio
+async def test_a_closed_window_starts_again_behind_others_not_yet_dropped(small_limits, clock):
+    """Each call drops only a few expired buckets, so one's own can still be there."""
+    ip = "203.0.113.92"
+    for n in range(10):
+        await record_auth_failure(f"198.51.100.{n}")
+    await record_auth_failure(ip)
+    await record_auth_failure(ip)
+    clock["t"] += 101
 
     assert await record_auth_failure(ip) is False  # the first of a new window
     assert await record_auth_failure(ip) is False

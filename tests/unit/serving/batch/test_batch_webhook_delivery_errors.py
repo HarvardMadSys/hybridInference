@@ -7,13 +7,12 @@ so an owner who pointed their host at the gateway's own network read back
 where their name resolved there. The stored text now names the failure's kind
 (``delivery_failure``); the full error goes to the operators' log.
 
-Names resolve through a stand-in for the event loop's ``getaddrinfo``. Nothing
+Names resolve through a stand-in for ``socket.getaddrinfo``. Nothing
 leaves the machine.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import socket
 from types import SimpleNamespace
@@ -30,14 +29,13 @@ INTERNAL = "10.20.30.40"
 
 def _resolve_to(monkeypatch, address: str | None) -> None:
     """Make every name resolve to *address*, or fail to resolve when it is None."""
-    loop = asyncio.get_running_loop()
 
-    async def fake_getaddrinfo(host, port, *args, **kwargs):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
         if address is None:
             raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
 async def _deliver(url: str, *, allow_private: bool = False) -> tuple[bool, int | None, str | None]:

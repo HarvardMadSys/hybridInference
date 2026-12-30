@@ -27,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
+from routing.routers import drop_tracebacks
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -49,11 +51,15 @@ from serving.servers.routers.routing_info import (
     merge_adapter_routing,
 )
 from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
+from serving.servers.streaming_response import await_cancelled_reader
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
+    ReusableTimeout,
+    StreamChunk,
     StreamQueue,
     StreamText,
+    format_sse_frame,
     make_role_chunk,
     new_completion_id,
     pump_stream,
@@ -72,6 +78,7 @@ from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
     estimate_texts_tokens_bounded,
+    tool_and_reasoning_texts,
 )
 
 if TYPE_CHECKING:
@@ -305,6 +312,7 @@ class StreamSession:
         response_model: str | None = None,
         spend_check: SpendCheck | None = None,
         served_model_id: str | None = None,
+        strict_effort: bool = False,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -358,10 +366,13 @@ class StreamSession:
                 (:func:`serving.spend_ledger.spend_check_of`), for the quota a
                 usage chunk reports (:mod:`serving.servers.usage_billing`).
                 ``None`` when the request passed no quota gate.
+            strict_effort: Whether a routing outage is specific to a resolved
+                reasoning level and should carry the corresponding error code.
             served_model_id: The model behind ``model`` when that is an alias,
                 for ``api_logs.served_model_id``. ``None`` logs ``model``.
         """
         self._routing: RoutingInfo = routing
+        self._strict_effort = strict_effort
         self._model = model
         self._response_model = response_model
         self._messages = messages
@@ -520,8 +531,10 @@ class StreamSession:
         """
         return self._yielded_first_chunk
 
-    async def stream(self, adapter_chunks: AsyncIterator[str]) -> AsyncIterator[str]:
-        """Yield SSE bytes for the streaming response.
+    async def stream(
+        self, adapter_chunks: AsyncIterator[StreamChunk]
+    ) -> AsyncIterator[StreamChunk]:
+        """Yield structured stream chunks (and non-JSON SSE control lines) for the response.
 
         Owns: initial role chunk emission, keepalive heartbeats, per-chunk
         sanitization, tool-call delta merging, reasoning-content extraction,
@@ -532,7 +545,7 @@ class StreamSession:
         Nothing is yielded until there is something to show the client or the
         keepalive interval runs out (see ``_commit``), so a failure that comes
         back first -- a 4xx the upstream answered in a few milliseconds, every
-        circuit open -- is this generator's *first* item, an error frame with
+        circuit open -- is this generator's *first* item, an error chunk with
         no role chunk before it. The SSE handler reads that item before it
         starts the response and answers with the real status instead.
 
@@ -563,20 +576,23 @@ class StreamSession:
             role_chunk = make_role_chunk(
                 model=self._response_model or self._model, completion_id=self._completion_id
             )
+            debug_enabled = logger.isEnabledFor(logging.DEBUG)
 
-            def _commit() -> str:
+            def _commit() -> dict[str, Any]:
                 """Mark the response committed and return the role chunk that commits it."""
                 self._yielded_first_chunk = True
-                logger.debug(f"Yielding initial role chunk: {role_chunk[:150]}")
+                if debug_enabled:
+                    logger.debug(f"Yielding initial role chunk: {repr(role_chunk)[:150]}")
                 return role_chunk
 
             serializer_mode = resolve_mode(self._request_headers)
-            if serializer_mode.value != "strict_openai":
+            if debug_enabled and serializer_mode.value != "strict_openai":
                 logger.debug(
                     f"OpenAI chat serializer mode={serializer_mode.value} for model={self._model}"
                 )
 
-            logger.debug(f"Starting to consume adapter stream for model: {self._model}")
+            if debug_enabled:
+                logger.debug(f"Starting to consume adapter stream for model: {self._model}")
 
             # Keepalive: a background task drains adapter_chunks into a
             # queue.  The generator pulls with a short timeout; on timeout
@@ -594,25 +610,29 @@ class StreamSession:
                 reader_task = asyncio.create_task(
                     pump_stream(adapter_chunks, chunk_queue, end=_SENTINEL)
                 )
+            keepalive_timer = ReusableTimeout()
             try:
                 while True:
-                    try:
-                        item = await asyncio.wait_for(
-                            chunk_queue.get(), timeout=_KEEPALIVE_INTERVAL
-                        )
-                    except TimeoutError:
-                        if not self._yielded_first_chunk:
-                            # Out of time to hold it: the role chunk is this
-                            # interval's byte.
-                            yield _commit()
-                        else:
-                            logger.debug(
-                                f"Emitting SSE keepalive (no chunk in "
-                                f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
-                            )
-                            yield ": keepalive\n\n"
-                        last_client_yield = time.monotonic()
-                        continue
+                    if not chunk_queue.empty():
+                        item = chunk_queue.get_nowait()
+                    else:
+                        try:
+                            with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
+                                item = await chunk_queue.get()
+                        except TimeoutError:
+                            if not self._yielded_first_chunk:
+                                # Out of time to hold it: the role chunk is this
+                                # interval's byte.
+                                yield _commit()
+                            else:
+                                if debug_enabled:
+                                    logger.debug(
+                                        f"Emitting SSE keepalive (no chunk in "
+                                        f"{_KEEPALIVE_INTERVAL}s) for model={self._model}"
+                                    )
+                                yield ": keepalive\n\n"
+                            last_client_yield = time.monotonic()
+                            continue
                     if item is _SENTINEL:
                         break
                     if isinstance(item, Exception):
@@ -622,141 +642,142 @@ class StreamSession:
                     self._chunk_count += 1
                     self._adopt_provider_from_ctx()
 
-                    if self._chunk_count <= 10 or self._chunk_count % 10 == 0:
+                    if debug_enabled and (self._chunk_count <= 10 or self._chunk_count % 10 == 0):
                         logger.debug(
-                            f"Chunk {self._chunk_count} received from adapter: {chunk[:200]}"
+                            f"Chunk {self._chunk_count} received from adapter: {repr(chunk)[:200]}"
                         )
 
-                    # JSON SSE chunks: sanitize, accumulate state, forward.
-                    if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
-                        try:
-                            chunk_json = json.loads(chunk[6:])
-                        except (json.JSONDecodeError, KeyError) as e:
-                            logger.warning(f"Failed to parse chunk {self._chunk_count}: {e}")
-                        else:
-                            result = sanitize_chunk(chunk_json, serializer_mode)
+                    # Structured JSON chunks: sanitize, accumulate state, forward.
+                    if isinstance(chunk, dict):
+                        result = sanitize_chunk(chunk, serializer_mode)
 
-                            if result.usage_data:
-                                self._usage_data = result.usage_data
+                        if result.usage_data:
+                            self._usage_data = result.usage_data
+                            if debug_enabled:
                                 logger.debug(
                                     f"Extracted usage from chunk "
                                     f"{self._chunk_count}: {self._usage_data}"
                                 )
-                            if result.routing_info:
-                                # A fallback-flagged block that names a new target
-                                # opens a new upstream attempt (see the TTFT restart
-                                # below), so it replaces the last attempt's keys;
-                                # trailing strategy summary chunks (such as RouteWise's
-                                # decision block, which repeats fallback=True without
-                                # provider/endpoint_id) merge onto the current attempt.
-                                opens_new_attempt = bool(
-                                    result.routing_info.get("fallback")
-                                    and (
-                                        "provider" in result.routing_info
-                                        or "endpoint_id" in result.routing_info
-                                    )
+                        if result.routing_info:
+                            # A fallback-flagged block that names a new target
+                            # opens a new upstream attempt (see the TTFT restart
+                            # below), so it replaces the last attempt's keys;
+                            # trailing strategy summary chunks (such as RouteWise's
+                            # decision block, which repeats fallback=True without
+                            # provider/endpoint_id) merge onto the current attempt.
+                            opens_new_attempt = bool(
+                                result.routing_info.get("fallback")
+                                and (
+                                    "provider" in result.routing_info
+                                    or "endpoint_id" in result.routing_info
                                 )
-                                incoming_ep = result.routing_info.get("endpoint_id")
-                                prev_ep = (self._adapter_routing or {}).get("endpoint_id")
-                                merged_adapter_routing = (
-                                    dict(result.routing_info)
-                                    if opens_new_attempt
-                                    else {**(self._adapter_routing or {}), **result.routing_info}
-                                )
-                                if (
-                                    not opens_new_attempt
-                                    and incoming_ep is not None
-                                    and prev_ep is not None
-                                    and incoming_ep != prev_ep
-                                    and "pricing" not in result.routing_info
-                                ):
-                                    merged_adapter_routing.pop("pricing", None)
-                                self._adapter_routing = merged_adapter_routing
-                                self._upstream_named = True
-                                self._routing = merge_adapter_routing(
-                                    self._routing, result.routing_info
-                                )
-                                if opens_new_attempt:
-                                    # A fallback-flagged routing chunk marks the
-                                    # start of a new upstream attempt: restart the
-                                    # TTFT clock so ttft_ms measures this attempt
-                                    # instead of including the failed attempts'
-                                    # latency. latency_ms keeps total wall time
-                                    # from request entry.
-                                    self._ttft.restart(time.time())
+                            )
+                            incoming_ep = result.routing_info.get("endpoint_id")
+                            prev_ep = (self._adapter_routing or {}).get("endpoint_id")
+                            merged_adapter_routing = (
+                                dict(result.routing_info)
+                                if opens_new_attempt
+                                else {**(self._adapter_routing or {}), **result.routing_info}
+                            )
+                            if (
+                                not opens_new_attempt
+                                and incoming_ep is not None
+                                and prev_ep is not None
+                                and incoming_ep != prev_ep
+                                and "pricing" not in result.routing_info
+                            ):
+                                merged_adapter_routing.pop("pricing", None)
+                            self._adapter_routing = merged_adapter_routing
+                            self._upstream_named = True
+                            self._routing = merge_adapter_routing(
+                                self._routing, result.routing_info
+                            )
+                            if opens_new_attempt:
+                                # A fallback-flagged routing chunk marks the
+                                # start of a new upstream attempt: restart the
+                                # TTFT clock so ttft_ms measures this attempt
+                                # instead of including the failed attempts'
+                                # latency. latency_ms keeps total wall time
+                                # from request entry.
+                                self._ttft.restart(time.time())
+                            if debug_enabled:
                                 logger.debug(
                                     f"Extracted routing from chunk "
                                     f"{self._chunk_count}: {result.routing_info}"
                                 )
 
-                            self._record_ttft_from_delta(chunk_json)
-                            self._accumulate_state_from_chunk(chunk_json)
+                        self._record_ttft_from_delta(chunk)
+                        self._accumulate_state_from_chunk(chunk)
 
-                            # Strict mode: reasoning-only chunks are not
-                            # forwarded; emit keepalive when client idle
-                            # long enough so proxies don't drop the connection.
-                            if not result.should_forward:
-                                now = time.monotonic()
-                                if now - last_client_yield >= _KEEPALIVE_INTERVAL:
-                                    if not self._yielded_first_chunk:
-                                        yield _commit()
-                                    else:
+                        # Strict mode: reasoning-only chunks are not
+                        # forwarded; emit keepalive when client idle
+                        # long enough so proxies don't drop the connection.
+                        if not result.should_forward:
+                            now = time.monotonic()
+                            if now - last_client_yield >= _KEEPALIVE_INTERVAL:
+                                if not self._yielded_first_chunk:
+                                    yield _commit()
+                                else:
+                                    if debug_enabled:
                                         logger.debug(
                                             f"Sending keepalive instead of "
                                             f"reasoning chunk {self._chunk_count} "
                                             f"for model={self._model}"
                                         )
-                                        yield ": keepalive\n\n"
-                                    last_client_yield = now
-                                continue
-
-                            out_json = result.chunk_json or chunk_json
-                            stamp_completion_id(out_json, self._completion_id)
-                            if self._response_model is not None:
-                                # Upstream chunks pass through with their own
-                                # fields; an aggregator names its provider in one.
-                                out_json.pop("provider", None)
-                                if "model" in out_json:
-                                    out_json["model"] = self._response_model
-                            if isinstance(out_json.get("usage"), dict):
-                                # What the client is told matches what is billed
-                                # (token_utils.usage_count), with the totals a
-                                # client's usage model requires. A new dict: the
-                                # captured usage billing reads keeps "not reported".
-                                # It also states what the stream is charged for
-                                # this usage, and the caller's quota after it.
-                                out_json["usage"] = with_billing(
-                                    sanitize_usage(out_json["usage"], complete=True),
-                                    cost=self._quoted_charge(),
-                                    check=self._spend_before_this_charge(),
-                                )
-                            sanitized_chunk = f"data: {json.dumps(out_json)}\n\n"
-                            logger.debug(
-                                f"Yielding sanitized chunk {self._chunk_count} "
-                                f"to client: {sanitized_chunk[:150]}"
-                            )
-                            if not self._yielded_first_chunk:
-                                yield _commit()
-                            yield sanitized_chunk
-                            last_client_yield = time.monotonic()
+                                    yield ": keepalive\n\n"
+                                last_client_yield = now
                             continue
 
+                        out_json = result.chunk_json or chunk
+                        stamp_completion_id(out_json, self._completion_id)
+                        if self._response_model is not None:
+                            # Upstream chunks pass through with their own
+                            # fields; an aggregator names its provider in one.
+                            out_json.pop("provider", None)
+                            if "model" in out_json:
+                                out_json["model"] = self._response_model
+                        if isinstance(out_json.get("usage"), dict):
+                            # What the client is told matches what is billed
+                            # (token_utils.usage_count), with the totals a
+                            # client's usage model requires. A new dict: the
+                            # captured usage billing reads keeps "not reported".
+                            # It also states what the stream is charged for
+                            # this usage, and the caller's quota after it.
+                            out_json["usage"] = with_billing(
+                                sanitize_usage(out_json["usage"], complete=True),
+                                cost=self._quoted_charge(),
+                                check=self._spend_before_this_charge(),
+                            )
+                        if debug_enabled:
+                            logger.debug(
+                                f"Yielding sanitized chunk {self._chunk_count} "
+                                f"to client: {repr(out_json)[:150]}"
+                            )
+                        if not self._yielded_first_chunk:
+                            yield _commit()
+                        yield out_json
+                        last_client_yield = time.monotonic()
+                        continue
+
                     # Non-JSON or [DONE] chunks pass through verbatim.
-                    logger.debug(f"Yielding chunk {self._chunk_count} to client: {chunk[:150]}")
+                    if debug_enabled:
+                        logger.debug(
+                            f"Yielding chunk {self._chunk_count} to client: {repr(chunk)[:150]}"
+                        )
                     if not self._yielded_first_chunk:
                         yield _commit()
                     yield chunk
             finally:
+                keepalive_timer.close()
                 reader_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await reader_task
+                await await_cancelled_reader(reader_task, adapter_chunks)
 
             # An upstream that finished without one client-visible chunk still
             # answers with the role chunk, as it always has.
             if not self._yielded_first_chunk:
                 yield _commit()
 
-            logger.info(f"Stream complete: total_chunks={self._chunk_count}")
+            logger.debug("Stream complete: total_chunks=%d", self._chunk_count)
 
             if not self._final_text and not self._tool_calls:
                 logger.warning(
@@ -783,7 +804,10 @@ class StreamSession:
             await self._finalize_success()
         except Exception as exc:
             self._refusal = routing_refusal(
-                exc, model=self._response_model or self._model, request_id=self._request_id
+                exc,
+                model=self._response_model or self._model,
+                request_id=self._request_id,
+                reasoning=self._strict_effort,
             )
             exc_status_code = (
                 self._refusal.status
@@ -837,6 +861,7 @@ class StreamSession:
                     },
                 )
             await self._finalize_failure(exc)
+            drop_tracebacks([exc])
             if self._refusal is not None:
                 # Nothing was sent: say why in the client's terms, naming no
                 # endpoint, rather than as an internal error.
@@ -850,7 +875,7 @@ class StreamSession:
                         "code": exc_status_code,
                     }
                 }
-            error_msg = f"data: {json.dumps(error_chunk)}\n\n"
+            error_msg = format_sse_frame(error_chunk)
             # Before the commit this is the stream's first item, and no role chunk
             # precedes it: the SSE handler turns it into the HTTP status in
             # ``code`` (``completions.py``). After the commit it is the in-band
@@ -859,7 +884,7 @@ class StreamSession:
                 logger.info(f"Yielding error chunk: {error_msg}")
             else:
                 logger.error(f"Yielding error chunk: {error_msg}")
-            yield error_msg
+            yield error_chunk
         except (asyncio.CancelledError, GeneratorExit):
             # Both a TimeoutMiddleware deadline (cancels the response task via
             # ``anyio.move_on_after``) and a client disconnect (uvicorn cancels
@@ -1309,12 +1334,14 @@ class StreamSession:
 
         A usage chunk the upstream sent is used as reported. The counts an
         adapter read mid-stream and reported to the dispatch record
-        (``dispatch_watch.report_usage``: Gemini's usage metadata) are the
-        upstream's too, but their completion count can trail what the stream
-        relayed, or be missing, so the completion is at least an estimate of the
-        relayed output (``token_utils.with_completion_at_least``; estimated when
-        that raised it). Without either the counts are estimated, as
-        ``/v1/messages`` estimates them for the same case
+        (``dispatch_watch.report_usage``: Gemini's usage metadata, a Claude
+        stream's events) are the upstream's too, but their completion count can
+        trail what the stream relayed, so the completion is at least an estimate
+        of the relayed output (``token_utils.with_completion_at_least``;
+        estimated when that raised it). A Claude stream counts its prompt at the
+        start and its completion only at the end: cut off in between, it is
+        billed the prompt it counted. What the upstream did not count is
+        estimated, as ``/v1/messages`` estimates it for the same case
         (``_resolve_stream_usage``): the prompt from the request (messages, plus
         the tool definitions sent with them), the output from what the stream
         produced before it stopped (content, reasoning, tool calls, and text a
@@ -1329,19 +1356,21 @@ class StreamSession:
         if self._usage_data:
             normalized = normalize_usage(self._usage_data)
             return (normalized if normalized is not None else dict(self._usage_data)), False
-        reported = self._dispatch.reported_usage
-        if reported:
-            normalized = normalize_usage(reported)
-            usage = normalized if normalized is not None else dict(reported)
+        reported = normalize_usage(self._dispatch.reported_usage) or {}
+        if "completion_tokens" in reported:
             # Reasoning text is the reported reasoning count's, when there is one.
-            relayed = self._relayed_output_tokens(reasoning=not usage.get("reasoning_tokens"))
-            return with_completion_at_least(usage, relayed)
-        tool_texts: tuple[str, ...] = ()
-        tools = self._params.get("tools")
-        if isinstance(tools, list) and tools:
-            with suppress(TypeError, ValueError):
-                tool_texts = (json.dumps(tools),)
-        prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
+            relayed = self._relayed_output_tokens(reasoning=not reported.get("reasoning_tokens"))
+            return with_completion_at_least(reported, relayed)
+        prompt_tokens = reported.get("prompt_tokens")
+        if not prompt_tokens:
+            tool_texts: tuple[str, ...] = ()
+            tools = self._params.get("tools")
+            if isinstance(tools, list) and tools:
+                with suppress(TypeError, ValueError):
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
+            prompt_tokens = estimate_prompt_tokens_bounded(
+                self._messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(self._messages))
+            )
         relayed = self._relayed_output_tokens()
         try:
             floor = self._hidden_reasoning_floor()
@@ -1358,6 +1387,7 @@ class StreamSession:
             self._output_floor = floor
         completion_tokens = max(relayed, floor.tokens)
         return {
+            **reported,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,

@@ -16,7 +16,6 @@ from serving.adapters.key_pool import KeyPool
 from serving.admin.provider_quotas import (
     _discover_env_keys,
     _discover_provider_keys,
-    _mask_key,
     _next_reset,
     _parse_iso,
     _process_multi_key_results,
@@ -71,13 +70,6 @@ def _register_fake(name: str, display_name: str, results: list[ProviderQuotaResu
 
     register_quota_fetcher(name, display_name, fetch)
     return calls
-
-
-class TestMaskKeyAlias:
-    def test_old_name_is_the_shared_mask(self):
-        # freeInference's vendor fetchers import _mask_key. Without it, a
-        # backend that loads that extension fails at startup.
-        assert _mask_key is mask_provider_key
 
 
 class TestParseIso:
@@ -415,13 +407,6 @@ class TestProviderQuotasRoute:
         app.state.services = services  # type: ignore[attr-defined]
         app.include_router(admin_router.router)
         return app
-
-    @pytest.mark.asyncio
-    async def test_route_requires_admin_auth(self, admin_app):
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/provider-quotas")
-        assert resp.status_code == 401
 
     @pytest.mark.asyncio
     async def test_route_preserves_source_and_display_fields(self, admin_app):

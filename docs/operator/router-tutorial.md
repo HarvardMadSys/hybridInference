@@ -104,7 +104,7 @@ stores the example's settings, and logs a setup code, repeated at every start
 until setup is done:
 
 ```bash
-docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
+docker logs hybridinference-example-gateway 2>&1 | grep 'setup code'
 ```
 
 Open <http://localhost:13001/setup> (or your `FRONTEND_PORT`):
@@ -160,7 +160,7 @@ session and key survive. It prints no secrets and keeps the database.
 ## Stage 3: replace the fake provider with local inference
 
 Start an OpenAI-compatible server (vLLM, SGLang, Ollama or similar) on the host,
-listening where the backend container can reach it, such as `0.0.0.0:8000`; a
+listening where the gateway container can reach it, such as `0.0.0.0:8000`; a
 server bound only to `127.0.0.1` is unreachable. `0.0.0.0` can expose an
 unauthenticated model server to your LAN, so firewall the port or bind a
 private interface Docker can reach.
@@ -173,7 +173,7 @@ In the Admin Console, open **Settings**, then **Providers**, and set:
 | `EXAMPLE_UPSTREAM_API_KEY` | `local-placeholder` |
 | `EXAMPLE_UPSTREAM_MODEL` | the model name your server serves |
 
-Select **Save changes**, then **Restart backend** when **Restart pending**
+Select **Save changes**, then **Restart gateway** when **Restart pending**
 appears (or run `make demo DISTRIBUTION=example`). Clients still request
 `example-chat`; the **Routing** tab shows the new base URL.
 
@@ -280,7 +280,7 @@ The administrator has no email, so reset a forgotten password from the command
 line:
 
 ```bash
-docker exec -it hybridinference-example-backend \
+docker exec -it hybridinference-example-gateway \
   python -m serving.auth.reset_password admin
 ```
 

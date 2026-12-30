@@ -189,7 +189,9 @@ class SharedReservation:
     """
 
     __slots__ = (
+        "_digest",
         "_ledger",
+        "_requested_amount",
         "admitted_at",
         "amount",
         "charges",
@@ -215,6 +217,8 @@ class SharedReservation:
         amount: Decimal,
         check_day: str,
         operation: str,
+        requested_amount: Decimal | None = None,
+        digest: str = "",
     ) -> None:
         """An admitted reservation of *amount*, held by *ledger*."""
         self._ledger = ledger
@@ -223,6 +227,8 @@ class SharedReservation:
         self.key_id = key_id
         self.project_id = project_id
         self.amount = amount
+        self._requested_amount = requested_amount if requested_amount is not None else amount
+        self._digest = digest
         self.check_day = check_day
         self.operation = operation
         self.state = "active"
@@ -539,10 +545,53 @@ class SharedSpendLedger:
             AccountErased: The account was hard-deleted meanwhile.
             ReservationConflict: The id was already used otherwise (a defect).
         """
+        return await self._admit_measured(check, amount, operation=operation)
+
+    async def readmit(
+        self,
+        check: SpendCheck,
+        existing: SharedReservation,
+        amount: float = quota.ESTIMATED_REQUEST_COST_USD,
+        *,
+        operation: str = "request",
+    ) -> tuple[SharedReservation | None, quota.BudgetRefusal | None]:
+        """Revise an active reservation's estimated amount in place without self-blocking.
+
+        Used when model routing or pricing changed before request execution began
+        and this same request already holds an uncharged active reservation.
+        """
+        if (
+            existing.state != "active"
+            or existing._ledger is not self
+            or existing.charges
+            or not existing.owns(check.user_id, check.key_id, check.project_id)
+            or not existing._digest
+        ):
+            return await self.admit(check, amount, operation=operation)
+        requested = quantized_amount(
+            max(get_accounting_policy().number(amount), get_accounting_policy().zero)
+        )
+        if requested == existing._requested_amount:
+            return existing, None
+        return await self._admit_measured(
+            check, amount, operation=existing.operation, existing=existing
+        )
+
+    async def _admit_measured(
+        self,
+        check: SpendCheck,
+        amount: float,
+        *,
+        operation: str,
+        existing: SharedReservation | None = None,
+    ) -> tuple[SharedReservation | None, quota.BudgetRefusal | None]:
+        """:meth:`_admit`, with its outcome and duration counted and an outage alerted."""
         started = time.monotonic()
         outcome = "failed"
         try:
-            reservation, refusal = await self._admit(check, amount, operation=operation)
+            reservation, refusal = await self._admit(
+                check, amount, operation=operation, existing=existing
+            )
             outcome = "admitted" if reservation is not None else "refused"
             return reservation, refusal
         except SpendAdmissionUnavailable as exc:
@@ -560,21 +609,29 @@ class SharedSpendLedger:
             self._start_upkeep()
 
     async def _admit(
-        self, check: SpendCheck, amount: float, *, operation: str
+        self,
+        check: SpendCheck,
+        amount: float,
+        *,
+        operation: str,
+        existing: SharedReservation | None = None,
     ) -> tuple[SharedReservation | None, quota.BudgetRefusal | None]:
         from serving.spend_ledger import decide_admission, utc_day
 
+        requested_amount = quantized_amount(
+            max(get_accounting_policy().number(amount), get_accounting_policy().zero)
+        )
         request = AdmissionRequest(
-            reservation_id=f"sr_{uuid.uuid4().hex}",
+            reservation_id=(
+                existing.reservation_id if existing is not None else f"sr_{uuid.uuid4().hex}"
+            ),
             instance_id=self._instance_id,
             user_id=check.user_id,
             api_key_id=check.key_id,
             project_id=check.project_id,
-            requested_amount=quantized_amount(
-                max(get_accounting_policy().number(amount), get_accounting_policy().zero)
-            ),
-            check_day=utc_day(),
-            operation=operation,
+            requested_amount=requested_amount,
+            check_day=existing.check_day if existing is not None else utc_day(),
+            operation=existing.operation if existing is not None else operation,
             check_key=check.key_id is not None
             and (
                 check.key_budget_daily_usd is not None or check.key_budget_monthly_usd is not None
@@ -584,6 +641,7 @@ class SharedSpendLedger:
                 check.project_budget_daily_usd is not None
                 or check.project_budget_monthly_usd is not None
             ),
+            replacing_digest=existing._digest if existing is not None else None,
         )
         refused: list[quota.BudgetRefusal] = []
         xids: list[int] = []
@@ -672,9 +730,11 @@ class SharedSpendLedger:
                         # Same id: an attempt that did commit is found by it.
                         await asyncio.sleep(_ADMISSION_RETRY_PAUSE_SECONDS)
         except BaseException as exc:
-            if xids:
+            if xids and existing is None:
                 # Not dispatched; any attempt that did commit is released once
-                # it is known to have ended.
+                # it is known to have ended. An existing active reservation is
+                # already tracked in ``self._active`` and retired by its owner's
+                # ``release()``.
                 self._abandon(request, xids)
             if isinstance(exc, TimeoutError):
                 raise SpendAdmissionUnavailable(
@@ -687,6 +747,11 @@ class SharedSpendLedger:
             raise
 
         if outcome.result in ("admitted", "existing"):
+            if existing is not None:
+                existing.amount = Decimal(outcome.reserved_amount or 0)
+                existing._requested_amount = requested_amount
+                existing._digest = request.digest()
+                return existing, None
             reservation = SharedReservation(
                 self,
                 request.reservation_id,
@@ -696,10 +761,12 @@ class SharedSpendLedger:
                 amount=Decimal(outcome.reserved_amount or 0),
                 check_day=request.check_day,
                 operation=operation,
+                requested_amount=requested_amount,
+                digest=request.digest(),
             )
             self._active[request.reservation_id] = reservation
             return reservation, None
-        if ambiguous:
+        if ambiguous and existing is None:
             self._abandon(request, xids)
         if outcome.result == "refused" and refused:
             return None, refused[0]
@@ -896,14 +963,16 @@ class SharedSpendLedger:
         """Turn admissions known to have ended into release members; keep the rest waiting."""
         if not self._abandoned:
             return
-        xids = sorted({x for entry in self._abandoned for x in entry.xids})
+        entries = list(self._abandoned)
+        xids = sorted({x for entry in entries for x in entry.xids})
         try:
             status = await self._backend.transaction_status(xids)
         except Exception:
             logger.warning("Reading admission transaction status failed", exc_info=True)
             return
-        waiting: list[_Abandoned] = []
-        for entry in self._abandoned:
+        # Those abandoned during the await were not asked about: they wait.
+        waiting = self._abandoned[len(entries) :]
+        for entry in entries:
             states = [status.get(x) for x in entry.xids]
             if "in progress" in states:
                 waiting.append(entry)
@@ -1444,9 +1513,12 @@ class SharedSpendLedger:
             if remaining <= 0:
                 return False
             if self._retry is not None:
-                self._retry.cancel()
-                self._retry = None
+                # Cancelled only once it is replaced: a flush that ends here,
+                # out of time or cancelled, leaves it armed.
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                if self._retry is not None and loop.time() < deadline:
+                    self._retry.cancel()
+                    self._retry_now()
                 continue
             if self._start_write() is None:
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))

@@ -186,6 +186,15 @@ def test_kubernetes_proxy_invalid_environment_is_never_defaulted(monkeypatch, ke
         get_settings()
 
 
+def test_an_error_between_settings_shows_no_values(make_settings) -> None:
+    env = _kubernetes_proxy_env() | {"KUBERNETES_PROXY_SERVICE_NAME": ""}
+    env["WECOM_ALERTS_WEBHOOK_URL"] = "https://hooks.example.com/send?key=made-up-key"
+    with pytest.raises(ValueError, match="KUBERNETES_PROXY_SERVICE_NAME is required") as raised:
+        make_settings(env)
+    assert "made-up-key" not in str(raised.value)
+    assert "input_value" not in str(raised.value)
+
+
 def test_cors_allowed_origins_accepts_comma_separated_env(make_settings) -> None:
     """CORS origins should support simple comma-separated env overrides."""
     settings = make_settings(

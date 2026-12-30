@@ -120,6 +120,20 @@ async def test_an_administrator_still_lists_and_calls_every_model() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("user", [INTERNAL, ADMIN], ids=["internal", "admin"])
+async def test_a_completion_model_is_not_listed_since_the_playground_chats(user) -> None:
+    deployment = _Deployment()
+    base = _Adapter("base-model", "lan", "http://10.0.0.5:8000/v1")
+    base.config.model_type = "completion"
+    deployment.router.register_route("base-model", [(base, 1.0)])
+    async with _client(deployment, user) as client:
+        listed = (await client.get("/internal/playground/models")).json()["models"]
+
+    assert "base-model" not in {model["id"] for model in listed}
+    assert "open-model" in {model["id"] for model in listed}
+
+
+@pytest.mark.asyncio
 async def test_only_an_administrator_may_list_or_pin_a_route() -> None:
     deployment = _Deployment()
     async with _client(deployment, INTERNAL) as client:

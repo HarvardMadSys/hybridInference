@@ -26,7 +26,9 @@ from serving.audit import AuditTarget, audit_columns
 from serving.exceptions import not_model_queued_log_sql
 from serving.model_access import normalize_disabled_models
 from serving.storage import user_usage_rollup
+from serving.storage.application_bindings import disconnect_application
 from serving.storage.audit_schema import insert_audit_row
+from serving.storage.utils import like_escape
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -311,6 +313,10 @@ _SINCE_JOINED_LOG = "l.timestamp >= s.joined_at"
 # attempt. It is not a failed request, so no error count or filter here counts
 # it.
 _NOT_MODEL_QUEUED_LOG = not_model_queued_log_sql("l.")
+# The model a member's request shows: the auto model it asked for when one
+# served it, as in the member's own request history. An organization is never
+# shown which model served an auto request (serving/auto_mode.py).
+_SHOWN_MODEL_LOG = "COALESCE(l.metadata->'auto'->>'requested', l.model_id)"
 _SINCE_JOINED_DAY = "c.day >= to_char(s.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 #: :data:`_SINCE_JOINED_DAY` for a row of the usage rollup (``r``), whose day is a
 #: ``date``: the same UTC day of the joining, which counts whole.
@@ -329,8 +335,7 @@ def contains_pattern(text: str) -> str:
     ``%``, ``_`` and the backslash of the text are escaped (:data:`_LIKE`), so
     a search for ``50%`` finds that text and not everything that has ``50``.
     """
-    escaped = text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return f"%{like_escape(text.lower())}%"
 
 
 #: ``LIKE`` against a :func:`contains_pattern`; ``{n}`` is its parameter number.
@@ -1507,7 +1512,8 @@ class PostgresOrganizationsMixin:
 
         The key must be the member's own: any other is ``"not_found"``, as a
         key that does not exist. Not for an administrator (``"protected"``),
-        and a key that is not active stays as it is (``"not_active"``). One
+        and a key that is not active stays as it is (``"not_active"``). An
+        application the key was for is disconnected from the account. One
         transaction with the audit row, which names the key and its project
         and never its value. Returns the outcome and the identity the key
         authenticates as, whose cached lookups the caller drops.
@@ -1530,7 +1536,7 @@ class PostgresOrganizationsMixin:
             if member is None:
                 return NOT_FOUND, None
             key = await conn.fetchrow(
-                "SELECT k.status, k.name, k.user_id, p.name AS project_name "
+                "SELECT k.status, k.name, k.user_id, k.key_prefix, p.name AS project_name "
                 "FROM api_keys k LEFT JOIN projects p ON p.id = k.project_id "
                 "WHERE k.id = $1 AND k.account_id = $2 FOR UPDATE OF k",
                 key_id,
@@ -1546,6 +1552,10 @@ class PostgresOrganizationsMixin:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() WHERE id = $1", key_id
             )
+            # The application this key was for would ask for another one.
+            disconnected = await disconnect_application(
+                conn, user_id=user_id, key_prefix=key["key_prefix"]
+            )
             await insert_audit_row(
                 conn,
                 columns=audit,
@@ -1554,6 +1564,7 @@ class PostgresOrganizationsMixin:
                     "email": member["email"],
                     "key_name": key["name"],
                     "project_name": key["project_name"],
+                    **({"disconnected_application": True} if disconnected else {}),
                 },
                 success=True,
             )
@@ -1671,10 +1682,9 @@ class PostgresOrganizationsMixin:
         The requests, the tokens and ``cost`` are those from *first_day* to
         *last_day* (UTC). The spend of today, of the last
         :data:`TREND_DAYS` days, of this month and of all time is the same for
-        every period, with one value for each day of the trend (``spend_days``).
-        With no period (*first_day* and *last_day* None) none of the period's
-        figures is read, nor the trend: the request log is not scanned for a
-        page that shows neither, and each row has ``period_figures`` False.
+        every period. With no period (*first_day* and *last_day* None) none of
+        the period's figures is read: the request log is not scanned for a page
+        that shows none, and each row has ``period_figures`` False.
 
         Returns how many members match with the page. *user_id* keeps one
         member; *search* matches a name or an email; *status* is a key of
@@ -1797,35 +1807,15 @@ class PostgresOrganizationsMixin:
             f"ORDER BY {MEMBER_ORDER[sort_by]} {direction} NULLS LAST, s.user_id "
             f"LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
         )
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            # The joins of these sums are estimated at billions of rows, so
+            # compiling them would take longer than running them.
+            await conn.execute(user_usage_rollup.NO_JIT_SQL)
             total = await conn.fetchval(f"{figures}SELECT COUNT(*) {source}", *params)
             rows = [dict(row) for row in await conn.fetch(page, *params, limit, offset)]
-            if not with_period:
-                for row in rows:
-                    row["period_figures"] = False
-                return total, rows
-            days = await conn.fetch(
-                f"WITH {_SCOPE} "
-                f"SELECT c.user_id, c.day, c.cost_usd, {_AMOUNT} AS cost_amount "
-                "FROM user_daily_cost c JOIN scope s ON s.user_id = c.user_id "
-                f"WHERE c.user_id = ANY($3::text[]) AND c.day >= $4 AND {_SINCE_JOINED_DAY}",
-                organization_id,
-                params[1],
-                [row["user_id"] for row in rows],
-                trend_start.isoformat(),
-            )
-        spent_on = {(row["user_id"], row["day"]): row for row in days}
-        trend = [(trend_start + timedelta(days=offset)).isoformat() for offset in range(TREND_DAYS)]
-        for row in rows:
-            row["spend_days"] = [
-                {
-                    "day": day,
-                    "cost_usd": (spent_on.get((row["user_id"], day)) or {}).get("cost_usd") or 0,
-                    "cost_amount": (spent_on.get((row["user_id"], day)) or {}).get("cost_amount")
-                    or 0,
-                }
-                for day in trend
-            ]
+        if not with_period:
+            for row in rows:
+                row["period_figures"] = False
         return total, rows
 
     async def get_organization_usage(
@@ -1881,7 +1871,7 @@ class PostgresOrganizationsMixin:
             )
             models = await conn.fetch(
                 f"WITH {scope} "
-                "SELECT l.model_id, COUNT(*) AS requests, "
+                f"SELECT {_SHOWN_MODEL_LOG} AS model_id, COUNT(*) AS requests, "
                 "       COUNT(*) FILTER "
                 f"(WHERE l.status_code >= 400 AND {_NOT_MODEL_QUEUED_LOG}) AS errors, "
                 "       COALESCE(SUM(l.prompt_tokens), 0) AS prompt_tokens, "
@@ -1892,7 +1882,7 @@ class PostgresOrganizationsMixin:
                 "       COALESCE(SUM(l.total_tokens), 0) AS total_tokens "
                 "FROM api_logs l JOIN scope s ON s.user_id = l.user_id "
                 f"WHERE l.timestamp >= $3 AND l.timestamp < $4 AND {_SINCE_JOINED_LOG} "
-                "GROUP BY l.model_id ORDER BY 6 DESC, 2 DESC, l.model_id",
+                "GROUP BY 1 ORDER BY 6 DESC, 2 DESC, 1",
                 *params,
             )
             scope, params = scoped(start, end)
@@ -1991,7 +1981,7 @@ class PostgresOrganizationsMixin:
             where.append(f"l.user_id = ${len(params)}")
         if model:
             params.append(model)
-            where.append(f"l.model_id = ${len(params)}")
+            where.append(f"{_SHOWN_MODEL_LOG} = ${len(params)}")
         if errors is not None:
             where.append(
                 f"(l.status_code >= 400 AND {_NOT_MODEL_QUEUED_LOG})"
@@ -2013,7 +2003,7 @@ class PostgresOrganizationsMixin:
                 f"WITH {_SCOPE} "
                 "SELECT l.id, l.timestamp, l.user_id, u.email, u.user_name, "
                 "       l.project_id, p.name AS project_name, k.name AS key_name, "
-                "       l.model_id, l.status_code, "
+                f"       {_SHOWN_MODEL_LOG} AS model_id, l.status_code, "
                 f"       NOT {_NOT_MODEL_QUEUED_LOG} AS model_queued, "
                 "       COALESCE(l.prompt_tokens, 0) AS prompt_tokens, "
                 "       COALESCE(l.completion_tokens, 0) AS completion_tokens, "

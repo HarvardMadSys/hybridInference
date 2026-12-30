@@ -12,7 +12,7 @@ key; until it has all three, it returns `503`. It's an early feature with known
 public API, as a user, for the model work:
 
 ```text
-   POST /v1/rag/chat  (JWT-gated)
+   POST /v1/rag/chat  (JWT-gated, or open to visitors)
      1. embed query   ── HTTP ─►  POST {RAG_API_BASE_URL}/embeddings  (RAG_EMBED_MODEL)
      2. cosine top-k over the JSON vector index             (in-process)
      3. build grounded prompt with citations                (in-process)
@@ -56,6 +56,29 @@ The corpus is the active overlay's public doc site,
 cosine similarity, by default `<overlay>/content/rag/docs_index.json`. Without
 an overlay, set `RAG_CORPUS_DIR` and `RAG_INDEX_PATH`.
 
+## Letting visitors ask without an account
+
+By default only signed-in users can ask. To open the assistant to everyone,
+turn on **Docs assistant for visitors** in **Admin → Settings → General → Site
+& features** (`features.rag_public: true`). The header then links to `/chat`
+for signed-out visitors too.
+
+- **Rate:** one question every 4 seconds from an IP address, or from an IPv6
+  `/64`. A question asked sooner gets `429` with `Retry-After`. Signed-in users
+  aren't held to it. Behind a proxy, the gateway must be
+  [set up to see client addresses](trusted-proxies-and-client-ips.md), or all visitors share one
+  rate.
+- **Cost:** a visitor's question is billed to the `RAG_API_KEY` account and
+  takes its concurrency. Its daily quota is the most all visitors can spend
+  together in a day, so set one you accept. Once it's spent, visitors get
+  `429` and signed-in users aren't affected.
+- **Logs:** visitors' questions are logged like any request, under that
+  account.
+
+`GET /v1/rag/status` and the MCP server still need an account. A visitor's
+calls send no `X-On-Behalf-Of`, and a question that takes longer than 10
+seconds to arrive gets `408`.
+
 ## Setting it up
 
 1. In the admin console's **Settings** tab, under **Deployment** → **Integrations**,
@@ -97,7 +120,9 @@ It exits `0` when current, `1` when drifted and `2` when it can't tell.
 
 ## Endpoints
 
-Both authenticate with the dashboard JWT, which the chat page already has.
+Both authenticate with the dashboard JWT, which the chat page already has. The
+chat endpoint also takes requests with no `Authorization` header where
+[visitors may ask](#letting-visitors-ask-without-an-account).
 
 - `GET /v1/rag/status` returns `index_loaded`, `num_chunks`, `embed_model`,
   `embedder_mode` and `chat_model`.

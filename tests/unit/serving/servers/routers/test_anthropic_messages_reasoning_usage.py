@@ -30,6 +30,7 @@ import pytest
 from serving.servers.routers import anthropic_messages as amod
 from serving.storage.utils import calculate_cost
 from serving.utils.token_utils import normalize_usage
+from tests.fixtures.cost_increments import written_costs
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 pytestmark = pytest.mark.asyncio
@@ -116,7 +117,7 @@ def _capture_logs(client) -> tuple[dict[str, dict[str, Any]], asyncio.Event]:
         written.set()
 
     services.log_store.log_request = fake_log_request
-    services.operational_store.increment_user_cost = AsyncMock()
+    services.operational_store.increment_user_costs = AsyncMock()
     return rows, written
 
 
@@ -299,18 +300,16 @@ async def test_streaming_logs_and_bills_reasoning_like_chat(
     async for chunk in _adapter(anthropic_test_client).stream_chat_completion(
         [{"role": "user", "content": "hi"}], stream=True
     ):
-        for line in chunk.splitlines():
-            if line.startswith("data: {"):
-                payload = json.loads(line[len("data: ") :])
-                chat_usage = payload.get("usage") or chat_usage
+        if isinstance(chunk, dict):
+            chat_usage = chunk.get("usage") or chat_usage
     pricing = _pricing(anthropic_test_client)
     chat_cost = calculate_cost(normalize_usage(chat_usage), pricing)
     logged_cost = calculate_cost(row["usage"], row["pricing"])
     assert logged_cost == pytest.approx(chat_cost)
     assert logged_cost == pytest.approx(_expected_cost(output_tokens, 1000, pricing))
-    increment = services.operational_store.increment_user_cost
-    await _wait_for_increments(increment, 1)
-    assert increment.await_args.args[1] == pytest.approx(chat_cost)
+    store = services.operational_store
+    await _wait_for_increments(store.increment_user_costs, 1)
+    assert written_costs(store)[-1].cost_usd == pytest.approx(chat_cost)
 
 
 async def test_concurrent_streams_each_log_their_own_reasoning(anthropic_test_client, monkeypatch):

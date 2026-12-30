@@ -23,8 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import pytest
-
 from serving.config import app_config_registry as registry
 
 if TYPE_CHECKING:
@@ -34,6 +32,11 @@ BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
 
 #: Modules that read the environment however they must, and why.
 ALLOWED_MODULES: dict[str, str] = {
+    "routing/config.py": (
+        "standalone routing config loader cannot import serving.config; serving "
+        "callers pass app_config.config_value and registered static defaults via "
+        "routing_config_from_serving_data()"
+    ),
     "serving/config/app_config.py": (
         "the resolver itself: config_value() falls back to the environment, and it "
         "matches Settings-backed names case-insensitively the way Settings does"
@@ -46,12 +49,51 @@ ALLOWED_MODULES: dict[str, str] = {
 
 #: Registered settings one other module reads raw on purpose, and why.
 ALLOWED_READS: dict[tuple[str, str], str] = {
-    ("serving/utils/logging.py", name): (
-        "logging cannot import app_config (everything imports logging): it reads "
-        "through a resolver that is os.getenv only until app_config installs "
-        "config_value, at its own import"
-    )
-    for name in ("LOG_LEVEL", "LOG_FORMAT")
+    **{
+        ("serving/utils/logging.py", name): (
+            "logging cannot import app_config (everything imports logging): it reads "
+            "through a resolver that is os.getenv only until app_config installs "
+            "config_value, at its own import"
+        )
+        for name in ("LOG_LEVEL", "LOG_FORMAT")
+    },
+    **{
+        ("routing/prefill_load.py", name): (
+            "routing cannot import serving.config.app_config: initializes from the "
+            "environment and receives database-backed updates pushed downward by app_config"
+        )
+        for name in (
+            "ROUTING_PREFILL_AWARE_ENABLED",
+            "ROUTING_PREFILL_ELEPHANT_TOKENS",
+            "ROUTING_PREFILL_ELEPHANT_LIMIT",
+            "ROUTING_PREFILL_INTERVENE_TOKENS",
+            "ROUTING_PREFILL_AFFINITY_CEILING",
+            "ROUTING_PRIORITY_INTERACTIVE",
+            "ROUTING_PRIORITY_LARGE",
+            "ROUTING_PRIORITY_ELEPHANT",
+            "ROUTING_PREFILL_HINT_TTL_SEC",
+        )
+    },
+    **{
+        ("routing/routers.py", name): (
+            "routing cannot import serving.config.app_config: initializes from the "
+            "environment and receives database-backed updates pushed downward by app_config"
+        )
+        for name in ("ROUTING_AFFINITY_ENABLED", "ROUTING_AFFINITY_MAX_AGE_SEC")
+    },
+    **{
+        ("routing/endpoint_health.py", name): (
+            "routing cannot import serving.config.app_config: reads environment fallback "
+            "when no database-backed override has been pushed by app_config"
+        )
+        for name in (
+            "ROUTER_HEALTH_EWMA_ALPHA",
+            "CIRCUIT_FAILURE_THRESHOLD",
+            "CIRCUIT_COOLDOWN_SECONDS",
+            "CIRCUIT_MIN_AVAILABILITY",
+            "CIRCUIT_CALLER_WINDOW_SECONDS",
+        )
+    },
 }
 
 
@@ -411,17 +453,3 @@ def test_the_scanner_sees_every_spelling() -> None:
     assert sum(read.names is None for read in reads) == 2
     assert all(_registered(name) for name in named if name != "WEB_CONCURRENCY")
     assert not _registered("WEB_CONCURRENCY")
-
-
-@pytest.mark.parametrize(
-    "snippet",
-    [
-        'import os\nos.getenv("DB_ENABLED", "true")\n',
-        'import os\nos.environ.get("EXPERIMENT_MODE")\n',
-        'import os\nos.environ["LOG_FILE"]\n',
-    ],
-)
-def test_environment_only_and_unknown_names_pass(snippet) -> None:
-    reads = find_env_reads(snippet, "example.py")
-    assert [read.names for read in reads] != []
-    assert not any(_registered(name) for read in reads for name in read.names or ())

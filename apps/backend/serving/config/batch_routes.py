@@ -44,6 +44,10 @@ from routing.endpoints import (
 )
 from serving.adapters.upstream_limiter import is_local_endpoint
 from serving.config.lab_machines import is_valid_machine_id
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -267,7 +271,14 @@ def routes_paused(
     )
 
 
-def lab_routes_served(router: Any, registry: Any, model_id: str) -> bool:
+def lab_routes_served(
+    router: Any,
+    registry: Any,
+    model_id: str,
+    *,
+    app_services: Any | None = None,
+    model_view: Any | None = None,
+) -> bool:
     """Whether ``model_id``'s lab routes may serve its batch work at all.
 
     Only when the shared ``FixedRouter`` (*router*) routes the model: RouteWise,
@@ -276,6 +287,18 @@ def lab_routes_served(router: Any, registry: Any, model_id: str) -> bool:
     *router*. A registry that cannot answer counts as another strategy, so
     lab routes stay out.
     """
+    if model_view is not None:
+        return (
+            getattr(model_view, "model_type", None) != "embedding"
+            and getattr(model_view, "strategy", None) == "fixed"
+            and not getattr(model_view, "uses_hybrid_composition", False)
+        )
+    active_table = resolve_active_live_routing_table(app_services, router)
+    if active_table is not None:
+        view = resolve_readonly_model_view(app_services, model_id, router, live_table=active_table)
+        if view is None or view.model_type == "embedding":
+            return False
+        return view.strategy == "fixed" and not view.uses_hybrid_composition
     if registry is None:
         return True
     try:
@@ -292,7 +315,7 @@ def lab_routes_served(router: Any, registry: Any, model_id: str) -> bool:
 
 
 def batch_endpoint_scope(
-    router: Any, model_id: str, *, lab_routes: bool = True
+    router: Any, model_id: str, *, lab_routes: bool = True, text: bool = False
 ) -> frozenset[str] | None:
     """The endpoint ids of ``model_id``'s routes batch work may use.
 
@@ -302,6 +325,8 @@ def batch_endpoint_scope(
     use never serves it. ``None`` when ``router`` has no route table entry for
     the model (an embedding model, or a router without a route table), so the
     caller applies no range. ``lab_routes`` as for :func:`route_batch_allowed`.
+    With ``text``, only the routes that serve a text completion
+    (``serving.protocols.text_completions.serves_text_completions``) count.
     """
     routes = getattr(router, "routes", None)
     if not isinstance(routes, dict):
@@ -313,13 +338,28 @@ def batch_endpoint_scope(
     resolver = getattr(router, "batch_route_resolver", None)
     return frozenset(
         endpoint_id_for_adapter(adapter)
-        for adapter, _weight in route.adapters
+        for adapter in _route_adapters(route, text=text)
         if route_batch_allowed(resolver, canonical, adapter, lab_routes=lab_routes)
     )
 
 
-def batch_scope_paused(router: Any, model_id: str, *, lab_routes: bool = True) -> bool:
-    """Whether ``model_id``'s chat routes are paused for batch work (:func:`routes_paused`)."""
+def _route_adapters(route: Any, *, text: bool) -> list[Any]:
+    """A route's adapters; with *text*, those that serve a text completion."""
+    adapters = [adapter for adapter, _weight in route.adapters]
+    if not text:
+        return adapters
+    from serving.protocols.text_completions import serves_text_completions
+
+    return [adapter for adapter in adapters if serves_text_completions(adapter)]
+
+
+def batch_scope_paused(
+    router: Any, model_id: str, *, lab_routes: bool = True, text: bool = False
+) -> bool:
+    """Whether ``model_id``'s chat routes are paused for batch work (:func:`routes_paused`).
+
+    With ``text``, only the routes that serve a text completion count.
+    """
     routes = getattr(router, "routes", None)
     if not isinstance(routes, dict):
         return False
@@ -331,7 +371,7 @@ def batch_scope_paused(router: Any, model_id: str, *, lab_routes: bool = True) -
     return routes_paused(
         resolver,
         canonical,
-        (adapter for adapter, _weight in route.adapters),
+        _route_adapters(route, text=text),
         lab_routes=lab_routes,
     )
 
@@ -375,13 +415,40 @@ def batch_embedding_adapter(adapter: Any, model_id: str, router: Any) -> Any | N
     return allowed[0] if len(allowed) == 1 else FallbackEmbeddingAdapter(allowed)
 
 
-def batch_route_available(services: Any, model_id: str, *, embeddings: bool = False) -> bool:
+def _view_endpoints(view: Any, *, text: bool) -> list[Any]:
+    """A published model view's active endpoints; with *text*, those serving text completions."""
+    endpoints = list(view.active_endpoints)
+    if not text:
+        return endpoints
+    from serving.protocols.text_completions import serves_text_completions
+
+    return [ep for ep in endpoints if serves_text_completions(ep)]
+
+
+def batch_route_available(
+    services: Any, model_id: str, *, embeddings: bool = False, text: bool = False
+) -> bool:
     """Whether a batch item for ``model_id`` (its canonical id) has a route it may use.
 
     True for a model this gateway does not know at all: the dispatch fails such
     an item as unavailable, which says more than that it has no batch route.
+    A text completion (*text*) may use only the routes that serve one.
     """
     router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        view = resolve_readonly_model_view(services, model_id, router, live_table=active_table)
+        resolver = getattr(router, "batch_route_resolver", None)
+        if embeddings:
+            if view is None or view.model_type != "embedding" or not view.has_embedding_adapter:
+                return True
+            return any_batch_route(resolver, view.model_id, view.active_endpoints)
+        if view is None or view.model_type == "embedding":
+            return True
+        lab_ok = lab_routes_served(router, None, view.model_id, model_view=view)
+        return any_batch_route(
+            resolver, view.model_id, _view_endpoints(view, text=text), lab_routes=lab_ok
+        )
     if embeddings:
         adapter = (getattr(services, "embedding_adapters", None) or {}).get(model_id)
         if adapter is None:
@@ -390,25 +457,40 @@ def batch_route_available(services: Any, model_id: str, *, embeddings: bool = Fa
         return any_batch_route(resolver, model_id, embedding_backends(adapter))
     registry = getattr(services, "model_router_registry", None)
     scope = batch_endpoint_scope(
-        router, model_id, lab_routes=batch_lab_routes(router, registry, model_id)
+        router, model_id, lab_routes=batch_lab_routes(router, registry, model_id), text=text
     )
     return scope is None or bool(scope)
 
 
-def batch_route_paused(services: Any, model_id: str) -> bool:
+def batch_route_paused(services: Any, model_id: str, *, text: bool = False) -> bool:
     """Whether a batch item for ``model_id`` (its canonical id) waits for a lab machine.
 
     True when the model has no route batch work may use now only because its
     lab routes are switched off: the item is given back to wait, unspent, rather
     than failed as :data:`BATCH_ROUTE_UNAVAILABLE`. Embedding models have no lab
-    routes (the catalog refuses them).
+    routes (the catalog refuses them). A text completion (*text*) waits only for
+    the routes that serve one.
     """
     router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        view = resolve_readonly_model_view(services, model_id, router, live_table=active_table)
+        if view is None or view.model_type == "embedding":
+            return False
+        if not any(lab_machine_for_adapter(ep) is not None for ep in view.active_endpoints):
+            return False
+        lab_ok = lab_routes_served(router, None, view.model_id, model_view=view)
+        return routes_paused(
+            getattr(router, "batch_route_resolver", None),
+            view.model_id,
+            _view_endpoints(view, text=text),
+            lab_routes=lab_ok,
+        )
     if not has_lab_routes(router, model_id):
         return False
     registry = getattr(services, "model_router_registry", None)
     return batch_scope_paused(
-        router, model_id, lab_routes=lab_routes_served(router, registry, model_id)
+        router, model_id, lab_routes=lab_routes_served(router, registry, model_id), text=text
     )
 
 
@@ -422,6 +504,23 @@ def batch_may_use_lab_route(services: Any, model_id: str) -> bool:
     the switches, and any naming no valid machine.
     """
     router = getattr(services, "router", None)
+    active_table = resolve_active_live_routing_table(services, router)
+    if active_table is not None:
+        view = resolve_readonly_model_view(services, model_id, router, live_table=active_table)
+        if view is None or view.model_type == "embedding":
+            return False
+        if not any(lab_machine_for_adapter(ep) is not None for ep in view.active_endpoints):
+            return False
+        served = lab_routes_served(router, None, view.model_id, model_view=view)
+        resolver = getattr(router, "batch_route_resolver", None)
+        return any(
+            lab_machine_for_adapter(ep) is not None
+            and (
+                route_batch_allowed(resolver, view.model_id, ep, lab_routes=served)
+                or route_batch_paused(resolver, view.model_id, ep, lab_routes=served)
+            )
+            for ep in view.active_endpoints
+        )
     if not has_lab_routes(router, model_id):
         return False
     route = router.routes[model_id]

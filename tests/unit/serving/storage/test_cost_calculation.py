@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from serving.adapters.profiles import normalize_usage_openrouter
 from serving.storage.utils import calculate_cost
+from serving.utils.token_utils import normalize_usage
 
 
 def test_cost_calculation_does_not_double_bill_included_reasoning() -> None:
@@ -71,3 +73,24 @@ def test_cost_calculation_invalid_types_returns_none() -> None:
 # They catch contract drift: if a producer reverts to the old "prompt_tokens
 # excludes cache" semantic, billable_prompt collapses to (often) 0 and cost
 # under-bills silently.
+
+
+@pytest.mark.parametrize(
+    "normalized",
+    [
+        pytest.param(lambda usage: normalize_usage_openrouter(usage).to_dict(), id="whole-answer"),
+        pytest.param(normalize_usage, id="stream"),
+    ],
+)
+def test_openrouter_cache_writes_are_charged_at_their_own_price(normalized) -> None:
+    usage = {
+        "prompt_tokens": 100_000,
+        "completion_tokens": 8,
+        "total_tokens": 100_008,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 99_000},
+    }
+    pricing = {"prompt": "3", "completion": "15", "input_cache_writes": "3.75"}
+
+    cost = calculate_cost(normalized(usage), pricing)
+
+    assert cost == pytest.approx((1_000 * 3 + 99_000 * 3.75 + 8 * 15) / 1_000_000)

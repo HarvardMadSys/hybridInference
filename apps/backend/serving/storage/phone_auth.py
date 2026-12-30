@@ -18,6 +18,19 @@ if TYPE_CHECKING:
 OWNER_PURPOSES = ("delete_account", "bind_email", "set_password")
 _ACCOUNT_PURPOSES = ("bind", *OWNER_PURPOSES)
 
+#: What a number's sends are counted by. Signing in, registering a number (for
+#: a new account or an existing one) and the owner's confirmations each have
+#: the cooldown and the allowances to themselves, so asking for one kind of
+#: code never uses up another.
+_SEND_GROUPS = (("login",), ("signup", "bind"), OWNER_PURPOSES)
+
+#: Store a sign-in's session. No query reads ``refresh_token_hash``. Until a
+#: migration drops the column, which is NOT NULL and unique, it holds the row's id.
+INSERT_SESSION_SQL = (
+    "INSERT INTO auth_sessions (id, user_id, refresh_token_hash, sid, expires_at, revoked) "
+    "VALUES ($1, $2, $1, $3, $4, FALSE)"
+)
+
 #: What :meth:`PostgresPhoneAuthMixin.unbind_user_phone` did.
 PHONE_UNBOUND = "unbound"
 PHONE_NOT_FOUND = "not_found"
@@ -169,7 +182,12 @@ class PostgresPhoneAuthMixin:
         ip: str,
         limits: dict[str, int],
     ) -> int:
-        """Reserve a send and inactive challenge; return zero or retry delay."""
+        """Reserve a send and inactive challenge; return zero or retry delay.
+
+        The cooldown and the number's allowances count its sends for any
+        purpose in *purpose*'s group (:data:`_SEND_GROUPS`); the address's
+        allowances count every send.
+        """
         async with self._pool.acquire() as conn, conn.transaction():
             if user_id:
                 owner = await conn.fetchrow(
@@ -185,17 +203,23 @@ class PostgresPhoneAuthMixin:
             stats = await conn.fetchrow(
                 """
                 SELECT
-                    COUNT(*) FILTER (WHERE phone = $1 AND created_at > NOW() - INTERVAL '1 hour') AS phone_hour,
-                    COUNT(*) FILTER (WHERE phone = $1) AS phone_day,
+                    COUNT(*) FILTER (WHERE same_group AND created_at > NOW() - INTERVAL '1 hour') AS phone_hour,
+                    COUNT(*) FILTER (WHERE same_group) AS phone_day,
                     COUNT(*) FILTER (WHERE ip = $2 AND created_at > NOW() - INTERVAL '1 hour') AS ip_hour,
                     COUNT(*) FILTER (WHERE ip = $2) AS ip_day,
-                    EXTRACT(EPOCH FROM NOW() - MAX(created_at) FILTER (WHERE phone = $1)) AS since_last
-                FROM phone_auth_attempts
-                WHERE kind = 'send' AND created_at > NOW() - INTERVAL '1 day'
-                    AND (phone = $1 OR ip = $2)
+                    EXTRACT(EPOCH FROM NOW() - MAX(created_at) FILTER (WHERE same_group)) AS since_last
+                FROM (
+                    -- An earlier release records no purpose: its sends count for every group.
+                    SELECT ip, created_at,
+                        phone = $1 AND (purpose IS NULL OR purpose = ANY($3::text[])) AS same_group
+                    FROM phone_auth_attempts
+                    WHERE kind = 'send' AND created_at > NOW() - INTERVAL '1 day'
+                        AND (phone = $1 OR ip = $2)
+                ) AS sends
                 """,
                 phone,
                 ip,
+                next(group for group in _SEND_GROUPS if purpose in group),
             )
             if stats["since_last"] is not None and stats["since_last"] < limits["cooldown"]:
                 return max(1, int(limits["cooldown"] - stats["since_last"]) + 1)
@@ -214,9 +238,11 @@ class PostgresPhoneAuthMixin:
                 "DELETE FROM phone_auth_codes WHERE expires_at < NOW() - INTERVAL '1 day'"
             )
             await conn.execute(
-                "INSERT INTO phone_auth_attempts(phone, ip, kind) VALUES ($1, $2, 'send')",
+                "INSERT INTO phone_auth_attempts(phone, ip, kind, purpose) "
+                "VALUES ($1, $2, 'send', $3)",
                 phone,
                 ip,
+                purpose,
             )
             await conn.execute(
                 """
@@ -345,8 +371,6 @@ class PostgresPhoneAuthMixin:
         session_id: str,
         user_id: str,
         phone: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         ip: str,
@@ -365,17 +389,7 @@ class PostgresPhoneAuthMixin:
                 or not owner["phone_verified"]
             ):
                 return False
-            await conn.execute(
-                "INSERT INTO auth_sessions "
-                "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-                "VALUES ($1, $2, $3, $4, $5, $6, FALSE)",
-                session_id,
-                user_id,
-                refresh_token_hash,
-                jti,
-                sid,
-                expires_at,
-            )
+            await conn.execute(INSERT_SESSION_SQL, session_id, user_id, sid, expires_at)
             await conn.execute("UPDATE users SET last_login_at = NOW() WHERE id = $1", user_id)
             await conn.execute(
                 "INSERT INTO login_events(user_id, email, phone, outcome, failure_reason, ip, user_agent) "

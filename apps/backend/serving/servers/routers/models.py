@@ -20,6 +20,12 @@ The dedicated ``/anthropic/v1/models`` route always returns that shape.
 While auto mode is on, the auto models (``auto``, ``auto-<tier>``) are listed
 after the models, each to a caller who may use any of its tier's models.
 
+A completion model (catalog ``model_type: completion``, no chat template)
+answers ``/v1/completions`` only: it is marked ``supported_features:
+["completions"]`` in the OpenAI/OpenRouter shape, as an embedding model is
+marked ``["embeddings"]``, and left out of the Anthropic shape, whose clients
+send Messages.
+
 Each model also says which reasoning-effort values its routes deliver
 (``serving.model_effort_capabilities``): ``reasoning.supported_efforts`` in the
 OpenAI/OpenRouter shape, ``capabilities.effort`` in the Anthropic one. Where the
@@ -32,7 +38,7 @@ from __future__ import annotations
 
 import time
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
@@ -42,13 +48,14 @@ from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.auto_mode import AutoMode, auto_mode_enabled, candidate_info
 from serving.config.runtime_settings import get_runtime_settings
-from serving.model_access import model_access_denial
+from serving.model_access import is_model_listed_for, is_model_view_listed_for
 from serving.model_effort_capabilities import (
     anthropic_capabilities,
-    model_effort_domain,
-    openai_reasoning,
+    model_reasoning,
 )
 from serving.pricing import PricingUnavailableError, effective_pricing, effective_pricing_usd
+from serving.protocols.text_completions import is_completion_model
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.schemas import ModelItem, ModelList
 from serving.servers.auth import (
     _anonymous_context,
@@ -64,6 +71,9 @@ from serving.servers.deps import (
     get_router,
     get_user_concurrency_limiter,
 )
+
+if TYPE_CHECKING:
+    from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
 
 router = APIRouter()
 
@@ -102,25 +112,95 @@ def _is_anthropic_client(request: Request) -> bool:
     return ua.startswith(("anthropic-", "claude-cli", "claude-sdk"))
 
 
-async def _listed_for(
-    route: Any,
-    model_id: str,
-    user_ctx: dict[str, Any] | None,
-    model_visibility_resolver: Any | None,
-) -> bool:
-    """Return whether a model listing shows ``route`` to ``user_ctx``.
+def _anthropic_model_entry(primary_cfg: Any, reasoning_target: Any) -> dict[str, Any]:
+    """Build one Anthropic ``/v1/models`` list entry."""
+    canonical_id = primary_cfg.id
+    entry: dict[str, Any] = {
+        "type": "model",
+        "id": canonical_id,
+        "display_name": primary_cfg.name or canonical_id,
+        "created_at": _CREATED_AT_ISO,
+    }
+    capabilities = anthropic_capabilities(model_reasoning(reasoning_target).levels)
+    if capabilities is not None:
+        entry["capabilities"] = capabilities
+    return entry
 
-    The inference surfaces' own access check, except that a listing does not
-    apply an inference grant's model list.
-    """
-    denial = await model_access_denial(
-        route,
-        model_id,
-        user_ctx,
-        visibility_resolver=model_visibility_resolver,
-        grant_scope=False,
+
+def _chat_model_item(
+    model_id: str,
+    primary_cfg: Any,
+    configs: list[Any],
+    reasoning_target: Any,
+    *,
+    is_completion: bool,
+) -> ModelItem:
+    """Build one OpenAI/OpenRouter ``ModelItem`` for a chat or text-completion model."""
+    # Conservative limits and sampling-parameter intersection across all routes.
+    context_length = min(cfg.context_length for cfg in configs)
+    max_output_length = min(cfg.max_output_length for cfg in configs)
+    supported_params_sets = [set(cfg.supported_params) for cfg in configs]
+    supported_sampling_parameters = (
+        sorted(set.intersection(*supported_params_sets)) if supported_params_sets else []
     )
-    return denial is None
+
+    supported_features: list[str] = []
+    if is_completion:
+        # No chat template: the model answers /v1/completions only, and chat
+        # features do not apply. Counterpart of the embedding marker below.
+        supported_features.append("completions")
+    else:
+        if any(cfg.supports_tools for cfg in configs):
+            supported_features.append("tools")
+        if any(cfg.supports_structured_output for cfg in configs):
+            supported_features.append("json_mode")
+            supported_features.append("structured_outputs")
+
+    canonical_id = primary_cfg.id
+    model_entry = ModelItem(
+        id=canonical_id,
+        name=primary_cfg.name,
+        created=CREATED_TS,
+        owned_by=primary_cfg.provider,
+        input_modalities=primary_cfg.input_modalities,
+        output_modalities=primary_cfg.output_modalities,
+        quantization=primary_cfg.quantization,
+        context_length=context_length,
+        max_output_length=max_output_length,
+        pricing=_catalog_pricing(primary_cfg, usd=True),
+        prices=_catalog_pricing(primary_cfg),
+        supported_sampling_parameters=supported_sampling_parameters,
+        supported_features=supported_features,
+        # Any route marking the model on-demand makes the whole model
+        # on-demand: a probe that hits the lazy route still pins its GPU.
+        on_demand=any(cfg.on_demand for cfg in configs),
+        reasoning=model_reasoning(reasoning_target).openai(),
+    )
+    if model_id != canonical_id:
+        model_entry.openrouter = {"slug": model_id}
+    return model_entry
+
+
+def _embedding_model_item(cfg: Any) -> ModelItem:
+    """Build one OpenAI/OpenRouter ``ModelItem`` for an embedding model."""
+    return ModelItem(
+        id=cfg.id,
+        name=cfg.name,
+        created=CREATED_TS,
+        owned_by=cfg.provider,
+        input_modalities=cfg.input_modalities,
+        output_modalities=cfg.output_modalities,
+        quantization=cfg.quantization,
+        context_length=cfg.context_length,
+        max_output_length=cfg.max_output_length,
+        pricing=_catalog_pricing(cfg, usd=True),
+        prices=_catalog_pricing(cfg),
+        # The catalog lists embedding models beside chat models with the same
+        # modality defaults; this is the one signal a client has that the model
+        # answers /v1/embeddings, not chat.
+        supported_features=["embeddings"],
+        on_demand=cfg.on_demand,
+    )
 
 
 async def _auto_models_for(
@@ -128,6 +208,9 @@ async def _auto_models_for(
     router_exec: Any,
     model_visibility_resolver: Any | None,
     user_ctx: dict[str, Any] | None,
+    *,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> list[tuple[str, str, list[Any]]]:
     """Return ``(id, tier, configs)`` for each auto model listed to ``user_ctx``.
 
@@ -142,15 +225,31 @@ async def _auto_models_for(
     listed: list[tuple[str, str, list[Any]]] = []
     for name in names:
         reachable = await auto_mode.reachable(
-            name, router_exec, user_ctx, model_visibility_resolver, grant_scope=False
+            name,
+            router_exec,
+            user_ctx,
+            model_visibility_resolver,
+            grant_scope=False,
+            app_services=app_services,
+            routing_snapshot=routing_snapshot,
         )
         if not reachable:
             continue
-        configs = [
-            adapter.config
-            for model_id in reachable
-            for adapter, _ in router_exec.routes[model_id].adapters
-        ]
+        if routing_snapshot is not None:
+            configs = [
+                ep.config
+                for model_id in reachable
+                if (view := routing_snapshot.resolve_chat_or_completion(model_id)) is not None
+                for ep in view.active_endpoints
+            ]
+            if not configs:
+                continue
+        else:
+            configs = [
+                adapter.config
+                for model_id in reachable
+                for adapter, _ in router_exec.routes[model_id].adapters
+            ]
         listed.append((name, auto_mode.config.resolve(name).name, configs))
     return listed
 
@@ -196,39 +295,59 @@ async def _format_anthropic_model_list(
     model_visibility_resolver: Any | None = None,
     user_ctx: dict[str, Any] | None = None,
     auto_mode: AutoMode | None = None,
+    *,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> dict:
     """Build the Anthropic GET /v1/models response shape from the model registry.
 
     Returns a dict with ``data``, ``has_more``, ``first_id``, and ``last_id``
     keys matching the Anthropic list-models API response.
     """
+    snapshot = (
+        routing_snapshot
+        if routing_snapshot is not None
+        else resolve_readonly_routing_snapshot(app_services, router_exec)
+    )
     data: list[dict] = []
     emitted: set[str] = set()
-    for model_id, route in tuple(router_exec.routes.items()):
-        configs = [adapter.config for adapter, _ in route.adapters]
-        if not configs:
-            continue
-        if not await _listed_for(route, model_id, user_ctx, model_visibility_resolver):
-            continue
-        primary = configs[0]
-        canonical_id = primary.id
-        if canonical_id in emitted:
-            continue
-        emitted.add(canonical_id)
-        entry: dict[str, Any] = {
-            "type": "model",
-            "id": canonical_id,
-            "display_name": primary.name or canonical_id,
-            "created_at": _CREATED_AT_ISO,
-        }
-        capabilities = anthropic_capabilities(
-            model_effort_domain(adapter for adapter, _ in route.adapters)
-        )
-        if capabilities is not None:
-            entry["capabilities"] = capabilities
-        data.append(entry)
+    if snapshot is not None:
+        for _model_id, view in snapshot.chat_entries():
+            configs = [ep.config for ep in view.active_endpoints]
+            # A completion model takes no Messages request.
+            if not configs or view.model_type == "completion" or is_completion_model(configs):
+                continue
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            primary = configs[0]
+            if primary.id in emitted:
+                continue
+            emitted.add(primary.id)
+            data.append(_anthropic_model_entry(primary, view))
+    else:
+        for model_id, route in tuple(router_exec.routes.items()):
+            configs = [adapter.config for adapter, _ in route.adapters]
+            # A completion model takes no Messages request.
+            if not configs or is_completion_model(configs):
+                continue
+            if not await is_model_listed_for(
+                route, model_id, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            primary = configs[0]
+            if primary.id in emitted:
+                continue
+            emitted.add(primary.id)
+            data.append(_anthropic_model_entry(primary, route))
     for model_id, tier, _configs in await _auto_models_for(
-        auto_mode, router_exec, model_visibility_resolver, user_ctx
+        auto_mode,
+        router_exec,
+        model_visibility_resolver,
+        user_ctx,
+        app_services=app_services,
+        routing_snapshot=snapshot,
     ):
         data.append(
             {
@@ -267,10 +386,15 @@ async def list_models(
     response shape instead.  The ``/models`` and ``/openrouter/models`` paths
     always return the OpenAI/OpenRouter shape.
     """
+    app_services = getattr(request.app.state, "services", None)
     if request.url.path == "/v1/models" and _is_anthropic_client(request):
         return JSONResponse(
             await _format_anthropic_model_list(
-                router_exec, model_visibility_resolver, user_ctx, auto_mode
+                router_exec,
+                model_visibility_resolver,
+                user_ctx,
+                auto_mode,
+                app_services=app_services,
             )
         )
     return await _build_model_list_async(
@@ -279,11 +403,13 @@ async def list_models(
         model_visibility_resolver,
         user_ctx=user_ctx,
         auto_mode=auto_mode,
+        app_services=app_services,
     )
 
 
 @router.get("/anthropic/v1/models")
 async def list_models_anthropic(
+    request: Request,
     router_exec=Depends(get_router),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
     user_ctx: dict | None = Depends(optional_verify_api_key),
@@ -296,7 +422,11 @@ async def list_models_anthropic(
     """
     return JSONResponse(
         await _format_anthropic_model_list(
-            router_exec, model_visibility_resolver, user_ctx, auto_mode
+            router_exec,
+            model_visibility_resolver,
+            user_ctx,
+            auto_mode,
+            app_services=getattr(request.app.state, "services", None),
         )
     )
 
@@ -307,82 +437,83 @@ async def _build_model_list_async(
     model_visibility_resolver: Any | None = None,
     user_ctx: dict[str, Any] | None = None,
     auto_mode: AutoMode | None = None,
+    *,
+    app_services: Any | None = None,
+    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> ModelList:
     """Build the model catalog visible to ``user_ctx``, with runtime overrides if any.
 
     The auto models are listed only when ``auto_mode`` is passed: ``/v1/models``
     passes it, the console's own list does not.
     """
+    snapshot = (
+        routing_snapshot
+        if routing_snapshot is not None
+        else resolve_readonly_routing_snapshot(app_services, router_exec)
+    )
     models: list[ModelItem] = []
     emitted_ids: set[str] = set()
 
-    for model_id, route in tuple(router_exec.routes.items()):
-        configs = [adapter.config for adapter, _ in route.adapters]
-        if not configs:
-            continue
-        if not await _listed_for(route, model_id, user_ctx, model_visibility_resolver):
-            continue
-
-        # Conservative limits across all adapters for this model
-        context_length = min(cfg.context_length for cfg in configs)
-        max_output_length = min(cfg.max_output_length for cfg in configs)
-
-        # Intersection of supported sampling params across adapters
-        supported_params_sets = [set(cfg.supported_params) for cfg in configs]
-        if supported_params_sets:
-            supported_sampling_parameters = sorted(set.intersection(*supported_params_sets))
-        else:
-            supported_sampling_parameters = []
-
-        # Supported features per OpenRouter provider doc
-        supported_features: list[str] = []
-        if any(cfg.supports_tools for cfg in configs):
-            supported_features.append("tools")
-        if any(cfg.supports_structured_output for cfg in configs):
-            supported_features.append("json_mode")
-            supported_features.append("structured_outputs")
-
-        # Use the first config for display name/provider/pricing as canonical:
-        # the first one interactive requests can reach. A lab route serves
-        # batch work only, so it describes the model only when it has nothing else.
-        primary_cfg = next(
-            (adapter.config for adapter, _ in route.adapters if not is_lab_route(adapter)),
-            configs[0],
-        )
-        canonical_id = primary_cfg.id
-        if canonical_id in emitted_ids:
-            # Skip aliases; only emit one entry per canonical model id
-            continue
-        emitted_ids.add(canonical_id)
-
-        model_entry = ModelItem(
-            id=canonical_id,
-            name=primary_cfg.name,
-            created=CREATED_TS,
-            owned_by=primary_cfg.provider,
-            input_modalities=primary_cfg.input_modalities,
-            output_modalities=primary_cfg.output_modalities,
-            quantization=primary_cfg.quantization,
-            context_length=context_length,
-            max_output_length=max_output_length,
-            pricing=_catalog_pricing(primary_cfg, usd=True),
-            prices=_catalog_pricing(primary_cfg),
-            supported_sampling_parameters=supported_sampling_parameters,
-            supported_features=supported_features,
-            # Any adapter marking the model on-demand makes the whole model
-            # on-demand: a probe that hits the lazy route still pins its GPU.
-            on_demand=any(cfg.on_demand for cfg in configs),
-            reasoning=openai_reasoning(
-                model_effort_domain(adapter for adapter, _ in route.adapters)
-            ),
-        )
-        # Optional OpenRouter-specific metadata
-        if model_id != canonical_id:
-            model_entry.openrouter = {"slug": model_id}
-        models.append(model_entry)
+    if snapshot is not None:
+        for model_id, view in snapshot.chat_entries():
+            configs = [ep.config for ep in view.active_endpoints]
+            if not configs:
+                continue
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            primary_cfg = next(
+                (ep.config for ep in view.active_endpoints if not ep.is_lab_route),
+                configs[0],
+            )
+            if primary_cfg.id in emitted_ids:
+                continue
+            emitted_ids.add(primary_cfg.id)
+            models.append(
+                _chat_model_item(
+                    model_id,
+                    primary_cfg,
+                    configs,
+                    view,
+                    is_completion=view.model_type == "completion" or is_completion_model(configs),
+                )
+            )
+    else:
+        for model_id, route in tuple(router_exec.routes.items()):
+            configs = [adapter.config for adapter, _ in route.adapters]
+            if not configs:
+                continue
+            if not await is_model_listed_for(
+                route, model_id, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            # Use the first config interactive requests can reach as canonical;
+            # a lab route serves batch work only.
+            primary_cfg = next(
+                (adapter.config for adapter, _ in route.adapters if not is_lab_route(adapter)),
+                configs[0],
+            )
+            if primary_cfg.id in emitted_ids:
+                continue
+            emitted_ids.add(primary_cfg.id)
+            models.append(
+                _chat_model_item(
+                    model_id,
+                    primary_cfg,
+                    configs,
+                    route,
+                    is_completion=is_completion_model(configs),
+                )
+            )
 
     for auto_id, tier, configs in await _auto_models_for(
-        auto_mode, router_exec, model_visibility_resolver, user_ctx
+        auto_mode,
+        router_exec,
+        model_visibility_resolver,
+        user_ctx,
+        app_services=app_services,
+        routing_snapshot=snapshot,
     ):
         models.append(_auto_model_item(auto_id, tier, configs))
 
@@ -390,39 +521,35 @@ async def _build_model_list_async(
     # table alone is insufficient evidence that the model is published or
     # visible to this caller.
     emb_seen: set[str] = set()
-    for _model_id, adapter in embedding_adapters.items():
-        cfg = getattr(adapter, "config", None)
-        if not cfg:
-            continue
-        canonical_id = cfg.id
-        if canonical_id in emb_seen or canonical_id in emitted_ids:
-            continue
-        embedding_route = getattr(router_exec, "embedding_routes", {}).get(_model_id)
-        if embedding_route is None or not await _listed_for(
-            embedding_route, _model_id, user_ctx, model_visibility_resolver
-        ):
-            continue
-        emb_seen.add(canonical_id)
-        models.append(
-            ModelItem(
-                id=canonical_id,
-                name=cfg.name,
-                created=CREATED_TS,
-                owned_by=cfg.provider,
-                input_modalities=cfg.input_modalities,
-                output_modalities=cfg.output_modalities,
-                quantization=cfg.quantization,
-                context_length=cfg.context_length,
-                max_output_length=cfg.max_output_length,
-                pricing=_catalog_pricing(cfg, usd=True),
-                prices=_catalog_pricing(cfg),
-                # The catalog lists embedding models beside chat models with
-                # the same modality defaults; this is the one signal a client
-                # has that the model answers /v1/embeddings, not chat.
-                supported_features=["embeddings"],
-                on_demand=cfg.on_demand,
-            )
-        )
+    if snapshot is not None:
+        for _model_id, view in snapshot.embedding_entries():
+            cfg = view.primary_embedding_config
+            if cfg is None:
+                continue
+            canonical_id = cfg.id
+            if canonical_id in emb_seen or canonical_id in emitted_ids:
+                continue
+            if not await is_model_view_listed_for(
+                view, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            emb_seen.add(canonical_id)
+            models.append(_embedding_model_item(cfg))
+    else:
+        for _model_id, adapter in embedding_adapters.items():
+            cfg = getattr(adapter, "config", None)
+            if not cfg:
+                continue
+            canonical_id = cfg.id
+            if canonical_id in emb_seen or canonical_id in emitted_ids:
+                continue
+            embedding_route = getattr(router_exec, "embedding_routes", {}).get(_model_id)
+            if embedding_route is None or not await is_model_listed_for(
+                embedding_route, _model_id, user_ctx, visibility_resolver=model_visibility_resolver
+            ):
+                continue
+            emb_seen.add(canonical_id)
+            models.append(_embedding_model_item(cfg))
 
     return ModelList(data=models)
 

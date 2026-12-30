@@ -5,11 +5,6 @@ from __future__ import annotations
 import pytest
 
 
-def _switch_strategy(reg, model_id: str, strategy: str) -> None:
-    """Switch ``model_id`` to ``strategy`` through the registry's prepare/commit API."""
-    reg.commit_router_strategy_change(reg.prepare_router_strategy_change(model_id, strategy))
-
-
 @pytest.fixture
 def staged_nimbus_table():
     """Stage the local and cloud routes before publishing the model."""
@@ -44,122 +39,48 @@ def staged_nimbus_table():
 
 @pytest.mark.unit
 class TestModelRouterRegistry:
-    def test_runtime_nimbus_params_are_staged_validated_and_cleared(self, staged_nimbus_table):
+    def test_nimbus_params_are_validated_through_an_alias_without_a_router(
+        self, staged_nimbus_table
+    ):
         from routing.model_router_registry import ModelRouterRegistry
 
         reg = ModelRouterRegistry({}, shared_fixed_router=staged_nimbus_table)
         params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
         reg.validate_router_strategy("alias", "nimbus", nimbus_params=params)
         assert reg.registered_models() == {}
-
-        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=params)
-        assert change.router.model_id == "m"
-        assert not change.router.route_problems()
-        assert reg.get_router("m") is staged_nimbus_table
         assert reg.get_nimbus_params("alias") is None
-
-        def fail_swap():
-            raise RuntimeError("route-table swap failed")
-
-        with pytest.raises(RuntimeError, match="route-table swap failed"):
-            reg.commit_router_strategy_change(change, before_publish=fail_swap)
-        assert reg.get_router("alias") is staged_nimbus_table
-        assert reg.get_nimbus_params("m") is None
-        active = reg.commit_router_strategy_change(change)
-        normalized = {**params, "routewise": None, "cloud_max_input_tokens": None}
-        assert reg.get_nimbus_params("m") == normalized
-        assert reg.get_router("alias") is active
-        reg.validate_router_strategy("m", "nimbus")
-        same = reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=normalized)
-        assert same.router is active
-        assert reg.prepare_router_strategy_change("alias", "nimbus").router is active
 
         with pytest.raises(ValueError, match="cloud_ttft"):
             reg.validate_router_strategy("alias", "nimbus", nimbus_params={})
         with pytest.raises(ValueError, match="cloud_max_input_tokens"):
-            reg.prepare_router_strategy_change(
+            reg.validate_router_strategy(
                 "m", "nimbus", nimbus_params={**params, "cloud_max_input_tokens": 0}
             )
-        assert reg.get_router("m") is active
-        _switch_strategy(reg, "alias", "fixed")
-        assert reg.get_nimbus_params("m") is None
         with pytest.raises(ValueError, match="cloud_ttft"):
             reg.validate_router_strategy("m", "nimbus")
 
-    def test_same_strategy_nimbus_changes_are_fenced_and_reversible(self, staged_nimbus_table):
-        from routing.model_router_registry import (
-            ModelRouterRegistry,
-            StaleRouterStrategyChangeError,
-        )
+    @pytest.mark.parametrize("routewise", [None, {"budget_alpha": 0.4}], ids=["fixed", "routewise"])
+    def test_nimbus_catalog_params_are_read_through_an_alias(self, staged_nimbus_table, routewise):
+        from routing.model_router_registry import ModelRouterRegistry
 
-        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
+        params = {
+            "cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04},
+            "cloud_max_input_tokens": 4096,
+            "routewise": routewise,
+        }
         reg = ModelRouterRegistry(
             {"m": {"router": "nimbus", "router_params": params}},
             shared_fixed_router=staged_nimbus_table,
         )
-        original = reg.get_router("m")
-        defaults = reg.get_nimbus_params("m")
-        updated = {**params, "routewise": {"budget_alpha": 0.4}, "cloud_max_input_tokens": 4096}
-        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=updated)
-        assert change.router is not original
-        assert change.router.cloud_routewise_router is not None
-        assert reg.get_nimbus_params("m") == defaults
-        assert not reg.nimbus_uses_routewise("m")
-        active = reg.commit_router_strategy_change(change)
-        assert reg.runtime_override_for_router(active).strategy == "nimbus"
-        assert reg.get_catalog_nimbus_params("alias") == defaults
-        assert reg.nimbus_uses_routewise("alias")
-        assert reg.get_configured_routewise_params("m") == updated["routewise"]
-        stale = reg.prepare_router_strategy_change("m", None)
-        assert stale.router.params.model_dump() == defaults
 
-        changed_cap = reg.get_nimbus_params("alias")
-        changed_cap["cloud_max_input_tokens"] = 8192
-        assert reg.get_nimbus_params("m") == updated
-        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=changed_cap)
-        assert change.router is not active
-        reg.commit_router_strategy_change(change)
-        with pytest.raises(StaleRouterStrategyChangeError):
-            reg.commit_router_strategy_change(stale)
-        reg._invalidate_router_cache("m")
-        assert reg.get_router("alias").params.cloud_max_input_tokens == 8192
-
-        restored = reg.commit_router_strategy_change(reg.prepare_router_strategy_change("m", None))
-        assert restored.params.model_dump() == defaults
-        assert reg.runtime_override_for_router(restored) is None
-        assert reg.get_configured_routewise_params("m") == {}
-        reg.commit_router_strategy_change(
-            reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=updated)
-        )
-        reg.clear_router_override("alias")
-        assert reg.get_cached_router("m") is None
-        assert reg.get_nimbus_params("m") == defaults
-        assert not reg.nimbus_uses_routewise("m")
-
-    @pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
-    def test_fixed_cloud_preserves_catalog_routewise_defaults(self, staged_nimbus_table, strategy):
-        from routing.model_router_registry import ModelRouterRegistry
-
-        rw = {"budget_alpha": 0.4}
-        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
-        catalog = {**params, "routewise": rw} if strategy == "nimbus" else rw
-        reg = ModelRouterRegistry(
-            {"m": {"router": strategy, "router_params": catalog}},
-            shared_fixed_router=staged_nimbus_table,
-        )
-        reg.commit_router_strategy_change(
-            reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=params)
-        )
-        assert not reg.nimbus_uses_routewise("m")
-        assert reg.get_configured_routewise_params("alias") == rw
-        assert reg.get_nimbus_params("m")["routewise"] is None
-        assert (reg.get_catalog_nimbus_params("alias") is None) == (strategy == "routewise")
-        restored = {**params, "routewise": reg.get_configured_routewise_params("m")}
-        reg.commit_router_strategy_change(
-            reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=restored)
-        )
-        assert reg.nimbus_uses_routewise("m")
-        assert reg.get_configured_routewise_params("alias") == rw
+        active = reg.get_router("alias")
+        assert active.model_id == "m"
+        assert not active.route_problems()
+        assert reg.get_router("m") is active
+        reg.validate_router_strategy("alias", "nimbus")
+        assert reg.get_nimbus_params("alias") == params
+        assert reg.nimbus_uses_routewise("alias") == (routewise is not None)
+        assert reg.get_configured_routewise_params("alias") == (routewise or {})
 
     def test_public_model_metadata_accessors_do_not_construct_unknown_router(self):
         from routing.model_router_registry import ModelRouterRegistry
@@ -222,7 +143,7 @@ class TestModelRouterRegistry:
             reg.get_router("model")
         assert reg.registered_models() == {}
 
-    def test_failed_override_construction_preserves_previous_router_and_state(self):
+    def test_a_router_that_cannot_be_built_is_not_cached(self):
         from pydantic import BaseModel
 
         from routing.model_router_registry import ModelRouterRegistry
@@ -236,26 +157,22 @@ class TestModelRouterRegistry:
             def __init__(self, params=None):
                 raise RuntimeError("constructor failed")
 
-        strategy = "__test_failing_override__"
+        strategy = "__test_failing_router__"
         register_strategy(strategy)((_FailingRouter, _Params))
-        shared_fixed = FixedRouter()
         reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            shared_fixed_router=shared_fixed,
+            models_config={"model": {"router": strategy}},
+            shared_fixed_router=FixedRouter(),
         )
-        previous = reg.get_router("model")
 
         try:
             with pytest.raises(RuntimeError, match="constructor failed"):
-                _switch_strategy(reg, "model", strategy)
+                reg.get_router("model")
 
-            assert reg.get_router_name("model") == "fixed"
-            assert reg.get_router("model") is previous
-            assert previous is shared_fixed
+            assert reg.registered_models() == {}
         finally:
             _STRATEGIES.pop(strategy, None)
 
-    def test_successful_override_constructs_and_attaches_candidate_once(self):
+    def test_a_router_is_built_and_attached_once(self):
         from pydantic import BaseModel
 
         from routing.model_router_registry import ModelRouterRegistry
@@ -276,16 +193,15 @@ class TestModelRouterRegistry:
                 type(self).attach_calls += 1
                 self.route_table = route_table
 
-        strategy = "__test_counting_override__"
+        strategy = "__test_counting_router__"
         register_strategy(strategy)((_CountingRouter, _Params))
         shared_fixed = FixedRouter()
         reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
+            models_config={"model": {"router": strategy}},
             shared_fixed_router=shared_fixed,
         )
 
         try:
-            _switch_strategy(reg, "model", strategy)
             first = reg.get_router("model")
             second = reg.get_router("model")
 
@@ -295,101 +211,6 @@ class TestModelRouterRegistry:
             assert _CountingRouter.attach_calls == 1
         finally:
             _STRATEGIES.pop(strategy, None)
-
-    def test_prepare_change_is_frozen_and_does_not_publish_candidate(self):
-        from dataclasses import FrozenInstanceError
-
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-        from routing.routewise.router import RouteWiseRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=fixed,
-        )
-        assert reg.get_router("alias") is fixed
-
-        change = reg.prepare_router_strategy_change("alias", "routewise")
-
-        assert change.canonical_model_id == "model"
-        assert change.strategy == "routewise"
-        assert change.target_override == "routewise"
-        assert change.previous_override is None
-        assert change.previous_router is fixed
-        assert isinstance(change.router, RouteWiseRouter)
-        assert reg.get_router_name("model") == "fixed"
-        assert reg.get_router("model") is fixed
-        assert reg.get_router("alias") is fixed
-        with pytest.raises(FrozenInstanceError):
-            change.strategy = "fixed"
-
-    def test_clear_override_evicts_without_seeding_and_fences_prepared_change(self):
-        from routing.model_router_registry import (
-            ModelRouterRegistry,
-            StaleRouterStrategyChangeError,
-        )
-        from routing.routers import FixedRouter
-
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=FixedRouter(),
-        )
-        reg.get_router("alias")
-        prepared = reg.prepare_router_strategy_change("model", "routewise")
-
-        reg.clear_router_override("alias")
-
-        assert reg.registered_models() == {}
-        with pytest.raises(StaleRouterStrategyChangeError):
-            reg.commit_router_strategy_change(prepared)
-
-    def test_runtime_override_for_router_requires_current_canonical_identity(self):
-        from routing.model_router_registry import (
-            ModelRouterRegistry,
-            RouterRuntimeOverride,
-        )
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=fixed,
-        )
-        _switch_strategy(reg, "alias", "routewise")
-        routewise = reg.get_router("alias")
-
-        assert reg.runtime_override_for_router(routewise) == RouterRuntimeOverride(
-            canonical_model_id="model",
-            strategy="routewise",
-            configured_strategy="fixed",
-        )
-        assert reg.runtime_override_for_router(fixed) is None
-
-        reg.clear_router_override("model")
-
-        assert reg.runtime_override_for_router(routewise) is None
-
-    def test_runtime_override_for_router_rejects_ambiguous_shared_identity(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={
-                "first": {"router": "routewise"},
-                "second": {"router": "routewise"},
-            },
-            shared_fixed_router=fixed,
-        )
-        _switch_strategy(reg, "first", "fixed")
-        _switch_strategy(reg, "second", "fixed")
-
-        with pytest.raises(RuntimeError, match="multiple effective runtime overrides"):
-            reg.runtime_override_for_router(fixed)
 
     def test_get_router_unknown_strategy_raises(self):
         from routing.model_router_registry import ModelRouterRegistry

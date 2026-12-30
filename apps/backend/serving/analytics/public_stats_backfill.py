@@ -35,7 +35,7 @@ job checkpoints those weeks itself.
 Usage, in the backend container (it has the GeoIP database and the settings)::
 
     aws s3 cp s3://.../api_logs_before_X.csv.zst - | zstd -dc |
-      docker exec -i hybridinference-backend \
+      docker exec -i hybridinference-gateway \
         python -m serving.analytics.public_stats_backfill --format csv --dry-run
 
 ``--until`` defaults to just after the newest row read; ``--from previous``
@@ -57,10 +57,10 @@ from typing import TYPE_CHECKING, Any
 
 from serving.analytics.language_id import detect_message, user_languages
 from serving.analytics.public_stats import (
-    LANGUAGE_SAMPLE_PER_ACCOUNT,
     STATEMENT_TIMEOUT_MS,
     account_key,
     largest_continent,
+    stats_policy,
     week_start,
 )
 from serving.utils.logging import get_logger
@@ -309,7 +309,7 @@ def _requested_model(row: LogRow) -> str:
 
 @dataclass
 class _Candidates:
-    """The ``LANGUAGE_SAMPLE_PER_ACCOUNT`` smallest message hashes of one account-week.
+    """The site-selected smallest message hashes of one account-week.
 
     A max-heap on the hash (stored negated) keeps the smallest ones; each hash
     keeps the text of its lowest-id row, the request that first carried it.
@@ -319,12 +319,14 @@ class _Candidates:
     rows: dict[int, tuple[int, str | None]] = field(default_factory=dict)
 
     def offer(self, digest: int, row_id: int, prompt: str | None) -> None:
+        if not stats_policy().language_sample_per_account:
+            raise BackfillRefused("language sampling is disabled")
         held = self.rows.get(digest)
         if held is not None:
             if row_id < held[0]:
                 self.rows[digest] = (row_id, last_user_message(prompt))
             return
-        if len(self.heap) >= LANGUAGE_SAMPLE_PER_ACCOUNT:
+        if len(self.heap) >= stats_policy().language_sample_per_account:
             largest = -self.heap[0][0]
             if digest >= largest:
                 return
@@ -616,9 +618,16 @@ def _parse_bound(value: str | None) -> datetime | None | str:
 async def _main(args: argparse.Namespace) -> int:
     import asyncpg
 
+    from serving.analytics.site_reports import site_reports
     from serving.config.settings import get_settings
+    from serving.extensions import load_backend_extensions
     from serving.utils.geo_resolver import GeoResolver
 
+    load_backend_extensions()
+    policy = site_reports().public_stats
+    if policy is None or ("languages" in args.tables and not policy.language_sample_per_account):
+        logger.error("public_stats_backfill: requested statistics are disabled")
+        return 2
     tables = frozenset(args.tables)
     settings = get_settings()
     conn = await asyncpg.connect(

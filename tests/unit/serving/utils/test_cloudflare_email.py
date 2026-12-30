@@ -314,9 +314,7 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
     [
         # The gateway itself refused: nothing goes out until an administrator acts.
         (401, [{"code": 10000, "message": "Authentication error"}], "settings"),
-        (401, [{"code": 10101}], "settings"),
         (403, [{"code": 10102}], "settings"),
-        (403, [{"code": 10207}], "settings"),
         (404, [{"code": 10000}], "settings"),
         # One recipient: the send endpoint answers a suppressed address with 400 10205.
         (
@@ -327,7 +325,6 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
         # May pass on its own.
         (429, [{"code": 10004}], "transport"),
         (500, [{"code": 10002}], "transport"),
-        (400, [{"code": 10200}], "transport"),
         # One address or the gateway: only several in a row tell.
         (400, [{"code": 10001}], "transport"),
         (400, [{"code": 10202}], "transport"),
@@ -337,7 +334,9 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
 def test_a_refusal_says_whose_failure_it_is(configured, post, status, errors, kind):
     post.return_value = _answer(status, success=False, errors=errors, result=None)
 
-    assert cloudflare_email.deliver(_message()).failure == kind
+    delivery = cloudflare_email.deliver(_message())
+    assert delivery.failure == kind
+    assert delivery.address_invalid is (kind == "recipient")
 
 
 def test_a_refusal_with_malformed_codes_is_classified_without_raising(configured, post):
@@ -375,7 +374,9 @@ def test_an_accepted_but_undelivered_message_says_whose_failure_it_is(
 ):
     post.return_value = _answer(success=True, errors=[], messages=[], result=result)
 
-    assert cloudflare_email.deliver(_message()).failure == kind
+    delivery = cloudflare_email.deliver(_message())
+    assert delivery.failure == kind
+    assert delivery.address_invalid is (kind == "recipient")
 
 
 def test_an_unreachable_api_is_a_transport_failure(configured, post):

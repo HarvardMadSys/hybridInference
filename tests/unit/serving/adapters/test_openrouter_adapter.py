@@ -14,6 +14,7 @@ from serving.adapters.profiles import (
     normalize_usage_openrouter,
 )
 from serving.adapters.upstream_limiter import UpstreamSlot
+from tests.fixtures.cost_increments import written_costs
 
 
 @pytest.mark.parametrize(
@@ -180,7 +181,6 @@ def test_normalize_usage_openrouter_emits_one_warning_per_bad_cost(caplog) -> No
     [
         ({"choices": []}, "no choices"),
         ({"choices": None}, "no choices"),
-        ({"error": {"message": "upstream exploded"}}, "upstream exploded"),
         ({"choices": ["not-an-object"]}, "non-object choice"),
         ({"choices": [{"finish_reason": "stop"}]}, "no message object"),
     ],
@@ -198,8 +198,9 @@ def test_compat_parse_rejects_a_200_that_carries_no_completion(body, expected) -
 
 def test_openrouter_parse_rejects_a_200_that_carries_no_completion() -> None:
     adapter = OpenRouterAdapter(_make_compat_cfg(provider="openrouter"))
-    with pytest.raises(ValueError, match="no choices"):
-        adapter._parse_completion_response({"choices": [], "error": {"code": 502}})
+    with pytest.raises(UpstreamStreamError, match="no choices") as caught:
+        adapter._parse_completion_response({"choices": [], "error": {"code": 503}})
+    assert caught.value.status == 503
 
 
 @pytest.mark.parametrize("reason", ["error", "abort"])
@@ -237,7 +238,6 @@ async def test_completions_preserves_openrouter_upstream_cost_and_provider_under
 ) -> None:
     """CostTracker billing must not overwrite OpenRouter's usage.cost in api_logs."""
     import asyncio
-    from unittest.mock import ANY
 
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
@@ -346,8 +346,12 @@ async def test_completions_preserves_openrouter_upstream_cost_and_provider_under
                 await asyncio.gather(*tracker._background_tasks)
 
     # Caller charge is 100 * $2/M + 50 * $4/M = $0.0004, while upstream_cost_usd stays $0.000087.
-    store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0004), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0004),
+        None,
+        1,
     )
     log = mock_log_store.log_request.call_args.kwargs
     assert log["upstream_cost_usd"] == pytest.approx(0.000087)
@@ -362,9 +366,9 @@ async def test_chat_completion_from_stream_collects_thinking_delta() -> None:
     adapter = OpenRouterAdapter(_make_or_cfg())
 
     async def fake_stream(messages: list[dict[str, Any]], **params: Any):
-        yield 'data: {"choices":[{"delta":{"thinking":"step 1 "},"finish_reason":null}]}\n\n'
-        yield 'data: {"choices":[{"delta":{"reasoning":"step 2"},"finish_reason":null}]}\n\n'
-        yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        yield {"choices": [{"delta": {"thinking": "step 1 "}, "finish_reason": None}]}
+        yield {"choices": [{"delta": {"reasoning": "step 2"}, "finish_reason": None}]}
+        yield {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
         yield "data: [DONE]\n\n"
 
     with patch.object(adapter, "stream_chat_completion", fake_stream):

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,7 +35,6 @@ function model(overrides: Partial<BatchHealthModel> = {}): BatchHealthModel {
     paused: 0,
     held: 0,
     retrying: 0,
-    ready_owners: 0,
     oldest_ready_at: null,
     next_retry_at: null,
     interactive: 0,
@@ -75,13 +73,11 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: {},
-    recent_seconds: 3600,
     models: [],
     workers: [
       { worker_id: 'host:1:abc', running: 8, stalled: 0, lease_expires_at: null, seen_at: NOW },
     ],
     paused: [],
-    recent: [],
     this_worker: worker(),
     ...overrides,
   };
@@ -241,28 +237,6 @@ afterEach(() => {
 });
 
 describe('BatchModelsTab: models with batch work', () => {
-  it('lists stuck models first, then waiting and running ones', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(queue({ models: [GEMMA_HOST] }));
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    const [models] = screen.getAllByRole('table');
-    const ids = within(models)
-      .getAllByRole('row')
-      .slice(1)
-      .map((entry) => entry.getAttribute('data-testid'));
-    expect(ids).toEqual([
-      'model-errors-m',
-      'model-lab-m',
-      'model-stopped-m',
-      'model-full-m',
-      'model-gemma-3-4b',
-      'model-retry-m',
-      'model-running-m',
-    ]);
-    expect(screen.getByText('Updated 10 s ago')).toBeInTheDocument();
-  });
-
   it('says why a model waits for a GPU, with its GPU job from the host', async () => {
     vi.mocked(getModelQueue).mockResolvedValue(queue({ models: [GEMMA_HOST] }));
     renderTab(state({ health: everyState() }));
@@ -535,23 +509,6 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
     expect(within(idle).getByText('2 other models have no job')).toBeInTheDocument();
     expect(idle).toHaveTextContent('idle/a, idle/b');
     expect(screen.queryByTestId('gpu-job-idle/a')).toBeNull();
-  });
-
-  it('says which nodes are avoided after failures, and keeps the host’s policy folded', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(jobsQueue());
-    renderTab();
-    await advance(0);
-
-    const failed = screen.getByTestId('failed-node-7');
-    expect(failed).toHaveTextContent('Avoiding node-7 for 5 h more: a job failed there.');
-    expect(failed.getAttribute('title')).toContain('Failed jobs: od-llama');
-    // Only some models keep off it: a note, not a warning.
-    expect(failed).toHaveClass('text-gray-500');
-    expect(failed).not.toHaveClass('text-amber-800');
-    const how = screen.getByText('How on-demand models start').closest('details')!;
-    expect(how).not.toHaveAttribute('open');
-    expect(how).toHaveTextContent('a job waiting for a node is cancelled after 1 d');
-    expect(how).toHaveTextContent('The host last read its scheduler’s queue 2 min ago');
   });
 
   it('joins no GPU job to a model the host does not serve', async () => {

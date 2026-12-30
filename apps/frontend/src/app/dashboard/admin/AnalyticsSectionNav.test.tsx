@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -22,20 +21,6 @@ function current() {
 describe('AnalyticsSectionNav', () => {
   afterEach(() => {
     cleanup();
-  });
-
-  it('links to the overview and request origins', () => {
-    render(<AnalyticsSectionNav />);
-
-    const nav = screen.getByRole('navigation', { name: 'Analytics sections' });
-    expect(
-      within(nav)
-        .getAllByRole('link')
-        .map((link) => [link.textContent, link.getAttribute('href')]),
-    ).toEqual([
-      ['Overview', '/dashboard/admin/analytics'],
-      ['Request origins', '/dashboard/admin/analytics/geo'],
-    ]);
   });
 
   it('marks only the page being shown', () => {

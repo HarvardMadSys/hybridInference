@@ -15,22 +15,29 @@
 # worktree, two agents) take turns rather than truncating each other's tables.
 #
 # Settings (environment):
-#   TEST_DB_LOCAL_CONTAINER  container name   (hybridinference-test-postgres)
-#   TEST_DB_LOCAL_PORT       host port        (54329, bound to 127.0.0.1)
-#   TEST_DB_LOCAL_IMAGE      image            (postgres:15, as CI)
+#   TEST_DB_LOCAL_CONTAINER  container name   (hybridinference-test-postgres-16)
+#   TEST_DB_LOCAL_PORT       host port        (54330, bound to 127.0.0.1)
+#   TEST_DB_LOCAL_IMAGE      image            (postgres:16.16, as CI and Compose)
 #   TEST_DB_WORKERS          xdist workers    (min(nproc, 8))
 #   TEST_DB_LOCAL_NAME       database name    (derived from the checkout path)
+#   TEST_DB_LOCAL_PYTHON     interpreter path (default: UV_RUN followed by python)
 #
 # TEST_DB_NAME is deliberately not an input: after `eval "$(... env)"` in one
 # worktree it is still set in the shell that moves on to the next one.
 
 set -euo pipefail
 
-CONTAINER="${TEST_DB_LOCAL_CONTAINER:-hybridinference-test-postgres}"
-PORT="${TEST_DB_LOCAL_PORT:-54329}"
-IMAGE="${TEST_DB_LOCAL_IMAGE:-postgres:15}"
+# The name and port belong to this major version: a checkout of an older branch
+# keeps its own PostgreSQL 15 container (hybridinference-test-postgres, 54329).
+CONTAINER="${TEST_DB_LOCAL_CONTAINER:-hybridinference-test-postgres-16}"
+PORT="${TEST_DB_LOCAL_PORT:-54330}"
+IMAGE="${TEST_DB_LOCAL_IMAGE:-postgres:16.16}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-UV_RUN="${UV_RUN:-uv run}"
+if [ -n "${TEST_DB_LOCAL_PYTHON:-}" ]; then
+  python_cmd=("${TEST_DB_LOCAL_PYTHON}")
+else
+  read -r -a python_cmd <<< "${UV_RUN:-uv run} python"
+fi
 
 die() {
   echo "test-db-local: $*" >&2
@@ -138,7 +145,7 @@ lock_database() {
 }
 
 prepare() {
-  ${UV_RUN} python -m tests.fixtures.postgres prepare --workers "$(workers)" --owner "${ROOT}"
+  "${python_cmd[@]}" -m tests.fixtures.postgres prepare --workers "$(workers)" --owner "${ROOT}"
 }
 
 cmd="${1:-run}"
@@ -157,7 +164,7 @@ case "${cmd}" in
     set -- -m "dbtest and not external" "$@"
     # Not exec: this shell keeps the lock's session open until pytest is done.
     status=0
-    ${UV_RUN} pytest -n "$(workers)" --dist loadfile -q -rs "$@" || status=$?
+    "${python_cmd[@]}" -m pytest -n "$(workers)" --dist loadfile -q -rs "$@" || status=$?
     exit "${status}"
     ;;
   env)
@@ -205,7 +212,7 @@ SQL
   clean)
     up
     export_env
-    ${UV_RUN} python -m tests.fixtures.postgres clean
+    "${python_cmd[@]}" -m tests.fixtures.postgres clean
     ;;
   *)
     die "unknown command '${cmd}' (run, env, reset, up, down, clean)"

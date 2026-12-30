@@ -17,24 +17,28 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, OffloadPolicy
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
-from serving.config import live, revisions
+from serving.config import app_config, live, revisions
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.offload_routes import encode_offload_policy, offload_route_setting_key
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.config.weight_overrides import WeightOverrideResolver
 from serving.routing_runtime import (
     provider_specs as runtime_provider_specs,
-    snapshot as runtime_snapshot,
+    specs as runtime_specs,
 )
+from serving.routing_runtime.fence import RoutingSecurityGate
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_routes
 from serving.servers.routewise_compat import EnvelopeNotCalibratedError
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.model_catalog import register_models_file
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 PROVIDERS = "@providers"
 
@@ -65,30 +69,38 @@ def _snapshot_connection(revisions_by_model, *, epoch="same", revision=2):
     return conn
 
 
-def _stub_steps(monkeypatch, reconcile):
+def _stub_steps(monkeypatch):
     keys = AsyncMock()
     providers = AsyncMock()
     monkeypatch.setattr(dynamic_keys, "reconcile_db_keys", keys)
     monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", providers)
     monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
-    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", reconcile)
-    monkeypatch.setattr(
-        runtime_snapshot, "read_stored_model_routes", AsyncMock(return_value={"one": "rows"})
-    )
     return keys, providers
+
+
+def _stub_reconciler(reconcile):
+    return SimpleNamespace(
+        security_gate=RoutingSecurityGate(),
+        canonical_model_id=lambda model_id: model_id,
+        reconcile_model=reconcile,
+        live_table=SimpleNamespace(all_bundles=lambda: {}),
+        catalog_seeds={},
+    )
 
 
 async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkeypatch):
     conn = _snapshot_connection({"one": 2, "two": 1})
     pool = SimpleNamespace(acquire=lambda: Context(conn))
+    op_store = SimpleNamespace(on_connection=lambda _: "snapshot")
+    reconcile = AsyncMock(side_effect=RuntimeError("transient"))
     services = SimpleNamespace(
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        operational_store=op_store,
         model_router_transition_locks={},
+        routing_reconciler=_stub_reconciler(reconcile),
     )
     reporter = Mock()
     monkeypatch.setattr(live.COORDINATOR, "reporter", reporter)
-    reconcile = AsyncMock(side_effect=RuntimeError("transient"))
-    keys, providers = _stub_steps(monkeypatch, reconcile)
+    keys, providers = _stub_steps(monkeypatch)
     steps = Mock()
     steps.attach_mock(reconcile, "model")
     steps.attach_mock(keys, "credentials")
@@ -97,16 +109,15 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
         pool,
         applied={"one": 1, "two": 1},
         version=revisions.SourceVersion("same", 1),
-        reconcile_model=reconcile,
-        reload_resolvers=AsyncMock(),
+        reload_exclusions=AsyncMock(),
     )
     mark = dynamic_keys.keyless_registration_mark()
     await sync.refresh()
     assert sync.state == "failed" and sync.applied == {"one": 1, "two": 1}
     assert reporter.set_group.call_args.args[1]["error_keys"] == ["one"]
-    reconcile.assert_awaited_once_with(services, "snapshot", "one", "rows")
+    reconcile.assert_awaited_once_with("one", op_store=op_store)
     # A model that cannot be applied does not hold the credential state back.
-    keys.assert_awaited_once_with("snapshot", keyless_registered_by=mark)
+    keys.assert_awaited_once_with(op_store, keyless_registered_by=mark)
     providers.assert_not_awaited()
     reconcile.side_effect = None
     await sync.refresh()
@@ -134,20 +145,21 @@ async def test_credentials_judge_only_keyless_routes_registered_before_the_snaps
 
     conn.fetchrow = AsyncMock(side_effect=first_read)
     pool = SimpleNamespace(acquire=lambda: Context(conn))
+    op_store = SimpleNamespace(on_connection=lambda _: "snapshot")
+    reconcile = AsyncMock()
     services = SimpleNamespace(
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        operational_store=op_store,
         model_router_transition_locks={},
+        routing_reconciler=_stub_reconciler(reconcile),
     )
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    reconcile = AsyncMock()
-    keys, _providers = _stub_steps(monkeypatch, reconcile)
+    keys, _providers = _stub_steps(monkeypatch)
     sync = RoutingSynchronizer(
         services,
         pool,
         applied={"one": 1},
         version=revisions.SourceVersion("same", 1),
-        reconcile_model=reconcile,
-        reload_resolvers=AsyncMock(),
+        reload_exclusions=AsyncMock(),
     )
     before = dynamic_keys.keyless_registration_mark()
 
@@ -156,62 +168,102 @@ async def test_credentials_judge_only_keyless_routes_registered_before_the_snaps
     finally:
         dynamic_keys.reset()
 
-    keys.assert_awaited_once_with("snapshot", keyless_registered_by=before)
+    keys.assert_awaited_once_with(op_store, keyless_registered_by=before)
     assert saved_meanwhile == [before + 1]
 
 
 async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore(monkeypatch):
     conn = _snapshot_connection({"one": 1}, epoch="restored", revision=1)
+    reconcile = AsyncMock()
     services = SimpleNamespace(
         router=SimpleNamespace(routes={"one": object(), "removed": object()}),
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        operational_store=Store(Database()),
         model_router_transition_locks={},
+        routing_reconciler=_stub_reconciler(reconcile),
     )
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    reconcile = AsyncMock()
-    _keys, providers = _stub_steps(monkeypatch, reconcile)
+    _keys, providers = _stub_steps(monkeypatch)
     sync = RoutingSynchronizer(
         services,
         SimpleNamespace(acquire=lambda: Context(conn)),
         applied={"one": 1},
         version=revisions.SourceVersion("original", 1),
-        reconcile_model=reconcile,
-        reload_resolvers=AsyncMock(),
+        reload_exclusions=AsyncMock(),
     )
     await sync.refresh()
     assert sync.state == "applied" and sync.version.epoch == "restored"
     providers.assert_awaited_once()
-    assert [call.args[2] for call in reconcile.await_args_list] == ["one", "removed"]
+    assert [call.args[0] for call in reconcile.await_args_list] == ["one", "removed"]
 
 
 async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     conn = SimpleNamespace(fetchrow=AsyncMock(return_value=None))
     conn.transaction = lambda **kw: Context(conn)
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    sync = RoutingSynchronizer(SimpleNamespace(), SimpleNamespace(acquire=lambda: Context(conn)))
+    services = SimpleNamespace(routing_reconciler=_stub_reconciler(AsyncMock()))
+    sync = RoutingSynchronizer(services, SimpleNamespace(acquire=lambda: Context(conn)))
     assert not await sync.refresh(model_id="one")
     assert sync.state == "failed" and sync.version is None
+
+
+async def test_housekeeping_retries_late_removals_and_catalog_retirement():
+    """Late removals wait for route states that were read, and run once they succeed."""
+    states = SimpleNamespace(
+        ready=False, load_all=AsyncMock(side_effect=[RuntimeError("database unavailable"), True])
+    )
+    removals = AsyncMock(side_effect=[RuntimeError("route table busy"), None])
+    retire = AsyncMock(side_effect=[RuntimeError("catalog unreadable"), None, None, None])
+    services = SimpleNamespace(route_state_resolver=states)
+    sync = RoutingSynchronizer(
+        services, None, late_route_removals=removals, retire_catalog_models=retire
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    removals.assert_not_awaited()  # never on a guessed (empty) snapshot
+
+    for _ in range(3):
+        states.ready = True
+        await sync._run_periodic_housekeeping(changed=False)
+
+    assert removals.await_count == 2  # the failed pass is retried, a completed one is not
+    assert [call.args for call in retire.await_args_list] == [(services,)] * 4
+
+
+async def test_housekeeping_reports_zeroed_routes_only_after_a_change():
+    router, report = object(), Mock()
+    sync = RoutingSynchronizer(
+        SimpleNamespace(router=router), None, report_weight_divergence=report
+    )
+
+    await sync._run_periodic_housekeeping(changed=False)
+    report.assert_not_called()
+
+    await sync._run_periodic_housekeeping(changed=True)
+    report.assert_called_once_with(router)
 
 
 async def test_unconfigured_reconciler_fails_explicitly_without_delaying_revocation(monkeypatch):
     conn = _snapshot_connection({"one": 2})
     pool = SimpleNamespace(acquire=lambda: Context(conn))
+    reconcile = AsyncMock(side_effect=RuntimeError("reconciler failed"))
     services = SimpleNamespace(
         operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
         model_router_transition_locks={},
+        routing_reconciler=_stub_reconciler(reconcile),
     )
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    keys, _providers = _stub_steps(monkeypatch, AsyncMock())
+    keys, _providers = _stub_steps(monkeypatch)
     sync = RoutingSynchronizer(
         services,
         pool,
         applied={"one": 1},
         version=revisions.SourceVersion("same", 1),
+        reload_exclusions=AsyncMock(),
     )
     assert not await sync.refresh(model_id="one")
     assert sync.state == "failed"
     assert sync.failed == {"one"}
-    # Model reconciler absence must never delay or skip credential revocation.
+    # Model reconcile failure must never delay or skip credential revocation.
     keys.assert_awaited_once()
 
 
@@ -295,7 +347,7 @@ class Database:
         self.bump(model_id)
 
 
-class Store:
+class Store(ProviderKeyStates):
     """An operational store over :class:`Database`, as a refresh's snapshot connection."""
 
     def __init__(self, db: Database) -> None:
@@ -312,9 +364,17 @@ class Store:
         self._read()
         return [dict(row) for row in self.db.candidates.values()]
 
+    async def list_provider_route_candidates_for_model(self, model_id):
+        self._read()
+        return [dict(row) for (owner, _), row in self.db.candidates.items() if owner == model_id]
+
     async def list_all_provider_route_configs(self):
         self._read()
         return [dict(row) for row in self.db.configs.values()]
+
+    async def list_provider_route_configs_for_model(self, model_id):
+        self._read()
+        return [dict(row) for (owner, _), row in self.db.configs.items() if owner == model_id]
 
     async def list_all_route_capability_overrides(self):
         return [dict(row) for row in self.db.capabilities.values()]
@@ -322,9 +382,26 @@ class Store:
     async def list_route_capability_overrides_for_model(self, model_id):
         return [dict(row) for (owner, _), row in self.db.capabilities.items() if owner == model_id]
 
+    async def list_weight_overrides_for_model(self, _model_id):
+        return []
+
+    async def list_provider_route_states_for_model(self, _model_id):
+        return []
+
+    async def list_disabled_providers(self):
+        return []
+
+    async def get_model_visibility_override(self, _model_id):
+        return None
+
     async def list_settings(self):
         self._read()
         return [{"key": key, "value": value} for key, value in self.db.settings.items()]
+
+    async def get_setting(self, key):
+        self._read()
+        value = self.db.settings.get(key)
+        return None if value is None else {"key": key, "value": value}
 
     async def delete_runtime_model_state(self, *_args, **_kwargs):
         return True
@@ -351,6 +428,9 @@ class Store:
         ]
 
     async def list_disabled_provider_env_key_hashes(self, provider):
+        return set()
+
+    async def list_removed_provider_env_key_hashes(self, provider):
         return set()
 
     async def list_provider_env_key_min_roles(self, provider):
@@ -382,19 +462,30 @@ class Connection:
     async def fetchrow(self, _sql, _source):
         return {"epoch": "epoch", "revision": self.db.revision, "contracts": {}}
 
-    async def fetch(self, _sql):
-        return [{"model_id": key, "revision": value} for key, value in self.db.revisions.items()]
+    async def fetch(self, sql, wanted=None):
+        if "site_settings" in sql:
+            settings = self.db.settings.items()
+            return [{"key": key, "value": value} for key, value in settings if key in wanted]
+        return [
+            {"model_id": key, "revision": value}
+            for key, value in self.db.revisions.items()
+            if wanted is None or key in wanted
+        ]
 
     async def fetchval(self, _sql, model_id):
         return self.db.ahead.get(model_id, self.db.revisions.get(model_id))
 
 
 class Pool:
+    """The database's connections, for the refresh and, as a config store, for a model's read."""
+
     def __init__(self, db: Database) -> None:
         self.db = db
 
     def acquire(self):
         return Context(Connection(self.db))
+
+    connection = acquire
 
 
 @pytest.fixture
@@ -406,6 +497,7 @@ async def world(monkeypatch):
     monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     db = Database()
+    app_config.attach(Pool(db))
     router = FixedRouter()
     dynamic_keys.register_known_provider("chutes")
     for model_id, port in CATALOG:
@@ -429,8 +521,10 @@ async def world(monkeypatch):
     services = AppServices(router=router, model_router_registry=registry)
     services.operational_store = Store(db)
     yield SimpleNamespace(db=db, services=services, registry=registry, router=router)
-    for managed in list(services.managed_routers):
-        await managed.stop()
+    services.live_routing_table.retire_idle_routers_for_shutdown(
+        extra_routers=services.managed_routers,
+    )
+    await services.live_routing_table.await_drain_tasks()
     dynamic_keys.reset()
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)
@@ -445,32 +539,47 @@ async def _restore(world) -> None:
         reserved_providers=runtime_provider_specs.config_managed_provider_names(specs),
         config_label_providers=runtime_provider_specs.config_route_provider_labels(specs),
     )
-    await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
-    await provider_routes.apply_persisted_provider_route_candidates(services, store)
-    await provider_routes.apply_persisted_provider_route_configs(services, store)
-    await provider_routes.sync_route_capability_overrides(services, store)
-    for managed in list(services.managed_routers):
-        await managed.start()
-
-
-def _reconcile_via_provider_routes(services, op_store, model_id, stored):
-    return provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+    await services.routing_reconciler.reconcile_all(
+        op_store=store,
+        start_managed=True,
+        is_cold_start=True,
+    )
 
 
 async def _boot(world) -> RoutingSynchronizer:
     """Restore the stored state as bootstrap does, then start the synchronizer."""
     await _restore(world)
-    sync = RoutingSynchronizer(
-        world.services,
-        Pool(world.db),
-        reconcile_model=_reconcile_via_provider_routes,
-    )
+    sync = RoutingSynchronizer(world.services, Pool(world.db))
     await sync.start()
     await sync.stop()
     return sync
 
 
+def _live_bundle(world, model_id: str):
+    return world.services.live_routing_table.resolve(model_id)
+
+
+def _live_router(world, model_id: str):
+    bundle = _live_bundle(world, model_id)
+    return bundle.router if bundle is not None else None
+
+
+def _live_strategy(world, model_id: str) -> str | None:
+    bundle = _live_bundle(world, model_id)
+    return bundle.strategy if bundle is not None else None
+
+
+def _has_live_model(world, model_id: str) -> bool:
+    return _live_bundle(world, model_id) is not None
+
+
 def _adapters(world, model_id: str) -> list:
+    table = world.services.live_routing_table
+    bundle = table.resolve(model_id)
+    if bundle is not None and bundle.route is not None:
+        return [adapter for adapter, _weight, _endpoint_id in bundle.route.raw_adapters]
+    if table.has_published_history or table.is_model_retired(model_id):
+        raise KeyError(model_id)
     return [
         adapter for adapter, _weight, _endpoint_id in world.router.routes[model_id].raw_adapters
     ]
@@ -495,13 +604,13 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     db.bump("rw-config")
 
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
-    config_router = world.registry.get_router("rw-config")
+    runtime_router = _live_router(world, "rt-model")
+    config_router = _live_router(world, "rw-config")
     assert isinstance(runtime_router, RouteWiseRouter)
     assert isinstance(config_router, RouteWiseRouter)
     # Checking what boot restored against the store keeps the warm routers.
     assert sync.state == "applied"
-    assert world.registry.get_router("rt-model") is runtime_router
+    assert _live_router(world, "rt-model") is runtime_router
     booted = _adapters(world, "rt-model")
 
     # Another process edits one route: only that route is rebuilt.
@@ -523,21 +632,138 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert world.registry.get_router("rt-model") is runtime_router
-    assert world.registry.get_router("rw-config") is config_router
+    edited_runtime_router = _live_router(world, "rt-model")
+    edited_config_router = _live_router(world, "rw-config")
+    assert edited_runtime_router.runtime_state is runtime_router.runtime_state
+    assert edited_config_router.runtime_state is config_router.runtime_state
     edited = _adapters(world, "rt-model")
     assert edited[0] is booted[0]
     assert edited[1] is not booted[1]
     assert edited[1].config.provider_model_id == "upstream/other"
     assert _adapters(world, "rw-config")[0].config.context_length == 12345
-    assert runtime_router._lifecycle_started and config_router._lifecycle_started
+    assert edited_runtime_router._lifecycle_started and edited_config_router._lifecycle_started
 
     # The process that made the edits reads its own counters back: nothing moves.
     db.bump("rt-model", "rw-config")
     await sync.refresh()
-    assert world.registry.get_router("rt-model") is runtime_router
-    assert world.registry.get_router("rw-config") is config_router
+    assert _live_router(world, "rt-model") is edited_runtime_router
+    assert _live_router(world, "rw-config") is edited_config_router
     assert _adapters(world, "rt-model") == edited
+
+
+async def test_a_weight_change_elsewhere_leaves_the_live_limits_of_an_edited_model(world):
+    """The router start built is retired, but shares its state with the live one."""
+    db, services = world.db, world.services
+    config = world.router.routes["rw-config"].adapters[0][0].config
+    config.provider_type = "concurrency"
+    config.concurrency = {"limit": 2}
+    config.concurrency_pool = "gpu"
+    world.registry._configs["rw-config"]["router"] = "routewise"
+    boot_router = world.registry.get_router("rw-config")
+    services.operational_store.list_all_weight_overrides = AsyncMock(return_value=[])
+    services.weight_override_resolver = WeightOverrideResolver(services.operational_store)
+    sync = await _boot(world)
+
+    db.put_config("rw-config", "rw-config:local-7101", 7102, concurrency_limit=8)
+    assert await sync.refresh()
+    live_router = _live_router(world, "rw-config")
+    assert live_router is not boot_router
+    state = live_router.runtime_state
+    profiles = dict(state.latency_profiles)
+    assert state.concurrency_pools["gpu"].limit == 8
+
+    # Another process changes the weight of a model unrelated to it.
+    services.operational_store.list_all_weight_overrides.return_value = [
+        {"model_id": "z-model", "endpoint_id": "z-model:local-7201", "weight": 0.5}
+    ]
+    db.bump("z-model")
+    assert await sync.refresh()
+
+    assert _live_router(world, "rw-config") is live_router
+    assert state.concurrency_pools["gpu"].limit == 8
+    assert state.latency_profiles == profiles
+
+
+async def test_a_provider_disabled_elsewhere_leaves_the_routewise_candidates(world, monkeypatch):
+    db, store = world.db, world.services.operational_store
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    dynamic_keys.register_known_provider("zai")
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    db.put_candidate("rt-model", 8002, provider="zai", base_url="https://api.z.ai/api/paas/v4")
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.keys["k2"] = ("zai", "zai-db-key-1234567890", "active")
+    sync = await _boot(world)
+
+    def providers() -> set[str]:
+        candidates = _live_router(world, "rt-model").route_candidates["rt-model"]
+        return {candidate.adapter.config.provider for candidate in candidates}
+
+    assert providers() == {"chutes", "zai"}
+    for disabled, left in (([{"provider": "zai"}], {"chutes"}), ([], {"chutes", "zai"})):
+        store.list_disabled_providers = AsyncMock(return_value=disabled)
+        db.bump(PROVIDERS)
+        assert await sync.refresh()
+        assert providers() == left
+
+
+async def test_a_stored_conflict_is_reported_as_a_failure_until_it_is_fixed(world, caplog):
+    """Two stored settings that contradict each other do not resolve by waiting."""
+    db = world.db
+    sync = await _boot(world)
+    db.settings[offload_route_setting_key("cfg-model")] = encode_offload_policy(
+        OffloadPolicy(route_id="cfg-model:offload", wait_seconds=2.0)
+    )
+    db.settings["model_router_strategy:cfg-model"] = "routewise"
+    db.bump("cfg-model")
+
+    assert not await sync.refresh()
+
+    assert sync.state == "failed" and sync.failed == {"cfg-model"} and not sync.deferred
+    assert live.COORDINATOR.reporter.set_group.call_args.args[1]["error_keys"] == ["cfg-model"]
+    assert "cannot switch to routewise while an offload route is set" in caplog.text
+
+    del db.settings[offload_route_setting_key("cfg-model")]
+    db.bump("cfg-model")
+    assert await sync.refresh()
+    assert sync.state == "applied" and _live_strategy(world, "cfg-model") == "routewise"
+
+
+@pytest.mark.parametrize(
+    ("upstream_id", "status", "retried"),
+    [("vendor/gone", 404, False), ("no-vendor", 200, False), ("vendor/model", 503, True)],
+)
+async def test_a_price_lookup_is_repeated_only_while_it_can_succeed(
+    world, monkeypatch, upstream_id, status, retried
+):
+    """A model OpenRouter does not list is not rebuilt by every refresh."""
+    response = SimpleNamespace(
+        status=status, reason="", text=AsyncMock(return_value=""), json=AsyncMock(return_value={})
+    )
+    session = SimpleNamespace(get=Mock(return_value=Context(response)))
+    monkeypatch.setattr(
+        runtime_specs.aiohttp, "ClientSession", lambda *_args, **_kwargs: Context(session)
+    )
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    world.db.keys["k1"] = ("openrouter", "openrouter-db-key-1234567890", "active")
+    world.db.put_runtime_model("rt-model", "fixed")
+    world.db.put_candidate(
+        "rt-model",
+        8001,
+        provider="openrouter[deepinfra]",
+        base_url="https://openrouter.ai/api/v1",
+        provider_model_id=upstream_id,
+        api_key_id="k1",
+    )
+    sync = await _boot(world)
+    assert _has_live_model(world, "rt-model")
+    await sync.refresh()
+
+    reconcile = AsyncMock(wraps=world.services.routing_reconciler.reconcile_model)
+    monkeypatch.setattr(world.services.routing_reconciler, "reconcile_model", reconcile)
+    assert await sync.refresh()
+
+    assert reconcile.await_count == int(retried)
 
 
 async def test_a_route_pinning_a_deleted_key_stalls_neither_models_nor_revocation(world):
@@ -609,11 +835,7 @@ async def test_routes_pinning_a_disabled_key_are_restored_without_serving_it(wor
     assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
     assert _keys(_adapters(world, "rt-model")[1]) == []
     assert _keys(_adapters(world, "cfg-model")[0]) == []
-    sync = RoutingSynchronizer(
-        world.services,
-        Pool(db),
-        reconcile_model=_reconcile_via_provider_routes,
-    )
+    sync = RoutingSynchronizer(world.services, Pool(db))
     await sync.refresh()
     assert sync.state == "applied"
     assert _keys(_adapters(world, "rt-model")[1]) == []
@@ -633,7 +855,7 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     db.put_runtime_model("rt-model")
     db.put_candidate("rt-model", 8001)
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
+    runtime_router = _live_router(world, "rt-model")
     serving = _adapters(world, "rt-model")
 
     # The route moves to a host that does not resolve yet; another model changes too.
@@ -646,14 +868,14 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", unresolved)
     await sync.refresh()
 
-    assert "rt-model" in world.router.routes
+    assert _has_live_model(world, "rt-model")
     assert _adapters(world, "rt-model") == serving
-    assert world.registry.get_router("rt-model") is runtime_router
+    assert _live_router(world, "rt-model") is runtime_router
     assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
     assert sync.state == "failed" and sync.failed == {"rt-model"}
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -664,7 +886,7 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     await sync.refresh()
     assert sync.state == "applied" and sync.failed == set()
     assert _urls(world, "rt-model") == ["http://upstream.example:8001/v1"]
-    assert world.registry.get_router("rt-model") is runtime_router
+    assert _live_router(world, "rt-model").runtime_state is runtime_router.runtime_state
 
 
 async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_it_builds(
@@ -690,7 +912,7 @@ async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_
     assert sync.state == "failed" and sync.failed == {"cfg-model"}
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -729,11 +951,11 @@ async def test_what_start_left_out_is_retried_for_models_with_no_revision_counte
     sync = await _boot(world)
 
     assert _adapters(world, "cfg-model") == baseline
-    assert "rt-model" not in world.router.routes
+    assert not _has_live_model(world, "rt-model")
     assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
     await sync.refresh()
 
@@ -788,7 +1010,7 @@ async def test_a_route_whose_host_does_not_resolve_holds_back_only_itself(
     ]
 
     # A minute on, the name resolves, and the refresh looks it up again.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
     await sync.refresh()
 
@@ -858,7 +1080,7 @@ async def test_an_override_change_never_publishes_the_upstream_it_replaced(world
 
 async def test_a_router_that_does_not_start_is_not_reported_applied(world, monkeypatch):
     sync = await _boot(world)
-    fixed = world.registry.get_router("cfg-model")
+    fixed = _live_router(world, "cfg-model")
 
     async def uncalibrated(self):
         raise EnvelopeNotCalibratedError("envelope not calibrated")
@@ -869,8 +1091,8 @@ async def test_a_router_that_does_not_start_is_not_reported_applied(world, monke
     await sync.refresh()
 
     assert sync.state == "failed" and sync.failed == {"cfg-model"}
-    assert world.registry.get_router_name("cfg-model") == "fixed"
-    assert world.registry.get_router("cfg-model") is fixed
+    assert _live_strategy(world, "cfg-model") == "fixed"
+    assert _live_router(world, "cfg-model") is fixed
 
 
 async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(world):
@@ -891,6 +1113,55 @@ async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(
     assert sync.state == "applying" and "rt-model" not in sync.failed
 
 
+@pytest.mark.parametrize("when", ["at-the-snapshot", "during-the-builds"])
+async def test_a_key_disabled_here_during_a_refresh_is_left_to_the_next_one(
+    world, monkeypatch, when
+):
+    """The refresh read the key as active, and must neither restore it nor call that applied."""
+    db = world.db
+    key = "chutes-shared-key-1234567890"
+    db.keys["k1"] = ("chutes", key, "active")
+    sync = await _boot(world)
+    route = _adapters(world, "rw-config")[0]
+    assert key in _keys(route)
+    shown = dict(db.keys)
+
+    def disable() -> None:
+        if db.keys["k1"][2] == "disabled":
+            return  # Only the first time: a later change would hide a mark taken too late.
+        db.keys["k1"] = ("chutes", key, "disabled")
+        dynamic_keys.remove_key_from_pools("chutes", key)
+
+    # The refresh's snapshot connection goes on showing the key as it was.
+    snapshot = Store(SimpleNamespace(**{**vars(db), "keys": shown, "on_read": None}))
+    fetchrow = Connection.fetchrow
+    build = world.services.routing_reconciler.reconcile_model
+
+    async def first_read(self, *args):
+        row = await fetchrow(self, *args)
+        disable()
+        return row
+
+    async def building(*args, **kwargs):
+        disable()
+        return await build(*args, **kwargs)
+
+    db.bump(PROVIDERS)
+    with monkeypatch.context() as patched:
+        patched.setattr(world.services.operational_store, "on_connection", lambda _conn: snapshot)
+        if when == "at-the-snapshot":
+            patched.setattr(Connection, "fetchrow", first_read)
+        else:
+            patched.setattr(world.services.routing_reconciler, "reconcile_model", building)
+        assert not await sync.refresh()
+
+    assert key not in _keys(route)
+    assert PROVIDERS in sync.deferred and sync.state == "applying"
+
+    assert await sync.refresh()
+    assert sync.state == "applied" and key not in _keys(route)
+
+
 async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     db = world.db
     db.put_runtime_model("rt-model")
@@ -900,8 +1171,8 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     db.bump("rw-config")
     baseline = _adapters(world, "cfg-model")
     sync = await _boot(world)
-    runtime_router = world.registry.get_router("rt-model")
-    override_router = world.registry.get_router("rw-config")
+    runtime_router = _live_router(world, "rt-model")
+    override_router = _live_router(world, "rw-config")
     assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
 
     # Another process deletes the runtime model, resets the route override and
@@ -917,11 +1188,11 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "rt-model" not in world.router.routes
+    assert not _has_live_model(world, "rt-model")
     assert not runtime_router._lifecycle_started
     assert _adapters(world, "cfg-model") == baseline
-    assert world.registry.get_router_name("rw-config") == "fixed"
-    assert world.registry.get_router("rw-config") is world.router
+    assert _live_strategy(world, "rw-config") == "fixed"
+    assert isinstance(_live_router(world, "rw-config"), FixedRouter)
     assert not override_router._lifecycle_started
 
 
@@ -990,7 +1261,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     # Not known: the Keys tab no longer lists it, and it can be added again
     # under its name. A built-in provider stays.
     assert GPU_BOX not in dynamic_keys.get_known_providers()
@@ -1067,12 +1338,14 @@ async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applie
     db.bump("gpu-model")
     del db.definitions[GPU_BOX]
     db.bump(PROVIDERS)
-    reconcile = provider_routes.reconcile_model_from_store
+    reconcile = world.services.routing_reconciler.reconcile_model
 
-    async def unavailable(*_args):
-        raise RuntimeError("router did not stop")
+    async def unavailable(model_id, *args, **kwargs):
+        if model_id == "gpu-model":
+            raise RuntimeError("router did not stop")
+        return await reconcile(model_id, *args, **kwargs)
 
-    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", unavailable)
+    monkeypatch.setattr(world.services.routing_reconciler, "reconcile_model", unavailable)
     await sync.refresh()
     assert sync.failed == {"gpu-model"}
     assert _urls(world, "gpu-model") == ["http://127.0.0.1:9001/v1"]
@@ -1081,11 +1354,11 @@ async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applie
     if meanwhile == "added again":
         db.definitions[GPU_BOX] = _definition(serves_without_key=True)
         db.bump(PROVIDERS)
-    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", reconcile)
+    monkeypatch.setattr(world.services.routing_reconciler, "reconcile_model", reconcile)
     await sync.refresh()
 
     assert sync.state == "applied"
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     if meanwhile == "added again":
         assert provider_registry.get_provider_definition(GPU_BOX) is not None
         assert GPU_BOX in dynamic_keys.get_known_providers()
@@ -1138,7 +1411,7 @@ async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
         await sync.refresh()
 
     assert "chutes-db-key-1234567890" not in _keys(chutes)
-    assert "gpu-model" not in world.router.routes
+    assert not _has_live_model(world, "gpu-model")
     assert GPU_BOX in dynamic_keys.get_known_providers()
     assert sync.state == "failed"
     assert sync.failed == {PROVIDERS}
@@ -1292,25 +1565,26 @@ async def test_a_refresh_applies_a_model_only_with_the_route_states_it_was_chang
 
     reads = AsyncMock(side_effect=restored_elsewhere)
     states._store.list_all_provider_route_states = reads
+    reconciled_with = []
+
+    async def reconcile(*_args, **_kwargs):
+        reconciled_with.append(states.removed_routes())
+
     services = SimpleNamespace(
         operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
         model_router_transition_locks={},
         route_state_resolver=states,
+        routing_reconciler=_stub_reconciler(reconcile),
     )
-    reconciled_with = []
-
-    async def reconcile(*_args):
-        reconciled_with.append(states.removed_routes())
 
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    _stub_steps(monkeypatch, reconcile)
+    _stub_steps(monkeypatch)
     conn = _snapshot_connection({"one": 2})
     sync = RoutingSynchronizer(
         services,
         SimpleNamespace(acquire=lambda: Context(conn)),
         applied={"one": 1},
         version=revisions.SourceVersion("same", 1),
-        reconcile_model=reconcile,
     )
 
     await sync.refresh()

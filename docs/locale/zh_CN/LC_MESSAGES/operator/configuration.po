@@ -128,8 +128,8 @@ msgid "Model metadata, aliases, router parameters and base routes"
 msgstr "模型元数据、别名、路由器参数和基础路由"
 
 #: ../operator/configuration.md
-msgid "After a backend restart"
-msgstr "重启后端之后"
+msgid "After a gateway restart"
+msgstr "重启网关之后"
 
 #: ../operator/configuration.md
 msgid "`ROUTING_POLICY`"
@@ -258,8 +258,8 @@ msgid "Model and routing documents in the database"
 msgstr "数据库中的模型和路由文档"
 
 #: ../operator/configuration.md:65
-msgid "When you upgrade from a release that read YAML files:"
-msgstr "从读取 YAML 文件的版本升级时："
+msgid "When you upgrade from a release that read YAML files (`20261107.1` was the last):"
+msgstr "从读取 YAML 文件的版本升级时（最后一个是 `20261107.1`）："
 
 #: ../operator/configuration.md:67
 msgid ""
@@ -284,10 +284,10 @@ msgid ""
 "Store them before you open the release to users, in **Admin → Settings** "
 "or with `python -m serving.config.manage document <kind> <file>` "
 "(`distribution`, `branding` or `alerts`) in a one-off container of the "
-"new backend image."
+"new gateway image."
 msgstr ""
 "保存在文件中的站点身份、品牌和告警规则不会被导入。在你保存它们之前，网关以中性站点和内置告警阈值运行，因此旧 manifest 关闭的注册或 "
-"RAG 会处于开启状态。请在向用户开放新版本之前保存它们：在 **Admin → Settings** 中，或用新后端镜像启动一次性容器运行 "
+"RAG 会处于开启状态。请在向用户开放新版本之前保存它们：在 **Admin → Settings** 中，或用新网关镜像启动一次性容器运行 "
 "`python -m serving.config.manage document <kind> "
 "<file>`（`distribution`、`branding` 或 `alerts`）。"
 
@@ -510,16 +510,19 @@ msgstr "模型目录是基线；运行时模型、路由、覆盖项、权重和
 
 #: ../operator/configuration.md:153
 msgid ""
-"Provider, key and route changes reach every backend process within about "
-"ten seconds. **Applied in each backend process** (**Admin → Routing → "
-"Models**) shows which have; compare it with your own list, since a stale "
-"process never counts as updated. Changes marked **Restart required** need"
-" a restart."
+"Provider, key and route changes reach every gateway process within about "
+"ten seconds. **Applied in each gateway process** (**Admin → Routing → "
+"Models**) shows how many reporting processes applied the current revision. "
+"Expand **Missing heartbeats** to inspect the last reports from other processes. "
+"They may still serve requests. Check your deployment's process list before "
+"assuming the change reached every process. Changes marked **Restart required** "
+"need a restart."
 msgstr ""
-"provider、key 和路由的修改会在大约十秒内到达每个后端进程。**Applied in each backend "
-"process**（**Admin → Routing → "
-"Models**）显示哪些进程已经应用；请与你自己的进程列表对照，因为失联的进程永远不会算作已更新。标为 **Restart required**"
-" 的修改需要重启。"
+"provider、key 和路由的修改会在大约十秒内到达每个网关进程。**Applied in each gateway "
+"process**（**Admin → Routing → Models**）显示近期上报心跳的进程中有多少已应用当前版本。"
+"展开 **Missing heartbeats** 可查看失联进程最后一次上报的状态。这些进程可能仍在处理请求。"
+"请对照部署环境中的进程列表，确认修改是否已在所有进程上生效。标为 **Restart required** "
+"的修改需要重启。"
 
 #: ../operator/configuration.md:157
 msgid ""
@@ -715,8 +718,8 @@ msgid "**Quotas**"
 msgstr "**Quotas**"
 
 #: ../operator/configuration.md
-msgid "Each key's use of its plan's limits, where a quota extension reports them"
-msgstr "在额度扩展上报的情况下，每个 key 对其套餐限额的使用情况"
+msgid "Each key's use of its plan's limits, read when you open or refresh the page. OpenCode Go works out of the box; other providers need a quota extension"
+msgstr "每个 key 对其套餐限额的使用情况，在打开或刷新页面时读取。OpenCode Go 开箱即用；其他 provider 需要额度扩展"
 
 #: ../operator/configuration.md
 msgid "**Availability**"
@@ -738,6 +741,16 @@ msgstr ""
 "自定义 provider 不能使用保留的名称（内置的 adapter kind、目录占用的 provider，以及 key 来自环境变量的 "
 "provider，例如对应 `DEEPSEEK_API_KEY` 的 `deepseek`），因此拿不到网关自己的 "
 "key。在这条规则之前以这类名称添加的 provider 仍会加载，启动时给出警告；请用另一个名称重新添加它，把路由移过去，然后删除它。"
+
+#: ../operator/configuration.md:234
+msgid ""
+"Deleting a built-in provider removes its routes from the model catalog, "
+"along with any model left without a catalog route and that model's stored"
+" settings. The delete is refused with 409 while such a model has a route "
+"on another provider or a Nimbus engine."
+msgstr ""
+"删除内置 provider 会把它的路由从模型目录中移除；因此不再有目录路由的模型也会一并移除，连同为该模型保存的设置。"
+"如果这样的模型在其他 provider 上还有路由，或还有 Nimbus engine，删除会被拒绝并返回 409。"
 
 #: ../operator/configuration.md:233
 msgid "Renaming a provider and changing its Base URL"
@@ -915,6 +928,43 @@ msgid ""
 "**Advanced settings**. Search finds a setting by its label or variable."
 msgstr "没有可设置内容的标签页会被隐藏，调优设置在 **Advanced settings** 下。搜索可以按标签或变量名找到设置项。"
 
+#: ../operator/configuration.md:304
+msgid "Opening the Playground"
+msgstr "开放 Playground"
+
+#: ../operator/configuration.md:306
+msgid ""
+"`playground_min_role` (**Admin → Settings → Sign-in & security**) is the "
+"lowest role that may use the Playground, **Chat** in the console: "
+"`internal` by default. Set it to `free` for every active account, or to "
+"`pro`. It applies in every process within about ten seconds, and a "
+"console page already open offers **Chat** once it's reloaded."
+msgstr ""
+"`playground_min_role`（**Admin → Settings → Sign-in & security**）是可以使用 Playground（控制台中的 "
+"**Chat**）的最低角色，默认为 `internal`。设为 `free` 向所有活跃账号开放，或设为 "
+"`pro`。修改在大约十秒内在每个进程生效；已打开的控制台页面重新加载后才会显示 **Chat**。"
+
+#: ../operator/configuration.md:312
+msgid ""
+"An account it lets in calls the models its role may already call, within "
+"its own quota and concurrency limit, and needs no API key. It can't pin a"
+" route, isn't told which endpoint answered, and has no MCP tools: the "
+"gateway calls MCP servers from its own address, for internal users only. "
+"To stop one account, suspend it or set its daily quota to 0; revoking its"
+" API keys doesn't close the Playground."
+msgstr ""
+"获准的账号调用其角色本来就可以调用的模型，受自己的额度和并发上限约束，不需要 API "
+"key。它不能指定路由，看不到由哪个端点应答，也没有 MCP 工具：网关从自己的地址调用 MCP "
+"服务器，只为内部用户这样做。要阻止某个账号，请暂停该账号或把它的每日额度设为 0；吊销它的 API key 不会关闭 Playground。"
+
+#: ../operator/configuration.md:318
+msgid ""
+"A Playground request's `api_logs` row has `\"playground\": true` in its "
+"metadata and no API key. `log_rejected_requests` doesn't cover the "
+"Playground: a request refused for its quota or concurrency limit leaves "
+"no row."
+msgstr "Playground 请求在 `api_logs` 中的行，其元数据带有 `\"playground\": true`，并且没有 API key。`log_rejected_requests` 不涵盖 Playground：因额度或并发上限被拒绝的请求不会留下记录。"
+
 #: ../operator/configuration.md:299
 msgid "Settings stored in the database"
 msgstr "存储在数据库中的设置项"
@@ -955,11 +1005,13 @@ msgid ""
 "changes and applies the bundle in one transaction. Secrets missing from "
 "the bundle keep their values. Other stored settings missing from it are "
 "removed, except application documents and `CATALOG_SECRET_*` credentials,"
-" which you reset yourself."
+" which you reset yourself. The [ledger currency](accounting.md) belongs "
+"to the database: the bundle names it, and a restore never changes it."
 msgstr ""
 "**Backup** 导出所有应用文档、设置项、provider、运行时路由和覆盖项，不含秘密值；**Backup with secrets** "
 "在再次确认后包含它们。恢复会先预览与安全相关的修改，再在一个事务中应用备份包。备份包中没有的秘密值保持原值。备份包中没有的其他已保存设置项会被删除，但应用文档和"
-" `CATALOG_SECRET_*` 凭据除外，它们需要你自己重置。"
+" `CATALOG_SECRET_*` "
+"凭据除外，它们需要你自己重置。[账本币种](accounting.md)属于数据库：备份包会写明它，但恢复从不改动它。"
 
 #: ../operator/configuration.md:322
 msgid ""
@@ -980,9 +1032,9 @@ msgstr "改动何时生效"
 #: ../operator/configuration.md:329
 msgid ""
 "Ordinary settings apply within about ten seconds. The model catalog, "
-"routing policy, alert rules and catalog route credentials need a backend "
+"routing policy, alert rules and catalog route credentials need a gateway "
 "restart, which interrupts requests in flight, streams included."
-msgstr "普通设置项在大约十秒内生效。模型目录、路由策略、告警规则和目录路由的凭据需要重启后端，而重启会中断正在进行的请求，包括流式响应。"
+msgstr "普通设置项在大约十秒内生效。模型目录、路由策略、告警规则和目录路由的凭据需要重启网关，而重启会中断正在进行的请求，包括流式响应。"
 
 #: ../operator/configuration.md:333
 msgid "Settings that apply without a restart"
@@ -1046,8 +1098,8 @@ msgstr "激活实时配置组"
 #: ../operator/configuration.md:354
 msgid ""
 "Until activated, the group's settings are marked **Restart required**. "
-"Activate it once every backend process runs a build that supports it:"
-msgstr "激活之前，该组的设置项标记为 **Restart required**。等每个后端进程都运行支持该组的版本后再激活："
+"Activate it once every gateway process runs a build that supports it:"
+msgstr "激活之前，该组的设置项标记为 **Restart required**。等每个网关进程都运行支持该组的版本后再激活："
 
 #: ../operator/configuration.md:357
 msgid ""
@@ -1066,13 +1118,13 @@ msgstr ""
 
 #: ../operator/configuration.md:362
 msgid ""
-"Activate with the version the preview printed and your number of backend "
+"Activate with the version the preview printed and your number of gateway "
 "processes: `python -m serving.config.manage live activate alerts.runtime "
 "--expect <epoch>:<revision> --expect-instances <N>`. It refuses if the "
 "configuration changed, a process doesn't support the group, or the count "
 "differs."
 msgstr ""
-"用预览打印出的版本号和你的后端进程数量激活：`python -m serving.config.manage live activate "
+"用预览打印出的版本号和你的网关进程数量激活：`python -m serving.config.manage live activate "
 "alerts.runtime --expect <epoch>:<revision> --expect-instances "
 "<N>`。如果配置有变化、某个进程不支持该组，或者进程数量不符，它会拒绝执行。"
 
@@ -1183,6 +1235,23 @@ msgstr ""
 "的收件人没有收到邮件，但其中正在发送的那一批（最多 50 人）可能已经收到。新的群发会发给所选角色和状态下的所有人，无法只发给这些尚未收到的"
 "收件人。"
 
+#: ../operator/configuration.md:448
+msgid ""
+"Open a broadcast under **Send History** to see why deliveries failed. "
+"Once it has ended, **Retry failed** sends it again to the failed "
+"recipients only, now or at a chosen time. It never mails those marked "
+"`sent` or `pending`, and leaves out addresses the provider reported as "
+"undeliverable and accounts deleted or suspended since. A delivery that "
+"timed out counts as failed but may have arrived, so a retry can send a "
+"second copy. Nothing is retried automatically. If the gateway is killed "
+"during a retry, the recipients it had not recorded stay `pending`, and "
+"can't be retried."
+msgstr ""
+"在 **Send History** 中打开一次群发，可以查看投递失败的原因。群发结束后，**Retry failed** "
+"只向投递失败的收件人重新发送，可以立即发送，也可以指定时间。它不会发给标记为 `sent` 或 `pending` "
+"的收件人，也会跳过服务商报告为无法投递的地址，以及此后被删除或停用的账户。超时的投递会记为失败，但邮件可能已经送达，因此重试可能会让对方收到第二封。系统不会自动重试。如果网关在重试过程中被强制终止，尚未记录结果的收件人会停留在"
+" `pending`，无法再重试。"
+
 #: ../operator/configuration.md:433
 msgid ""
 "`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "
@@ -1195,6 +1264,30 @@ msgstr ""
 "配置好短信服务后，`SMS_AUTH_ENABLED` "
 "会开启用手机号注册、登录和绑定。绑定的号码仅凭验证码即可登录，所以绑定或移除号码需要密码（或在身份提供方重新登录一次），并会通知已验证的邮箱。移除号码会让其他会话退出登录；如果它是账户唯一的登录方式，则不能移除。管理员可以在"
 " **Admin → Users** 中移除号码。"
+
+#: ../operator/configuration.md:453
+msgid "Before you turn it on:"
+msgstr "开启之前："
+
+#: ../operator/configuration.md:455
+msgid ""
+"Set up the captcha, a Cloudflare Turnstile widget: first its site key, as"
+" `signup.turnstile_site_key` in [`SITE_BRANDING`](distribution-"
+"customization.md#runtime-branding), then its secret key, as "
+"`TURNSTILE_SECRET_KEY`. Every request for a code then needs a solved "
+"captcha, and so does sign-up by email. With the secret key alone, the "
+"console shows no captcha and the gateway refuses those requests."
+msgstr ""
+"配置人机验证（一个 Cloudflare Turnstile 组件）：先把它的站点密钥（site key）填入 [`SITE_BRANDING"
+"`](distribution-customization.md#runtime-branding) 的 "
+"`signup.turnstile_site_key`，再把它的私钥（secret key）设为 "
+"`TURNSTILE_SECRET_KEY`。此后每次请求验证码都需要先通过人机验证，用邮箱注册也一样。如果只设置了私钥，控制台不会显示人机验证，网关会拒绝这些请求。"
+
+#: ../operator/configuration.md:462
+msgid ""
+"Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from, "
+"such as `+86`."
+msgstr "把 `SMS_ALLOWED_PREFIXES` 设为你接受的号码的国家代码，例如 `+86`。"
 
 #: ../operator/configuration.md:440
 msgid "SMTP"

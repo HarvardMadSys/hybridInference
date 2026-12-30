@@ -20,6 +20,7 @@ export interface PlaygroundModel {
   provider: string;
   providers: { id: string; name: string }[];
   reasoning_efforts?: string[];
+  default_effort?: string | null;
 }
 
 interface ModelPickerProps {

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,6 +22,11 @@ from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import FakeAppConfigStore
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+from tests.fixtures.routing_runtime import (
+    FakeConfigStore,
+    FakeOperationalStore,
+    InMemoryVersionedRoutingDB,
+)
 
 
 def _catalog():
@@ -174,8 +178,10 @@ def test_repeated_managed_binding_needs_distinct_route_ids():
     catalog.validate_bindings(raw, _document())
 
 
-@pytest.mark.parametrize("state", [RouteState(disabled=True), RouteState(removed=True)])
-@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize(
+    ("state", "explicit"),
+    [(RouteState(disabled=True), True), (RouteState(removed=True), False)],
+)
 def test_external_to_managed_preserves_admin_exclusions(state, explicit):
     raw = _catalog()
     engine = raw["models"][0]["route"][0]
@@ -195,12 +201,16 @@ def test_external_to_managed_preserves_admin_exclusions(state, explicit):
 
 
 async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
+    from serving.servers.deps import AppServices
+
     router = FixedRouter()
     register_from_models_document(router, _catalog())
-    services = SimpleNamespace(router=router, model_router_registry=None)
+    db = InMemoryVersionedRoutingDB()
+    db.settings[SETTING_KEY] = json.dumps(_document(8002))
+    store = FakeOperationalStore(db)
+    app_config.attach(FakeConfigStore(db))
+    services = AppServices(router=router, model_router_registry=None, operational_store=store)
     original = router.routes["demo"].adapters[0][0]
-    store = AsyncMock()
-    store.get_setting.return_value = {"value": json.dumps(_document(8002))}
     with pytest.raises(HTTPException) as exc:
         await provider_routes._prepare_route_update(
             services,
@@ -213,7 +223,7 @@ async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
             api_key_id=None,
         )
     assert exc.value.status_code == 422
-    await provider_routes.reconcile_model_from_store(services, store, "demo", None)
+    await services.routing_reconciler.reconcile_model("demo", op_store=store)
     assert router.routes["demo"].adapters[0][0] is original
     assert original.config.base_url == "http://127.0.0.1:8001/v1"
 

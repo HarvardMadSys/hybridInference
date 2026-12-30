@@ -126,6 +126,7 @@ apps/
                   circuit breaker
     migrations/   versioned schema migrations (`python -m migrations`)
   frontend/       Next.js web and admin console
+benchmark/        local gateway performance benchmarks and shared tooling
 config/
   examples/       example JSON documents (model catalog, routing policy, site
                   configuration, branding) to copy or import; never loaded
@@ -156,17 +157,17 @@ The backend packages, `serving` and `routing`, are rooted at `apps/backend`.
 | Command | What it runs |
 |---|---|
 | `make format` | `ruff format .`, then `ruff check --fix --unsafe-fixes .` |
-| `make lint` | `ruff format --check .`, `ruff check --no-fix .`, `pydocstyle` |
+| `make lint` | `ruff format --check .`, `ruff check --no-fix .` |
 | `make test` | `pytest -m "not external and not dbtest" -n auto --dist loadfile` |
 | `make check` | `lint` + `test` |
 | `make all` | `format` + `check` |
 
 Nothing type-checks the backend. Ruff enforces style (line length 100, target
-`py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH` and `RUF`).
-pydocstyle checks Google-convention docstrings in `apps/backend` only (it skips
-`tests`, `.venv`, `node_modules`, `apps/frontend`, `ops` and `docs`).
+`py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH`, `RUF` and
+`D`). The `D` rules check Google-convention docstrings everywhere except
+`tests`, `ops` and `docs`.
 
-The pre-commit hooks run ruff at the version CI uses, pydocstyle, `gitleaks`
+The pre-commit hooks run ruff at the version CI uses, `gitleaks`
 secret scanning, the standard whitespace, YAML, JSON and TOML checks, and
 eslint and prettier for `apps/frontend`. `pre-commit run --all-files` runs them
 on the whole tree.
@@ -185,7 +186,7 @@ A test's marker decides its tier; the directories are only a convention.
 
 `tests/unit/` and `tests/integration/` mirror `apps/backend`: `serving/storage/`
 is tested in `tests/unit/serving/storage/`, and an HTTP-route test goes with
-its router under `tests/unit/serving/servers/routers/`. `deploy/`, `ops/` and
+its router under `tests/unit/serving/servers/routers/`. `benchmark/`, `deploy/`, `ops/` and
 `repo/` (documentation, repository-wide scans, the suite's helpers) cover the
 rest. Shared fixtures live in `tests/fixtures/`; `server_app.py` there has the
 app and client fixtures for the `serving/servers/` tests in both tiers.
@@ -211,8 +212,8 @@ uv run pytest -m dbtest tests/integration/                 # one tier
 ```
 
 The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` needs no
-setup: it starts one container per machine (`hybridinference-test-postgres` on
-`127.0.0.1:54329`, data in memory), gives each checkout its own prepared
+setup: it starts one container per machine (`hybridinference-test-postgres-16`
+on `127.0.0.1:54330`, data in memory), gives each checkout its own prepared
 database, and runs the tier with one worker per CPU, up to eight. The container
 and databases are kept, so a re-run takes about 15 seconds.
 
@@ -355,15 +356,19 @@ paths a pull request touches:
 
 | Job | What it does |
 |---|---|
-| Backend Quality | `ruff format --check`, `ruff check --no-fix`, `pydocstyle` |
+| Backend Quality | `ruff format --check`, `ruff check --no-fix` |
 | Frontend Quality | prettier, eslint, `tsc --noEmit`, vitest, `npm audit` |
 | Site UI Containers | builds the frontend image with no module and with the example's Site UI module, requires a module build that lacks its context to fail, and checks how the running example serves its assets |
 | Docs Build | `make docs-verify` |
 | `test` | pytest in four shards for the default selection, plus a `db` shard that runs the `dbtest` tier against PostgreSQL |
-| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools included |
+| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools and the optional Nimbus manager included |
 | `docker-build` | builds the affected images, then starts the runnable example and smokes it |
 | Tutorial E2E | runs the Quickstart's `make up` → `make smoke` → `make demo` → `make demo-smoke` sequence |
 | CI Gate | aggregates the results of the jobs above into one check |
+
+CI installs the packages in `uv.lock`, as the backend image does, and fails if
+the file doesn't match `pyproject.toml`. After you change a dependency, run
+`uv lock` and commit both files.
 
 CI runs `dbtest`, which `make test` skips. If you touch storage (`apps/backend/serving/storage/`), SQL, the schema, auth or a
 database test, run `make test-db-local`, or `make test-db` against your own

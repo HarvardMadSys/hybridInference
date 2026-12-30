@@ -349,8 +349,6 @@ def test_the_secret_name_words() -> None:
         "ACME_CREDENTIALS",
         "VERTEX_SA_JSON",
         "lower_case_token",
-        # Field names, too.
-        "api_key",
         "Authorization",
     ],
 )

@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import tracemalloc
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -23,6 +24,7 @@ from serving.storage.bounded_log import (
     elide_middle,
     json_size_within,
     served_chat_body,
+    without_logprobs,
 )
 
 if TYPE_CHECKING:
@@ -178,6 +180,35 @@ def test_an_ignored_large_field_is_not_stored(status: int) -> None:
     assert stored["metadata"] == {"user_id": "u1", "payload_truncated": True}
     assert row["request_payload"] == original_payload
     assert row["metadata"] == {"user_id": "u1"}
+
+
+@pytest.mark.parametrize(
+    "number",
+    [10**3999, -(10**3999), 1e300, 1e-300],
+    ids=["integer", "negative integer", "large float", "small float"],
+)
+def test_a_long_number_counts_the_characters_the_database_writes(number: float) -> None:
+    written = len(format(Decimal(repr(number)), "f"))
+    numbers = [number] * (2 * REJECTED_LOG_MAX_CHARS // written)
+
+    refused = bound_log_payload({**_row(404), "request_payload": {"seed": 7, "pad": numbers}})
+    body = refused["request_payload"]
+    kept = [item for item in body["pad"] if item != "…"]
+    assert body["seed"] == 7
+    assert set(kept) == {number}
+    assert len(kept) * written < 1.01 * REJECTED_LOG_MAX_CHARS
+    assert refused["metadata"]["payload_truncated"] is True
+
+    served = bound_log_payload(_served(pad=numbers, n=1))
+    assert list(served["request_payload"]) == ["model", "messages", "max_tokens", "n"]
+    assert served["metadata"]["payload_truncated"] is True
+
+
+def test_an_ordinary_number_counts_four_characters() -> None:
+    numbers = [0, 1, -1, 0.7, -9.9e-7, 1e15, 1_766_000_000_000, 2**63 - 1, 2**64 - 1, True, None]
+    # Two for the list, and a separator after each.
+    assert json_size_within(numbers, 1000) == 2 + 5 * len(numbers)
+    assert bounded_json(numbers, 2 + 10 * len(numbers)) == (numbers, False)
 
 
 def test_fields_outside_the_conversation_share_one_budget_smallest_first() -> None:
@@ -444,3 +475,49 @@ def test_fields_past_the_most_a_chat_row_keeps_are_let_go() -> None:
 
     assert cut is True
     assert set(held) == {f"f{i}" for i in range(bounded_log._MAX_FIELDS)}
+
+
+def _with_logprobs(tokens: int) -> dict[str, Any]:
+    entry = {"token": "a", "logprob": -0.5, "bytes": [97]}
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "a" * tokens},
+                "finish_reason": "length",
+                "logprobs": {"content": [{**entry, "top_logprobs": [entry]}] * tokens},
+            },
+            {"index": 1, "message": {"role": "assistant", "content": ""}, "logprobs": None},
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": tokens, "total_tokens": tokens + 1},
+    }
+
+
+def test_a_batch_rows_answer_keeps_a_marker_for_its_logprobs() -> None:
+    response = _with_logprobs(3)
+    before = copy.deepcopy(response)
+
+    kept = without_logprobs(response)
+
+    assert kept["choices"][0]["logprobs"] == {"omitted": "logprobs", "tokens": 3}
+    # Everything else is the answer's own, shared rather than copied ...
+    assert kept["choices"][0]["message"] is response["choices"][0]["message"]
+    assert kept["choices"][1] is response["choices"][1]
+    assert kept["usage"] is response["usage"]
+    # ... and the answer itself is left as it was.
+    assert response == before
+
+
+def test_an_answer_without_logprobs_is_kept_as_it_is() -> None:
+    response = _with_logprobs(0)
+    response["choices"][0]["logprobs"] = None
+    assert without_logprobs(response) is response
+    assert without_logprobs(None) is None
+    assert without_logprobs({"error": "x"}) == {"error": "x"}
+
+
+def test_logprobs_in_another_shape_are_left_out_without_a_count() -> None:
+    response = {"choices": [{"index": 0, "logprobs": {"tokens": ["a"], "token_logprobs": [-1]}}]}
+    assert without_logprobs(response)["choices"][0]["logprobs"] == {"omitted": "logprobs"}

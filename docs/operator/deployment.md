@@ -5,13 +5,19 @@ doesn't start yet, begin with [Installation](installation.md#running-with-docker
 
 ## What the stack is
 
-`make up` starts three containers from `deploy/docker/docker-compose.yml`:
+`make up` starts these containers from `deploy/docker/docker-compose.yml`:
 
 | Service | Image / build | Published on |
 |---|---|---|
 | `backend` | built from `deploy/docker/Dockerfile.backend` | `${BACKEND_HOST:-127.0.0.1}:${BACKEND_PORT:-8080}` |
 | `frontend` | built from `deploy/docker/Dockerfile.frontend` | `${FRONTEND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3001}` |
 | `postgres` | `postgres:16.16` | `127.0.0.1:${DB_PORT:-5432}` |
+| `nimbus-manager` | `ghcr.io/harvardmadsys/nimbus:v0.4.0` | not published |
+
+`nimbus-manager` runs the Nimbus engines you enable in Admin and starts none by
+itself. `make up` leaves it out with `NIMBUS_MANAGER=0`, with a distribution
+and with pinned images; see
+[Managing Nimbus in Admin](routing.md#managing-nimbus-in-admin).
 
 On their shared `hybridinference` network the backend reaches the database as
 `postgres:5432`. Under Compose, `DB_PORT` sets only the host port and `DB_HOST`
@@ -77,6 +83,10 @@ daemon connecting straight to `127.0.0.1:3001`) you silently go without them.
 
 The gateway trusts forwarded headers only from proxies you authorize and never
 rewrites them; see [Trusted proxies and client IPs](trusted-proxies-and-client-ips.md).
+
+The console itself refuses a request with more than 256 cookies (`431`; Chrome
+and Firefox keep at most 180 for one site) or more than 512 query parameters
+(`414`), and a WebSocket (`404`), which it doesn't forward.
 
 ### Cookies another host can set
 
@@ -225,14 +235,14 @@ make migrate             # apply the schema migrations only
 ```
 
 `make up` and `make build` create the external volume
-`hybridinference_postgres_data` if needed and migrate with the backend image
+`hybridinference_postgres_data` if needed and migrate with the gateway image
 before starting; `make restart` migrates nothing. Pass profiles on the command
 line, which outranks every env file: `make up COMPOSE_PROFILES=admin`
 (comma-separated). For lasting host-local choices such as profiles and
 `PGADMIN_PUBLISH`, copy `.ops.env.example` to `.ops.env` and uncomment what you
 need.
 
-The backend image includes the tokenizer file (tiktoken's `cl100k_base`) that
+The gateway image includes the tokenizer file (tiktoken's `cl100k_base`) that
 token estimates use. A build that can't reach
 `openaipublic.blob.core.windows.net` only warns. The gateway then downloads the
 file in the background while it runs and, until it has it, estimates a token
@@ -252,11 +262,11 @@ make restore-check BACKUP=/private/path/gateway.dump
 - Set `GATEWAY_API_KEY` for authenticated inference checks. `make smoke` runs
   the distribution's own `smoke.py` if it has one.
 - `make deploy` records what's running, pulls the pinned images, migrates with
-  the new backend image, switches over and runs the acceptance smoke. Any
+  the new gateway image, switches over and runs the acceptance smoke. Any
   failure after the switch, interruption included, restores the previous
   images and re-runs acceptance on them.
 - `make rollback` starts the recorded previous images without running their
-  migrations.
+  migrations. Deploying the accepted release again leaves that record alone.
 - The record lives in `.ops/<distribution>/` (`.ops/none/` without a
   distribution, under a `COMPOSE_PROJECT_NAME` subdirectory if the shell sets
   it): `images.env` pins the images, `previous.json` and `current.json`
@@ -343,7 +353,7 @@ mode, switched on with every process stopped.
 
 | You changed | Do this |
 |---|---|
-| A setting in **Admin → Settings** | Nothing, unless marked **Restart required**: then **Restart backend**, or `make restart s=backend` |
+| A setting in **Admin → Settings** | Nothing, unless marked **Restart required**: then **Restart gateway**, or `make restart s=backend` |
 | A value in `.env` that stays in the environment: the database connection, ports, console values | `make up`. Containers read `env_file` only when created, so `docker compose restart` keeps the old values |
 | Any other value in `.env` | Nothing, once the database has the setting; change it in Admin (see [Upgrading a deployment that kept its settings in `.env`](#upgrading-a-deployment-that-kept-its-settings-in-env)) |
 | The model catalog, routing policy or alert rules | Follow the **Restart required** marker; no rebuild |
@@ -392,7 +402,7 @@ sender.
 
 ### Local inference servers
 
-The backend container reaches the host at `host.docker.internal` (mapped with
+The gateway container reaches the host at `host.docker.internal` (mapped with
 `extra_hosts: host.docker.internal:host-gateway`). The gateway never rewrites
 provider URLs, so put that address in the route; a backend running on the host
 itself uses `localhost`. See [Adding a New Local Model](add-local-model.md).
@@ -461,19 +471,20 @@ Alerts go to one Slack or WeCom (企业微信) group webhook, set in the
 
 | Setting | Value |
 |---|---|
-| `ALERTS_ENABLED` | Turns the in-process engine on; applies after a backend restart |
+| `ALERTS_ENABLED` | Turns the in-process engine on; applies after a gateway restart |
 | `SLACK_ALERTS_WEBHOOK_URL` | Dedicated Slack webhook; falls back to `SLACK_WEBHOOK_URL` when empty |
 | `SLACK_WEBHOOK_URL` | Slack fallback; also enables the failed-request detector |
 | `WECOM_ALERTS_WEBHOOK_URL` | WeCom group webhook; also enables the failed-request detector |
 
-Slack and WeCom are mutually exclusive. Webhook changes apply after a backend
+Slack and WeCom are mutually exclusive. Webhook changes apply after a gateway
 restart, or within about ten seconds once the `alerts.runtime` live group is
 active ([Settings that apply without a restart](configuration.md#settings-that-apply-without-a-restart)).
 **Send test notification** saves nothing, and a URL typed there must be the
 platform's official HTTPS endpoint (`hooks.slack.com`, `hooks.slack-gov.com` or
 `qyapi.weixin.qq.com/cgi-bin/webhook/send`) so an admin session can't make the
 server call arbitrary addresses. A saved HTTPS URL may point elsewhere, such as
-a Slack-compatible Mattermost.
+a Slack-compatible Mattermost. A WeCom message holds at most 4,096 bytes; a
+longer card says how many of its lines were cut to fit.
 
 Rules and thresholds live in the `ALERT_RULES` document (**Advanced** in the
 same page); empty means built-in thresholds, and changes need a restart.
@@ -494,11 +505,13 @@ the sockets that forwarded the addresses. `(capped)` counts are lower bounds.
 
 ### When email or SMS stops going out
 
-A failed email or SMS doesn't fail the sign-up, password reset or approval that
-triggered it. `outbound_delivery:<channel>:<provider>`
+A failed email or SMS doesn't fail the sign-up, password reset, approval or
+phone code request that triggered it. Only a phone code that confirms a change
+to an account answers 503 when it can't be sent.
+`outbound_delivery:<channel>:<provider>`
 (`rules.outbound_delivery`, on by default) pages at once when the provider
 refuses the gateway's settings, such as a revoked API token, and after three
-failures in a row in one backend process otherwise. A bounce or a suppressed
+failures in a row in one gateway process otherwise. A bounce or a suppressed
 address never counts. The card gives the reason, the failure count and since
 when. While failures continue it repeats at most hourly; it closes once a
 message goes out and five minutes pass without another failure.
@@ -525,6 +538,7 @@ internal accounts can't open Admin) did, in up to two separately mutable cards:
 failed sign-in or session action from an address the account hadn't used in 30
 days, or the admin token acting from a new address. A session acting from an
 address the account never signed in from is flagged, as a stolen cookie would.
+The card lists failed sign-ins last.
 
 **Dangerous administrator actions** (`admin_dangerous_action`), including
 refused attempts:
@@ -532,20 +546,26 @@ refused attempts:
 - Accounts and keys: deleting an account; removing its authenticator, mobile
   number or single sign-on identity; service-account creation or key rotation;
   revealing an API key.
-- Data: exporting request logs, reading batch prompts, downloading or
-  restoring a configuration backup.
-- Providers and models: provider key or definition changes, creating or
-  removing a model, adding or retargeting a route.
+- Data: exporting request logs, reading or downloading users' batch prompts or
+  results, downloading or restoring a configuration backup.
+- Providers and models: adding or removing a provider key or changing which
+  roles it serves, provider definition changes, creating or removing a model,
+  adding or retargeting a route.
 - Operations: muting or snoozing alerts, purging sign-in records, lifting an
   auth-failure block, restarting the backend.
 - Roles: granting admin or internal, removing admin, suspending an
   administrator, reactivating, resuming or approving an admin or internal
   account, `ADMIN_EMAILS` promotions.
 - Experiments: starting or widening one, enabling them or raising limits.
-- Settings: alert routing, sign-in and sign-up policy, client-address trust,
-  and any secret.
+- Settings: any change that
+  [needs confirming](configuration.md#confirming-a-security-relevant-change),
+  such as to a secret, the model catalog, a provider's address, sign-in or
+  sign-up policy, client-address trust or alert routing; changes to the signup
+  allowlist; and making a [join code](join-codes.md).
 - An administrator's own sign-in: authenticator, recovery-code, single sign-on,
   email or mobile changes.
+- Any change that needs confirming, when the confirmation is refused: a wrong
+  password, too many attempts, or `ADMIN_TOKEN`, which can't confirm.
 
 An address is an IPv4 address or an IPv6 /64. A card lists up to 20 findings
 (who, what, from where, when) and counts the rest. Each finding is reported
@@ -610,11 +630,11 @@ the held categories; an empty list pages everything and keeps the report.
 Until the first administrator exists, the backend refuses every sign-up, by
 email or phone.
 
-1. Read the setup code from the backend log. It survives restarts until setup
+1. Read the setup code from the gateway log. It survives restarts until setup
    completes and is logged at every start, whatever `LOG_LEVEL` is:
 
    ```bash
-   docker logs hybridinference-backend 2>&1 | grep 'setup code'
+   docker logs hybridinference-gateway 2>&1 | grep 'setup code'
    ```
 
 2. Open the console; every page redirects to `/setup` until you're done.
@@ -622,7 +642,7 @@ email or phone.
    no email and signs in by username; it can add one later in
    **Account Settings → Email Address** once mail works.
 
-Anyone who can read the backend log or the database can create this account,
+Anyone who can read the gateway log or the database can create this account,
 so keep both private. Wrong codes are limited to ten per client address per 15
 minutes, but the right code always works. Afterwards you can close signup with the `signup_enabled` runtime
 setting.
@@ -639,9 +659,11 @@ tries, and attempts count before the password is checked:
 A browser that signed in to the account before has a device cookie
 (`<REFRESH_TOKEN_COOKIE_NAME>_device` without any `__Host-` or `__Secure-`
 prefix, valid 180 days, invalidated by changing `JWT_SECRET_KEY`) and five
-attempts per 15 minutes of its own, so others' guesses can't lock it out. Other
-browsers share their address's limits, and behind the bundled console every
-browser has the same address unless the gateway trusts your edge's header
+attempts per 15 minutes of its own, so others' guesses can't lock it out. A
+signed-in session confirming a change with the password also has five of its
+own, within its address's hourly limit. Other browsers share their address's
+limits, and behind the bundled console every browser has the same address
+unless the gateway trusts your edge's header
 ([Behind the console](trusted-proxies-and-client-ips.md#behind-the-console)).
 
 The recovery tools below need no sign-in, and `ADMIN_TOKEN`, if set, still
@@ -669,7 +691,7 @@ accounts (such as one awaiting approval) are refused; pass
 The setup administrator has no email, so reset it on the host:
 
 ```bash
-docker exec -it hybridinference-backend python -m serving.auth.reset_password <username>
+docker exec -it hybridinference-gateway python -m serving.auth.reset_password <username>
 ```
 
 It reads only the `DB_*` settings, asks for the password twice (`--generate`
@@ -684,7 +706,7 @@ Neither `.env` nor the console can fix a setting that stops sign-in. Reset it
 from the command line:
 
 ```bash
-docker exec -it hybridinference-backend python -m serving.config.manage reset JWT_ALGORITHM
+docker exec -it hybridinference-gateway python -m serving.config.manage reset JWT_ALGORITHM
 ```
 
 `list`, `get KEY`, `set KEY VALUE` and `reset KEY` validate like Admin and
@@ -719,6 +741,10 @@ spent.
 - To contain a compromised administrator now, suspend the account, which
   revokes its sessions and API keys. Send the suspension alone: a request that
   also lowers the role to `free` is refused whole and suspends nothing.
+- API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay
+  suspended after you suspend and reactivate the account, so it can't make new
+  ones. Send `{"status": "active"}` there to let the same keys work again, or
+  `DELETE /admin/api-keys/{user_id}` to revoke them.
 
 Roles other than `free` stay as you set them.
 
@@ -849,7 +875,7 @@ In your own deploy script:
 - Migrate with the same image, by digest, that you start. Images with versioned
   migrations have the label `org.hybridinference.schema.migrations=alembic`.
 - Once the database has a compatibility floor (`python -m migrations status`),
-  never start an unlabelled backend image, even to roll back: it ignores the
+  never start an unlabelled gateway image, even to roll back: it ignores the
   floor and creates its own tables. `make rollback` and a failed
   `make deploy`'s restore refuse them.
 - Use a one-off container with `--no-deps`, after checking the database is

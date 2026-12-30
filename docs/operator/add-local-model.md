@@ -2,7 +2,9 @@
 
 The gateway can route to any OpenAI-compatible server you run: vLLM, SGLang,
 Ollama or your own. It sends chat to `/v1/chat/completions`, and embeddings
-(`model_type: embedding`) to `/v1/embeddings`. Hosted providers are in
+(`model_type: embedding`) to `/v1/embeddings`. A base model, which has no chat
+template, takes `model_type: completion` and is served on `/v1/completions`
+only, through a `vllm` or `sglang` route. Hosted providers are in
 [Adding a New Model](adding-models.md).
 
 ## Step 1: Start the local model server
@@ -233,7 +235,7 @@ pooled by kind, so one `LOCAL_API_KEY` serves both.
   others keep serving.
 - `provider_display_name` alone renames a provider without splitting it.
 - If a custom provider from Routing → Providers already uses the label, it
-  keeps its keys and target and the backend logs an error at startup; rename
+  keeps its keys and target and the gateway logs an error at startup; rename
   the label.
 - Old rows keep the old label until they age out of `provider_hourly_stats`
   (30 days).
@@ -679,7 +681,8 @@ cluster address, or a name that resolves to one or not at all). Declare
 
 The gateway fetches only `http` and `https` URLs on public addresses, up to
 20 MiB per file and 32 MiB per request, within 30 seconds, from servers that
-accept within 10 seconds and send something at least every 10 seconds.
+accept within 10 seconds and send something at least every 10 seconds. A file
+counts toward the 32 MiB each time the request names it.
 Anything else, or a fetch that would push in-flight media past 320 MiB in
 total, 32 MiB for one caller or 160 MiB across requests without a caller
 identity, gets a `400` identifying the message and part; the client can send

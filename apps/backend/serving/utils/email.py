@@ -1,12 +1,14 @@
 """Email sending utilities for user verification and password reset."""
 
 import html as html_lib
+import re
 import smtplib
 import socket
 import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
+from string import Formatter
 from typing import Literal
 from urllib.parse import quote
 
@@ -288,6 +290,8 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
             server.login(config["user"], config["password"])
             stage = "send"
             server.send_message(msg)
+            # The server has it. A connection that then ends badly changes nothing.
+            stage = "sent"
 
         logger.info(f"Email sent successfully to {to_email}")
         return EmailDelivery(True)
@@ -315,12 +319,35 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
         )
 
     except Exception as e:
+        if stage == "sent":
+            logger.info(f"Email sent to {to_email}; the SMTP connection then ended badly: {e}")
+            return EmailDelivery(True)
         logger.error(f"Failed to send email to {to_email}: {e}")
         return EmailDelivery(
             False,
             _smtp_failure(e, stage, where, str(config["from_email"])),
             _smtp_failure_kind(e, stage, str(config["from_email"])),
+            address_invalid=_smtp_address_invalid(e),
         )
+
+
+#: Enhanced status codes (RFC 3463, RFC 7505) that say the recipient's address
+#: is undeliverable. Others a server answers ``RCPT`` with are about a limit, a
+#: policy, or the sender (``5.1.8``).
+_SMTP_BAD_ADDRESS = re.compile(rb"\s*5\.1\.(?:1|2|3|6|10)\b")
+
+
+def _smtp_address_invalid(error: Exception) -> bool:
+    """Whether the server reported the recipient's address itself as undeliverable.
+
+    Only an enhanced status code tells: servers also refuse a recipient with a
+    bare 550 at a sending limit, or because of the sender or the relay.
+    """
+    return (
+        isinstance(error, smtplib.SMTPRecipientsRefused)
+        and bool(error.recipients)
+        and all(_SMTP_BAD_ADDRESS.match(text) for _code, text in error.recipients.values())
+    )
 
 
 def _smtp_failure_kind(error: Exception, stage: str, sender: str) -> DeliveryFailure:
@@ -1146,12 +1173,9 @@ Review at: {admin_url}
 # ── Broadcast email templates ──────────────────────────────────────────────
 
 # Shared markdown renderer for custom broadcast bodies. CommonMark base plus a
-# few GFM-ish niceties (autolinks, soft-break-as-<br>, tables, strikethrough).
-_md = (
-    MarkdownIt("commonmark", {"linkify": True, "breaks": True})
-    .enable("table")
-    .enable("strikethrough")
-)
+# few GFM-ish niceties (soft-break-as-<br>, tables, strikethrough). A bare URL
+# stays text: only <https://...> and [text](url) become links.
+_md = MarkdownIt("commonmark", {"breaks": True}).enable("table").enable("strikethrough")
 
 
 def render_markdown_email(markdown_src: str) -> tuple[str, str]:
@@ -1236,6 +1260,21 @@ EMAIL_TEMPLATES: dict[str, dict[str, str]] = {
 }
 
 
+def missing_template_vars(template_key: str, template_vars: dict) -> list[str]:
+    """The placeholders of a template that *template_vars* leaves without a value, in order."""
+    names = {
+        name: None
+        for part in EMAIL_TEMPLATES[template_key].values()
+        for _, name, _, _ in Formatter().parse(part)
+        if name and name != "site_name"
+    }
+    return [
+        name
+        for name in names
+        if template_vars.get(name) is None or not str(template_vars[name]).strip()
+    ]
+
+
 def render_broadcast_template(
     template_key: str | None,
     template_vars: dict,
@@ -1251,6 +1290,9 @@ def render_broadcast_template(
     when ``custom_body_markdown`` is non-empty it is rendered to HTML (and its
     stripped source used as the plaintext), overriding ``custom_body_html`` /
     ``custom_body_text``. Otherwise the custom HTML/text are passed through.
+
+    A template's values are text: they are escaped in its HTML. A value that is
+    missing leaves its placeholder (:func:`missing_template_vars`).
 
     Raises:
         ValueError: If template_key is provided but not in EMAIL_TEMPLATES.
@@ -1275,8 +1317,9 @@ def render_broadcast_template(
     tmpl = EMAIL_TEMPLATES[template_key]
     # site_name last so template callers cannot spoof the operator identity.
     safe = _SafeDict({**template_vars, "site_name": get_site_identity().name})
+    safe_html = _SafeDict({key: html_lib.escape(str(value)) for key, value in safe.items()})
     return {
         "subject": tmpl["subject"].format_map(safe),
-        "body_html": tmpl["body_html"].format_map(safe),
+        "body_html": tmpl["body_html"].format_map(safe_html),
         "body_text": tmpl["body_text"].format_map(safe),
     }

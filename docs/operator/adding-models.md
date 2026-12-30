@@ -18,7 +18,7 @@ and other metadata **Create model** doesn't offer.
 
 A catalog change applies after `make restart s=backend`. A route's context,
 output limit, image input, tool support and reasoning-effort map, edited in
-**Admin → Routing → Routes**, apply live in every backend process; the catalog
+**Admin → Routing → Routes**, apply live in every gateway process; the catalog
 only sets their defaults ([Routing tab](configuration.md#routing-tab)).
 Reference credentials, browser session cookies included, as `${NAME}` secret
 settings: the catalog refuses inline ones.
@@ -36,6 +36,11 @@ differ between inputs. Test each route as the only route of a separate
 admin-only model, because embedding models try routes in order and ignore
 `X-Route-Pin`.
 
+For a `model_type: completion` model, skip the reasoning items and the tool,
+image and structured-output tests. Run the other checks through
+`/v1/completions` with prompts to continue, such as `The capital of France is`,
+and check that `/v1/chat/completions` answers `400`.
+
 ### Before you test
 
 - Use a test deployment if you have one.
@@ -43,8 +48,8 @@ admin-only model, because embedding models try routes in order and ignore
   **Connect GPU server** start models that way; a catalog entry without
   `required_role` is open at once ([defaults](#model-fields)).
 - Use an id that `API_KEY_AUTHORIZATION_RESERVED_MODELS` doesn't reserve. A
-  reserved id reaches that application's users regardless of role, and nobody
-  else can call it, admins included.
+  reserved id reaches that application's users regardless of role, so they could
+  call the model before it passes.
 - Batch catalog edits and restart once per round of tests. Only route edits in
   **Routes** apply live, and a restart can cut requests in flight.
 - Test one route at a time, because fallback hides a dead route. With an admin
@@ -153,7 +158,7 @@ admin-only model, because embedding models try routes in order and ignore
   passes any level on while the route has no map. Record which are accepted and
   the median reasoning length over a few samples of a question that needs
   thought.
-- Set `reasoning_efforts` to the levels every route accepted; `/v1/models`
+- In the default mode, set `reasoning_efforts` to the levels every route accepted; `/v1/models`
   lists only those. `/v1/chat/completions` and `/v1/responses` don't enforce
   the list, so to refuse other levels or rename them, use a
   `reasoning_effort_map` that includes `medium` (OpenAI's default) and `high`
@@ -187,8 +192,8 @@ are always forwarded. Chat Completions also takes `max_completion_tokens`,
 OpenAI's newer name for `max_tokens`, and forwards the smaller of the two as
 `max_tokens`. On OpenAI-compatible routes, `seed`, `top_k`, `min_p`,
 the penalties, `logprobs` with `top_logprobs` or vLLM's `logprob_token_ids`,
-`reasoning_effort` and `thinking` are forwarded only when `supported_params`
-lists them, except that a route with a
+`reasoning_effort`, `thinking` and `parallel_tool_calls` (with `tools`) are
+forwarded only when `supported_params` lists them, except that a route with a
 [map](#mapping-reasoning-effort-levels-on-a-route) always forwards
 `reasoning_effort`. Unlike the others, `logprob_token_ids` is never dropped. A
 Chat Completions request that carries it gets a 400 unless the model lists it
@@ -222,7 +227,8 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
   ([defaults](#model-fields)).
 - Make sure the route asks for stream usage. Without it, the gateway estimates
   a finished stream from its visible text and misses cached and reasoning
-  tokens, and `api_logs` doesn't flag the estimate.
+  tokens, and `api_logs` doesn't flag the estimate. A non-streaming reply
+  without usage is estimated the same way.
   `include_usage_in_stream` is on for `deepseek`, `zai`, `kimi`, `minimax`,
   `vllm` and `sglang`, and OpenRouter always asks. For any other kind, stream
   one request straight to the upstream with
@@ -238,7 +244,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 
 ### Opening the model
 
-- After the restart, look in the backend log for `Registered N routes` and any
+- After the restart, look in the gateway log for `Registered N routes` and any
   warning about the model; the line appears even when a model is skipped. Read
   the model's `/v1/models` entry with an admin key. It shows the smallest
   context and output limit across routes, tools if any route has them, and
@@ -262,8 +268,12 @@ Delete the model's last route in **Admin → Routing**. The model leaves
 `MODEL_CATALOG`, stops serving at once, drops out of other processes at their
 next refresh and isn't registered at the next start. Admin asks you to confirm
 with a code, your password or a fresh single sign-on; `ADMIN_TOKEN` can't.
-Deleting a route while others remain only hides it, and **Restore** brings it
-back.
+
+When other routes remain, deleting a catalog route stops traffic to it and
+hides it from both the route list and **Add provider**. The gateway still
+reserves its IDs. The console cannot undo this deletion. For a temporary
+pause, use **Disable** and then **Enable**. Runtime-added routes are deleted
+permanently and can be added again.
 
 ## Verify it through the gateway
 
@@ -295,7 +305,7 @@ are in [Route configuration](#route-configuration).
 | `base_url` | string | required here or on every route | API base URL |
 | `api_key` | string | | API key, as a `${NAME}` reference |
 | `provider_model_id` | string | `id` | Model name sent upstream |
-| `model_type` | string | `chat` | `chat` or `embedding` (alias `type`). Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
+| `model_type` | string | `chat` | `chat`, `completion` or `embedding` (alias `type`). A `completion` model, such as a base model, has no chat template. It's served on `/v1/completions` only, which needs a `vllm` or `sglang` route without `admission`. Chat Completions, Responses and Messages requests for it are refused with `400`, batched or not. Embedding models skip the weighted router and try their routes in order, until one serves the request or rejects its input (`400` or `422`) |
 | `aliases` | list[string] | | Other names for the model |
 | `quantization` | string | `bf16` | Quantization format |
 | `input_modalities` | list[string] | `["text"]` | `text`, `image` |
@@ -313,7 +323,7 @@ are in [Route configuration](#route-configuration).
 | `admission` | string | | Route-only. Set `"nimbus"` to require a lease before sending a request directly to SGLang. Set `base_url` to SGLang's `/v1` endpoint and supply `admission_lease_socket`. See [Nimbus admission](routing.md#nimbus-admission) |
 | `admission_lease_socket` | string | | Absolute Unix socket path for the Nimbus process managing this engine. Required and only valid with `admission: "nimbus"` |
 | `route_metadata` | dict | | Free-form metadata for routing strategies |
-| `pricing` | dict | zeros | `prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per 1M tokens; `request` per request; `image` per image |
+| `pricing` | dict | zeros | `prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per 1M tokens. `request` and `image` are shown in the model listings but never charged |
 | `pricing_currency` | string | `USD` | `USD` or `CNY`, for `pricing` and `pricing_schedule`; see [Accounting Currency](accounting.md) |
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |
@@ -326,10 +336,11 @@ A request is charged its route's `pricing`: one price per kind of token,
 regardless of what the request asks for. `input_cache_writes` is a five-minute
 cache write, and no price depends on prompt length. So the native Anthropic
 adapter refuses anything Anthropic bills higher, such as a one-hour cache or
-fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)).
-A provider that bills long prompts at a higher rate is still charged at these
-prices, so enter its long-prompt rate, or long prompts cost you more than the
-gateway charges for them.
+fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)),
+and an OpenAI-compatible route refuses a one-hour cache marker in a chat
+request. A provider that bills long prompts at a higher rate is still charged at
+these prices, so enter its long-prompt rate, or long prompts cost you more than
+the gateway charges for them.
 
 A model also takes `route` (below), `router` and `router_params`
 ([Choosing a router per model](routing.md#choosing-a-router-per-model)), and
@@ -350,7 +361,10 @@ Anthropic shape (an `anthropic-version` header, or `/anthropic/v1/models`) as
 `capabilities.effort` with `supported` plus `{"supported": true|false}` for
 each of `low`, `medium`, `high`, `xhigh` and `max`.
 
-A value is listed only if every route delivers it. A route delivers:
+By default, the listing contains only levels that every route delivers.
+[Strict models](#strict-reasoning-selection) list the union of levels from
+enabled interactive routes in first-seen order. A route delivers the following
+levels in the default mode.
 
 1. the keys of its `reasoning_effort_map`;
 2. otherwise, on the OpenAI-compatible adapter (OpenRouter included) with
@@ -392,13 +406,69 @@ the route. Keys are public levels: what clients send as `reasoning_effort`,
   client's level.
 - The route always forwards `reasoning_effort`, regardless of
   `supported_params`, and ignores `reasoning_efforts`.
-- No level in the request means none is sent; the gateway adds no default.
+- By default, a request without a level leaves the choice to the upstream.
   Claude Code sends `output_config.effort: high` when its user chose nothing.
 
 Maps are route-only and only on OpenAI-compatible kinds (a configuration error
 on `anthropic`, `claude` or `gemini`). Keys and values are up to 32 letters,
 digits, `_`, `.` or `-`. Admins can also set them in the console
 ([Routing tab](configuration.md#routing-tab)).
+
+### Strict reasoning selection
+
+Set `strict_reasoning` to `true` on a chat model in `MODEL_CATALOG` to restrict
+each request to endpoints that support its level. Leave it off during a rolling
+upgrade until all workers support this setting. Every enabled non-lab route
+must use an OpenAI-compatible adapter with a map or matching preset.
+An optional model field, `default_reasoning_effort`, supplies a public level
+when neither the caller nor Auto supplies one. At least one configured non-lab
+route must support it. Disabling its last serving route or setting that
+route's weight to zero keeps the default configured but removes it from
+the available levels. Requests that rely on that default receive 503 until
+a route returns. Other supported levels remain available.
+
+For example, a route with `"reasoning_effort_map": {"none":"none","high":"xhigh"}`
+accepts Off and High. A second route with only `{"high":"high"}` may serve High
+and cannot take an Off request, even after the first route fails. The public
+catalog lists both `none` and `high`. A disabled or batch-only lab route
+cannot add a choice to this list.
+
+The OpenAI listing includes `reasoning.default_effort` for strict models.
+A null value means there is no model default. Playground shows **Auto**
+to omit the control and **Off** only when `none` is offered. Off sends
+`reasoning_effort: "none"` in Chat, `reasoning.effort: "none"` in Responses,
+and `thinking: {"type": "disabled"}` in Messages. Anthropic listings keep
+their five effort flags and never include `none` as an effort level.
+
+In Admin, check **Reasoning coverage** before saving a mapping. A single
+route has no fallback for that level. A cloud-only level may incur provider
+charges. Counts describe configured coverage, independent of current health,
+request-specific restrictions and provider quotas.
+
+Declare `none` only after verifying the engine actually disables thinking.
+For endpoints with a different switch, set `reasoning_off_mode` on that route
+or in its capability override. Removing `none` from an Admin mapping
+deactivates the saved switch. Restoring that level reuses the switch.
+Chat also recognizes `chat_template_kwargs.thinking=false` and
+`chat_template_kwargs.enable_thinking=false` as Off. Conflicting
+switches return 400 before dispatch.
+
+| Mode | Upstream control | Nimbus admission |
+|---|---|---|
+| `effort_none` (default) | `reasoning_effort` with the mapped value of `none` | Yes |
+| `template_thinking_false` | `chat_template_kwargs.thinking=false` | Yes |
+| `template_enable_thinking_false` | `chat_template_kwargs.enable_thinking=false` | Yes |
+| `thinking_disabled` | `thinking.type=disabled` | No |
+| `reasoning_disabled` | `reasoning.enabled=false` | No |
+
+A resolved choice replaces conflicting reasoning controls in `extra_body`.
+Other template options stay intact. A level and its input modalities must
+fit the same endpoint within the caller's routing and batch restrictions.
+An unsupported combination returns 400. A temporary outage of the eligible
+endpoints returns 503 before streaming starts. A request already sent
+upstream retains the existing provider error and stream semantics.
+Native budgets and adaptive thinking have no strict effort mapping and
+are refused on strict models.
 
 ### Deployment presets
 
@@ -597,6 +667,7 @@ profile.
 | `kimi` | OpenAI-compat | Moonshot/Kimi pay-per-token API under `/v1` (Kimi usage profile) |
 | `zai` | OpenAI-compat | Z.AI's API under `/api/paas/v4/`; the profile appends `/chat/completions` without another version segment |
 | `minimax` | OpenAI-compat | MiniMax API (MiniMax usage profile) |
+| `opencode_go` | OpenAI-compat | OpenCode Go, OpenCode's subscription, for your own use only. See [OpenCode Go routes](#opencode-go-routes) |
 | `openrouter` | Custom | OpenRouter; `openrouter[<slug>]` pins one upstream. See [OpenRouter routes](#openrouter-routes) |
 | `gemini` | Custom | Google Gemini API |
 | `claude` | Custom | Anthropic Claude via Google Vertex |
@@ -655,9 +726,59 @@ Errors follow the normal fallback and
 - 401 (a rejected key) and 407 (an egress proxy) count against the circuit and
   page. If every request gets 401, fix the key in
   **Admin → Routing → Providers**.
-- 402 and 403 don't count by themselves, but in an `api_keys:` pool they rotate
-  and then mute the key, so an account out of credit soon opens the circuit.
+- 402 and 403 don't count against the circuit. Providers also use them to
+  refuse a single request, so in an `api_keys:` pool the request tries the other
+  keys, and a key is muted for that caller alone until a second caller has been
+  refused too. When the account is out of credit, the route answers 429 until a
+  mute ends.
 - 403 doesn't page, because providers also use it to refuse single requests.
+
+## OpenCode Go routes
+
+[OpenCode Go](https://opencode.ai/docs/go/) is a subscription you call with an
+API key. Its [terms](https://opencode.ai/legal/terms-of-service) allow only your
+own internal use, not use for a third party or resale. Use it on a gateway you
+run for yourself, never on one that serves other people. `required_role: admin`
+keeps its models to administrators.
+
+1. Add the key as `OPENCODE_GO_API_KEY` in **Admin → Settings** and run
+   `make restart s=backend`. **OpenCode Go** then appears as a provider in
+   **Admin → Routing**.
+2. In **Create model**, choose it, keep the base URL and set the provider model
+   id to one that `https://opencode.ai/inference/go/v1/models` lists.
+
+In `MODEL_CATALOG`, the same route is:
+
+```json
+{
+  "kind": "opencode_go",
+  "base_url": "https://opencode.ai/inference/go/openai/v1",
+  "api_key": "${OPENCODE_GO_API_KEY}",
+  "provider_model_id": "<model id>"
+}
+```
+
+The gateway also sends:
+
+- `x-opencode-session`, which Go requires. It stays the same for a whole
+  conversation: a digest of the caller and the session the client declared or,
+  without one, of the conversation's opening. The client's own session id isn't
+  sent.
+- `User-Agent: hybridinference/1.0`, because Go asks clients to name
+  themselves.
+
+It sends both to any OpenAI-compatible route on `opencode.ai`, so Go also works
+as a custom provider added in **Admin → Routing → Providers**. A custom provider
+has no quota card.
+
+Go limits usage per 5 hours, week and month. At a limit it refuses requests:
+they fall back to the model's other routes, and the circuit alert treats it as a
+spent plan. If **Use balance** is on in your OpenCode account, Go charges your
+balance instead, and the gateway can't see that.
+
+**Admin → Routing → Providers → Quotas** shows how much of each limit a key has
+used and when it resets, read from OpenCode when you open or refresh the page.
+These are percentages, so RouteWise can't use them as a quota source.
 
 ## Troubleshooting
 

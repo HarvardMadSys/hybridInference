@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  LIVE_TONE_PILL,
   batchLiveState,
   batchProblems,
   gpuJobState,
@@ -36,7 +35,6 @@ function model(overrides: Partial<BatchHealthModel> = {}): BatchHealthModel {
     paused: 0,
     held: 0,
     retrying: 0,
-    ready_owners: 0,
     oldest_ready_at: null,
     next_retry_at: null,
     interactive: 0,
@@ -76,13 +74,11 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: { free: 8, pro: 0 },
-    recent_seconds: 3600,
     models: [],
     workers: [
       { worker_id: 'host:1:abc', running: 0, stalled: 0, lease_expires_at: null, seen_at: NOW },
     ],
     paused: [],
-    recent: [],
     this_worker: worker(),
     ...overrides,
   };
@@ -161,17 +157,6 @@ function batch(overrides: Partial<ConsoleBatch> = {}): ConsoleBatch {
   };
 }
 
-describe('LIVE_TONE_PILL', () => {
-  it('colours every tone', () => {
-    expect(Object.keys(LIVE_TONE_PILL).sort()).toEqual([
-      'blocked',
-      'neutral',
-      'running',
-      'waiting',
-    ]);
-  });
-});
-
 describe('gpuJobState', () => {
   it('puts a pending job’s reason in words and keeps the scheduler’s own for a title', () => {
     const state = gpuJobState(
@@ -244,10 +229,6 @@ describe('gpuJobState', () => {
       since: NOW - HOUR,
     });
     expect(serving(NOW - MIN).detail).toBeUndefined();
-  });
-
-  it('says an idle model has no job', () => {
-    expect(gpuJobState(hostModel(), NOW)).toEqual({ kind: 'none', label: 'No job', raw: 'idle' });
   });
 
   it('goes by the jobs when the host reports a state of its own', () => {

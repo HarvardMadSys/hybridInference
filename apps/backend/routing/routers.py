@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import os
 import random
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -18,11 +20,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+    from collections.abc import AsyncIterator, Callable, Container, Iterable, Sequence
 
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
 
+from routing._flags import parse_routing_flag
 from routing.backends import LeafBackend
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
 from routing.endpoint_health import (
@@ -43,7 +46,7 @@ from routing.offload import (
 from routing.prefill_load import (
     PrefillLease,
     PrefillLoadTracker,
-    _env_int,
+    _parse_non_negative_int,
     conversation_fingerprint,
     estimate_prefill_tokens,
     priority_for_prefill,
@@ -54,13 +57,13 @@ from routing.route_table import EffectiveRoute, RouteTableSnapshot
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
     chunk_buffer_size,
+    close_stream,
     has_non_empty_content,
 )
 from routing.telemetry import adapter_pricing_snapshot, failed_attempt, routing_chunk
-from serving.adapters.upstream_limiter import EngineHold
-from serving.config.app_config import config_value, on_change
+from serving.adapters import attempt_context
+from serving.adapters.upstream_limiter import EngineDeclined, EngineHold
 from serving.exceptions import operator_safe_error
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -204,8 +207,6 @@ class RouteConfig:
     published: bool = True
     # The stored local engine is waiting on DNS. Keep Nimbus cloud policy active.
     nimbus_local_pending: bool = False
-    # A committed Nimbus policy cannot yet be enforced by this worker.
-    nimbus_policy_blocked: bool = False
 
 
 @dataclass(kw_only=True)
@@ -278,16 +279,6 @@ class _Affinity:
 # ============================================================================
 
 
-def current_affinity_key() -> str | None:
-    """Return the caller identity for this request, or None.
-
-    Read independently of ``AFFINITY_ENABLED``: prefill accounting uses it to
-    recognize a warm continuation, which stays useful even where sticky routing
-    itself is switched off.
-    """
-    return req_ctx.get().get("affinity_key") or None
-
-
 AFFINITY_TTL_SECONDS: float = 300.0
 AFFINITY_SWEEP_THRESHOLD: int = 1000
 AFFINITY_SWEEP_INTERVAL_SECONDS: float = 60.0
@@ -307,19 +298,47 @@ AFFINITY_ENABLED: bool = True
 AFFINITY_MAX_AGE_SECONDS: float = float(24 * 60 * 60)
 
 
-def _load_affinity_settings() -> None:
-    """Read ``ROUTING_AFFINITY_ENABLED`` and ``ROUTING_AFFINITY_MAX_AGE_SEC``.
+@dataclass(frozen=True, slots=True)
+class AffinitySettings:
+    """Typed configuration for per-caller session affinity."""
 
-    Run at import and again after every configuration change, so both apply
-    to the next routing decision.
-    """
+    enabled: bool = True
+    max_age_seconds: float = float(24 * 60 * 60)
+
+
+def load_affinity_settings_from_lookup(
+    lookup: Callable[[str], str | None],
+) -> AffinitySettings:
+    """Build :class:`AffinitySettings` from a ``key -> raw str | None`` lookup."""
+    return AffinitySettings(
+        enabled=parse_routing_flag(lookup("ROUTING_AFFINITY_ENABLED"), default=True),
+        max_age_seconds=float(
+            _parse_non_negative_int(
+                "ROUTING_AFFINITY_MAX_AGE_SEC",
+                lookup("ROUTING_AFFINITY_MAX_AGE_SEC"),
+                24 * 60 * 60,
+            )
+        ),
+    )
+
+
+def apply_affinity_settings(settings: AffinitySettings) -> None:
+    """Apply *settings* to the module-level affinity knobs."""
     global AFFINITY_ENABLED, AFFINITY_MAX_AGE_SECONDS
-    AFFINITY_ENABLED = config_value("ROUTING_AFFINITY_ENABLED", "1") != "0"
-    AFFINITY_MAX_AGE_SECONDS = float(_env_int("ROUTING_AFFINITY_MAX_AGE_SEC", 24 * 60 * 60))
+    AFFINITY_ENABLED = settings.enabled
+    AFFINITY_MAX_AGE_SECONDS = settings.max_age_seconds
 
 
-_load_affinity_settings()
-on_change(_load_affinity_settings)
+def _load_affinity_settings_from_env() -> AffinitySettings:
+    """Read initial ``ROUTING_AFFINITY_*`` values from the environment."""
+    env_values = {
+        "ROUTING_AFFINITY_ENABLED": os.getenv("ROUTING_AFFINITY_ENABLED"),
+        "ROUTING_AFFINITY_MAX_AGE_SEC": os.getenv("ROUTING_AFFINITY_MAX_AGE_SEC"),
+    }
+    return load_affinity_settings_from_lookup(env_values.get)
+
+
+apply_affinity_settings(_load_affinity_settings_from_env())
 
 
 def _affinity_expiry(created_at: float, now: float) -> float:
@@ -478,6 +497,42 @@ def _select_surfaced_error(attempts: Sequence[_RouteAttempt]) -> _RouteAttempt:
     ``_REQUEST_DESCRIBING_STATUSES`` for why a fallback's 403 or 429 must not.
     """
     return attempts[select_surfaced_error([attempt.error for attempt in attempts])]
+
+
+def drop_tracebacks(
+    errors: Iterable[BaseException | None], *, keep: Container[int] = frozenset()
+) -> None:
+    """Drop the tracebacks of these errors, and of the errors that led to them.
+
+    For errors nothing reports any more: see :func:`release_errors` for what a
+    traceback keeps. Those whose ids are in *keep* stay as they are.
+    """
+    links = [*errors]
+    while links:
+        link = links.pop()
+        if link is not None and link.__traceback__ is not None and id(link) not in keep:
+            link.__traceback__ = None
+            links += (link.__cause__, link.__context__)
+
+
+def release_errors(errors: Iterable[BaseException]) -> None:
+    """Drop the tracebacks of failed attempts' errors, but not of one the request ends with.
+
+    A traceback keeps every frame its error passed through, with the prompt in
+    some of them, and the HTTP library can keep an error in one of those frames:
+    a cycle that would hold the request until a full garbage collection. The error
+    a request ends with, and those that led to it, are left to the log. The surface
+    that answers with it drops them after that (:func:`drop_tracebacks`).
+    """
+    ending = sys.exception()
+    keep: set[int] = set()
+    links = [ending if isinstance(ending, Exception) else None]
+    while links:
+        link = links.pop()
+        if link is not None and id(link) not in keep:
+            keep.add(id(link))
+            links += (link.__cause__, link.__context__)
+    drop_tracebacks(errors, keep=keep)
 
 
 def _reported_attempts(attempts: Sequence[_RouteAttempt]) -> list[_RouteAttempt]:
@@ -660,7 +715,11 @@ def _raise_surfaced_error(
         routing.setdefault("fallback", True)
     _mark_offload(routing, attempts)
     setattr(exc, _DISPATCH_WALK, walk)
-    raise exc
+    try:
+        raise exc
+    finally:
+        # The traceback holds this frame; see ``FixedRouter.chat_completion``.
+        del exc, selected, reported
 
 
 # How upstreams word "this prompt does not fit the model's context window".
@@ -744,20 +803,19 @@ def _window_cannot_fit(adapter: BaseAdapter, refused_window: int | None) -> bool
     return window is not None and window <= refused_window
 
 
-def _serves_caller(adapter: BaseAdapter) -> bool:
+def _serves_caller(adapter: BaseAdapter, *, caller_role: str | None = None) -> bool:
     """Return whether ``adapter`` holds a key the current caller may spend right now.
 
-    Asked of the adapter itself (``has_capacity_for_role``), with the role its key
-    pool reads when the request is sent (``req_ctx.USER_ROLE``; absent for an
-    unrestricted internal caller), so the answer is the one ``KeyPool.acquire``
-    will give: a key reserved above the caller's tier does not count, and neither
-    does one in cooldown. An adapter without the method reserves nothing.
+    Asked of the adapter itself (``has_capacity_for_role``), with the caller's
+    role from ``RoutingRequestOptions.caller_role`` (absent for an unrestricted
+    internal caller), so the answer is the one ``KeyPool.acquire`` will give: a
+    key reserved above the caller's tier does not count, and neither does one in
+    cooldown. An adapter without the method reserves nothing.
     """
     has_capacity = getattr(adapter, "has_capacity_for_role", None)
     if not callable(has_capacity):
         return True
-    role = req_ctx.get().get(req_ctx.USER_ROLE)
-    return bool(has_capacity(role if isinstance(role, str) and role else None))
+    return bool(has_capacity(caller_role if isinstance(caller_role, str) and caller_role else None))
 
 
 def _skips_for_context_window(
@@ -947,7 +1005,7 @@ class _PrimaryOffload(NamedTuple):
     Attributes:
         reason: ``_routing["offload"]`` for a primary that *is* the offload route.
         deadline: The outbound-queue deadline for a primary that could still be
-            offloaded, as ``req_ctx.UPSTREAM_QUEUE_DEADLINE`` carries it.
+            offloaded, as ``attempt_context``'s ``queue_deadline`` carries it.
         policy: The model's offload policy for a primary this router may still
             offload. With ``deadline`` set too, the primary's stream gets its
             first-token wait from it (``routing.engine_wait``).
@@ -1040,7 +1098,7 @@ class _PromptAnchor:
 class _DispatchReport:
     """What the serving layer reports about one attempt's request, for this router.
 
-    Pushed as ``req_ctx.UPSTREAM_DISPATCH_WATCH`` around every attempt, streaming
+    Pushed via ``attempt_context`` as ``dispatch_watch`` around every attempt, streaming
     or not. ``serving.adapters.dispatch_watch`` reports when the request waits in
     the gateway (``on_queued``: a remote-media fetch, an outbound slot), when it
     leaves it (``on_sent``) and when the upstream starts answering
@@ -1094,8 +1152,8 @@ class _DispatchReport:
 class FixedRouter:
     """Weighted random routing with automatic fallback.
 
-    Drop-in replacement for FixedRouter. Selects adapters via weighted
-    random selection and tries remaining adapters on failure.
+    Selects an adapter by weighted random draw and tries the remaining ones on
+    failure.
 
     Args:
         params: Optional Pydantic ``FixedParams`` (passed by the strategy
@@ -1112,11 +1170,17 @@ class FixedRouter:
         health_registry: EndpointHealthRegistry | None = None,
         offload_policy_resolver: Any | None = None,
         route_state_resolver: Any | None = None,
+        *,
+        dispatch_gate: Any | None = None,
+        prefill_load: PrefillLoadTracker | None = None,
+        affinity_owner: FixedRouter | None = None,
     ) -> None:
         self._health_registry = (
             health_registry if health_registry is not None else EndpointHealthRegistry()
         )
+        self._dispatch_gate = dispatch_gate
         self._lock = threading.RLock()
+        self._affinity_owner: FixedRouter = affinity_owner if affinity_owner is not None else self
         self._affinity: OrderedDict[tuple[str, str], _Affinity] = OrderedDict()
         # Renewed pins capped by AFFINITY_MAX_AGE_SECONDS expire ahead of
         # younger entries in LRU order; track them in a min-heap so they are
@@ -1149,11 +1213,20 @@ class FixedRouter:
         # In-flight prefill per endpoint. Weighted-random balances request
         # counts, which lets one mega-prefill monopolize a replica while its
         # siblings idle; this is the signal that lets selection see that.
-        self._prefill_load = PrefillLoadTracker()
+        self._prefill_load = prefill_load if prefill_load is not None else PrefillLoadTracker()
         # Divergence set last announced by ``log_route_weight_divergence``.
         # None (not an empty set) means "never reported", which is what lets a
         # gateway with no overrides boot silently.
         self._logged_weight_divergence: frozenset[tuple[Any, ...]] | None = None
+
+    @property
+    def dispatch_gate(self) -> Any | None:
+        """Return the outbound security dispatch gate, if attached."""
+        return self._dispatch_gate
+
+    @dispatch_gate.setter
+    def dispatch_gate(self, value: Any | None) -> None:
+        self._dispatch_gate = value
 
     @property
     def prefill_load(self) -> PrefillLoadTracker:
@@ -1180,8 +1253,13 @@ class FixedRouter:
     def _ensure_health(self, endpoint_id: str) -> None:
         self._health_registry.ensure(endpoint_id)
 
-    def _on_success(self, endpoint_id: str) -> None:
-        self._health_registry.record_success(endpoint_id)
+    def _on_success(
+        self,
+        endpoint_id: str,
+        *,
+        caller_id: str | None = None,
+    ) -> None:
+        self._health_registry.record_success(endpoint_id, caller_id=caller_id)
 
     def _on_failure(
         self,
@@ -1191,6 +1269,8 @@ class FixedRouter:
         detail: str | None = None,
         exc: BaseException | None = None,
         charge: bool = True,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         # An endpoint failing with a 5xx or with no answer at all may have lost
         # its prefix cache (restart, OOM, a container replaced under the same
@@ -1224,6 +1304,8 @@ class FixedRouter:
             reason=reason,
             detail=detail,
             exc=exc,
+            caller_id=caller_id,
+            caller_label=caller_label,
         )
 
     _EARLY_EXPIRY_COMPACT_MIN: int = 1024
@@ -1266,23 +1348,29 @@ class FixedRouter:
         if self._early_affinity_tracked.pop(key, None) is not None:
             self._compact_early_expiries_locked()
 
-    def _drop_affinity(self, model_id: str, endpoint_id: str) -> None:
+    def _drop_affinity(
+        self,
+        model_id: str,
+        endpoint_id: str,
+        *,
+        affinity_key: str | None = None,
+    ) -> None:
         """Drop the current request's pin for ``model_id`` if it names ``endpoint_id``.
 
         ``endpoint_id`` is the endpoint that failed. A pin on another one was
         passed over for backlog and is kept, as its endpoint did not fail.
-        No-op if affinity_key is missing from req_ctx or no entry exists.
+        No-op if ``affinity_key`` is missing or no entry exists.
         """
-        affinity_key = req_ctx.get().get("affinity_key")
         if not affinity_key:
             return
-        with self._lock:
+        owner = self._affinity_owner
+        with owner._lock:
             key = (affinity_key, model_id)
-            entry = self._affinity.get(key)
+            entry = owner._affinity.get(key)
             if entry is None or entry.endpoint_id != endpoint_id:
                 return
-            del self._affinity[key]
-            self._untrack_early_expiry_locked(key)
+            del owner._affinity[key]
+            owner._untrack_early_expiry_locked(key)
 
     def _maybe_sweep_affinity_locked(self, now: float) -> None:
         """Drop expired affinity entries. Caller must hold self._lock.
@@ -1434,6 +1522,7 @@ class FixedRouter:
         policy: OffloadPolicy | None,
         *,
         refused_window: int | None = None,
+        caller_role: str | None = None,
     ) -> float | None:
         """Return the outbound-queue deadline for an attempt that could offload.
 
@@ -1451,7 +1540,7 @@ class FixedRouter:
             return None
         if _window_cannot_fit(offload, refused_window):
             return None
-        if not _serves_caller(offload):
+        if not _serves_caller(offload, caller_role=caller_role):
             return None
         if not self._health_registry.allow_request(endpoint_id_for_adapter(offload)):
             return None
@@ -1468,6 +1557,7 @@ class FixedRouter:
         required_modalities: frozenset[str] | None,
         prefill_tokens: int,
         batch: bool = False,
+        caller_role: str | None = None,
     ) -> _PrimaryOffload:
         """Return how a request's primary attempt relates to its offload route.
 
@@ -1500,7 +1590,10 @@ class FixedRouter:
                 return _PrimaryOffload(reason=OFFLOAD_LAST_RESORT)
             if not allow_fallback:
                 return _PrimaryOffload()
-            return _PrimaryOffload(deadline=self._queue_deadline(offload, policy), policy=policy)
+            return _PrimaryOffload(
+                deadline=self._queue_deadline(offload, policy, caller_role=caller_role),
+                policy=policy,
+            )
         except Exception:
             logger.error(
                 f"Offload resolution failed for model {model_id}; routing without it",
@@ -1855,9 +1948,9 @@ class FixedRouter:
         table rather than having to query the operational store to discover that
         a model with six configured routes has one live one.
 
-        Self-deduplicating on the divergence set: the refresh loops call this
-        every time a reload reports a change, and a weight that has been zero
-        for 71 days must not print a line per reload.
+        Self-deduplicating on the divergence set: the routing refresh calls this
+        every time it applied a change, and a weight that has been zero for 71
+        days must not print a line per change.
         """
         # A route the registry itself weights at zero is configuration, not
         # divergence, so it is reported by ``get_route_exclusions`` but never
@@ -2021,9 +2114,35 @@ class FixedRouter:
 
     def check_dispatch_allowed(self, model_id: str) -> None:
         """Refuse dispatch while a committed model policy cannot be enforced here."""
-        route = self.routes.get(model_id)
-        if route is not None and route.nimbus_policy_blocked:
-            raise AllCircuitsOpenError(f"Waiting for the Nimbus policy for model {model_id}")
+        if self._dispatch_gate is not None:
+            check_entry = getattr(self._dispatch_gate, "check_model_entry", None)
+            if callable(check_entry):
+                check_entry(model_id)
+
+    def _eligible_under_dispatch_gate(self, model_id: str, adapter: BaseAdapter) -> bool:
+        """Check non-request-specific security gate policies for *adapter*."""
+        gate = self._dispatch_gate
+        if gate is None:
+            return True
+        disabled_provs = getattr(gate, "disabled_providers", ())
+        if adapter.config.provider in disabled_provs:
+            return False
+        policy_fn = getattr(gate, "policy_for", None)
+        if not callable(policy_fn):
+            return True
+        policy = policy_fn(model_id)
+        if policy is None:
+            return True
+        if getattr(policy, "retired", False):
+            return False
+        rid = route_id_for_adapter(adapter)
+        epid = endpoint_id_for_adapter(adapter)
+        if rid in getattr(policy, "disabled_route_ids", ()):
+            return False
+        if epid in getattr(policy, "zero_weight_endpoint_ids", ()):
+            return False
+        allowed_rids = getattr(policy, "allowed_route_ids", None)
+        return allowed_rids is None or rid in allowed_rids
 
     def route_admin_exclusion(self, model_id: str | None, adapter: BaseAdapter) -> str | None:
         """Why an administrator took *adapter* out of *model_id*'s routing, or None.
@@ -2272,8 +2391,12 @@ class FixedRouter:
         a batch item: only then are lab routes listed.
         """
         route = self.routes.get(model_id)
-        if not route or not route.published or not route.adapters or route.nimbus_policy_blocked:
+        if not route or not route.published or not route.adapters:
             return []
+        if self._dispatch_gate is not None:
+            tb = getattr(self._dispatch_gate, "transition_block_for", None)
+            if callable(tb) and tb(model_id) is not None:
+                return []
         effective = self._get_effective_adapters(model_id, route, batch=batch)
         with self._lock:
             snapshot = list(effective)
@@ -2282,6 +2405,7 @@ class FixedRouter:
             for adapter, weight in snapshot
             if weight > 0
             and adapter_in_endpoint_scope(adapter, endpoint_scope)
+            and self._eligible_under_dispatch_gate(model_id, adapter)
             and self._health_registry.allow_request(endpoint_id_for_adapter(adapter))
         ]
         target = self._offload_target(model_id, route, eligible)
@@ -2307,6 +2431,7 @@ class FixedRouter:
         endpoint_scope: frozenset[str] | None = None,
         use_affinity: bool = True,
         batch: bool = False,
+        affinity_key: str | None = None,
     ) -> BaseAdapter | None:
         """Return the adapter automatic routing would choose, without dispatching.
 
@@ -2330,6 +2455,8 @@ class FixedRouter:
                 updated (``RoutingRequestOptions.affinity``).
             batch: Whether lab routes may be chosen
                 (``RoutingRequestOptions.batch``).
+            affinity_key: Caller identity for sticky affinity and warm-prefix
+                accounting, or ``None`` when unavailable.
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -2342,6 +2469,7 @@ class FixedRouter:
             endpoint_scope=endpoint_scope,
             use_affinity=use_affinity,
             batch=batch,
+            affinity_key=affinity_key,
         )
 
     def preferred_endpoint_for_provider(
@@ -2409,6 +2537,7 @@ class FixedRouter:
         fingerprint: str | None = None,
         use_affinity: bool = True,
         batch: bool = False,
+        affinity_key: str | None = None,
     ) -> BaseAdapter | None:
         """Select an adapter using weighted random selection with optional affinity.
 
@@ -2447,6 +2576,8 @@ class FixedRouter:
                 pin untouched; the prefill-aware draw still knows the caller.
             batch: Whether lab routes keep their weight
                 (``RoutingRequestOptions.batch``); otherwise they weigh 0.
+            affinity_key: The caller the affinity pin and the warm-prefix
+                discount belong to, when known.
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -2582,13 +2713,11 @@ class FixedRouter:
             if ordinary:
                 allowed = ordinary
 
-        affinity_key: str | None = None
-        if AFFINITY_ENABLED:
-            affinity_key = req_ctx.get().get("affinity_key") or None
+        effective_affinity_key: str | None = (affinity_key or None) if AFFINITY_ENABLED else None
         # The key whose pin this selection follows and records: none for a
         # dispatch that must leave the caller's pin alone, which still hands the
         # caller's key to the prefill-aware draw below.
-        pin_key = affinity_key if use_affinity else None
+        pin_key = effective_affinity_key if use_affinity else None
 
         # Set when a pin is passed over for backlog, so this selection does not
         # simply hand the caller straight back to the endpoint it was moved off.
@@ -2600,35 +2729,30 @@ class FixedRouter:
         # already left behind. The entry is left alone rather than dropped: it is
         # still the right answer for the next ordinary selection.
         if pin_key and not require_target:
+            owner = self._affinity_owner
             key = (pin_key, model_id)
-            with self._lock:
+            with owner._lock:
                 now = time.monotonic()
-                entry = self._affinity.get(key)
+                entry = owner._affinity.get(key)
                 if entry is not None and entry.expires_at > now:
                     for adapter, _w in allowed:
                         if endpoint_id_for_adapter(adapter) == entry.endpoint_id:
-                            # A pin is worth honoring for its prefix-cache hit,
-                            # but not into a queue: one high-volume key holding
-                            # a binding is exactly how a single replica ends up
-                            # absorbing every request while its siblings idle.
-                            # Falling through re-runs selection for this
-                            # request only; the pin stays (see below).
                             if self._prefill_load.should_keep_affinity(
                                 entry.endpoint_id, affinity_key=pin_key
                             ):
                                 new_expires = _affinity_expiry(entry.created_at, now)
                                 entry.expires_at = new_expires
-                                self._affinity.move_to_end(key)
-                                self._track_early_expiry_locked(key, new_expires, now)
+                                owner._affinity.move_to_end(key)
+                                owner._track_early_expiry_locked(key, new_expires, now)
                                 return adapter
                             avoid_endpoint_id = entry.endpoint_id
                             break
                     else:
-                        del self._affinity[key]
-                        self._untrack_early_expiry_locked(key)
+                        del owner._affinity[key]
+                        owner._untrack_early_expiry_locked(key)
                 elif entry is not None:
-                    del self._affinity[key]
-                    self._untrack_early_expiry_locked(key)
+                    del owner._affinity[key]
+                    owner._untrack_early_expiry_locked(key)
         # The pin a backlog passed over is kept, not overwritten by this
         # request's pick: the caller goes back to the endpoint holding its prefix
         # once the queue there drains, which is what ``should_keep_affinity``
@@ -2655,7 +2779,7 @@ class FixedRouter:
                         model_id,
                         targeted,
                         prefill_tokens=prefill_tokens,
-                        affinity_key=affinity_key,
+                        affinity_key=effective_affinity_key,
                         avoid_endpoint_id=None,
                         fingerprint=fingerprint,
                     ),
@@ -2673,7 +2797,7 @@ class FixedRouter:
             model_id,
             allowed,
             prefill_tokens=prefill_tokens,
-            affinity_key=affinity_key,
+            affinity_key=effective_affinity_key,
             avoid_endpoint_id=avoid_endpoint_id,
             fingerprint=fingerprint,
         )
@@ -2687,21 +2811,22 @@ class FixedRouter:
     ) -> BaseAdapter:
         """Remember ``chosen`` for this conversation and return it."""
         if affinity_key:
+            owner = self._affinity_owner
             key = (affinity_key, model_id)
-            with self._lock:
+            with owner._lock:
                 now = time.monotonic()
                 expires_at = _affinity_expiry(now, now)
-                self._affinity[key] = _Affinity(
+                owner._affinity[key] = _Affinity(
                     endpoint_id=endpoint_id_for_adapter(chosen),
                     expires_at=expires_at,
                     created_at=now,
                 )
-                self._affinity.move_to_end(key)
-                self._track_early_expiry_locked(key, expires_at, now)
-                self._maybe_sweep_affinity_locked(now)
-                while len(self._affinity) > AFFINITY_MAX_ENTRIES:
-                    evicted_key, _ = self._affinity.popitem(last=False)
-                    self._untrack_early_expiry_locked(evicted_key)
+                owner._affinity.move_to_end(key)
+                owner._track_early_expiry_locked(key, expires_at, now)
+                owner._maybe_sweep_affinity_locked(now)
+                while len(owner._affinity) > AFFINITY_MAX_ENTRIES:
+                    evicted_key, _ = owner._affinity.popitem(last=False)
+                    owner._untrack_early_expiry_locked(evicted_key)
         return chosen
 
     def _weighted_draw(
@@ -2782,6 +2907,7 @@ class FixedRouter:
         fingerprint: str | None = None,
         use_affinity: bool = True,
         batch: bool = False,
+        affinity_key: str | None = None,
     ) -> tuple[BaseAdapter | None, DispatchClaim | None]:
         """Select an adapter and claim the dispatch slot for its endpoint.
 
@@ -2825,6 +2951,7 @@ class FixedRouter:
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
                     batch=batch,
+                    affinity_key=affinity_key,
                 ),
                 None,
             )
@@ -2852,6 +2979,7 @@ class FixedRouter:
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
                 batch=batch,
+                affinity_key=affinity_key,
             )
             if preferred is not None:
                 preferred_endpoint = endpoint_id_for_adapter(preferred)
@@ -2880,6 +3008,7 @@ class FixedRouter:
                 fingerprint=fingerprint,
                 use_affinity=use_affinity,
                 batch=batch,
+                affinity_key=affinity_key,
             )
             if adapter is None:
                 return None, None
@@ -2913,8 +3042,14 @@ class FixedRouter:
         is the only unwind this path has.
         """
         try:
+            caller_role = routing_options.caller_role if routing_options is not None else None
+            model_role_exempt = (
+                routing_options.model_role_exempt if routing_options is not None else False
+            )
             return self._leaf_for(
-                self.binding_for(execution_adapter(adapter, routing_options), model_id)
+                self.binding_for(execution_adapter(adapter, routing_options), model_id),
+                caller_role=caller_role,
+                model_role_exempt=model_role_exempt,
             )
         except BaseException:
             self._health_registry.end_dispatch(claim)
@@ -2930,10 +3065,20 @@ class FixedRouter:
         """
         return binding_for_adapter(adapter, model_id=model_id)
 
-    @staticmethod
-    def _leaf_for(binding: EndpointBinding) -> LeafBackend:
+    def _leaf_for(
+        self,
+        binding: EndpointBinding,
+        *,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+    ) -> LeafBackend:
         """Return the leaf that executes ``binding``."""
-        return LeafBackend.for_binding(binding)
+        return LeafBackend.for_binding(
+            binding,
+            dispatch_gate=self._dispatch_gate,
+            caller_role=caller_role,
+            model_role_exempt=model_role_exempt,
+        )
 
     def _acquire_lease(
         self,
@@ -3041,6 +3186,15 @@ class FixedRouter:
         require_target = routing_options.require_target if routing_options is not None else False
         use_affinity = routing_options.affinity if routing_options is not None else True
         batch = routing_options.batch if routing_options is not None else False
+        caller_role = routing_options.caller_role if routing_options is not None else None
+        model_role_exempt = (
+            routing_options.model_role_exempt if routing_options is not None else False
+        )
+        affinity_key = (
+            (routing_options.affinity_key or None) if routing_options is not None else None
+        )
+        caller_id = routing_options.caller_id if routing_options is not None else None
+        caller_label = routing_options.caller_label if routing_options is not None else None
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
@@ -3049,7 +3203,6 @@ class FixedRouter:
             tools=params.get("tools"),
             response_format=params.get("response_format"),
         )
-        affinity_key = current_affinity_key()
         # Which conversation this is, so a caller's unrelated prompt cannot
         # inherit another's warm-prefix discount (see _dispatch_priority).
         fingerprint = conversation_fingerprint(
@@ -3076,6 +3229,7 @@ class FixedRouter:
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
                     batch=batch,
+                    affinity_key=affinity_key,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -3115,24 +3269,27 @@ class FixedRouter:
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
             batch=batch,
+            caller_role=caller_role,
         )
+        # Emptied on every exit: an attempt's error holds this frame through its
+        # traceback, so a frame that kept the errors would keep the whole request
+        # until a full garbage collection.
+        attempts: list[_RouteAttempt] = []
         try:
             endpoint_id = endpoint_id_for_adapter(primary)
             if primary_plan.reason is not None:
                 self._log_offload(model_id, primary, primary_plan.reason, primary_plan.policy, ())
-            with req_ctx.push(
+            with attempt_context.push_attempt_state(
                 model=model_id,
                 provider=execution.config.provider,
-                **{
-                    req_ctx.UPSTREAM_PRIORITY: self._dispatch_priority(
-                        execution, endpoint_id, prefill_tokens, affinity_key, fingerprint, messages
-                    ),
-                    req_ctx.UPSTREAM_QUEUE_DEADLINE: primary_plan.deadline,
-                    req_ctx.UPSTREAM_DISPATCH_WATCH: primary_report,
-                    # A response that arrives whole has no first token to give
-                    # its place at the engine up on.
-                    req_ctx.UPSTREAM_ENGINE_HOLD: None,
-                },
+                priority=self._dispatch_priority(
+                    execution, endpoint_id, prefill_tokens, affinity_key, fingerprint, messages
+                ),
+                queue_deadline=primary_plan.deadline,
+                dispatch_watch=primary_report,
+                # A response that arrives whole has no first token to give
+                # its place at the engine up on.
+                engine_hold=None,
             ):
                 self._ensure_health(endpoint_id)
                 try:
@@ -3143,7 +3300,7 @@ class FixedRouter:
                     self._prefill_load.release(lease, prefill_confirmed=True)
                 finally:
                     self._prefill_load.release(lease)
-                self._on_success(endpoint_id)
+                self._on_success(endpoint_id, caller_id=caller_id)
             # Preserve adapter-set _routing if present;
             # only set default routing if the adapter didn't provide one.
             if "_routing" not in resp:
@@ -3162,6 +3319,37 @@ class FixedRouter:
             if primary_report.sent:
                 _attribute_cancelled_chat(exc, execution, endpoint_id)
             raise
+        except AllCircuitsOpenError as circuit_exc:
+            prior_err = getattr(circuit_exc, "prior_upstream_error", None)
+            if isinstance(prior_err, Exception):
+                self._on_failure(
+                    endpoint_id_for_adapter(primary),
+                    reason="chat_exception",
+                    detail=operator_safe_error(prior_err),
+                    exc=prior_err,
+                    caller_id=caller_id,
+                    caller_label=caller_label,
+                )
+                prior_failed = [failed_attempt(execution, prior_err)]
+                prior_attempts = [
+                    _RouteAttempt(
+                        primary,
+                        prior_err,
+                        primary_plan.reason,
+                        primary,
+                        primary_report.sent,
+                    )
+                ]
+                if not hasattr(circuit_exc, "_routing"):
+                    circuit_exc._routing = {  # type: ignore[attr-defined]
+                        "provider": execution.config.provider,
+                        "base_url": execution.config.base_url,
+                        "endpoint_id": endpoint_id_for_adapter(primary),
+                        "failed_attempts": prior_failed,
+                    }
+                if isinstance(getattr(circuit_exc, "_routing", None), dict):
+                    _mark_offload(circuit_exc._routing, prior_attempts)  # type: ignore[attr-defined]
+            raise
         except Exception as primary_error:
             # Record failure for primary endpoint before attempting fallback
             self._on_failure(
@@ -3169,16 +3357,18 @@ class FixedRouter:
                 reason="chat_exception",
                 detail=operator_safe_error(primary_error),
                 exc=primary_error,
+                caller_id=caller_id,
+                caller_label=caller_label,
             )
             failed_attempts = [failed_attempt(execution, primary_error)]
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = [
+            attempts.append(
                 _RouteAttempt(
                     primary, primary_error, primary_plan.reason, primary, primary_report.sent
                 )
-            ]
+            )
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream instead of the "router"
             # sentinel — mirrors the success-path resp["_routing"] injection.
@@ -3203,14 +3393,20 @@ class FixedRouter:
             # provider, so a silent switch would produce misleading results.
             if pin_provider:
                 raise primary_error
+            # Whoever walks the fallbacks, the next request must not come back to
+            # the endpoint that failed. An admission decline is no failure of it.
+            if use_affinity and not isinstance(primary_error, EngineDeclined):
+                self._drop_affinity(
+                    model_id,
+                    endpoint_id_for_adapter(primary),
+                    affinity_key=affinity_key,
+                )
             if not allow_fallback:
                 # The caller owns the candidate order and dispatches one attempt
                 # per candidate, so walking the rest of the route here would try
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity:
-                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
             # scope and the request's modalities exactly as selection was. The
@@ -3236,7 +3432,11 @@ class FixedRouter:
                 # Resolved before the claim so a binding this router cannot honor
                 # costs no admission slot.
                 execution = execution_adapter(adapter, routing_options)
-                leaf = self._leaf_for(self.binding_for(execution, model_id))
+                leaf = self._leaf_for(
+                    self.binding_for(execution, model_id),
+                    caller_role=caller_role,
+                    model_role_exempt=model_role_exempt,
+                )
                 if adapter is primary:
                     # The primary's retry, after it was cut short for an offload
                     # route that failed. Its first attempt is off the wire, so
@@ -3259,32 +3459,31 @@ class FixedRouter:
                     )
                 fallback_report = _DispatchReport(self._prefill_load)
                 try:
-                    with req_ctx.push(
+                    with attempt_context.push_attempt_state(
                         model=model_id,
                         provider=execution.config.provider,
-                        **{
-                            req_ctx.UPSTREAM_PRIORITY: self._dispatch_priority(
-                                execution,
-                                endpoint_id,
-                                prefill_tokens,
-                                affinity_key,
-                                fingerprint,
-                                messages,
-                            ),
-                            # The offload attempt queues normally: there is
-                            # nowhere left to send it.
-                            req_ctx.UPSTREAM_QUEUE_DEADLINE: (
-                                None
-                                if offload_reason is not None
-                                else self._queue_deadline(
-                                    order.offload_pending,
-                                    offload_policy,
-                                    refused_window=refused_window,
-                                )
-                            ),
-                            req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,
-                            req_ctx.UPSTREAM_ENGINE_HOLD: None,
-                        },
+                        priority=self._dispatch_priority(
+                            execution,
+                            endpoint_id,
+                            prefill_tokens,
+                            affinity_key,
+                            fingerprint,
+                            messages,
+                        ),
+                        # The offload attempt queues normally: there is
+                        # nowhere left to send it.
+                        queue_deadline=(
+                            None
+                            if offload_reason is not None
+                            else self._queue_deadline(
+                                order.offload_pending,
+                                offload_policy,
+                                refused_window=refused_window,
+                                caller_role=caller_role,
+                            )
+                        ),
+                        dispatch_watch=fallback_report,
+                        engine_hold=None,
                     ):
                         self._ensure_health(endpoint_id)
                         # Before the transaction: a pass over the whole prompt.
@@ -3299,7 +3498,7 @@ class FixedRouter:
                             self._prefill_load.release(lease, prefill_confirmed=True)
                         finally:
                             self._prefill_load.release(lease)
-                        self._on_success(endpoint_id)
+                        self._on_success(endpoint_id, caller_id=caller_id)
                     if "_routing" not in resp:
                         resp["_routing"] = {
                             "provider": execution.config.provider,
@@ -3319,6 +3518,38 @@ class FixedRouter:
                     if fallback_report.sent:
                         _attribute_cancelled_chat(exc, execution, endpoint_id, failed_attempts)
                     raise
+                except AllCircuitsOpenError as circuit_exc:
+                    prior_err = getattr(circuit_exc, "prior_upstream_error", None)
+                    if isinstance(prior_err, Exception):
+                        attempt = _RouteAttempt(
+                            execution,
+                            prior_err,
+                            offload_reason,
+                            adapter,
+                            fallback_report.sent,
+                        )
+                        self._on_failure(
+                            endpoint_id,
+                            reason="chat_exception",
+                            detail=operator_safe_error(prior_err),
+                            exc=prior_err,
+                            charge=_charges_breaker(attempts, attempt),
+                            caller_id=caller_id,
+                            caller_label=caller_label,
+                        )
+                        failed_attempts.append(failed_attempt(execution, prior_err))
+                        attempts.append(attempt)
+                        if not hasattr(circuit_exc, "_routing"):
+                            circuit_exc._routing = {  # type: ignore[attr-defined]
+                                "provider": execution.config.provider,
+                                "base_url": execution.config.base_url,
+                                "endpoint_id": endpoint_id,
+                                "fallback": True,
+                                "failed_attempts": failed_attempts,
+                            }
+                        if isinstance(getattr(circuit_exc, "_routing", None), dict):
+                            _mark_offload(circuit_exc._routing, attempts)  # type: ignore[attr-defined]
+                    raise
                 except Exception as fallback_error:
                     attempt = _RouteAttempt(
                         execution, fallback_error, offload_reason, adapter, fallback_report.sent
@@ -3329,9 +3560,12 @@ class FixedRouter:
                         detail=operator_safe_error(fallback_error),
                         exc=fallback_error,
                         charge=_charges_breaker(attempts, attempt),
+                        caller_id=caller_id,
+                        caller_label=caller_label,
                     )
                     failed_attempts.append(failed_attempt(execution, fallback_error))
                     attempts.append(attempt)
+                    del attempt
                     refused_window = _widest_refused_window(refused_window, adapter, fallback_error)
                     order.record_failure(fallback_error, adapter)
                     if _stops_after_request_refusals(
@@ -3350,6 +3584,8 @@ class FixedRouter:
             # holding it that long costs nothing, and an early release would let
             # a second probe start while this one is still on the wire.
             self._health_registry.end_dispatch(primary_claim)
+            release_errors(attempt.error for attempt in attempts)
+            attempts.clear()
 
     async def stream_chat_completion(
         self,
@@ -3383,6 +3619,15 @@ class FixedRouter:
         require_target = routing_options.require_target if routing_options is not None else False
         use_affinity = routing_options.affinity if routing_options is not None else True
         batch = routing_options.batch if routing_options is not None else False
+        caller_role = routing_options.caller_role if routing_options is not None else None
+        model_role_exempt = (
+            routing_options.model_role_exempt if routing_options is not None else False
+        )
+        affinity_key = (
+            (routing_options.affinity_key or None) if routing_options is not None else None
+        )
+        caller_id = routing_options.caller_id if routing_options is not None else None
+        caller_label = routing_options.caller_label if routing_options is not None else None
         required_modalities = (
             routing_options.required_modalities if routing_options is not None else frozenset()
         )
@@ -3391,7 +3636,6 @@ class FixedRouter:
             tools=params.get("tools"),
             response_format=params.get("response_format"),
         )
-        affinity_key = current_affinity_key()
         # Which conversation this is, so a caller's unrelated prompt cannot
         # inherit another's warm-prefix discount (see _dispatch_priority).
         fingerprint = conversation_fingerprint(
@@ -3418,6 +3662,7 @@ class FixedRouter:
                     fingerprint=fingerprint,
                     use_affinity=use_affinity,
                     batch=batch,
+                    affinity_key=affinity_key,
                 )
                 if primary is not None:
                     lease = self._acquire_lease(primary, prefill_tokens, affinity_key, fingerprint)
@@ -3448,54 +3693,57 @@ class FixedRouter:
             required_modalities=required_modalities,
             prefill_tokens=prefill_tokens,
             batch=batch,
+            caller_role=caller_role,
         )
         # For every stream of this request, whatever its offload plan says.
         engine_queue_limit = self._engine_queue_limit(model_id)
         chunks_yielded = False
+        # The latest attempt's upstream stream; closed when this generator ends.
+        stream: AsyncIterator[Any] | None = None
         primary_report = _DispatchReport(self._prefill_load)
         primary_report.attach(lease)
+        # Emptied on every exit, as in chat_completion.
+        attempts: list[_RouteAttempt] = []
         try:
             primary_endpoint_id = endpoint_id_for_adapter(primary)
             if primary_plan.reason is not None:
                 self._log_offload(model_id, primary, primary_plan.reason, primary_plan.policy, ())
             primary_watch = self._watch_for(primary, primary_plan.policy, primary_plan.deadline)
             primary_report.watch = primary_watch
-            with req_ctx.push(
+            with attempt_context.push_attempt_state(
                 model=model_id,
                 provider=execution.config.provider,
-                **{
-                    req_ctx.UPSTREAM_PRIORITY: self._dispatch_priority(
-                        execution,
-                        primary_endpoint_id,
-                        prefill_tokens,
-                        affinity_key,
-                        fingerprint,
-                        messages,
-                    ),
-                    req_ctx.UPSTREAM_QUEUE_DEADLINE: primary_plan.deadline,
-                    req_ctx.UPSTREAM_DISPATCH_WATCH: primary_report,
-                    req_ctx.UPSTREAM_ENGINE_HOLD: self._hold_for(engine_queue_limit),
-                },
+                priority=self._dispatch_priority(
+                    execution,
+                    primary_endpoint_id,
+                    prefill_tokens,
+                    affinity_key,
+                    fingerprint,
+                    messages,
+                ),
+                queue_deadline=primary_plan.deadline,
+                dispatch_watch=primary_report,
+                engine_hold=self._hold_for(engine_queue_limit),
             ):
                 # Emit synthetic _routing chunk so completions.py can recover
                 # the upstream provider/base_url/endpoint_id for DB logging.
-                # Without this, req_ctx.push() inside this block is invisible
-                # to the parent coroutine when the stream is consumed via an
-                # asyncio.create_task reader, and api_logs ends up with
+                # Without this, attempt context pushed inside this block is
+                # invisible to the parent coroutine when the stream is consumed
+                # via an asyncio.create_task reader, and api_logs ends up with
                 # provider="router" and cost_usd=NULL.
                 first = True
+                stream = aiter(leaf.stream_chat_completion(messages, **params))
                 # Charged before the first yield so the lease brackets the whole
                 # upstream interaction: a generator abandoned after the routing
                 # chunk still unwinds through this method's finally.
                 yield routing_chunk(execution, offload=primary_plan.reason)
-                stream = aiter(leaf.stream_chat_completion(messages, **params))
                 if primary_watch is not None:
                     held = await self._await_first_token(stream, primary_watch)
                     if held and has_non_empty_content(held[-1]):
                         # The loop below's first-token bookkeeping, for a
                         # first token that arrived while it was being awaited.
                         first = False
-                        self._on_success(primary_endpoint_id)
+                        self._on_success(primary_endpoint_id, caller_id=caller_id)
                         self._prefill_load.release(lease, prefill_confirmed=True)
                     for chunk in held:
                         yield chunk
@@ -3505,7 +3753,7 @@ class FixedRouter:
                         # Providers may emit keep-alives or empty terminal chunks.
                         first = False
                         # Consider first non-empty token as a success signal for availability.
-                        self._on_success(primary_endpoint_id)
+                        self._on_success(primary_endpoint_id, caller_id=caller_id)
                         # First token means the prompt is resident and this
                         # endpoint is decoding, not prefilling. Holding the
                         # lease for the whole stream would let a long cheap
@@ -3515,6 +3763,38 @@ class FixedRouter:
                     yield chunk
                     chunks_yielded = True
             return
+        except AllCircuitsOpenError as circuit_exc:
+            prior_err = getattr(circuit_exc, "prior_upstream_error", None)
+            if isinstance(prior_err, Exception):
+                self._prefill_load.release(lease)
+                self._on_failure(
+                    endpoint_id_for_adapter(primary),
+                    reason="stream_exception",
+                    detail=operator_safe_error(prior_err),
+                    exc=prior_err,
+                    caller_id=caller_id,
+                    caller_label=caller_label,
+                )
+                prior_failed = [failed_attempt(execution, prior_err)]
+                prior_attempts = [
+                    _RouteAttempt(
+                        primary,
+                        prior_err,
+                        primary_plan.reason,
+                        primary,
+                        primary_report.sent,
+                    )
+                ]
+                if not hasattr(circuit_exc, "_routing"):
+                    circuit_exc._routing = {  # type: ignore[attr-defined]
+                        "provider": execution.config.provider,
+                        "base_url": execution.config.base_url,
+                        "endpoint_id": endpoint_id_for_adapter(primary),
+                        "failed_attempts": prior_failed,
+                    }
+                if isinstance(getattr(circuit_exc, "_routing", None), dict):
+                    _mark_offload(circuit_exc._routing, prior_attempts)  # type: ignore[attr-defined]
+            raise
         except Exception as primary_error:
             # Primary is done either way; release before the fallback attempts
             # so its backlog does not shadow it for the rest of this request.
@@ -3524,36 +3804,38 @@ class FixedRouter:
                 reason="stream_exception",
                 detail=operator_safe_error(primary_error),
                 exc=primary_error,
+                caller_id=caller_id,
+                caller_label=caller_label,
             )
             failed_attempts = [failed_attempt(execution, primary_error)]
             # Kept in step with ``failed_attempts`` because that list holds only
             # rendered strings; ``_raise_surfaced_error`` below needs the exception
             # objects to decide which failure the caller is told about.
-            attempts = [
+            attempts.append(
                 _RouteAttempt(
                     primary, primary_error, primary_plan.reason, primary, primary_report.sent
                 )
-            ]
+            )
             # Attach routing to the surfaced error so the error-log path can
             # attribute the failure to the real upstream. Unlike the
             # non-streaming twin below, this generator never gets a chance to
             # set resp["_routing"] on success, so the consumer instead tracks
             # provider via in-band routing_chunk SSE events -- but those are
-            # emitted before each fallback attempt even starts (so req_ctx is
-            # visible across the asyncio.create_task reader boundary), and
-            # the consumer keeps overwriting its provider with the latest one
-            # seen. When every attempt fails without yielding content, that
-            # leaves the last (lowest-priority) fallback attributed instead
-            # of the attempt whose error is what's actually surfaced below.
-            # Setting exc._routing here mirrors chat_completion's pattern and
-            # takes priority over the consumer's SSE-derived guess. Covers the
-            # two re-raise points below that are pinned to primary (pin mode,
-            # and a stream already committed to primary); the all-providers-
-            # failed exit may surface a fallback's error instead, and
-            # ``_raise_surfaced_error`` attaches that one's block.
-            # failed_attempts is stored by reference either way, so whichever
-            # block is surfaced reflects every fallback attempt appended after
-            # this point.
+            # emitted before each fallback attempt even starts (so routing
+            # metadata is visible across the asyncio.create_task reader
+            # boundary), and the consumer keeps overwriting its provider with
+            # the latest one seen. When every attempt fails without yielding
+            # content, that leaves the last (lowest-priority) fallback
+            # attributed instead of the attempt whose error is what's actually
+            # surfaced below. Setting exc._routing here mirrors
+            # chat_completion's pattern and takes priority over the consumer's
+            # SSE-derived guess. Covers the two re-raise points below that are
+            # pinned to primary (pin mode, and a stream already committed to
+            # primary); the all-providers-failed exit may surface a fallback's
+            # error instead, and ``_raise_surfaced_error`` attaches that one's
+            # block. failed_attempts is stored by reference either way, so
+            # whichever block is surfaced reflects every fallback attempt
+            # appended after this point.
             if not hasattr(primary_error, "_routing"):
                 primary_error._routing = {  # type: ignore[attr-defined]
                     "provider": execution.config.provider,
@@ -3569,14 +3851,20 @@ class FixedRouter:
             # Pin mode: never fallback — re-raise immediately.
             if pin_provider:
                 raise primary_error
+            # Whoever walks the fallbacks, the next request must not come back to
+            # the endpoint that failed. An admission decline is no failure of it.
+            if use_affinity and not isinstance(primary_error, EngineDeclined):
+                self._drop_affinity(
+                    model_id,
+                    endpoint_id_for_adapter(primary),
+                    affinity_key=affinity_key,
+                )
             if not allow_fallback:
                 # The caller owns the candidate order and dispatches one attempt
                 # per candidate, so walking the rest of the route here would try
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity:
-                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
             # produce a corrupt response: duplicate role/system events from
@@ -3606,7 +3894,11 @@ class FixedRouter:
                 # Resolved before the claim, for the same reason as the
                 # non-streaming loop: an unusable binding costs no probe slot.
                 execution = execution_adapter(adapter, routing_options)
-                leaf = self._leaf_for(self.binding_for(execution, model_id))
+                leaf = self._leaf_for(
+                    self.binding_for(execution, model_id),
+                    caller_role=caller_role,
+                    model_role_exempt=model_role_exempt,
+                )
                 if adapter is primary:
                     # The primary's retry: its claim goes back first, as in the
                     # non-streaming loop.
@@ -3636,27 +3928,35 @@ class FixedRouter:
                             order.offload_pending,
                             offload_policy,
                             refused_window=refused_window,
+                            caller_role=caller_role,
                         )
                     )
                     fallback_watch = self._watch_for(adapter, offload_policy, queue_deadline)
                     fallback_report.watch = fallback_watch
-                    with req_ctx.push(
+                    with attempt_context.push_attempt_state(
                         model=model_id,
                         provider=execution.config.provider,
-                        **{
-                            req_ctx.UPSTREAM_PRIORITY: self._dispatch_priority(
-                                execution,
-                                adapter_endpoint_id,
-                                prefill_tokens,
-                                affinity_key,
-                                fingerprint,
-                                messages,
-                            ),
-                            req_ctx.UPSTREAM_QUEUE_DEADLINE: queue_deadline,
-                            req_ctx.UPSTREAM_DISPATCH_WATCH: fallback_report,
-                            req_ctx.UPSTREAM_ENGINE_HOLD: self._hold_for(engine_queue_limit),
-                        },
+                        priority=self._dispatch_priority(
+                            execution,
+                            adapter_endpoint_id,
+                            prefill_tokens,
+                            affinity_key,
+                            fingerprint,
+                            messages,
+                        ),
+                        queue_deadline=queue_deadline,
+                        dispatch_watch=fallback_report,
+                        engine_hold=self._hold_for(engine_queue_limit),
                     ):
+                        first = True
+                        # Before the transaction: a pass over the whole prompt.
+                        fallback_anchor = anchors.for_endpoint(execution)
+                        with self._prefill_load.routing_transaction():
+                            lease = self._acquire_lease(
+                                adapter, prefill_tokens, affinity_key, fingerprint, fallback_anchor
+                            )
+                        fallback_report.attach(lease)
+                        stream = aiter(leaf.stream_chat_completion(messages, **params))
                         # This attempt's reason when it is the offload route,
                         # else that of an offload route that failed before it:
                         # the request was offloaded whichever route answers.
@@ -3668,20 +3968,11 @@ class FixedRouter:
                             offload=offload_reason or earlier_offload,
                             offload_endpoint_id=earlier_offload_endpoint,
                         )
-                        first = True
-                        # Before the transaction: a pass over the whole prompt.
-                        fallback_anchor = anchors.for_endpoint(execution)
-                        with self._prefill_load.routing_transaction():
-                            lease = self._acquire_lease(
-                                adapter, prefill_tokens, affinity_key, fingerprint, fallback_anchor
-                            )
-                        fallback_report.attach(lease)
-                        stream = aiter(leaf.stream_chat_completion(messages, **params))
                         if fallback_watch is not None:
                             held = await self._await_first_token(stream, fallback_watch)
                             if held and has_non_empty_content(held[-1]):
                                 first = False
-                                self._on_success(adapter_endpoint_id)
+                                self._on_success(adapter_endpoint_id, caller_id=caller_id)
                                 self._prefill_load.release(lease, prefill_confirmed=True)
                             for chunk in held:
                                 yield chunk
@@ -3689,11 +3980,43 @@ class FixedRouter:
                         async for chunk in stream:
                             if first and has_non_empty_content(chunk):
                                 first = False
-                                self._on_success(adapter_endpoint_id)
+                                self._on_success(adapter_endpoint_id, caller_id=caller_id)
                                 self._prefill_load.release(lease, prefill_confirmed=True)
                             yield chunk
                             chunks_yielded = True
                     return
+                except AllCircuitsOpenError as circuit_exc:
+                    prior_err = getattr(circuit_exc, "prior_upstream_error", None)
+                    if isinstance(prior_err, Exception):
+                        attempt = _RouteAttempt(
+                            execution,
+                            prior_err,
+                            offload_reason,
+                            adapter,
+                            fallback_report.sent,
+                        )
+                        self._on_failure(
+                            adapter_endpoint_id,
+                            reason="stream_exception",
+                            detail=operator_safe_error(prior_err),
+                            exc=prior_err,
+                            charge=_charges_breaker(attempts, attempt),
+                            caller_id=caller_id,
+                            caller_label=caller_label,
+                        )
+                        failed_attempts.append(failed_attempt(execution, prior_err))
+                        attempts.append(attempt)
+                        if not hasattr(circuit_exc, "_routing"):
+                            circuit_exc._routing = {  # type: ignore[attr-defined]
+                                "provider": execution.config.provider,
+                                "base_url": execution.config.base_url,
+                                "endpoint_id": adapter_endpoint_id,
+                                "fallback": True,
+                                "failed_attempts": failed_attempts,
+                            }
+                        if isinstance(getattr(circuit_exc, "_routing", None), dict):
+                            _mark_offload(circuit_exc._routing, attempts)  # type: ignore[attr-defined]
+                    raise
                 except Exception as fallback_error:
                     attempt = _RouteAttempt(
                         execution, fallback_error, offload_reason, adapter, fallback_report.sent
@@ -3704,9 +4027,12 @@ class FixedRouter:
                         detail=operator_safe_error(fallback_error),
                         exc=fallback_error,
                         charge=_charges_breaker(attempts, attempt),
+                        caller_id=caller_id,
+                        caller_label=caller_label,
                     )
                     failed_attempts.append(failed_attempt(execution, fallback_error))
                     attempts.append(attempt)
+                    del attempt
                     # Once this fallback provider's bytes reached the client the
                     # SSE stream has committed to it (same invariant as the
                     # primary path above). Re-raise instead of splicing yet
@@ -3757,3 +4083,10 @@ class FixedRouter:
             # hung-up client costs a *healthy* single-route model a full cooldown
             # of 503s.
             self._health_registry.end_dispatch(primary_claim)
+            release_errors(attempt.error for attempt in attempts)
+            attempts.clear()
+            # A caller that stops between chunks leaves the stream suspended, not
+            # ended. Closing it here ends the upstream request and gives back its
+            # outbound slot at once; dropping it would leave both to the event
+            # loop, some time later.
+            await close_stream(stream)

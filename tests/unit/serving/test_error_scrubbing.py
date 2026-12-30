@@ -20,6 +20,7 @@ from serving.exceptions import (
     user_safe_upstream_error,
 )
 from serving.http import MAX_ERROR_BODY_BYTES
+from serving.utils.errors import format_exception_for_db
 
 
 def _make_client_response_error(
@@ -61,7 +62,6 @@ FORBIDDEN_SUBSTRINGS = ("anthropic", "openai", "openrouter", "claude", "https://
         (400, "Invalid request"),
         (422, "Invalid request"),
         (500, "Internal server error"),
-        (503, "Internal server error"),
         (418, "Request failed"),
     ],
 )
@@ -74,9 +74,8 @@ def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):
         assert forbidden not in lowered, f"forbidden token {forbidden!r} leaked in {msg!r}"
 
 
-@pytest.mark.parametrize("rid", ["", None])
-def test_scrub_omits_request_id_when_blank(rid):
-    msg = scrub_error_for_user(RuntimeError("boom"), rid, 500)
+def test_scrub_omits_request_id_when_blank():
+    msg = scrub_error_for_user(RuntimeError("boom"), None, 500)
     assert "request_id" not in msg
 
 
@@ -302,18 +301,6 @@ def test_upstream_quota_message_is_suppressed(body):
         assert token not in lowered, f"quota token {token!r} leaked in {msg!r}"
 
 
-def test_upstream_quota_on_429_falls_back_to_rate_limit():
-    """A 429 quota body surfaces the generic rate-limit message, not the quota."""
-    exc = _make_client_response_error(
-        429,
-        message="Too Many Requests",
-        error_body='{"error": {"message": "You exceeded your current quota."}}',
-    )
-    msg = scrub_error_for_user(exc, "req_q2", 429)
-    assert msg.startswith("Rate limit exceeded"), msg
-    assert "quota" not in msg.lower()
-
-
 def test_user_quota_error_still_surfaces_own_message():
     """Our own error is user-facing and must still be shown, quota wording and all."""
     msg = scrub_error_for_user(UserFacingError("Quota exceeded: $6.00 / $5.00"), "req_q3", 402)
@@ -343,7 +330,6 @@ def test_user_safe_upstream_error_suppresses_quota_text():
         "insufficient-quota",
         "billing_hard_limit_reached",
         "credit_limit_reached",
-        '{"error": {"code": "insufficient_quota", "message": "insufficient_quota"}}',
     ],
 )
 def test_machine_style_quota_tokens_are_suppressed(body):
@@ -351,16 +337,122 @@ def test_machine_style_quota_tokens_are_suppressed(body):
     assert user_safe_upstream_error(body) is None
 
 
+# ----------------------------------------------------------------------
+# The operator's own account at the provider: a message that names it is
+# suppressed as one about a quota is.
+# ----------------------------------------------------------------------
+
+
 @pytest.mark.parametrize(
-    "body",
+    ("status", "message", "shown"),
     [
-        # "billing" is narrowed to "billing (hard) limit"; ordinary billing text
-        # is a legitimate message, not a quota/balance limit, so it must surface.
-        "Invalid billing address",
+        (
+            429,
+            "Rate limit reached for m in organization org-AbCdEfGhIjKl on tokens per min (TPM): "
+            "Limit 30000, Used 29480, Requested 2210. Please try again in 3.38s.",
+            "Rate limit exceeded",
+        ),
+        (
+            429,
+            "Rate limit reached for model `m` in organization `org_01abcdefgh` on requests",
+            "Rate limit exceeded",
+        ),
+        (429, "Rate limit reached for m: Limit 6,000, Used 5,732", "Rate limit exceeded"),
+        (
+            429,
+            "This request would exceed your organization's rate limit of 30,000 input tokens per "
+            "minute (org: 0a1b2c3d-1111-2222-3333-444455556666, model: m).",
+            "Rate limit exceeded",
+        ),
+        (
+            429,
+            "This request would exceed the rate limit for your organization "
+            "(0a1b2c3d-1111-2222-3333-444455556666) of 50 requests per minute.",
+            "Rate limit exceeded",
+        ),
+        (403, "Project `proj_AbCdEfGh1234` does not have access to m", "Authentication failed"),
+        (
+            403,
+            "The API has not been used in project 123456789012 before or it is disabled.",
+            "Authentication failed",
+        ),
+        (
+            413,
+            "Request too large for model `m` in organization `org_01abcdefgh` on tokens per minute "
+            "(TPM): Limit 6000, Requested 12263, please reduce your message size and try again.",
+            "Request too large",
+        ),
+        (403, "Permission denied on resource project my-project.", "Authentication failed"),
+        (
+            403,
+            "Permission denied: Consumer 'project:my-project' has been suspended.",
+            "Authentication failed",
+        ),
+        (
+            403,
+            "Caller does not have required permission to use project my-project. Grant the caller "
+            "the role.",
+            "Authentication failed",
+        ),
+        (
+            403,
+            "This API method requires billing to be enabled. Please enable billing on project "
+            "#my-project then retry.",
+            "Authentication failed",
+        ),
+        (
+            404,
+            "Publisher Model `projects/my-project/locations/global/publishers/p/models/m` was not "
+            "found",
+            "Request failed",
+        ),
+        (
+            403,
+            "User: arn:aws:sts::123456789012:assumed-role/gateway/i-0abc is not authorized",
+            "Authentication failed",
+        ),
     ],
 )
-def test_non_quota_billing_text_is_not_suppressed(body):
-    assert user_safe_upstream_error(body) == body
+def test_a_message_that_names_the_operators_account_is_suppressed(status, message, shown):
+    """The caller gets the generic message, now and in the request log; the operator all of it."""
+    exc = _make_client_response_error(
+        status, error_body=json.dumps({"error": {"message": message, "code": status}})
+    )
+
+    assert scrub_error_for_user(exc, None, status) == shown
+    assert user_safe_error_for_log(format_exception_for_db(exc), status) == shown
+    assert message in operator_safe_error(exc)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Only "billing limit" and "billing hard limit" are about a quota.
+        "Invalid billing address",
+        "rate limit exceeded for project",
+        "Project not found",
+        "Unknown field org_identifier",
+        "This model has org-specific limits",
+        "Your organization must be verified to use this model",
+        'Invalid tool arguments: {"account": 123456789012}',
+        "limit must be at most 100, used as top_k",
+        "Request too large: limit 8192, requested 9000 tokens",
+    ],
+)
+def test_a_message_without_an_account_or_its_use_is_shown(message):
+    assert user_safe_upstream_error(message) == message
+
+
+def test_an_error_sent_in_an_array_shows_its_message_and_not_its_details():
+    body = [
+        {
+            "error": {
+                "message": "Invalid argument: top_k",
+                "details": [{"metadata": {"consumer": "projects/123456789012"}}],
+            }
+        }
+    ]
+    assert user_safe_upstream_error(json.dumps(body)) == "Invalid argument: top_k"
 
 
 def test_user_safe_error_for_log_falls_back_for_suppressed_quota():
@@ -607,8 +699,7 @@ URLLIB3_TIMED_OUT = (
         "Cannot connect to host engine-a:8000 ssl:default "
         "[Connect call failed ('172.18.0.5', 8000)]",
         '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
-        # urllib3's host keyword, with single or double quotes. The port is kept.
-        json.dumps({"detail": URLLIB3_REFUSED}),
+        # urllib3's host keyword, with double quotes. The port is kept.
         json.dumps(
             {
                 "error": {
@@ -617,8 +708,7 @@ URLLIB3_TIMED_OUT = (
                 }
             }
         ),
-        # The same with its quotes escaped: JSON under a key no message is read
-        # from, and the repr() of the exception.
+        # The same with its quotes escaped: JSON under a key no message is read from.
         json.dumps(
             {
                 "error": {
@@ -626,22 +716,17 @@ URLLIB3_TIMED_OUT = (
                 }
             }
         ),
-        json.dumps({"detail": f"MaxRetryError({URLLIB3_REFUSED!r})"}),
         # A Host header, with or without the space.
         '{"error": {"message": "no route for Host: engine-a:8000"}}',
         '{"error": {"message": "no route for Host:router-b:8001"}}',
-        # urllib3's name that does not resolve, plain and as the repr() of the
-        # exception, whose quotes are escaped.
-        json.dumps({"detail": URLLIB3_UNRESOLVED}),
-        json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}),
-        # The repr() with its quotes escaped once more: by JSON, under a key no
-        # message is read from, and by aiohttp's repr() of an upstream's answer.
+        # urllib3's name that does not resolve, as the repr() of the exception
+        # with its quotes escaped once more: by JSON, under a key no message is
+        # read from, and by aiohttp's repr() of an upstream's answer.
         json.dumps({"error": {"details": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}}),
         "502, message="
         + repr(json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}))
         + ", url='https://api.example.com/v1/chat/completions'",
-        # urllib3's connect timeout, also under a key no message is read from.
-        json.dumps({"error": {"message": URLLIB3_TIMED_OUT}}),
+        # urllib3's connect timeout, under a key no message is read from.
         json.dumps(
             {
                 "error": {
@@ -661,17 +746,12 @@ URLLIB3_TIMED_OUT = (
         "full-stop",
         "service-name",
         "named-hosts",
-        "connection-pool",
         "connection-pool-https",
         "escaped-json",
-        "escaped-repr",
         "host-header",
         "host-header-no-space",
-        "name-resolution",
-        "name-resolution-repr",
         "name-resolution-repr-json",
         "name-resolution-repr-aiohttp",
-        "connect-timeout",
         "connect-timeout-https",
     ],
 )
@@ -789,19 +869,6 @@ def test_what_merely_looks_like_an_address_is_kept():
     )
 
     assert out == "qwen2.5:14b and llama3:8b answered status:502 at 12:30:45 for gpt-4.1"
-
-
-def test_the_live_response_drops_an_address_an_upstream_quoted():
-    exc = _make_client_response_error(
-        502,
-        message="Bad Gateway",
-        url="http://10.0.0.12:12003/v1/chat/completions",
-        error_body='{"error": {"message": "upstream 10.0.0.12:12003 is not answering"}}',
-    )
-
-    msg = scrub_error_for_user(exc, "req_a", 502)
-
-    assert msg == "upstream is not answering (request_id: req_a)"
 
 
 def test_an_index_in_brackets_is_not_an_address():

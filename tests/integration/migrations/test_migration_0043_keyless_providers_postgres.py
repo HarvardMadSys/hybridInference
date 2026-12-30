@@ -26,13 +26,12 @@ _MARKED = "SELECT provider, serves_without_key FROM provider_definitions ORDER B
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
 async def test_every_existing_provider_still_needs_a_key(scratch):
     """Each was created with a key: none becomes one that serves without."""
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await conn.execute(_DEFINITION, "acme")
         await conn.execute(_KEY, "k-acme", "acme")
@@ -50,10 +49,9 @@ async def test_every_existing_provider_still_needs_a_key(scratch):
     assert column["is_nullable"] == "NO" and column["column_default"] == "false"
 
 
-async def test_a_key_added_by_any_release_clears_the_mark(scratch):
+async def test_a_key_added_by_any_release_clears_the_mark():
     """The release before this one adds keys too, during a rollback: the trigger sees them."""
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
+    async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
         for provider in ("gpu-box", "lab-box"):
             await conn.execute(_DEFINITION, provider)
             await conn.execute(_MARK, provider)

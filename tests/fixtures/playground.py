@@ -8,7 +8,6 @@ copy of it; from here there is one.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -27,7 +26,9 @@ from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
+
+    from serving.storage.base import CostIncrement
 
 
 INTERNAL = {"user_id": "u-internal", "role": "internal", "is_admin": False}
@@ -56,14 +57,14 @@ class _Adapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.roles.append(req_ctx.get().get(req_ctx.USER_ROLE))
         self.params.append(dict(params))
         if self.gate is not None:
             await self.gate.wait()
         yield self.format_stream_chunk(model=self.config.id, content="ok")
         if self.usage is not None:
-            yield f"data: {json.dumps({'choices': [], 'usage': self.usage})}\n\n"
+            yield {"choices": [], "usage": self.usage}
         yield done_sentinel()
 
 
@@ -126,18 +127,10 @@ class _Store:
     async def get_user_cost_today(self, user_id: str) -> float:
         return self.spent_today
 
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost: float,
-        *,
-        day: str,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        **_: Any,
-    ) -> None:
-        self.increments.append(
-            {"user_id": user_id, "cost": cost, "api_key_id": api_key_id, "day": day}
+    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
+        self.increments.extend(
+            {"user_id": i.user_id, "cost": i.cost_usd, "api_key_id": i.api_key_id, "day": i.day}
+            for i in increments
         )
 
 
@@ -148,6 +141,9 @@ def _client(
     store: Any = None,
     limiter: UserConcurrencyLimiter | None = None,
     concurrency_resolver: Any = None,
+    runtime_settings: Any = None,
+    log_store: Any = None,
+    completions_logger: Any = None,
 ) -> AsyncClient:
     app = FastAPI()
     app.include_router(playground.router)
@@ -157,6 +153,9 @@ def _client(
         user_concurrency_limiter=limiter or UserConcurrencyLimiter(static_limits_provider(limits)),
         operational_store=store,
         model_concurrency_resolver=concurrency_resolver,
+        runtime_settings=runtime_settings,
+        log_store=log_store,
+        completions_logger=completions_logger,
     )
     app.dependency_overrides[get_current_user] = lambda: user
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")

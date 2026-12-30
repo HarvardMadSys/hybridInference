@@ -95,9 +95,9 @@ async def _stream(cls: Any, upstream: _Upstream, seen: list[str]) -> None:
     )
     async with asyncio.timeout(10):
         async for chunk in cls(config).stream_chat_completion([{"role": "user", "content": "hi"}]):
-            if chunk.strip() == "data: [DONE]":
+            if not isinstance(chunk, dict):
                 continue
-            text = json.loads(chunk[6:])["choices"][0]["delta"].get("content")
+            text = chunk["choices"][0]["delta"].get("content")
             if text:
                 seen.append(text)
                 if upstream.rest:

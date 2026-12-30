@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from contextlib import aclosing, nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -14,11 +16,27 @@ import aiohttp
 
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
-from serving.exceptions import UpstreamStreamIdleError
-from serving.http import MAX_RESPONSE_BODY_BYTES
+from serving.exceptions import UpstreamStreamIdleError, mark_lost_answer
+from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
+from serving.protocols.json_codec import JSON_DECODE_ERRORS, loads_json
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
-from serving.stream import StreamText, done_sentinel, new_completion_id
+from serving.protocols.text_completions import (
+    CHAT_ONLY_BODY_FIELDS,
+    TEXT_COMPLETION_KINDS,
+    TEXT_COMPLETION_PARAM,
+    TextCompletion,
+    chat_chunk_from_engine,
+)
+from serving.servers.middleware.request_log import loggable_url
+from serving.stream import (
+    ReusableTimeout,
+    StreamChunk,
+    StreamText,
+    done_sentinel,
+    new_completion_id,
+)
+from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,
@@ -28,13 +46,14 @@ from serving.utils.messages import (
 from serving.utils.tokens import (
     default_output_limit,
     dispatched_output_cap,
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,
 )
 
+from . import attempt_context
 from .base import (
     BaseAdapter,
     UsageInfo,
+    estimate_request_prompt_tokens,
     key_pool_provider_label as _key_pool_provider_label,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
@@ -47,7 +66,7 @@ from .key_pool import (
     ReleaseOutcome,
 )
 from .nimbus_lease import complete_lease, engine_lease, lease_token_count
-from .processors import get_processor
+from .processors import DefaultProcessor, get_processor
 from .profiles import (
     ProviderProfile,
     default_chat_path,
@@ -62,11 +81,21 @@ from .profiles import (
     normalize_tools_for_profile,
     supports_guided_json,
 )
-from .reasoning_effort import EFFORT_PARAM, EffortContract, effort_contract, translate_effort
+from .reasoning_effort import (
+    EFFORT_PARAM,
+    EffortContract,
+    ResolvedReasoning,
+    effort_contract,
+    translate_effort,
+)
 from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
+    get_upstream_limiter,
+    outcome_status,
+    refusal_status,
+    refusal_text,
     try_acquire_upstream_slot,
 )
 
@@ -87,21 +116,6 @@ _INCOMPLETE_STREAM_ERROR = (
 
 #: The body fields an OpenAI-compatible upstream reads as the output limit.
 _OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
-
-
-def _stream_payload(chunk: Any) -> dict[str, Any] | None:
-    """Return the JSON object one chunk of this adapter's stream carries, or None."""
-    line = chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else chunk
-    if not isinstance(line, str) or not line.startswith("data:"):
-        return None
-    data = line[5:].strip()
-    if not data or data == "[DONE]":
-        return None
-    try:
-        payload = json.loads(data)
-    except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
 
 
 def _merge_tool_call(calls: dict[int, dict[str, Any]], delta: Any) -> None:
@@ -147,12 +161,14 @@ class UpstreamStreamError(aiohttp.ClientError):
     the upstream's own text so the caller reads the real reason instead of a
     framing complaint. ``ClientError`` is the base so the existing mid-stream
     ``except aiohttp.ClientError`` handling (key release, propagation) is
-    unchanged.
+    unchanged. ``refusal`` is what the outbound limiter reads: the frame's
+    message with its code and type (``upstream_limiter.refusal_text``).
     """
 
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(self, message: str, status: int, refusal: str = "") -> None:
         super().__init__(message)
         self.status = status
+        self.refusal = refusal or message
 
 
 # vLLM ends a request it aborted -- its engine shutting down under it, say --
@@ -278,6 +294,7 @@ def asks_for_reasoning(payload: Mapping[str, Any], *, by_default: bool = False) 
 # unaffected (they set their own timeout).
 _DEFAULT_COMPLETION_TIMEOUT_S = 600.0
 _COMPLETION_TIMEOUT_S = _DEFAULT_COMPLETION_TIMEOUT_S
+_COMPLETION_TIMEOUT = aiohttp.ClientTimeout(total=_DEFAULT_COMPLETION_TIMEOUT_S)
 
 
 def _load_completion_timeout() -> None:
@@ -350,7 +367,7 @@ async def _iter_with_idle_timeout(
     ``yield``, outside the timed await, so a slow *reader* can never be mistaken
     for a silent *writer*.
 
-    ``wait_for`` cancels the pending ``__anext__`` on expiry, which throws
+    ``ReusableTimeout`` cancels the pending ``__anext__`` on expiry, which throws
     ``CancelledError`` into ``stream_post`` at its read and unwinds its
     ``__aexit__`` -- so the wedged connection is torn down rather than left
     hanging on a backend that will never answer. A cancellation arriving from
@@ -363,17 +380,23 @@ async def _iter_with_idle_timeout(
         return
 
     frames = frames_already_seen
-    while True:
-        try:
-            item = await asyncio.wait_for(source.__anext__(), idle_timeout)
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise UpstreamStreamIdleError(
-                idle_timeout, endpoint_id=endpoint_id, frames=frames
-            ) from exc
-        frames += 1
-        yield item
+    timer = ReusableTimeout()
+    next_item = source.__anext__
+    try:
+        while True:
+            try:
+                with timer.arm(idle_timeout):
+                    item = await next_item()
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise UpstreamStreamIdleError(
+                    idle_timeout, endpoint_id=endpoint_id, frames=frames
+                ) from exc
+            frames += 1
+            yield item
+    finally:
+        timer.close()
 
 
 async def idle_bounded(
@@ -407,6 +430,20 @@ def _normalize_text_content(content: Any) -> Any:
     if not isinstance(content, dict | list):
         return content
     return flatten_text_content(content)
+
+
+def _without_media_ids(content: Any) -> Any:
+    """Return *content* without the ``uuid`` of its parts, as a copy where one has it.
+
+    vLLM takes it for the name of the picture, sound or video in its media
+    cache, which all callers of the engine share. Without it the engine names
+    each by its content.
+    """
+    if isinstance(content, list):
+        return [_without_media_ids(part) if isinstance(part, dict) else part for part in content]
+    if isinstance(content, dict) and "uuid" in content:
+        return {key: value for key, value in content.items() if key != "uuid"}
+    return content
 
 
 def _repaired_tool_arguments(raw: Any) -> str | None:
@@ -456,10 +493,11 @@ def _repaired_tool_arguments(raw: Any) -> str | None:
         # and RecursionError from a deeply nested argument string, which a
         # client can reach in a few kilobytes because the request body's own
         # parse saw `arguments` as an opaque string and never decoded its
-        # contents. TypeError is belt and braces for a non-str slipping past
-        # the guard.
+        # contents. An integer of more than 4,300 digits, which Python does not
+        # convert, raises a plain ValueError. TypeError is belt and braces for
+        # a non-str slipping past the guard.
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
-    except (json.JSONDecodeError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError):
         parsed = None
     return None if isinstance(parsed, dict) else "{}"
 
@@ -584,6 +622,17 @@ def _pool_affinity_key() -> str | None:
     return ctx.get("auth_key_hash") or "_anon"
 
 
+def _let_go_of_request(replaced: list[BaseException]) -> None:
+    """Drop the tracebacks of errors that a request no longer ends with.
+
+    The HTTP library keeps the error of a connection it could not open, and its
+    traceback would keep the request.
+    """
+    from routing.routers import drop_tracebacks
+
+    drop_tracebacks(replaced)
+
+
 def unpack_first_choice(
     response: dict[str, Any], provider: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -611,15 +660,20 @@ def unpack_first_choice(
         The first choice and its message object.
 
     Raises:
+        UpstreamStreamError: The body carries an error instead of a choice; with
+            the status it names, as a stream's error frame is raised.
         ValueError: The body carries no usable choice.
     """
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         upstream_error = response.get("error")
-        detail = f": {upstream_error}" if upstream_error else ""
-        raise ValueError(
-            f"{provider} returned a 200 with no choices{detail} (keys: {sorted(response)})"
-        )
+        if upstream_error:
+            raise UpstreamStreamError(
+                f"{provider} returned a 200 with no choices: {upstream_error}",
+                _stream_error_status(upstream_error),
+                refusal_text(upstream_error),
+            )
+        raise ValueError(f"{provider} returned a 200 with no choices (keys: {sorted(response)})")
     choice = choices[0]
     if not isinstance(choice, dict):
         raise ValueError(f"{provider} returned a non-object choice: {type(choice).__name__}")
@@ -668,6 +722,26 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _OwnedKeyLease:
+    """Pairs a leased key entry, and its key, with the ``KeyPool`` instance that issued it."""
+
+    pool: KeyPool
+    lease: Any
+    api_key: str
+
+
+@dataclass
+class _SlotWait:
+    """How long one request may still queue for a slot, whichever keys it queues on.
+
+    Only queueing counts, not the time an attempt spends upstream. None until
+    the first wait, which starts from the acquire timeout.
+    """
+
+    remaining: float | None = None
+
+
 class OpenAICompatAdapter(BaseAdapter):
     """Generic adapter for OpenAI-compatible APIs.
 
@@ -690,6 +764,15 @@ class OpenAICompatAdapter(BaseAdapter):
     #: ``_apply_supported_passthrough_params`` forwards it.
     forwards_logprob_token_ids = True
 
+    @property
+    def serves_text_completions(self) -> bool:
+        """A vLLM or SGLang engine serves ``/v1/completions``, unless an admission process answers for it.
+
+        The engines implement OpenAI's completions path beside their chat path.
+        An admission process (Nimbus) admits chat streams only.
+        """
+        return self.registered_kind in TEXT_COMPLETION_KINDS and self.config.admission is None
+
     def __init__(self, config):
         super().__init__(config)
 
@@ -705,7 +788,10 @@ class OpenAICompatAdapter(BaseAdapter):
                 provider_label=self._key_pool_provider_label,
             )
 
-        logger.info(f"[OpenAICompat] Initialized for {config.id} at {config.base_url}")
+        # The address may carry a login (user:password@), which no log line shows.
+        logger.info(
+            f"[OpenAICompat] Initialized for {config.id} at {loggable_url(config.base_url)}"
+        )
 
         # Store model ID for per-request processor creation (avoids shared mutable state)
         self._processor_model_id = config.provider_model_id or config.id
@@ -732,8 +818,18 @@ class OpenAICompatAdapter(BaseAdapter):
             ),
         )
 
-    def _no_usable_key_error(self, provider: str, role: str | None) -> KeyPoolExhausted:
-        """Build the pre-flight "no key for this caller" error, typed by cause.
+    def _no_usable_key_error(
+        self,
+        provider: str,
+        role: str | None,
+        *,
+        pool: KeyPool | None = None,
+        sent: bool = False,
+    ) -> KeyPoolExhausted:
+        """Build the "no key for this caller" error, typed by cause.
+
+        Raise it as it is returned: a local that kept it would keep the request too
+        (see ``serving.http.tries``). ``sent`` says that another key was already used.
 
         Must classify the same way ``KeyPool.acquire`` does, because the surfaces
         and the health logs tell the errors apart. A pool holding no key at all
@@ -744,16 +840,22 @@ class OpenAICompatAdapter(BaseAdapter):
         cooldown-blind ``size`` here would mislabel the case where every key is
         muted (an endpoint problem) as a tier problem.
         """
-        pool = self._key_pool
-        if pool is None or pool.size() <= 0:
-            return KeyPoolEmpty.for_provider(provider)
-        message = (
-            f"No active API keys for provider {provider!r} available to "
-            f"role={role or 'unrestricted'}"
-        )
-        if role is not None and pool.can_serve_role(None):
-            return KeyPoolRoleRestricted(message)
-        return KeyPoolExhausted(message)
+        target_pool = pool if pool is not None else self._key_pool
+        error: KeyPoolExhausted
+        if target_pool is None or target_pool.size() <= 0:
+            error = KeyPoolEmpty.for_provider(provider)
+        else:
+            message = (
+                f"No active API keys for provider {provider!r} available to "
+                f"role={role or 'unrestricted'}"
+            )
+            if role is not None and target_pool.can_serve_role(None, caller=req_ctx.caller()):
+                error = KeyPoolRoleRestricted(message)
+            else:
+                error = KeyPoolExhausted(message)
+        if not sent:
+            error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+        return error
 
     def has_capacity_for_role(self, role: str | None) -> bool:
         """Whether this adapter can serve *role* right now.
@@ -773,7 +875,7 @@ class OpenAICompatAdapter(BaseAdapter):
         pool = self._key_pool
         if pool is None:
             return True
-        return pool.can_serve_role(role)
+        return pool.can_serve_role(role, caller=req_ctx.caller())
 
     def ensure_key_pool(self) -> KeyPool | None:
         """Create a pool from the adapter's static keys if it has none yet.
@@ -836,6 +938,11 @@ class OpenAICompatAdapter(BaseAdapter):
             ReasoningEffortRefused: A mapped route was asked for a level it does
                 not declare (400), before any I/O.
         """
+        resolved = params.get("_resolved_reasoning")
+        if isinstance(resolved, ResolvedReasoning):
+            eid = self.config.endpoint_id or self.config.provider
+            contract = resolved.bindings[eid].contract
+            return contract, translate_effort(contract, resolved.level)
         contract = effort_contract(self.config)
         requested = params.get(EFFORT_PARAM)
         if not contract.mapped or requested is None:
@@ -855,6 +962,45 @@ class OpenAICompatAdapter(BaseAdapter):
         before its first await; resolved here when not given.
         """
         contract, upstream_value = effort if effort is not None else self._resolve_effort(params)
+        resolved = params.get("_resolved_reasoning")
+        if isinstance(resolved, ResolvedReasoning):
+            # extra_body is shared across requests. Never mutate its nested template.
+            for key in (EFFORT_PARAM, "thinking", "reasoning"):
+                payload.pop(key, None)
+            raw_template = payload.pop("chat_template_kwargs", None)
+            template = dict(raw_template) if isinstance(raw_template, dict) else {}
+            template.pop("thinking", None)
+            template.pop("enable_thinking", None)
+            binding = resolved.bindings[self.config.endpoint_id or self.config.provider]
+            mode = binding.off_mode if resolved.level == "none" else "effort_none"
+            if mode == "thinking_disabled":
+                payload["thinking"] = {"type": "disabled"}
+            elif mode == "reasoning_disabled":
+                payload["reasoning"] = {"enabled": False}
+            elif mode in ("template_thinking_false", "template_enable_thinking_false"):
+                template["thinking" if mode == "template_thinking_false" else "enable_thinking"] = (
+                    False
+                )
+            else:
+                payload[EFFORT_PARAM] = upstream_value
+            if template:
+                payload["chat_template_kwargs"] = template
+
+        # A switch-off can arrive as a thinking control even when this leaf
+        # expresses it as an effort. Use this attempt's frozen contract only.
+        off_as_effort = (
+            params.get("thinking") == {"type": "disabled"}
+            and EFFORT_PARAM not in params
+            and "none" in (contract.levels or ())
+        )
+        if off_as_effort:
+            payload[EFFORT_PARAM] = translate_effort(contract, "none")
+        elif (
+            params.get(EFFORT_PARAM) == "none"
+            and not contract.forwards
+            and "thinking" in self.config.supported_params
+        ):
+            payload["thinking"] = {"type": "disabled"}
         passthrough_params = (
             "top_k",
             "min_p",
@@ -879,6 +1025,8 @@ class OpenAICompatAdapter(BaseAdapter):
             "parallel_tool_calls",
         )
         for name in passthrough_params:
+            if isinstance(resolved, ResolvedReasoning) and name in (EFFORT_PARAM, "thinking"):
+                continue
             if name == EFFORT_PARAM and contract.mapped:
                 # A mapped route forwards the parameter on its own declaration,
                 # translated once, here, on the adapter about to send it.
@@ -888,6 +1036,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     payload[name] = upstream_value
                 continue
             if name in params and name in self.config.supported_params:
+                if name == "thinking" and off_as_effort:
+                    continue
                 if name == "parallel_tool_calls" and not payload.get("tools"):
                     continue
                 payload[name] = params[name]
@@ -942,6 +1092,29 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         return [self._clean_message(msg) for msg in messages]
 
+    def _refuse_long_cache_lifetime(
+        self,
+        messages: list[dict[str, Any]],
+        cleaned: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> None:
+        """Refuse a cache marker this request would send with a ``ttl`` no price covers.
+
+        ``input_cache_writes`` is the price of a five-minute write, whichever
+        API asked for it, so the rule is the one ``/v1/messages`` applies.
+
+        Raises:
+            ServerToolRefused: A marker in the *cleaned* messages or the tools
+                asks for another lifetime (400), before any I/O.
+        """
+        # Imported here: that module imports this one.
+        from .anthropic import refuse_long_chat_cache_lifetime
+
+        tools = params.get("tools") if self.config.supports_tools else None
+        refuse_long_chat_cache_lifetime(
+            {"messages": cleaned, "tools": tools}, {"messages": messages, "tools": tools}
+        )
+
     def _normalize_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
         """Normalize tool definitions for the active provider profile."""
         return normalize_tools_for_profile(self._usage_profile, tools)
@@ -961,7 +1134,7 @@ class OpenAICompatAdapter(BaseAdapter):
             return None
         return aiohttp.ClientTimeout(total=None, sock_read=first_byte_timeout)
 
-    def _format_passthrough_chunk(self, processed_chunk: dict[str, Any]) -> str:
+    def _format_passthrough_chunk(self, processed_chunk: dict[str, Any]) -> dict[str, Any]:
         """Forward an upstream delta while normalizing model/role fields.
 
         Its ``finish_reason`` and ``usage`` are left to the final chunk, which
@@ -983,23 +1156,27 @@ class OpenAICompatAdapter(BaseAdapter):
             choices[0] = choice
             chunk_copy["choices"] = choices
 
-        return f"data: {json.dumps(chunk_copy)}\n\n"
+        return chunk_copy
 
     def _clean_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Remove None values and normalize text content for API compatibility.
 
-        Structured content (lists of text/image/audio blocks) is forwarded
-        verbatim when the model declares any non-text input modality. For
-        text-only models the blocks are flattened to a plain string so that
-        upstreams which only accept string content don't 400. Block types the
-        model cannot handle are rejected earlier by the router pre-flight, so
-        anything reaching here is safe to pass through.
+        Structured content (lists of text/image/audio blocks) is forwarded as
+        it is, bar the parts' ids (:func:`_without_media_ids`), when the model
+        declares any non-text input modality. For text-only models the blocks
+        are flattened to a plain string so that upstreams which only accept
+        string content don't 400. Block types the model cannot handle are
+        rejected earlier by the router pre-flight, so anything reaching here
+        is safe to pass through.
         """
         cleaned = {k: v for k, v in message.items() if v is not None}
         modalities = self.config.input_modalities or ["text"]
         supports_structured_content = any(m != "text" for m in modalities)
-        if not supports_structured_content and "content" in cleaned:
-            cleaned["content"] = _normalize_text_content(cleaned["content"])
+        if "content" in cleaned:
+            if supports_structured_content:
+                cleaned["content"] = _without_media_ids(cleaned["content"])
+            else:
+                cleaned["content"] = _normalize_text_content(cleaned["content"])
         return cleaned
 
     def _build_headers(self, api_key_override: str | None = None) -> dict[str, str]:
@@ -1034,6 +1211,14 @@ class OpenAICompatAdapter(BaseAdapter):
             headers[BATCH_QUEUED_HEADER] = "1" if queued else "0"
         return headers
 
+    def _request_headers(self, messages: list[dict[str, Any]]) -> dict[str, str]:
+        """Return the headers this one request needs beyond :meth:`_build_headers`.
+
+        Hook for subclasses, called with the client's messages. A key rotation
+        sends the same headers again with the next key.
+        """
+        return {}
+
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
         """Take an outbound concurrency slot for the key this request will use.
 
@@ -1053,6 +1238,22 @@ class OpenAICompatAdapter(BaseAdapter):
             deployment_type=self.config.deployment_type,
         )
 
+    async def _wait_for_pooled_slot(self, api_key: str, wait: _SlotWait) -> UpstreamSlot:
+        """Take a slot for one of a request's pooled keys, waiting *wait*'s remainder at most.
+
+        Raises:
+            UpstreamSaturated: no slot was free by then. A key tried after that
+                gets a slot only if one is free at once.
+        """
+        if wait.remaining is None:
+            wait.remaining = get_upstream_limiter().acquire_timeout
+        started = time.monotonic()
+        try:
+            with req_ctx.push(**{req_ctx.UPSTREAM_SLOT_WAIT_LEFT: wait.remaining}):
+                return await self._acquire_upstream_slot(api_key)
+        finally:
+            wait.remaining -= time.monotonic() - started
+
     def _try_upstream_slot(self, api_key: str | None) -> UpstreamSlot | None:
         """Take an outbound slot for *api_key* if one is free now; None otherwise."""
         return try_acquire_upstream_slot(
@@ -1063,7 +1264,12 @@ class OpenAICompatAdapter(BaseAdapter):
         )
 
     def _lease_key(
-        self, affinity_key: str | None, role: str | None, tried: set[int]
+        self,
+        affinity_key: str | None,
+        role: str | None,
+        tried: set[int],
+        *,
+        pool: KeyPool | None = None,
     ) -> tuple[str, Any, UpstreamSlot | None]:
         """Lease the next key to send on: one with an outbound slot free now, if any.
 
@@ -1077,16 +1283,25 @@ class OpenAICompatAdapter(BaseAdapter):
         Raises:
             KeyPoolExhausted: No key is left for this caller.
         """
-        pool = self._key_pool
-        assert pool is not None
-        picked = pool.acquire_with(affinity_key, self._try_upstream_slot, role=role, exclude=tried)
+        active_pool = pool if pool is not None else self._key_pool
+        if active_pool is None:
+            raise KeyPoolEmpty.for_provider(self._key_pool_provider_label)
+        caller = req_ctx.caller()
+        picked = active_pool.acquire_with(
+            affinity_key, self._try_upstream_slot, role=role, exclude=tried, caller=caller
+        )
         if picked is not None:
             return picked
-        api_key, lease = pool.acquire(affinity_key, role=role, exclude=tried)
+        api_key, lease = active_pool.acquire(affinity_key, role=role, exclude=tried, caller=caller)
         return api_key, lease, None
 
     async def _post_with_pool(
-        self, url: str, payload: dict[str, Any], *, max_body_bytes: int | None = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        max_body_bytes: int | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """POST JSON with sequential key-pool rotation on any upstream error.
 
@@ -1108,166 +1323,231 @@ class OpenAICompatAdapter(BaseAdapter):
         request (see ``upstream_limiter``). In the pooled branch a saturated key
         rotates like any other key-specific failure — a sibling key may have
         room — and only a request that finds every usable key saturated fails
-        with ``UpstreamSaturated``.
+        with ``UpstreamSaturated``, after one acquire timeout's queueing for all of them.
 
         ``max_body_bytes``, when given, bounds the response body read (see
         ``AsyncHTTPClient.json_post``); otherwise the client's default applies.
+        ``request_headers`` (:meth:`_request_headers`) go with every key tried.
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
-        if self._key_pool is None:
-            headers = self._build_headers()
-            slot = await self._acquire_upstream_slot(self.config.api_key)
-            try:
-                response = await self.http.json_post(
-                    url=url,
-                    json=payload,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
-                    **limit,
+        slot_wait = _SlotWait()
+        for _pool_epoch, refused in tries(4):
+            lease_pool = self._key_pool
+            if lease_pool is None:
+                base_headers = self._build_headers()
+                headers = (
+                    base_headers if not request_headers else {**base_headers, **request_headers}
                 )
-            except (TimeoutError, aiohttp.ClientError) as e:
-                slot.release(
-                    status_code=e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                )
-                raise
-            else:
-                slot.release(status_code=200)
-                return response
-            finally:
-                # Idempotent; the release that matters ran above. This one only
-                # covers an exit neither branch saw — cancellation, most of all.
-                slot.release()
-
-        affinity_key = _pool_affinity_key()
-        provider = self._key_pool_provider_label
-        role = _caller_role()
-
-        # Bound the loop to the number of keys this caller may use. ``tried``
-        # is what makes each pass a different key: acquire filters muted and
-        # higher-tier-reserved keys, but a key that just failed is left
-        # selectable (rotation precedes muting), so without the exclusion the
-        # loop would re-acquire it every time.
-        max_attempts = self._key_pool.size(role)
-        if max_attempts <= 0:
-            raise self._no_usable_key_error(provider, role)
-        last_error: BaseException | None = None
-        tried: set[int] = set()
-
-        for _ in range(max_attempts):
-            try:
-                api_key, lease, slot = self._lease_key(affinity_key, role, tried)
-            except KeyPoolExhausted as exhausted:
-                logger.warning(
-                    "key_pool_exhausted",
-                    extra={
-                        "event": "key_pool_exhausted",
-                        "provider": provider,
-                        "stage": "acquire",
-                    },
-                )
-                if last_error is not None:
-                    raise last_error from exhausted
-                raise
-
-            tried.add(lease.key_index)
-            logger.debug(
-                "key_pool_request",
-                extra={
-                    "event": "key_pool_request",
-                    "provider": provider,
-                    "key_index": lease.key_index,
-                },
-            )
-
-            if slot is None:
-                # Every key this caller may use is at its outbound limit: wait
-                # in line for this one.
                 try:
-                    slot = await self._acquire_upstream_slot(api_key)
-                except UpstreamSaturated as saturated:
-                    # This key's outbound allowance stayed full. Rotate rather
-                    # than fail: sibling keys are separate accounts with their
-                    # own allowances, and ``tried`` already holds this one so the
-                    # next pass picks a different key. The lease is released
-                    # neutrally — nothing was sent, so the key is neither
-                    # credited with a success nor charged with a failure, and it
-                    # must not be muted.
-                    self._key_pool.release(lease, status_code=None)
-                    last_error = saturated
-                    continue
-
-            headers = self._build_headers(api_key_override=api_key)
-            try:
-                response = await self.http.json_post(
-                    url=url,
-                    json=payload,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
-                    **limit,
-                )
-            except (TimeoutError, aiohttp.ClientError) as e:
-                status = e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                slot.release(status_code=status)
-                outcome = self._key_pool.release(lease, status_code=status, tried=tried)
-                if outcome is ReleaseOutcome.PROPAGATE:
-                    # Either a request-scoped client error (fails identically on
-                    # every key) or a transient error on the last usable key —
-                    # nothing to rotate to, so propagate.
+                    slot = await self._acquire_upstream_slot(self.config.api_key)
+                except UpstreamSaturated as exc:
+                    exc.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
-                # Rotated off this key (muted only if it was the last one this
-                # caller could have used); advance to the next.
-                logger.warning(
-                    "key_pool_cooldown",
+                if self._key_pool is not None:
+                    slot.release()
+                    continue
+                try:
+                    req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
+                    response = await self.http.json_post(
+                        url=url,
+                        json=payload,
+                        headers=headers,
+                        timeout=_COMPLETION_TIMEOUT
+                        if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                        else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                        **limit,
+                    )
+                except (TimeoutError, aiohttp.ClientError) as e:
+                    slot.release(status_code=outcome_status(e))
+                    raise
+                else:
+                    slot.release(status_code=200)
+                    return response
+                finally:
+                    slot.release()
+
+            affinity_key = _pool_affinity_key()
+            provider = self._key_pool_provider_label
+            role = _caller_role()
+
+            max_attempts = lease_pool.size(role)
+            if max_attempts <= 0:
+                if self._key_pool is not lease_pool:
+                    continue
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
+            refused.clear()
+            tried: set[int] = set()
+            sent_any_upstream = False
+            restart_pool_epoch = False
+
+            for _ in range(max_attempts):
+                try:
+                    if "_lease_key" in self.__dict__:
+                        api_key, lease, slot = self._lease_key(affinity_key, role, tried)
+                    else:
+                        api_key, lease, slot = self._lease_key(
+                            affinity_key,
+                            role,
+                            tried,
+                            pool=lease_pool,
+                        )
+                except KeyPoolExhausted as exhausted:
+                    if not sent_any_upstream and self._key_pool is not lease_pool:
+                        restart_pool_epoch = True
+                        break
+                    logger.warning(
+                        "key_pool_exhausted",
+                        extra={
+                            "event": "key_pool_exhausted",
+                            "provider": provider,
+                            "stage": "acquire",
+                        },
+                    )
+                    if refused:
+                        if not sent_any_upstream:
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
+                    if not sent_any_upstream:
+                        exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                    raise
+
+                tried.add(lease.key_index)
+                logger.debug(
+                    "key_pool_request",
                     extra={
-                        "event": "key_pool_cooldown",
+                        "event": "key_pool_request",
                         "provider": provider,
                         "key_index": lease.key_index,
-                        "status": status,
-                        # The event name predates rotate-before-mute and is kept
-                        # so existing log filters still match, but it now covers
-                        # both outcomes. These two say which: ``muted`` for a
-                        # dashboard predicate, ``outcome`` for a human reading
-                        # the line.
-                        "muted": outcome is ReleaseOutcome.MUTED,
-                        "outcome": outcome.name.lower(),
                     },
                 )
-                last_error = e
-                continue  # try next key
-            else:
-                slot.release(status_code=200)
-            finally:
-                # Idempotent; covers an exit neither branch above saw.
-                slot.release()
 
-            self._key_pool.release(lease, status_code=200)
-            logger.debug(
-                "key_pool_active_affinities",
+                lease_released = False
+                slot_released = False
+                try:
+                    if slot is None:
+                        try:
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
+                        except UpstreamSaturated as saturated:
+                            lease_pool.release(lease, status_code=None)
+                            lease_released = True
+                            _let_go_of_request(refused)
+                            refused.append(saturated)
+                            continue
+
+                    if self._key_pool is not lease_pool:
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        if not sent_any_upstream:
+                            restart_pool_epoch = True
+                        break
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        continue
+
+                    base_headers = self._build_headers(api_key_override=api_key)
+                    headers = (
+                        base_headers if not request_headers else {**base_headers, **request_headers}
+                    )
+                    try:
+                        req_ctx.validate_upstream_send(self, api_key=api_key)
+                    except BaseException as policy_exc:
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        if sent_any_upstream:
+                            policy_exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
+                            from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+
+                            if (
+                                refused
+                                and isinstance(policy_exc, TargetUnavailableError)
+                                and not isinstance(policy_exc, AllCircuitsOpenError)
+                            ):
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
+                        raise
+                    # Whatever this key brings replaces them.
+                    _let_go_of_request(refused)
+                    try:
+                        sent_any_upstream = True
+                        response = await self.http.json_post(
+                            url=url,
+                            json=payload,
+                            headers=headers,
+                            timeout=_COMPLETION_TIMEOUT
+                            if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                            else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                            **limit,
+                        )
+                    except (TimeoutError, aiohttp.ClientError) as e:
+                        status = e.status if isinstance(e, aiohttp.ClientResponseError) else 0
+                        slot.release(status_code=outcome_status(e))
+                        slot_released = True
+                        outcome = lease_pool.release(lease, status_code=status, tried=tried)
+                        lease_released = True
+                        if outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
+                            raise
+                        logger.warning(
+                            "key_pool_cooldown",
+                            extra={
+                                "event": "key_pool_cooldown",
+                                "provider": provider,
+                                "key_index": lease.key_index,
+                                "status": status,
+                                "muted": outcome is ReleaseOutcome.MUTED,
+                                "outcome": outcome.name.lower(),
+                            },
+                        )
+                        mark_lost_answer(e, refused)
+                        refused.append(e)
+                        continue
+                    else:
+                        slot.release(status_code=200)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=200)
+                        lease_released = True
+                        logger.debug(
+                            "key_pool_active_affinities",
+                            extra={
+                                "event": "key_pool_active_affinities",
+                                "provider": provider,
+                                "count": lease_pool.affinity_count(),
+                            },
+                        )
+                        return response
+                finally:
+                    if slot is not None and not slot_released:
+                        slot.release()
+                    if not lease_released:
+                        lease_pool.release(lease, status_code=None)
+
+            if restart_pool_epoch:
+                continue
+
+            logger.warning(
+                "key_pool_exhausted",
                 extra={
-                    "event": "key_pool_active_affinities",
+                    "event": "key_pool_exhausted",
                     "provider": provider,
-                    "count": self._key_pool.affinity_count(),
+                    "stage": "all_errored",
                 },
             )
-            return response
+            if refused:
+                if not sent_any_upstream:
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        # Loop exhausted: every key errored in this call. Raise the last error
-        # if we saw one, else a controlled KeyPoolExhausted, typed by cause as
-        # the pre-flight check above types it (a pool with no key at all never
-        # reaches the loop), so the router gets a clean upstream-failure signal
-        # rather than an assertion.
-        logger.warning(
-            "key_pool_exhausted",
-            extra={
-                "event": "key_pool_exhausted",
-                "provider": provider,
-                "stage": "all_errored",
-            },
-        )
-        if last_error is not None:
-            raise last_error
-        raise self._no_usable_key_error(provider, role)
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     async def _open_stream_with_pool(
         self,
@@ -1276,6 +1556,7 @@ class OpenAICompatAdapter(BaseAdapter):
         timeout: Any = None,
         *,
         grant: ClientLease | None = None,
+        request_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1303,13 +1584,13 @@ class OpenAICompatAdapter(BaseAdapter):
         I/O error may instead be a disconnect after the upstream returned 2xx and
         began streaming, so it propagates without rotating to avoid re-submitting
         (duplicate generation / double billing). Mid-stream errors are handled by
-        the streaming consumer, not here.
+        the streaming consumer, not here. ``request_headers``
+        (:meth:`_request_headers`) go with every key tried.
         """
 
-        def open_stream(headers: dict[str, str]) -> AsyncIterator[str]:
+        def open_stream(headers: dict[str, str], selected_key: str | None) -> AsyncIterator[str]:
             if grant is not None:
-                # A grant's rid belongs to exactly one POST, including when a
-                # stale connection fails before we read response headers.
+                req_ctx.validate_upstream_send(self, api_key=selected_key)
                 try:
                     grant.sent()
                 except OSError as exc:
@@ -1319,168 +1600,243 @@ class OpenAICompatAdapter(BaseAdapter):
                 return self.http.stream_post(
                     url=url, json=payload, headers=headers, timeout=timeout, single_attempt=True
                 )
-            return self.http.stream_post(url=url, json=payload, headers=headers, timeout=timeout)
-
-        if self._key_pool is None:
-            headers = self._build_headers()
-            slot = await self._acquire_upstream_slot(self.config.api_key)
-            try:
-                stream_iter = open_stream(headers)
-                first = await stream_iter.__anext__()
-            except StopAsyncIteration:
-                # Empty stream is incomplete. Yield no lease/chunk so the
-                # caller's terminal-signal check raises the upstream error — and
-                # hand the slot back here, since nobody downstream will.
-                slot.release(status_code=0)
-                return
-            except BaseException as exc:
-                # Nothing was yielded, so the slot is this frame's to return. A
-                # status error is the AIMD signal that matters (429); anything
-                # else — I/O failure, cancellation — is a neutral release.
-                slot.release(
-                    status_code=exc.status if isinstance(exc, aiohttp.ClientResponseError) else None
-                )
-                raise
-            yield stream_iter, None, first, slot
-            return
-
-        affinity_key = _pool_affinity_key()
-        provider = self._key_pool_provider_label
-        role = _caller_role()
-        max_attempts = self._key_pool.size(role)
-        if max_attempts <= 0:
-            raise self._no_usable_key_error(provider, role)
-        last_error: BaseException | None = None
-        tried: set[int] = set()
-
-        for _ in range(max_attempts):
-            try:
-                api_key, lease, slot = self._lease_key(affinity_key, role, tried)
-            except KeyPoolExhausted as exhausted:
-                logger.warning(
-                    "key_pool_exhausted",
-                    extra={
-                        "event": "key_pool_exhausted",
-                        "provider": provider,
-                        "stage": "stream_acquire",
-                    },
-                )
-                if last_error is not None:
-                    raise last_error from exhausted
-                raise
-
-            tried.add(lease.key_index)
-            logger.debug(
-                "key_pool_request",
-                extra={
-                    "event": "key_pool_request",
-                    "provider": provider,
-                    "key_index": lease.key_index,
-                    "stage": "stream",
-                },
+            return stream_post_validated(
+                self.http,
+                url=url,
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+                before_attempt=lambda key=selected_key: req_ctx.validate_upstream_send(
+                    self, api_key=key
+                ),
             )
 
-            if slot is None:
+        slot_wait = _SlotWait()
+        for _pool_epoch, refused in tries(4):
+            lease_pool = self._key_pool
+            if lease_pool is None:
+                headers = {**self._build_headers(), **(request_headers or {})}
                 try:
-                    slot = await self._acquire_upstream_slot(api_key)
-                except UpstreamSaturated as saturated:
-                    # Same rotation as the non-streaming path: this key's
-                    # outbound allowance stayed full, a sibling's may not be.
-                    # Neutral lease release — nothing was sent, so the key is
-                    # neither credited nor muted.
-                    self._key_pool.release(lease, status_code=None)
-                    last_error = saturated
-                    continue
-
-            headers = self._build_headers(api_key_override=api_key)
-            try:
-                stream_iter = open_stream(headers)
-                first = await stream_iter.__anext__()
-            except StopAsyncIteration:
-                # A 2xx response with no stream events is incomplete. Do not
-                # retry after the upstream accepted the generation request, but
-                # count the outcome as a non-HTTP failure so a multi-key route
-                # rotates off this key on the next request. Released without
-                # ``tried`` deliberately: that is the pool's "cannot rotate"
-                # signal, and it is the mute -- not a rotation here -- that moves
-                # the next request along.
-                slot.release(status_code=0)
-                self._key_pool.release(lease, status_code=0)
-                logger.debug(
-                    "key_pool_active_affinities",
-                    extra={
-                        "event": "key_pool_active_affinities",
-                        "provider": provider,
-                        "count": self._key_pool.affinity_count(),
-                    },
-                )
-                return
-            except aiohttp.ClientResponseError as e:
-                # A single-use Nimbus grant cannot rotate after a POST. Tell
-                # the pool to cool down a failed key for the next grant instead.
-                slot.release(status_code=e.status)
-                outcome = self._key_pool.release(
-                    lease, status_code=e.status, tried=() if grant is not None else tried
-                )
-                if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
+                    slot = await self._acquire_upstream_slot(self.config.api_key)
+                except UpstreamSaturated as exc:
+                    exc.uncharged_policy_refusal = True  # type: ignore[attr-defined]
                     raise
-                # Rotated off this key (muted only if it was the last one this
-                # caller could have used); open on the next.
-                logger.warning(
-                    "key_pool_cooldown",
+                if self._key_pool is not None:
+                    slot.release()
+                    continue
+                try:
+                    stream_iter = open_stream(headers, self.config.api_key)
+                    first = await stream_iter.__anext__()
+                except StopAsyncIteration:
+                    slot.release(status_code=0)
+                    return
+                except BaseException as exc:
+                    slot.release(
+                        status_code=(
+                            outcome_status(exc)
+                            if isinstance(exc, aiohttp.ClientResponseError)
+                            else None
+                        )
+                    )
+                    raise
+                yield stream_iter, None, first, slot
+                return
+
+            affinity_key = _pool_affinity_key()
+            provider = self._key_pool_provider_label
+            role = _caller_role()
+            max_attempts = lease_pool.size(role)
+            if max_attempts <= 0:
+                if self._key_pool is not lease_pool:
+                    continue
+                raise self._no_usable_key_error(provider, role, pool=lease_pool)
+            refused.clear()
+            tried: set[int] = set()
+            sent_any_upstream = False
+            restart_pool_epoch = False
+
+            for _ in range(max_attempts):
+                try:
+                    if "_lease_key" in self.__dict__:
+                        api_key, lease, slot = self._lease_key(affinity_key, role, tried)
+                    else:
+                        api_key, lease, slot = self._lease_key(
+                            affinity_key,
+                            role,
+                            tried,
+                            pool=lease_pool,
+                        )
+                except KeyPoolExhausted as exhausted:
+                    if not sent_any_upstream and self._key_pool is not lease_pool:
+                        restart_pool_epoch = True
+                        break
+                    logger.warning(
+                        "key_pool_exhausted",
+                        extra={
+                            "event": "key_pool_exhausted",
+                            "provider": provider,
+                            "stage": "stream_acquire",
+                        },
+                    )
+                    if refused:
+                        if not sent_any_upstream:
+                            refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                        raise refused[-1] from exhausted
+                    if not sent_any_upstream:
+                        exhausted.uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                    raise
+
+                tried.add(lease.key_index)
+                logger.debug(
+                    "key_pool_request",
                     extra={
-                        "event": "key_pool_cooldown",
+                        "event": "key_pool_request",
                         "provider": provider,
                         "key_index": lease.key_index,
-                        "status": e.status,
                         "stage": "stream",
-                        # See the non-streaming path: the event name covers both
-                        # outcomes, and these two say which.
-                        "muted": outcome is ReleaseOutcome.MUTED,
-                        "outcome": outcome.name.lower(),
                     },
                 )
-                last_error = e
+
+                committed_to_caller = False
+                lease_released = False
+                slot_released = False
+                try:
+                    if slot is None:
+                        try:
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
+                        except UpstreamSaturated as saturated:
+                            lease_pool.release(lease, status_code=None)
+                            lease_released = True
+                            refused.append(saturated)
+                            continue
+
+                    if self._key_pool is not lease_pool:
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        if not sent_any_upstream:
+                            restart_pool_epoch = True
+                        break
+                    if not lease_pool.is_key_usable_now(api_key, role=role, caller=lease.caller):
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        continue
+
+                    headers = {
+                        **self._build_headers(api_key_override=api_key),
+                        **(request_headers or {}),
+                    }
+                    try:
+                        req_ctx.validate_upstream_send(self, api_key=api_key)
+                    except BaseException as policy_exc:
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        if sent_any_upstream:
+                            policy_exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
+                            from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+
+                            if (
+                                refused
+                                and isinstance(policy_exc, TargetUnavailableError)
+                                and not isinstance(policy_exc, AllCircuitsOpenError)
+                            ):
+                                raise refused[-1] from policy_exc
+                            if refused:
+                                policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
+                        raise
+                    try:
+                        sent_any_upstream = True
+                        stream_iter = open_stream(headers, api_key)
+                        first = await stream_iter.__anext__()
+                    except StopAsyncIteration:
+                        slot.release(status_code=0)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=0)
+                        lease_released = True
+                        logger.debug(
+                            "key_pool_active_affinities",
+                            extra={
+                                "event": "key_pool_active_affinities",
+                                "provider": provider,
+                                "count": lease_pool.affinity_count(),
+                            },
+                        )
+                        return
+                    except aiohttp.ClientResponseError as e:
+                        slot.release(status_code=outcome_status(e))
+                        slot_released = True
+                        outcome = lease_pool.release(
+                            lease, status_code=e.status, tried=() if grant is not None else tried
+                        )
+                        lease_released = True
+                        if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
+                            raise
+                        logger.warning(
+                            "key_pool_cooldown",
+                            extra={
+                                "event": "key_pool_cooldown",
+                                "provider": provider,
+                                "key_index": lease.key_index,
+                                "status": e.status,
+                                "stage": "stream",
+                                "muted": outcome is ReleaseOutcome.MUTED,
+                                "outcome": outcome.name.lower(),
+                            },
+                        )
+                        mark_lost_answer(e, refused)
+                        refused.append(e)
+                        continue
+                    except (TimeoutError, aiohttp.ClientError):
+                        slot.release(status_code=None)
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        raise
+                    except BaseException as exc:
+                        slot.release()
+                        slot_released = True
+                        lease_pool.release(lease, status_code=None)
+                        lease_released = True
+                        if sent_any_upstream and getattr(exc, "uncharged_policy_refusal", False):
+                            exc.uncharged_policy_refusal = False  # type: ignore[attr-defined]
+                            if refused:
+                                exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
+                        raise
+
+                    committed_to_caller = True
+                    yield stream_iter, _OwnedKeyLease(lease_pool, lease, api_key), first, slot
+                    return
+                finally:
+                    if not committed_to_caller:
+                        if slot is not None and not slot_released:
+                            slot.release()
+                        if not lease_released:
+                            lease_pool.release(lease, status_code=None)
+
+            if restart_pool_epoch:
                 continue
-            except (TimeoutError, aiohttp.ClientError):
-                # A non-status I/O failure may have arrived after the upstream
-                # returned 2xx and began streaming the body. ``http.stream_post``
-                # deliberately scopes its retry to the connect phase and lets
-                # body-phase errors propagate so the upstream is never asked to
-                # regenerate (duplicate work / double billing). Mirror that: do
-                # not mute or rotate — release the key unchanged and propagate.
-                # Neutral (None), NOT 200: crediting a success here would reset
-                # the sole-key backoff streak mid-outage.
-                slot.release(status_code=None)
-                self._key_pool.release(lease, status_code=None)
-                raise
-            except BaseException:
-                # Cancellation before the first chunk: the slot is held for a
-                # request that no longer exists, so hand it back here — nothing
-                # downstream ever learns this attempt happened. The key pool
-                # needs nothing; a neutral release is its no-op.
-                slot.release()
-                raise
 
-            # First chunk read successfully — commit the lease and the slot
-            # (caller releases both on stream end).
-            yield stream_iter, lease, first, slot
-            return
+            logger.warning(
+                "key_pool_exhausted",
+                extra={
+                    "event": "key_pool_exhausted",
+                    "provider": provider,
+                    "stage": "stream_all_errored",
+                },
+            )
+            if refused:
+                if not sent_any_upstream:
+                    refused[-1].uncharged_policy_refusal = True  # type: ignore[attr-defined]
+                raise refused[-1]
+            raise self._no_usable_key_error(provider, role, pool=lease_pool, sent=sent_any_upstream)
 
-        # Loop exhausted — every key errored on open. Raise the last error if
-        # any, else a controlled KeyPoolExhausted typed by cause, as on the
-        # non-streaming path, rather than an AssertionError.
-        logger.warning(
-            "key_pool_exhausted",
-            extra={
-                "event": "key_pool_exhausted",
-                "provider": provider,
-                "stage": "stream_all_errored",
-            },
-        )
-        if last_error is not None:
-            raise last_error
-        raise self._no_usable_key_error(provider, role)
+        raise self._no_usable_key_error(self._key_pool_provider_label, _caller_role())
 
     def _build_url(self) -> str:
         """Build full endpoint URL (standard OpenAI path)."""
@@ -1532,7 +1888,10 @@ class OpenAICompatAdapter(BaseAdapter):
             return
         from serving.utils import context as req_ctx
 
-        priority = req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY)
+        priority = attempt_context.resolve_attempt_field(
+            "priority",
+            lambda: req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY),
+        )
         # Absent means no router published one -- a direct adapter call, a warmup
         # probe. Upstream's own default is the right answer then.
         if isinstance(priority, int) and not isinstance(priority, bool):
@@ -1635,6 +1994,10 @@ class OpenAICompatAdapter(BaseAdapter):
         Returns:
             OpenAI-compatible response dict
         """
+        text = params.get(TEXT_COMPLETION_PARAM)
+        if text is not None:
+            return await self._text_completion(text, messages, params)
+
         # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
             return await self._chat_completion_from_stream(messages, params)
@@ -1646,6 +2009,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         # Build request payload
         payload = {
@@ -1670,19 +2034,29 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Make request
         url = self._build_url()
-        logger.debug(f"[OpenAICompat] POST {url} model={payload.get('model', '<omitted>')}")
-        _log_payload = get_settings().log_full_payload
-        try:
-            from serving.config.runtime_settings import get_runtime_settings_instance
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
+            )
+            _log_payload = get_settings().log_full_payload
+            try:
+                from serving.config.runtime_settings import get_runtime_settings_instance
 
-            rs = get_runtime_settings_instance()
-            _log_payload = await rs.get_bool("log_full_payload")
-        except (RuntimeError, KeyError):
-            pass
-        if _log_payload:
-            logger.debug(f"[OpenAICompat] Payload: {payload}")
+                rs = get_runtime_settings_instance()
+                _log_payload = await rs.get_bool("log_full_payload")
+            except (RuntimeError, KeyError):
+                pass
+            if _log_payload:
+                logger.debug(f"[OpenAICompat] Payload: {payload}")
 
-        response = await self._post_with_pool(url, payload)
+        # Passed only when an adapter has some: the other kinds' call is unchanged.
+        extra = self._request_headers(messages)
+        response = await self._post_with_pool(
+            url, payload, **({"request_headers": extra} if extra else {})
+        )
+
+        # Before the processor, which may drop text the upstream generated.
+        self._estimate_missing_usage(response, cleaned_messages, payload.get("tools"))
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -1693,7 +2067,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion.
 
         Args:
@@ -1701,8 +2075,15 @@ class OpenAICompatAdapter(BaseAdapter):
             **params: Optional parameters
 
         Yields:
-            SSE-formatted chunks
+            Structured chunk dicts and the terminal ``[DONE]`` sentinel
         """
+        text = params.get(TEXT_COMPLETION_PARAM)
+        if text is not None:
+            async with aclosing(self._stream_text_completion(text, messages, params)) as stream:
+                async for chunk in stream:
+                    yield chunk
+            return
+
         # Before anything else this request would fetch or send, and once: the
         # route's map as it is now, whatever an admin edit does meanwhile.
         effort = self._resolve_effort(params)
@@ -1710,6 +2091,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Clean messages to remove None fields (some APIs reject them)
         cleaned_messages = self._prepare_messages(messages)
+        self._refuse_long_cache_lifetime(messages, cleaned_messages, params)
 
         payload = {
             **self.config.extra_body,
@@ -1730,8 +2112,13 @@ class OpenAICompatAdapter(BaseAdapter):
         # the body sends, the route's extra_body included, or a route that
         # reasons unless told not to (hides_reasoning). Then an answer with no
         # reasoning text before it was reasoned out of sight (format_and_yield).
-        reasoning_asked = asks_for_reasoning(
-            payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+        resolved = params.get("_resolved_reasoning")
+        reasoning_asked = (
+            resolved.level != "none"
+            if isinstance(resolved, ResolvedReasoning)
+            else asks_for_reasoning(
+                payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+            )
         )
 
         self._apply_response_format(payload, params, stream=True)
@@ -1757,10 +2144,109 @@ class OpenAICompatAdapter(BaseAdapter):
             admission as grant,
             aclosing(
                 self._stream_prepared(
-                    url, payload, cleaned_messages, reasoning_asked, grant, stream_timeout
+                    url,
+                    payload,
+                    cleaned_messages,
+                    reasoning_asked,
+                    grant,
+                    stream_timeout,
+                    request_headers=self._request_headers(messages),
                 )
             ) as stream,
         ):
+            async for chunk in stream:
+                yield chunk
+
+    # -- Text completions (``/v1/completions``, serving.protocols.text_completions) --
+
+    def _text_completion_payload(
+        self, text: TextCompletion, params: dict[str, Any], *, stream: bool
+    ) -> dict[str, Any]:
+        """Build the engine's completions request: the prompt as given, never templated.
+
+        The output limit, temperature, top_p and stop are clamped as on chat.
+        OpenAI's completions parameters go to every engine, since each one that
+        serves this path implements them; the engine's own extensions follow the
+        model's ``supported_params``, as on chat. Without a limit the engine's
+        default applies, 16 tokens, as on OpenAI. The route's ``extra_body``
+        goes too, without the fields only a chat request reads.
+        """
+        if not self.serves_text_completions:
+            # The execution narrows a text completion to the routes that serve
+            # it; a route that got one anyway must not answer it as chat.
+            raise ValueError(
+                f"Route {self.config.provider} of {self.config.id} does not serve /v1/completions"
+            )
+        limits = dict(params)
+        if text.max_tokens is not None:
+            limits["max_tokens"] = text.max_tokens
+        payload: dict[str, Any] = {
+            **{
+                name: value
+                for name, value in self.config.extra_body.items()
+                if name not in CHAT_ONLY_BODY_FIELDS
+            },
+            "model": self._get_model_identifier(),
+            **text.engine_fields(),
+            **self.validate_params(limits),
+        }
+        for name in ("seed", "presence_penalty", "frequency_penalty"):
+            if params.get(name) is not None:
+                payload[name] = params[name]
+        for name in ("top_k", "min_p", "logprob_token_ids"):
+            if params.get(name) is not None and name in self.config.supported_params:
+                payload[name] = params[name]
+        if stream:
+            payload["stream"] = True
+            if getattr(self.config, "include_usage_in_stream", False):
+                existing_options = payload.get("stream_options") or {}
+                payload["stream_options"] = {**existing_options, "include_usage": True}
+        self._apply_upstream_priority(payload)
+        return payload
+
+    def _build_completions_url(self) -> str:
+        """Return the engine's completions URL, beside its chat one.
+
+        OpenAI-compatible servers serve ``…/completions`` where they serve
+        ``…/chat/completions``, so the route's chat URL, ``chat_path`` and
+        ``extra_query`` included, names it.
+        """
+        parts = urlsplit(self._build_url())
+        chat_suffix = "/chat/completions"
+        if not parts.path.endswith(chat_suffix):
+            raise ValueError(f"No completions path beside the chat path {parts.path!r}")
+        path = parts.path[: -len(chat_suffix)] + "/completions"
+        return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+    async def _text_completion(
+        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Serve a text completion, answered in the chat shape the execution reads.
+
+        The engine's one ``text`` choice becomes the message content; its
+        logprobs, usage and finish reason go on as they are.
+        """
+        payload = self._text_completion_payload(text, params, stream=False)
+        response = await self._post_with_pool(self._build_completions_url(), payload)
+        self._estimate_missing_usage(response, self._prepare_messages(messages))
+        return self._parse_completion_response(response)
+
+    async def _stream_text_completion(
+        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> AsyncGenerator[StreamChunk, None]:
+        """Stream a text completion as chat chunks, through the chat stream's own reader."""
+        payload = self._text_completion_payload(text, params, stream=True)
+        async with aclosing(
+            self._stream_prepared(
+                self._build_completions_url(),
+                payload,
+                self._prepare_messages(messages),
+                False,
+                None,
+                self._build_stream_timeout(),
+                text_completion=True,
+            )
+        ) as stream:
             async for chunk in stream:
                 yield chunk
 
@@ -1772,7 +2258,17 @@ class OpenAICompatAdapter(BaseAdapter):
         reasoning_asked: bool,
         grant: ClientLease | None,
         stream_timeout: aiohttp.ClientTimeout | None,
-    ) -> AsyncGenerator[str, None]:
+        *,
+        text_completion: bool = False,
+        request_headers: dict[str, str] | None = None,
+    ) -> AsyncGenerator[StreamChunk, None]:
+        """Read an upstream stream into chat chunks.
+
+        With ``text_completion`` the upstream is an engine's completions
+        stream: each frame is read as the chat chunk it corresponds to
+        (``chat_chunk_from_engine``), and no processor rewrites the text, which
+        is the model's raw output.
+        """
         counted = 0
         # What reasoning out of sight may cost: the output limit as sent, read
         # from the payload that goes upstream, never from the client's body.
@@ -1785,7 +2281,11 @@ class OpenAICompatAdapter(BaseAdapter):
         # NOTE: headers are built per-attempt inside _open_stream_with_pool
 
         # Fresh processor per request — avoids shared mutable state across concurrent streams
-        processor = get_processor(self._processor_model_id, override=self._processor_override)
+        processor = (
+            DefaultProcessor()
+            if text_completion
+            else get_processor(self._processor_model_id, override=self._processor_override)
+        )
 
         # The output so far, for the usage estimate when the upstream reports
         # none: content and reasoning, the text the processor withheld (a
@@ -1811,7 +2311,7 @@ class OpenAICompatAdapter(BaseAdapter):
         hidden_reported = False
 
         # Helper to yield formatted chunks from processed data
-        def format_and_yield(processed_chunk: dict[str, Any]) -> str | None:
+        def format_and_yield(processed_chunk: dict[str, Any]) -> dict[str, Any] | None:
             nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
             nonlocal saw_reasoning, hidden_reported
 
@@ -1827,7 +2327,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if not choices:
                 return None
 
-            delta = choices[0].get("delta", {})
+            delta = choices[0].get("delta") or {}
 
             # Capture finish_reason FIRST (before any early returns)
             fr = choices[0].get("finish_reason")
@@ -1918,12 +2418,18 @@ class OpenAICompatAdapter(BaseAdapter):
             payload,
             timeout=stream_timeout,
             **({"grant": grant} if grant is not None else {}),
+            **({"request_headers": request_headers} if request_headers else {}),
         ):
             stream_iter = it
             active_lease = lease
             active_slot = slot
             primed = first
             break  # helper yields exactly once
+
+        def without_key(text: str) -> str:
+            """*text*, an error of this stream's, without the key the request carried."""
+            key = active_lease.api_key if isinstance(active_lease, _OwnedKeyLease) else None
+            return mask_sent_keys(text, self._build_headers(key))
 
         idle_timeout = get_stream_idle_timeout_seconds()
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
@@ -1953,6 +2459,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # never mute either.
         stream_error = False
         stream_error_status: int | None = None
+        stream_refusal = ""
         # The stream was abandoned before it finished: the client went away, or
         # the router cancelled the attempt -- an engine that never started
         # answering is cancelled by the router's first-token wait. Released
@@ -1976,7 +2483,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         break
 
                     try:
-                        data = json.loads(data_str)
+                        data = loads_json(data_str)
+                        if text_completion:
+                            data = chat_chunk_from_engine(data)
 
                         if isinstance(data, dict):
                             raw_provider = data.get("provider")
@@ -2011,8 +2520,9 @@ class OpenAICompatAdapter(BaseAdapter):
                                 else None
                             )
                             raise UpstreamStreamError(
-                                _stream_error_message(error),
+                                without_key(_stream_error_message(error)),
                                 _stream_error_status(error),
+                                refusal_text(error),
                             )
                         if isinstance(raw_choices, list) and any(
                             isinstance(choice, dict) and bool(choice.get("finish_reason"))
@@ -2073,7 +2583,8 @@ class OpenAICompatAdapter(BaseAdapter):
                             if formatted:
                                 yield formatted
 
-                    except (json.JSONDecodeError, RecursionError):
+                    except JSON_DECODE_ERRORS:
+                        data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
             if not saw_done and not saw_terminal_finish_reason:
@@ -2125,6 +2636,7 @@ class OpenAICompatAdapter(BaseAdapter):
             # is how an error frame reaches this handler at all.
             if isinstance(exc, UpstreamStreamError):
                 stream_error_status = exc.status
+                stream_refusal = exc.refusal
             raise
         except (asyncio.CancelledError, GeneratorExit):
             abandoned = True
@@ -2142,12 +2654,23 @@ class OpenAICompatAdapter(BaseAdapter):
             elif stream_error:
                 # An error frame's own status, so a 429 one shrinks the AIMD
                 # limit as a 429 response would; 0 for everything statusless.
-                slot_status = release_status = stream_error_status if stream_error_status else 0
+                release_status = stream_error_status if stream_error_status else 0
+                slot_status = refusal_status(release_status, stream_refusal)
             else:
                 slot_status = release_status = 200
             if active_slot is not None:
                 active_slot.release(status_code=slot_status)
-            if active_lease is not None and self._key_pool is not None:
+            if isinstance(active_lease, _OwnedKeyLease):
+                active_lease.pool.release(active_lease.lease, status_code=release_status)
+                logger.debug(
+                    "key_pool_active_affinities",
+                    extra={
+                        "event": "key_pool_active_affinities",
+                        "provider": self.config.provider,
+                        "count": active_lease.pool.affinity_count(),
+                    },
+                )
+            elif active_lease is not None and self._key_pool is not None:
                 self._key_pool.release(active_lease, status_code=release_status)
                 logger.debug(
                     "key_pool_active_affinities",
@@ -2192,15 +2715,16 @@ class OpenAICompatAdapter(BaseAdapter):
                 total_content=content_text.text,
                 prompt_tokens_override=prompt_tokens_override,
                 tool_text=tool_text.text,
+                tools=payload.get("tools"),
             )
-        final_chunk_str = self._build_final_chunk(
+        final_chunk = self._build_final_chunk(
             usage=final_usage,
             finish_reason=finish_reason,
             usage_info=usage_info,
             upstream_provider=upstream_provider_name,
             matched_stop=matched_stop,
         )
-        yield final_chunk_str
+        yield final_chunk
         yield done_sentinel()
 
     def _build_embeddings_url(self) -> str:
@@ -2234,7 +2758,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
         url = self._build_embeddings_url()
 
-        logger.debug(f"[OpenAICompat] POST {url} model={payload['model']}")
+        logger.debug(f"[OpenAICompat] POST {loggable_url(url)} model={payload['model']}")
 
         return await self._post_with_pool(
             url, payload, max_body_bytes=embeddings_response_limit(input_data)
@@ -2255,15 +2779,14 @@ class OpenAICompatAdapter(BaseAdapter):
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
-                payload = _stream_payload(chunk)
-                if payload is None:
+                if not isinstance(chunk, dict):
                     continue
-                if isinstance(payload.get("usage"), dict) and payload["usage"]:
-                    usage = payload["usage"]
-                if isinstance(payload.get("_routing"), dict):
-                    stream_routing = {**(stream_routing or {}), **payload["_routing"]}
-                matched_stop = payload.get(MATCHED_STOP_KEY) or matched_stop
-                for choice in payload.get("choices") or ():
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                    usage = chunk["usage"]
+                if isinstance(chunk.get("_routing"), dict):
+                    stream_routing = {**(stream_routing or {}), **chunk["_routing"]}
+                matched_stop = chunk.get(MATCHED_STOP_KEY) or matched_stop
+                for choice in chunk.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
                     delta = choice.get("delta") or {}
@@ -2346,6 +2869,41 @@ class OpenAICompatAdapter(BaseAdapter):
         """Parse usage information from response using the adapter's profile."""
         return self._usage_normalizer(usage_data or {})
 
+    def _estimate_missing_usage(
+        self, response: dict[str, Any], messages: list[dict[str, Any]], tools: Any = None
+    ) -> None:
+        """Give a reply without ``usage`` the estimate a stream without it gets.
+
+        Billed as it was, a finished answer would count no tokens at all.
+        """
+        choices = response.get("choices")
+        if response.get("usage") or not isinstance(choices, list) or not choices:
+            return
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {"content": choice.get("text")}
+        content = message.get("content")
+        calls = message.get("tool_calls")
+        functions = [
+            call["function"]
+            for call in (calls if isinstance(calls, list) else ())
+            if isinstance(call, dict) and isinstance(call.get("function"), dict)
+        ]
+        response["usage"] = self._build_fallback_usage(
+            messages=messages,
+            total_content=(content if isinstance(content, str) else "")
+            + (extract_reasoning_text(message) or ""),
+            prompt_tokens_override=None,
+            tool_text="".join(
+                part
+                for function in functions
+                for part in (function.get("name"), function.get("arguments"))
+                if isinstance(part, str)
+            ),
+            tools=tools,
+        )
+
     def _build_fallback_usage(
         self,
         *,
@@ -2353,13 +2911,14 @@ class OpenAICompatAdapter(BaseAdapter):
         total_content: str,
         prompt_tokens_override: int | None,
         tool_text: str = "",
+        tools: Any = None,
     ) -> dict[str, int]:
         # Bounded: this runs on the event loop at the end of the stream, and the
         # prompt is the caller's size. Exact up to the inline bound, sampled past it.
         prompt_tokens = (
             int(prompt_tokens_override)
             if prompt_tokens_override is not None and prompt_tokens_override > 0
-            else int(estimate_prompt_tokens_bounded(messages))
+            else estimate_request_prompt_tokens(messages, tools)
         )
         # The tool-text estimate intentionally skews low: it counts only the
         # function name + arguments text, not the per-call function-calling
@@ -2390,7 +2949,7 @@ class OpenAICompatAdapter(BaseAdapter):
         usage_info: UsageInfo | None = None,
         upstream_provider: str | None = None,
         matched_stop: str | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
             "base_url": self.config.base_url,
@@ -2400,7 +2959,7 @@ class OpenAICompatAdapter(BaseAdapter):
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
         self._augment_routing(routing, upstream_provider=upstream_provider)
 
-        chunk = {
+        chunk: dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
@@ -2411,4 +2970,4 @@ class OpenAICompatAdapter(BaseAdapter):
         }
         if matched_stop:
             chunk[MATCHED_STOP_KEY] = matched_stop
-        return f"data: {json.dumps(chunk)}\n\n"
+        return chunk

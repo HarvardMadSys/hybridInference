@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -208,7 +207,7 @@ describe('SiteUpdatesTab', () => {
       clickInDialog('Discard and edit');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(screen.getByLabelText('Title')).toHaveValue('Pricing note');
-      expect(screen.getByLabelText('Title')).toHaveFocus();
+      await waitFor(() => expect(screen.getByLabelText('Title')).toHaveFocus());
       expectNoWrites();
     });
 

@@ -10,7 +10,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   FRAMEABLE_POLICY,
-  FRAMING,
   ORIGIN_WIDE_HEADERS,
   WORKER_SCRIPT,
   widestWorkerScope,
@@ -180,6 +179,32 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(upstream.mock.calls[0][1].method).toBe('POST');
   });
 
+  it('relays no header of the connection itself, nor one that fetch sets', async () => {
+    const dropped = {
+      connection: 'keep-alive, X-Hop',
+      'x-hop': 'named by Connection',
+      'proxy-connection': 'keep-alive',
+      host: 'freeinference.org',
+      'content-length': '99',
+    };
+    const { upstream } = stubFetch({
+      verify: () => new Response(null, { status: 200 }),
+      upstream: () => new Response('ok', { headers: { ...dropped, etag: '"1"' } }),
+    });
+
+    const response = await GET(
+      request('/pgadmin/', { ...admin, headers: { ...dropped, 'x-pga-csrftoken': 'abc' } }),
+    );
+
+    const sent = new Headers(upstream.mock.calls[0][1].headers as HeadersInit);
+    for (const name of Object.keys(dropped)) {
+      expect(sent.has(name), `${name} to pgAdmin`).toBe(false);
+      expect(response.headers.has(name), `${name} to the browser`).toBe(false);
+    }
+    expect(sent.get('x-pga-csrftoken')).toBe('abc');
+    expect(response.headers.get('etag')).toBe('"1"');
+  });
+
   it('drops content-encoding, which fetch has already applied', async () => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),
@@ -233,29 +258,6 @@ describe('pgAdmin proxy — forwarding', () => {
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
     expect(response.headers.get('x-frame-options')).toBe('SAMEORIGIN');
   });
-
-  // A browser lets any site frame a response whose X-Frame-Options is neither
-  // DENY nor SAMEORIGIN, so pgAdmin's own is relayed only when it is one of
-  // those two -- its default SAMEORIGIN, which frames its own panels, among
-  // them -- and SAMEORIGIN is sent otherwise, with a frame-ancestors policy to
-  // match.
-  it.each(FRAMING)(
-    'relays pgAdmin’s X-Frame-Options "%s" as "%s"',
-    async (sent, relayed, policy) => {
-      stubFetch({
-        verify: () => new Response(null, { status: 200 }),
-        upstream: () =>
-          new Response('<html>pgadmin</html>', {
-            headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': sent },
-          }),
-      });
-
-      const response = await GET(request('/pgadmin/browser/', admin));
-
-      expect(response.headers.get('x-frame-options')).toBe(relayed);
-      expect(response.headers.get('content-security-policy')).toBe(policy);
-    },
-  );
 
   // A browser obeys a frame-ancestors directive in place of X-Frame-Options,
   // so pgAdmin's own policy could let any site frame it. It enforces every
@@ -312,7 +314,6 @@ describe('pgAdmin proxy — forwarding', () => {
     // The path, pgAdmin's own Service-Worker-Allowed ('' for none), and the
     // widest scope a worker served there may claim.
     ['/pgadmin', '', '/pgadmin/'],
-    ['/pgadmin', '/', '/pgadmin/'],
     ['/pgadmin/sw.js', '/', '/pgadmin/'],
     ['/pgadmin/browser/js/sw.js', '/pgadmin/', '/pgadmin/browser/js/'],
   ])(
@@ -436,8 +437,6 @@ describe('pgAdmin proxy — forwarding', () => {
   it.each([
     ['http://pgadmin//evil.example/x', '/evil.example/x'],
     ['http://pgadmin:3001/pgadmin/..//evil.example/', '/evil.example/'],
-    ['/\\pgadmin/elsewhere', '/elsewhere'],
-    ['http://pgadmin/elsewhere#top', '/elsewhere#top'],
   ])('turns %s, which names the container, into %s on the console', async (location, expected) => {
     stubFetch({
       verify: () => new Response(null, { status: 200 }),

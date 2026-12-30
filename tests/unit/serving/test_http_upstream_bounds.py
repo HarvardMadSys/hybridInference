@@ -282,8 +282,12 @@ async def test_a_json_body_is_still_decoded_as_before(upstream):
 async def test_a_non_json_body_still_raises_the_content_type_error(upstream):
     upstream.body, upstream.content_type = b"<html>oops</html>", "text/html"
 
-    with pytest.raises(aiohttp.ContentTypeError):
+    with pytest.raises(aiohttp.ContentTypeError) as refused:
         await AsyncHTTPClient.shared().json_post(upstream.url, json={})
+
+    # An upstream fault to every reader of the status, never the 200 it came with.
+    assert refused.value.status == 502
+    assert "HTTP 200" in refused.value.message
 
 
 @pytest.mark.asyncio

@@ -644,15 +644,38 @@ describe("the build's own checks cover the module's production code, and only th
       "import { render } from '@testing-library/preact';\nexport const rendered = render;\n",
   };
 
+  // Cache immutable lib/node_modules SourceFiles across both TypeScript
+  // program checks in this describe block so lib.dom is parsed once.
+  const sourceFileCache = new Map<string, ts.SourceFile | undefined>();
+  let oldProgram: ts.Program | undefined;
+
   /** Every file a TypeScript program built from the generated project reads. */
   function checkedProject() {
+    const realBoxApp = realpathSync(box.app);
     const parsed = ts.getParsedCommandLineOfConfigFile(box.tsconfig, undefined, {
       ...ts.sys,
       onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
         throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
       },
     })!;
-    const program = ts.createProgram(parsed.fileNames, { ...parsed.options, noEmit: true });
+    const options: ts.CompilerOptions = { ...parsed.options, noEmit: true };
+    const host = ts.createCompilerHost(options);
+    const originalGetSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      if (fileName.startsWith(box.app) || fileName.startsWith(realBoxApp)) {
+        return originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      }
+      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
+      if (!sourceFileCache.has(key)) {
+        sourceFileCache.set(
+          key,
+          originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+        );
+      }
+      return sourceFileCache.get(key);
+    };
+    const program = ts.createProgram(parsed.fileNames, options, host, oldProgram);
+    oldProgram = program;
     const real = (file: string) => realpathSync(file);
     return {
       files: program.getSourceFiles().map((file) => real(file.fileName)),
@@ -731,19 +754,31 @@ describe("the build's own checks cover the module's production code, and only th
   });
 
   it('lints neither the staged module nor the generated bridge', async () => {
-    // Through ESLint's own ignore handling, which is what `next build` uses.
+    // Through ESLint's own ignore handling (.eslintignore + any ignorePatterns
+    // in .eslintrc.json), skipping full plugin loading (`useEslintrc: false`).
     const { ESLint } = require_('eslint') as {
-      ESLint: new (options: { cwd: string }) => { isPathIgnored(file: string): Promise<boolean> };
+      ESLint: new (options: {
+        cwd: string;
+        useEslintrc?: boolean;
+        overrideConfig?: { ignorePatterns?: string[] };
+      }) => { isPathIgnored(file: string): Promise<boolean> };
     };
-    const eslint = new ESLint({ cwd: frontendDir });
+    const eslintrc = JSON.parse(readFileSync(join(frontendDir, '.eslintrc.json'), 'utf8')) as {
+      ignorePatterns?: string[];
+    };
+    const eslint = new ESLint({
+      cwd: frontendDir,
+      useEslintrc: false,
+      overrideConfig: eslintrc.ignorePatterns
+        ? { ignorePatterns: eslintrc.ignorePatterns }
+        : undefined,
+    });
     const ignored = (file: string) => eslint.isPathIgnored(join(frontendDir, file));
 
     expect(await ignored('src/site-ui/external/client.tsx')).toBe(true);
     expect(await ignored('src/site-ui/external/parts/landing.tsx')).toBe(true);
     expect(await ignored('src/site-ui/active/client.ts')).toBe(true);
     expect(await ignored('src/site-ui/module.tsx')).toBe(false);
-    // Loading ESLint and the Next config takes ~4s alone; the time is not the
-    // finding, so the default 5s is no bound (like the other tool-driven tests).
   }, 60_000);
 });
 

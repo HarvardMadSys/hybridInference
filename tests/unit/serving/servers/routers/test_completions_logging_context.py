@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.experiments import isolation
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter
@@ -153,3 +154,45 @@ async def test_a_write_cannot_change_the_producer_or_the_next_row_context():
         assert req_ctx.get()["provider"] == "provider-A"
 
     assert seen == ["provider-A", "provider-A"]
+
+
+async def test_batched_writes_attribute_logs_per_row_and_block_shadow_rows(json_lines):
+    """Multi-row batches keep per-row log attribution and drop shadow-run rows."""
+    written: list[dict[str, Any]] = []
+
+    async def _write_batch(rows: list[dict[str, Any]]) -> None:
+        written.extend(rows)
+
+    store = MagicMock()
+    store.batch_log_requests = True
+    store.log_requests = AsyncMock(side_effect=_write_batch)
+    store.log_request = AsyncMock(return_value=None)
+    cl = CompletionsLogger(log_store=store)
+    isolation.reset_breaches()
+    try:
+        _schedule_as(cl, "req-A")
+        with req_ctx.push(
+            request_id="req-shadow",
+            model="model-shadow",
+            provider="provider-shadow",
+            **{req_ctx.SHADOW_RUN: "exp-batch"},
+        ):
+            cl.schedule_log("req-shadow", {"request_id": "req-shadow"})
+        _schedule_as(cl, "req-B")
+        await cl.stop()
+
+        assert [row["request_id"] for row in written] == ["req-A", "req-B"]
+        assert isolation.breaches("exp-batch") == {isolation.API_LOG: 1}
+        _assert_attributed_to(_row_line(json_lines, "req-A"), "req-A")
+        _assert_attributed_to(_row_line(json_lines, "req-B"), "req-B")
+        assert not any("for request req-shadow" in line["message"] for line in json_lines)
+        tracked_by_req = {
+            event["request_id"]: event
+            for event in _tracked_events(json_lines)
+            if event.get("request_id") in {"req-A", "req-B"}
+        }
+        assert set(tracked_by_req) == {"req-A", "req-B"}
+        _assert_attributed_to(tracked_by_req["req-A"], "req-A")
+        _assert_attributed_to(tracked_by_req["req-B"], "req-B")
+    finally:
+        isolation.reset_breaches()

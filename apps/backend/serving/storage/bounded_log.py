@@ -24,13 +24,20 @@ cost is bounded by the budget and not by the size of what was sent. Lists keep
 their head and their tail, so a conversation keeps its system prompt and its
 latest turn; text cut in the middle keeps both ends, so a stored error still
 reads ``Model '…' not found`` (the failed-request alerter matches that text).
+
+The row of a batch item keeps its answer without the per-token logprobs
+(:func:`without_logprobs`): the batch item stores the whole answer, and the
+row's copy, held in memory until the row is written, was tens of megabytes
+decoded for a long completion with ``top_logprobs``.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.request_limits import number_chars
 from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
 
 if TYPE_CHECKING:
@@ -99,7 +106,21 @@ _ELLIPSIS = "…"
 def _is_small(value: Any) -> bool:
     if isinstance(value, str):
         return len(value) <= _SMALL_TEXT_CHARS
-    return value is None or isinstance(value, bool | int | float)
+    if value is None or isinstance(value, bool | int | float):
+        return _scalar_chars(value) <= _SMALL_TEXT_CHARS
+    return False
+
+
+def _scalar_chars(value: float | None) -> int:
+    """The characters a number, ``true``, ``false`` or ``null`` is counted as.
+
+    A float counts by its exponent, large or small: PostgreSQL writes a number
+    it stores as JSONB out in full, ``1e300`` as 301 digits.
+    """
+    if value is None:
+        return 4
+    bits = value.bit_length() if isinstance(value, int) else abs(math.frexp(value)[1])
+    return number_chars(bits)
 
 
 def is_client_rejection(status_code: Any) -> bool:
@@ -136,7 +157,12 @@ class _Summary:
         if isinstance(node, str):
             return self._text(node)
         if node is None or isinstance(node, bool | int | float):
-            self.left -= 4
+            chars = _scalar_chars(node)
+            if chars > max(self.left, 4):
+                self.left = 0
+                self.cut = True
+                return _ELLIPSIS
+            self.left -= chars
             return node
         if depth >= _MAX_DEPTH:
             self.cut = True
@@ -254,7 +280,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
         if isinstance(node, str):
             left -= len(node) + 2
         elif node is None or isinstance(node, bool | int | float):
-            left -= 4
+            left -= _scalar_chars(node)
         elif depth >= _MAX_DEPTH:
             return None
         elif isinstance(node, dict):
@@ -266,7 +292,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
                 if isinstance(item, str):
                     left -= len(item) + 2
                 elif item is None or isinstance(item, bool | int | float):
-                    left -= 4
+                    left -= _scalar_chars(item)
                 else:
                     stack.append((item, depth + 1))
                 if left < 0:
@@ -277,7 +303,7 @@ def json_size_within(value: Any, max_chars: int) -> int | None:
                 if isinstance(item, str):
                     left -= len(item) + 3
                 elif item is None or isinstance(item, bool | int | float):
-                    left -= 5
+                    left -= _scalar_chars(item) + 1
                 else:
                     left -= 1
                     stack.append((item, depth + 1))
@@ -513,3 +539,36 @@ def bound_log_payload(log_data: dict[str, Any]) -> dict[str, Any]:
     if cut:
         out["metadata"] = {**(out.get("metadata") or {}), "payload_truncated": True}
     return out
+
+
+def without_logprobs(response: Any) -> Any:
+    """*response*, a chat completion, with a marker for each choice's ``logprobs``.
+
+    For the row of a batch item, whose batch item stores the whole answer. A
+    choice's logprobs become ``{"omitted": "logprobs", "tokens": n}``, *n* the
+    number of tokens they were given for (``"tokens"`` only when ``content`` is
+    a list). The response and its choices are copied shallowly, and only when a
+    choice has logprobs; the logprobs themselves are neither copied nor walked,
+    so the row holds no reference to them. Anything else is returned as it is.
+    """
+    if not isinstance(response, dict):
+        return response
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not any(_has_logprobs(choice) for choice in choices):
+        return response
+    return {**response, "choices": [_choice_without_logprobs(choice) for choice in choices]}
+
+
+def _has_logprobs(choice: Any) -> bool:
+    return isinstance(choice, dict) and choice.get("logprobs") is not None
+
+
+def _choice_without_logprobs(choice: Any) -> Any:
+    if not _has_logprobs(choice):
+        return choice
+    logprobs = choice["logprobs"]
+    marker: dict[str, Any] = {"omitted": "logprobs"}
+    content = logprobs.get("content") if isinstance(logprobs, dict) else None
+    if isinstance(content, list):
+        marker["tokens"] = len(content)
+    return {**choice, "logprobs": marker}

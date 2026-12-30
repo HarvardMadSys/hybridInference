@@ -13,7 +13,7 @@ doing the deciding, the admission, the accounting and the metadata.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from routing.dispatch import (
     BackendDispatch,
@@ -22,14 +22,170 @@ from routing.dispatch import (
     ExecuteEndpoint,
 )
 from routing.endpoints import endpoint_id_for_adapter
+from serving.adapters import attempt_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
     from routing.decisions import RoutingTarget
+    from routing.protocols import OutboundDispatchGate
     from routing.routers import RoutingObservation
 
-__all__ = ["LeafBackend"]
+__all__ = ["LEAF_EXECUTOR_PARAM", "LeafBackend", "LeafExecutor"]
+
+_UNSET_API_KEY = object()
+
+#: Optional internal execution hook passed in ``params`` for surfaces that
+#: execute a non-chat protocol (such as ``/v1/messages`` across mixed native
+#: and OpenAI-compatible candidates) at each bound :class:`LeafBackend` hop
+#: without coupling ``routing/`` to upper serving protocol modules.
+LEAF_EXECUTOR_PARAM = "_leaf_executor"
+
+
+class LeafExecutor(Protocol):
+    """Protocol-agnostic execution delegate run at one bound :class:`LeafBackend` hop."""
+
+    async def execute_unary(
+        self,
+        adapter: Any,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run one unary attempt on *adapter* and return a dict carrying optional ``_routing``."""
+        ...
+
+    def execute_stream(
+        self,
+        adapter: Any,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> AsyncIterator[Any]:
+        """Return the async stream iterator for one streaming attempt on *adapter*."""
+        ...
+
+
+class _SendCheck:
+    """The gate's check of one attempt, published for its adapter to repeat right before a send.
+
+    Whatever the call creates -- a connection, a timer, a task -- keeps a copy of the
+    request context, and this object with it, for as long as it lives. A pooled
+    connection lives for as long as requests keep coming, so the prompt is let go when
+    the attempt ends.
+    """
+
+    __slots__ = ("_guard", "_leaf", "_messages", "_outer", "_params")
+
+    def __init__(
+        self,
+        leaf: LeafBackend,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+    ) -> None:
+        self._guard = attempt_context.get_dispatch_guard()
+        self._leaf: LeafBackend | None = leaf
+        self._messages = messages
+        self._params = params
+        self._outer = attempt_context.get_attempt_state().send_validator
+
+    def __call__(self, adapter: Any, selected_api_key: str | None = None) -> None:
+        if self._leaf is None:
+            raise RuntimeError("the attempt has ended, so its sends cannot be checked")
+        if callable(self._guard):
+            self._guard()
+        if callable(self._outer):
+            self._outer(adapter, selected_api_key)
+        self._leaf._check_dispatch(
+            self._messages,
+            self._params,
+            adapter=adapter,
+            selected_api_key=selected_api_key,
+            at_send_time=True,
+        )
+
+    def end(self) -> None:
+        """Let the prompt go, and refuse any later send."""
+        self._guard, self._leaf, self._messages, self._params, self._outer = (
+            None,
+            None,
+            [],
+            {},
+            None,
+        )
+
+
+class _GuardedStreamIterator:
+    """Thin async-iterator wrapper enforcing dispatch checks on first pull without an extra generator frame."""
+
+    __slots__ = ("_executor", "_inner", "_leaf", "_messages", "_params", "_started", "_validator")
+
+    def __init__(
+        self,
+        leaf: LeafBackend,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+        *,
+        executor: LeafExecutor | None = None,
+    ) -> None:
+        self._leaf = leaf
+        self._messages = messages
+        self._params = params
+        self._executor = executor
+        self._inner: Any = None
+        self._started = False
+        self._validator = _SendCheck(leaf, messages, params)
+
+    def _end(self) -> None:
+        """Drop retained prompt and validator references once the stream ends or aborts."""
+        self._messages = []
+        self._params = {}
+        self._validator.end()
+
+    def __aiter__(self) -> _GuardedStreamIterator:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self._started:
+            try:
+                if attempt_context.get_dispatch_guard() is None and callable(
+                    self._validator._guard
+                ):
+                    self._validator._guard()
+                self._leaf._check_dispatch(self._messages, self._params)
+                with (
+                    attempt_context.clear_dispatch_guard(),
+                    attempt_context.push_attempt_state(send_validator=self._validator),
+                ):
+                    stream = (
+                        self._executor.execute_stream(
+                            self._leaf._adapter, self._messages, self._params
+                        )
+                        if self._executor is not None
+                        else self._leaf._adapter.stream_chat_completion(
+                            self._messages, **self._params
+                        )
+                    )
+                    self._inner = stream.__aiter__()
+                self._started = True
+            except BaseException:
+                self._end()
+                raise
+        try:
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=self._validator),
+            ):
+                return await self._inner.__anext__()
+        except BaseException:
+            # Over, whichever way: exhausted, failed or cancelled.
+            self._end()
+            raise
+
+    async def aclose(self) -> None:
+        self._end()
+        if self._inner is not None:
+            close = getattr(self._inner, "aclose", None)
+            if callable(close):
+                await close()
 
 
 class LeafBackend:
@@ -68,9 +224,12 @@ class LeafBackend:
 
     __slots__ = (
         "_adapter",
+        "_caller_role",
+        "_dispatch_gate",
         "_endpoint_id",
         "_generation",
         "_model_id",
+        "_model_role_exempt",
         "_name",
         "_pool_id",
     )
@@ -84,6 +243,9 @@ class LeafBackend:
         pool_id: str | None = None,
         generation: int | None = None,
         name: str = "leaf",
+        dispatch_gate: OutboundDispatchGate | None = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
     ) -> None:
         if not endpoint_id:
             raise ValueError("LeafBackend requires a non-empty endpoint_id")
@@ -111,9 +273,20 @@ class LeafBackend:
         self._pool_id = pool_id
         self._generation = generation
         self._name = name
+        self._dispatch_gate = dispatch_gate
+        self._caller_role = caller_role
+        self._model_role_exempt = bool(model_role_exempt)
 
     @classmethod
-    def for_binding(cls, binding: EndpointBinding, *, name: str = "leaf") -> LeafBackend:
+    def for_binding(
+        cls,
+        binding: EndpointBinding,
+        *,
+        name: str = "leaf",
+        dispatch_gate: OutboundDispatchGate | None = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+    ) -> LeafBackend:
         """Return the leaf that executes ``binding``."""
         return cls(
             binding.adapter,
@@ -122,6 +295,9 @@ class LeafBackend:
             pool_id=binding.pool_id,
             generation=binding.generation,
             name=name,
+            dispatch_gate=dispatch_gate,
+            caller_role=caller_role,
+            model_role_exempt=model_role_exempt,
         )
 
     @property
@@ -159,26 +335,83 @@ class LeafBackend:
         """Return this leaf's identity in diagnostics."""
         return self._name
 
+    def _check_dispatch(
+        self,
+        messages: list[dict[str, Any]],
+        params: Mapping[str, Any],
+        *,
+        adapter: Any | None = None,
+        selected_api_key: Any = _UNSET_API_KEY,
+        at_send_time: bool = False,
+    ) -> None:
+        target = self._adapter if adapter is None else adapter
+        if not at_send_time:
+            attempt_context.check_dispatch_guard()
+        if self._dispatch_gate is not None:
+            kwargs: dict[str, Any] = {
+                "model_id": self._model_id,
+                "endpoint_id": self._endpoint_id,
+                "adapter": target,
+                "messages": messages,
+                "params": params,
+                "caller_role": self._caller_role,
+                "model_role_exempt": self._model_role_exempt,
+                "at_send_time": at_send_time,
+            }
+            if selected_api_key is not _UNSET_API_KEY:
+                kwargs["selected_api_key"] = selected_api_key
+            self._dispatch_gate.check_attempt(**kwargs)
+
     async def chat_completion(
         self,
         messages: list[dict[str, Any]],
         **params: Any,
     ) -> dict[str, Any]:
         """Run the bound adapter and return its response unchanged."""
-        return await self._adapter.chat_completion(messages, **params)
+        executor: LeafExecutor | None = params.pop(LEAF_EXECUTOR_PARAM, None)
+        self._check_dispatch(messages, params)
+        if (
+            self._dispatch_gate is None
+            and attempt_context.get_attempt_state().send_validator is None
+            and attempt_context.get_dispatch_guard() is None
+        ):
+            if executor is not None:
+                return await executor.execute_unary(self._adapter, messages, params)
+            return await self._adapter.chat_completion(messages, **params)
+        validator = _SendCheck(self, messages, params)
+        try:
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=validator),
+            ):
+                if executor is not None:
+                    return await executor.execute_unary(self._adapter, messages, params)
+                return await self._adapter.chat_completion(messages, **params)
+        finally:
+            validator.end()
 
     def stream_chat_completion(
         self,
         messages: list[dict[str, Any]],
         **params: Any,
     ) -> AsyncIterator[Any]:
-        """Return the bound adapter's own iterator.
+        """Return the bound adapter's own iterator (guarded on first pull when gated).
 
         A plain ``def`` on purpose: wrapping it in another generator would insert
         a frame between the caller and the upstream stream, which changes when the
         connection is opened and closed and can swallow a cancellation.
         """
-        return self._adapter.stream_chat_completion(messages, **params)
+        executor: LeafExecutor | None = params.pop(LEAF_EXECUTOR_PARAM, None)
+        if (
+            self._dispatch_gate is None
+            and attempt_context.get_attempt_state().send_validator is None
+            and attempt_context.get_dispatch_guard() is None
+        ):
+            if executor is not None:
+                return executor.execute_stream(self._adapter, messages, params)
+            return self._adapter.stream_chat_completion(messages, **params)
+        self._check_dispatch(messages, params)
+        return _GuardedStreamIterator(self, messages, params, executor=executor)
 
     def owns_observation(self, obs: RoutingObservation) -> bool:
         """Return whether ``obs`` names the endpoint this leaf executed."""

@@ -33,6 +33,9 @@ every save of one keeps the research policy
 The work of each endpoint is in :mod:`serving.servers.routers.experiment_control`,
 which the research API shares; this router adds who acts and how a save that
 widens is confirmed.
+
+Every endpoint answers 404 while the deployment has experiments off
+(``features.experiments``, :func:`serving.experiments.require_feature_enabled`).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
+from serving.experiments.feature import require_feature_enabled
 from serving.experiments.research_policy import is_research_id, research_problems
 from serving.schemas_admin import (
     DeleteExperimentResponse,
@@ -71,9 +75,18 @@ if TYPE_CHECKING:
 
     from serving.config.experiments import Experiment
 
-router = APIRouter(prefix="/admin")
+router = APIRouter(prefix="/admin", dependencies=[Depends(require_feature_enabled)])
 
 _PATH = "/experiments"
+_research_source: str | None = None
+
+
+def register_research_source(label: str) -> None:
+    """Name the deployment's external proposer on the admin experiment list only."""
+    global _research_source
+    if _research_source is not None or not label.strip():
+        raise ValueError("Invalid or duplicate research source")
+    _research_source = label.strip()
 
 
 # -- confirmation and audit ---------------------------------------------------
@@ -102,12 +115,16 @@ def _keep_research_policy(
                 "choose another id"
             ),
         )
+    from serving.analytics.site_reports import site_reports
+
     problems = research_problems(experiment)
     if problems:
         raise HTTPException(
             status_code=422,
             detail="A research experiment keeps the research policy: " + "; ".join(problems),
         )
+    if experiment.state == "running" and site_reports().research_platform is None:
+        raise HTTPException(409, detail="The research platform is disabled")
 
 
 def _widens_setting(old: ExperimentSettings, name: str, value: Any) -> bool:
@@ -128,7 +145,9 @@ async def list_experiments(
 ) -> ListExperimentsResponse:
     """List every experiment, whether it runs now and why not, and its spend today."""
     control.require_db(op_store)
-    return await control.list_experiments(services, op_store)
+    listing = await control.list_experiments(services, op_store)
+    listing.research_source = _research_source
+    return listing
 
 
 @router.get(f"{_PATH}/settings", response_model=ExperimentSettings)

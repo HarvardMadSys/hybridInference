@@ -1,8 +1,8 @@
 import { memo, useState, type ReactNode } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import type { Components } from 'react-markdown';
 import type { Element } from 'hast';
-import { rehypeImagesAsLinks } from '@/lib/utils/markdownImages';
+import { copyToClipboard } from '@/lib/utils/clipboard';
+import { BoundedMarkdown } from './BoundedMarkdown';
 
 /** The text and declared language of a fenced code block's `<code>` child. */
 function codeDetails(node: Element | undefined): { text: string; language?: string } {
@@ -21,13 +21,9 @@ function CodeBlock({ node, children }: { node?: Element; children: ReactNode }) 
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // A plain-http console has no clipboard; selecting the block still works.
-    }
+    if (!(await copyToClipboard(text))) return; // Selecting the block still works.
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (
@@ -98,23 +94,10 @@ const COMPONENTS: Components = {
   td: ({ children }) => <td className="border px-2 py-1 border-gray-200">{children}</td>,
 };
 
-// Hoisted so the plugin arrays keep a stable identity across renders — this
-// renders token-by-token on the playground's streaming path.
-const REMARK_PLUGINS = [remarkGfm];
-// What this renders is model output, so an image in it must not load: see
-// rehypeImagesAsLinks. It reaches the `a` renderer above as a link.
-const REHYPE_PLUGINS = [rehypeImagesAsLinks];
-
 function MarkdownText({ text }: { text: string }) {
   return (
     <div className="break-words text-sm leading-relaxed [&>*:last-child]:mb-0">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        components={COMPONENTS}
-      >
-        {text}
-      </ReactMarkdown>
+      <BoundedMarkdown text={text} components={COMPONENTS} />
     </div>
   );
 }

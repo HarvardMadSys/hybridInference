@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -38,7 +37,6 @@ it("lists the account's projects with their keys, and keys of archived projects 
         is_default: true,
         budget_daily_usd: null,
         spent_today_usd: 0,
-        key_count: 0,
       },
       {
         ...base,
@@ -48,7 +46,6 @@ it("lists the account's projects with their keys, and keys of archived projects 
         budget_daily_usd: 5,
         max_concurrent_requests: 2,
         spent_today_usd: 1,
-        key_count: 1,
       },
     ],
     keys: [

@@ -63,7 +63,7 @@ async def test_real_chat_completion_no_pin() -> None:
 @pytest.mark.asyncio
 async def test_real_streaming_with_cost() -> None:
     adapter = OpenRouterAdapter(_cfg())
-    chunks: list[str] = []
+    chunks: list[dict | str] = []
     async for chunk in adapter.stream_chat_completion(
         [{"role": "user", "content": "Say only the word 'pong'."}],
         max_tokens=8,
@@ -71,5 +71,4 @@ async def test_real_streaming_with_cost() -> None:
     ):
         chunks.append(chunk)
     # Final chunk before [DONE] should have _routing with provider info
-    joined = "".join(chunks)
-    assert '"_routing"' in joined
+    assert any(isinstance(chunk, dict) and "_routing" in chunk for chunk in chunks)

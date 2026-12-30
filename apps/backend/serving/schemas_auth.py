@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
@@ -199,6 +200,9 @@ class PhoneSignupRequest(PhoneVerifyRequest):
     use_case: str | None = Field(default=None, max_length=2000)
     accepted_tos: bool
     research_consent: bool = False
+    # Phone sign-up never redeems codes. Keep this otherwise ignored input only
+    # to refuse it where codes are disabled, without advertising it to clients.
+    join_code: SkipJsonSchema[str | None] = Field(default=None, exclude=True, repr=False)
 
 
 class PhoneSignupResponse(BaseModel):
@@ -276,6 +280,8 @@ class SignupRequest(BaseModel):
     accepted_tos: bool
     research_consent: bool = False
     turnstile_token: str | None = None
+    #: A code an administrator made for a group: the account needs no approval.
+    join_code: str | None = Field(default=None, max_length=64)
 
 
 class SignupResponse(BaseModel):
@@ -429,6 +435,10 @@ class UserInfo(BaseModel):
     #: excepted) until the account accepts (``POST /user/research-consent``)
     #: or signs out. Always false while the deployment does not ask.
     research_consent_required: bool = False
+    #: Whether the account's role may use the Playground
+    #: (``playground_min_role``): the console offers Chat by it. None in a
+    #: sign-in's answer, after which the console reads ``/user/me``.
+    playground_access: bool | None = None
 
 
 class ResearchConsentResponse(BaseModel):
@@ -553,42 +563,6 @@ class UserProfileUpdate(BaseModel):
         return value
 
 
-#: Most models one section of a saved llm-prober layout may list (the same
-#: bound as a key's model allowlist).
-LLM_PROBER_LAYOUT_MAX_MODELS = 200
-#: Most providers a layout may pin for one model.
-LLM_PROBER_LAYOUT_MAX_PROVIDERS = 32
-#: Longest model or provider name a layout may hold.
-LLM_PROBER_LAYOUT_NAME_MAX_LENGTH = 256
-
-_LayoutName = Annotated[str, Field(max_length=LLM_PROBER_LAYOUT_NAME_MAX_LENGTH)]
-
-
-class LLMProberLayoutState(BaseModel):
-    """Persisted llm-prober layout for one user account.
-
-    Every list and name is bounded, and the saved document as a whole is
-    bounded by ``USER_PREFERENCES_MAX_BYTES`` when it is written.
-    """
-
-    direct_models: list[_LayoutName] = Field(
-        default_factory=list, max_length=LLM_PROBER_LAYOUT_MAX_MODELS
-    )
-    direct_providers: dict[
-        _LayoutName,
-        Annotated[list[_LayoutName], Field(max_length=LLM_PROBER_LAYOUT_MAX_PROVIDERS)],
-    ] = Field(default_factory=dict, max_length=LLM_PROBER_LAYOUT_MAX_MODELS)
-    e2e_models: list[_LayoutName] = Field(
-        default_factory=list, max_length=LLM_PROBER_LAYOUT_MAX_MODELS
-    )
-
-
-class LLMProberLayoutResponse(BaseModel):
-    """Current llm-prober layout response."""
-
-    layout: LLMProberLayoutState
-
-
 # API key schemas
 #: Longest label an owner may give a key.
 API_KEY_NAME_MAX_LENGTH = 64
@@ -606,6 +580,8 @@ class APIKeyCreateRequest(BaseModel):
 API_KEY_BUDGET_MAX_USD = Decimal("1000000")
 #: Most models a key's allowlist may name.
 API_KEY_ALLOWED_MODELS_MAX = 200
+#: Project and account concurrency caps are stored as PostgreSQL integers.
+MAX_CONCURRENT_REQUESTS_MAX = 2_147_483_647
 
 
 class APIKeyUpdateRequest(MoneyInput):
@@ -999,6 +975,20 @@ class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
 
+class OpenAccountRequest(BaseModel):
+    """What the user of an account an application made for them gives it first."""
+
+    token: str
+    password: str
+    accepted_tos: bool = False
+
+
+class OpenAccountResponse(BaseModel):
+    """The name the account signs in with until its email is confirmed."""
+
+    login_name: str
+
+
 class ResetPasswordRequest(BaseModel):
     """Reset password request."""
 
@@ -1146,7 +1136,6 @@ class ProjectResponse(MoneyResponse):
     max_concurrent_requests: int | None = None
     spent_today_usd: float = 0.0
     spent_month_usd: float = 0.0
-    key_count: int = 0
     created_at: datetime
 
     #: The same budgets and spend in the accounting ``currency``.
@@ -1176,7 +1165,7 @@ class ProjectCreateRequest(MoneyInput):
     allowed_models: list[Annotated[str, Field(min_length=1, max_length=256)]] | None = Field(
         default=None, min_length=1, max_length=API_KEY_ALLOWED_MODELS_MAX
     )
-    max_concurrent_requests: int | None = Field(default=None, ge=1)
+    max_concurrent_requests: int | None = Field(default=None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
 
     budget_daily: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
     budget_monthly: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
@@ -1198,7 +1187,7 @@ class ProjectUpdateRequest(MoneyInput):
     allowed_models: list[Annotated[str, Field(min_length=1, max_length=256)]] | None = Field(
         default=None, min_length=1, max_length=API_KEY_ALLOWED_MODELS_MAX
     )
-    max_concurrent_requests: int | None = Field(default=None, ge=1)
+    max_concurrent_requests: int | None = Field(default=None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
 
     budget_daily: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
     budget_monthly: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)

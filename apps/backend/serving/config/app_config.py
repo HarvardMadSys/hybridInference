@@ -46,6 +46,7 @@ import contextlib
 import math
 import os
 import secrets
+import sys
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -69,6 +70,7 @@ from serving.utils import logging as logging_utils
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
+    from routing.config import RoutingConfig
     from serving.config.app_config_registry import ConfigEntry, DiscoveredReference
 
 logger = logging_utils.get_logger(__name__)
@@ -331,14 +333,30 @@ def _cookie_problem(key: str, raw: str | None) -> str | None:
     return inline_cookie_problem(key, raw)
 
 
+def _registered_static_default(key: str) -> str | None:
+    """Return the registered default of a static setting, or None when unset."""
+    entry = registry.static_entry(key)
+    return entry.default if entry is not None and entry.default else None
+
+
+def routing_config_from_serving_data(raw: Any) -> RoutingConfig:
+    """Validate a routing document using database-backed settings and static defaults."""
+    from routing.config import routing_config_from_data
+
+    return routing_config_from_data(
+        raw,
+        resolve_var=config_value,
+        resolve_default=_registered_static_default,
+    )
+
+
 def _catalog_default_router(rows: Mapping[str, ConfigRow]) -> str:
     """Mirror bootstrap using the proposed settings, including pending restarts."""
-    from routing.config import routing_config_from_data
     from serving.config.documents import parse
 
     raw = _resolve(rows, "ROUTING_POLICY", _document_entry("ROUTING_POLICY"))
     try:
-        name = routing_config_from_data(parse(raw or "")).default_router
+        name = routing_config_from_serving_data(parse(raw or "")).default_router
     except ValueError:
         # An invalid policy has its own diagnostic and falls back at boot.
         name = "fixed"
@@ -422,6 +440,48 @@ def _notify() -> None:
             listener()
         except Exception:
             logger.warning("Configuration listener %r failed", listener, exc_info=True)
+
+
+def _stored_effective_value(key: str) -> str | None:
+    """Return the active database-backed value for *key*, or None when unset in DB."""
+    row = _STATE.effective.get(key)
+    return row.value if row is not None else None
+
+
+def _sync_routing_settings() -> None:
+    """Push current configuration values downward into ``routing.*`` modules.
+
+    ``routing`` cannot import ``serving.config.app_config``, so ``app_config``
+    owns the downward sync on every ``_apply()`` and ``reset_state()``.
+    """
+    if _STATE.generation > 0:
+        from routing import endpoint_health, prefill_load, routers
+
+        prefill_load.apply_prefill_settings(
+            prefill_load.load_prefill_settings_from_lookup(config_value)
+        )
+        routers.apply_affinity_settings(routers.load_affinity_settings_from_lookup(config_value))
+        endpoint_health.apply_endpoint_health_settings(
+            endpoint_health.load_endpoint_health_settings_from_lookup(_stored_effective_value)
+        )
+        return
+
+    prefill_mod = sys.modules.get("routing.prefill_load")
+    if prefill_mod is not None:
+        prefill_mod.apply_prefill_settings(
+            prefill_mod.load_prefill_settings_from_lookup(config_value)
+        )
+    routers_mod = sys.modules.get("routing.routers")
+    if routers_mod is not None:
+        routers_mod.apply_affinity_settings(
+            routers_mod.load_affinity_settings_from_lookup(config_value)
+        )
+    health_mod = sys.modules.get("routing.endpoint_health")
+    if health_mod is not None:
+        health_mod.apply_endpoint_health_settings(None)
+
+
+on_change(_sync_routing_settings)
 
 
 # --- values ------------------------------------------------------------------
@@ -2009,6 +2069,29 @@ class _Damage:
         return detail
 
 
+#: The alert-history API reads these two lists together.
+_HISTORY_LISTS = ("ALERT_HISTORY_READ_CREDENTIALS", "ALERT_HISTORY_WRITER_CREDENTIALS")
+
+
+def _history_lists_clash(rows: Mapping[str, ConfigRow]) -> bool:
+    """Whether the alert-history lists, each valid by itself, share an id or a hash."""
+    from serving.servers.routers.alert_history_auth import parse_readers, parse_writers
+    from serving.servers.routers.digest_credentials import require_distinct
+
+    readers, writers = (
+        _resolve(rows, key, registry.static_entry(key)) or "" for key in _HISTORY_LISTS
+    )
+    try:
+        credentials = (*parse_readers(readers), *parse_writers(writers))
+    except ValueError:
+        return False  # The list that does not parse is judged by itself.
+    try:
+        require_distinct(credentials)
+    except ValueError:
+        return True
+    return False
+
+
 def _damage(
     rows: Mapping[str, ConfigRow], after: Mapping[str, ConfigRow], written: Sequence[str]
 ) -> _Damage | None:
@@ -2020,6 +2103,8 @@ def _damage(
     unrelated change. Worse is any of:
 
     - a written value that cannot apply;
+    - a written alert-history list with an id or a hash of the other list, which
+      would refuse every token of both;
     - a stored value that applies now and would not;
     - an environment value that applies now and would be set aside, because
       it breaks a rule with a written value;
@@ -2051,6 +2136,12 @@ def _damage(
                     "variable first"
                 )
             return _Damage(key, (problem,))
+    for key, other in (_HISTORY_LISTS, _HISTORY_LISTS[::-1]):
+        if key in written and _history_lists_clash(after):
+            return _Damage(
+                key,
+                (f"an id or hash in it is also in {other}, so every token would be refused",),
+            )
     # Only the complete proposed snapshot can decide which strategy owns
     # inherited router_params. This covers saves, resets and backup restores.
     if {"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"}.intersection(written):
@@ -2212,6 +2303,8 @@ async def update(
     *,
     updated_by: str,
     expected_version: revisions.SourceVersion | None = None,
+    before_commit: Callable[[AppConfigStore], Awaitable[None]] | None = None,
+    on_commit: Callable[[], None] | None = None,
 ) -> list[ConfigChange]:
     """Validate and store a batch of values and secret flags, then apply it.
 
@@ -2229,6 +2322,9 @@ async def update(
         expected_version: Store nothing unless the source is still at this
             version (the console's ``If-Match``). ``None``, the older
             clients' form, keeps last-write-wins.
+        before_commit: Awaited inside the transaction, after the writes; an
+            error rolls them back.
+        on_commit: Called once the transaction has committed.
 
     Returns:
         One change per stored value or flag, for the audit log, each carrying
@@ -2310,9 +2406,13 @@ async def update(
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
+        if before_commit is not None:
+            await before_commit(transaction)
         return changes
 
     changes, version = await _transact(store, expected_version, body)
+    if on_commit is not None:
+        on_commit()
     await _reload(store)
     return [replace(change, version=version) for change in changes]
 
@@ -2544,7 +2644,6 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "SITE_SUPPORT_EMAIL",
         "IDENTITY_ISSUER",
         "IDENTITY_ALLOWED_REDIRECTS",
-        "IDENTITY_OPENEVAL_REDIRECTS",
         "API_KEY_AUTHORIZATION_CALLBACKS",
         "API_KEY_AUTHORIZATION_RESERVED_MODELS",
         "API_KEY_AUTHORIZATION_APPLICATION_SECRETS",
@@ -2585,6 +2684,7 @@ def _security_relevant_entry(key: str, setting: ConfigEntry | None) -> bool:
         or setting.category in SECURITY_CATEGORIES
         or setting.origin != "static"
         or key in SECURITY_SETTING_KEYS
+        or (key.startswith("IDENTITY_") and key.endswith("_REDIRECTS"))
         or key.endswith("_URL")
     )
 

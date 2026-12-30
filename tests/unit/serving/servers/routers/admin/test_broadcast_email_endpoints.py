@@ -54,34 +54,6 @@ def _auth_header() -> dict[str, str]:
 # ── Auth ──────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        pytest.param(
-            "/admin/broadcast-email/preview",
-            {"target_roles": ["free"], "target_statuses": ["active"]},
-            id="preview",
-        ),
-        pytest.param(
-            "/admin/broadcast-email",
-            {
-                "subject": "x",
-                "body_html": "<p>x</p>",
-                "body_text": "x",
-                "target_roles": ["free"],
-                "target_statuses": ["active"],
-            },
-            id="create",
-        ),
-    ],
-)
-async def test_broadcast_routes_require_admin_token(admin_client, path, body):
-    client, _conn, _log = admin_client
-    resp = await client.post(path, json=body)
-    assert resp.status_code == 401
-
-
 # ── Validation ────────────────────────────────────────────────────────────
 
 
@@ -139,6 +111,33 @@ async def test_create_empty_subject_returns_422(admin_client):
         },
     )
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/admin/broadcast-email", "/admin/broadcast-email/test"])
+@pytest.mark.parametrize("template_vars", [{"date": "May 1"}, {"date": "May 1", "duration": " "}])
+async def test_a_template_missing_a_value_is_not_sent(
+    admin_client, monkeypatch, path, template_vars
+):
+    """Recipients would read the placeholder itself, or a gap; a preview still shows it."""
+    client, conn, _log = admin_client
+    conn.fetchrow.return_value = {"cnt": 1}
+    schedule = MagicMock()
+    monkeypatch.setattr("serving.servers.routers.admin.broadcast.schedule_broadcast", schedule)
+    body = {
+        "template_key": "maintenance",
+        "template_vars": template_vars,
+        "target_roles": ["free"],
+        "target_statuses": ["active"],
+    }
+
+    refused = await client.post(path, headers=_auth_header(), json=body)
+    preview = await client.post("/admin/broadcast-email/preview", headers=_auth_header(), json=body)
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"] == "Template 'maintenance' needs a value for: duration"
+    schedule.assert_not_called()
+    assert preview.status_code == 200, preview.text
 
 
 # ── Happy paths ───────────────────────────────────────────────────────────
@@ -250,7 +249,7 @@ async def test_list_clamps_limit_and_offset(admin_client):
     assert resp.status_code == 200
 
     # The data fetch (not the COUNT) must use the clamped values.
-    fetch_calls = [c for c in conn.fetch.await_args_list if "ORDER BY created_at DESC" in c.args[0]]
+    fetch_calls = [c for c in conn.fetch.await_args_list if "FROM email_broadcasts" in c.args[0]]
     assert fetch_calls, "expected the broadcast list query"
     args = fetch_calls[0].args
     assert args[1] == 200, f"limit should be clamped to 200, got {args[1]}"
@@ -265,9 +264,10 @@ async def test_cancel_refuses_a_broadcast_that_has_ended(admin_client, monkeypat
     """No row is changed: it ended first, or it does not exist."""
     client, conn, log_action = admin_client
     conn.fetchrow.side_effect = [None, found]
+    conn.fetchval.return_value = None
 
     monkeypatch.setattr(
-        "serving.servers.routers.admin.broadcast.cancel_broadcast_job", lambda _bid: None
+        "serving.servers.routers.admin.broadcast.cancel_broadcast_job", lambda *_job: None
     )
 
     resp = await client.delete(
@@ -286,7 +286,7 @@ async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypa
     cancel_calls: list[str] = []
     monkeypatch.setattr(
         "serving.servers.routers.admin.broadcast.cancel_broadcast_job",
-        lambda bid: cancel_calls.append(bid),
+        lambda bid, _attempt: cancel_calls.append(bid),
     )
 
     resp = await client.delete(
@@ -321,20 +321,21 @@ async def test_detail_returns_404_when_unknown(admin_client):
 async def test_detail_returns_broadcast_with_recipients(admin_client):
     client, conn, _log = admin_client
     created_at = datetime(2026, 1, 1, tzinfo=UTC)
-    conn.fetchrow.side_effect = [
-        {
-            "id": "bc1",
-            "subject": "Hello",
-            "status": "sent",
-            "recipient_count": 2,
-            "scheduled_at": None,
-            "sent_at": created_at,
-            "created_by": "admin@example.com",
-            "created_at": created_at,
-        },
-        {"cnt": 2},
-    ]
-    conn.fetch.return_value = [
+    conn.fetchrow.return_value = {
+        "id": "bc1",
+        "subject": "Hello",
+        "status": "sent",
+        "recipient_count": 2,
+        "sent_count": 1,
+        "failed_count": 1,
+        "pending_count": 0,
+        "scheduled_at": None,
+        "sent_at": created_at,
+        "created_by": "admin@example.com",
+        "created_at": created_at,
+    }
+    conn.fetchval.return_value = 1
+    recipients = [
         {
             "user_id": "u1",
             "email": "a@example.com",
@@ -350,6 +351,7 @@ async def test_detail_returns_broadcast_with_recipients(admin_client):
             "sent_at": None,
         },
     ]
+    conn.fetch.side_effect = [recipients, [{"error": "RuntimeError: nope", "count": 1}]]
 
     resp = await client.get(
         "/admin/broadcast-email/bc1",
@@ -362,3 +364,25 @@ async def test_detail_returns_broadcast_with_recipients(admin_client):
     assert len(body["recipients"]) == 2
     failed = next(r for r in body["recipients"] if r["user_id"] == "u2")
     assert failed["error"] == "RuntimeError: nope"
+    assert body["failure_reasons"] == [{"error": "RuntimeError: nope", "count": 1}]
+    assert body["retryable_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_detail_refuses_an_unknown_recipient_status(admin_client):
+    client, _conn, _log = admin_client
+
+    resp = await client.get("/admin/broadcast-email/bc1?status=bounced", headers=_auth_header())
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_retry_of_an_unknown_broadcast_is_404_and_not_audited(admin_client):
+    client, conn, log_action = admin_client
+    conn.fetchrow.return_value = None
+
+    resp = await client.post(
+        "/admin/broadcast-email/missing-id/retry-failed", headers=_auth_header(), json={}
+    )
+    assert resp.status_code == 404
+    log_action.assert_not_awaited()

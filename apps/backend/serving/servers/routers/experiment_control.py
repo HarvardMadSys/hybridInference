@@ -90,7 +90,12 @@ from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 from serving.config.settings import get_settings
 from serving.exceptions import scrub_error_for_user
 from serving.experiments import isolation
+from serving.experiments.feature import feature_enabled, site_config_stale, site_config_valid
 from serving.experiments.variants import VariantCheck, check_variant, load_inventory
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.schemas_admin import (
     DeleteExperimentResponse,
     ExperimentCapsSpec,
@@ -108,10 +113,12 @@ from serving.schemas_admin import (
     ExperimentSummaryResponse,
     ExperimentTargetSpec,
     ExperimentVariantSpec,
+    ExperimentWorkerStatus,
     ListExperimentsResponse,
     SaveExperimentRequest,
     UnreadableExperiment,
 )
+from serving.servers import restart
 from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import OUTCOME_FILTERS
 from serving.utils.logging import get_logger
@@ -380,6 +387,14 @@ async def stored_settings(op_store: Any) -> ExperimentSettings:
 
 def _canonical_problem(services: Any, model_id: str, label: str) -> str | None:
     """Why *model_id* cannot name a model here (an alias), or None."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        view = resolve_readonly_model_view(
+            services, model_id, getattr(services, "router", None), live_table=active_table
+        )
+        if view is not None and view.model_id != model_id:
+            return f"{label} {model_id!r} is an alias; name the model by its id, {view.model_id!r}"
+        return None
     canonical_id = getattr(services.router, "canonical_id", None)
     if not callable(canonical_id):
         return None
@@ -474,12 +489,12 @@ def _item(
     *,
     check: VariantCheck,
     resolver: ExperimentResolver,
-    enabled: bool,
+    settings: ExperimentSettings,
     spend: Mapping[str, ExperimentSpend] | None,
     now: datetime,
 ) -> ExperimentItem:
     reason = inactive_reason(experiment, now)
-    if reason is None and not enabled:
+    if reason is None and not settings.enabled:
         reason = "experiments_disabled"
     if reason is None and check.problem is not None:
         reason = "variant_unavailable"
@@ -528,7 +543,7 @@ def _item(
         variant_problem=check.problem,
         warnings=list(check.warnings),
         shadow_endpoints=list(check.endpoints),
-        effective_max_in_flight=experiment.effective_max_in_flight,
+        effective_max_in_flight=min(experiment.effective_max_in_flight, settings.max_in_flight),
         applied_here=record is not None and record.experiment == experiment,
         isolation_breaches=isolation.breaches(experiment.experiment_id),
         spend_today=(
@@ -542,7 +557,7 @@ def _item(
 async def describe(services: Any, op_store: Any, experiment: Experiment) -> ExperimentItem:
     """One experiment's item, read fresh."""
     resolver, store = require_experiments(services)
-    inventory = await load_inventory(services.router, op_store)
+    inventory = await load_inventory(services.router, op_store, app_services=services)
     settings = await stored_settings(op_store)
     now = datetime.now(UTC)
     return _item(
@@ -551,9 +566,72 @@ async def describe(services: Any, op_store: Any, experiment: Experiment) -> Expe
             services.router, experiment, inventory, text_storage=store.persist_text
         ),
         resolver=resolver,
-        enabled=settings.enabled,
+        settings=settings,
         spend=await _spend(store, [experiment], now=now),
         now=now,
+    )
+
+
+def worker_status(services: Any) -> ExperimentWorkerStatus:
+    """Live experiments runtime state of the single gateway worker answering this request."""
+    runner = getattr(services, "experiment_runner", None)
+    site_valid = site_config_valid()
+    site_fresh = not site_config_stale()
+    if runner is None:
+        return ExperimentWorkerStatus(
+            instance=restart.INSTANCE_ID,
+            runner_configured=False,
+            site_config_valid=site_valid,
+            site_config_fresh=site_fresh,
+            settings_fresh=False,
+            snapshot_fresh=False,
+            kill_switch_loaded=False,
+            kill_switch_off=False,
+            feature_enabled=feature_enabled(),
+            enabled=False,
+            watching=False,
+            draining=False,
+            running=0,
+            in_flight=0,
+            pending_pairs=0,
+            unwritten=0,
+            finished=True,
+        )
+    report = runner.handoff_report()
+    status = runner.status()
+    if "settings_fresh" in report:
+        settings_fresh = bool(report["settings_fresh"])
+    else:
+        settings_fresh_fn = getattr(runner, "settings_fresh", None)
+        if callable(settings_fresh_fn):
+            settings_fresh = bool(settings_fresh_fn())
+        else:
+            settings_stale_fn = getattr(runner, "_settings_stale", None)
+            settings_fresh = not bool(settings_stale_fn()) if callable(settings_stale_fn) else False
+    if "snapshot_fresh" in report:
+        snapshot_fresh = bool(report["snapshot_fresh"])
+    else:
+        resolver = getattr(services, "experiment_resolver", None)
+        ready = getattr(resolver, "ready", None)
+        snapshot_fresh = bool(ready()) if callable(ready) else False
+    return ExperimentWorkerStatus(
+        instance=restart.INSTANCE_ID,
+        runner_configured=bool(report.get("runner_configured", True)),
+        site_config_valid=bool(report.get("site_config_valid", site_valid)),
+        site_config_fresh=bool(report.get("site_config_fresh", site_fresh)),
+        settings_fresh=settings_fresh,
+        snapshot_fresh=snapshot_fresh,
+        kill_switch_loaded=bool(report.get("kill_switch_loaded", False)),
+        kill_switch_off=bool(report.get("kill_switch_off", False)),
+        feature_enabled=bool(report.get("feature_enabled", feature_enabled())),
+        enabled=bool(report.get("enabled", status.get("enabled", False))),
+        watching=bool(report.get("watching", runner.watching())),
+        draining=bool(status.get("draining", False)),
+        running=int(report.get("running", 0)),
+        in_flight=int(status.get("in_flight", 0)),
+        pending_pairs=int(report.get("pending_pairs", 0)),
+        unwritten=int(report.get("unwritten", 0)),
+        finished=bool(report.get("finished", True)),
     )
 
 
@@ -581,7 +659,7 @@ async def list_experiments(
     experiments = [
         entry.experiment for _, entry in sorted(stored.items()) if entry.experiment is not None
     ]
-    inventory = await load_inventory(services.router, op_store)
+    inventory = await load_inventory(services.router, op_store, app_services=services)
     now = datetime.now(UTC)
     spend = await _spend(store, experiments, now=now)
     return ListExperimentsResponse(
@@ -594,7 +672,7 @@ async def list_experiments(
                     services.router, experiment, inventory, text_storage=store.persist_text
                 ),
                 resolver=resolver,
-                enabled=settings.enabled,
+                settings=settings,
                 spend=spend,
                 now=now,
             )
@@ -611,6 +689,7 @@ async def list_experiments(
             if entry.experiment is None
         ],
         limits=limits(store),
+        worker=None if only is not None else worker_status(services),
     )
 
 
@@ -779,7 +858,7 @@ async def save_experiment(
         vet(old, experiment, stored_experiments)
 
     if inactive_reason(experiment, now) is None:
-        inventory = await load_inventory(services.router, op_store)
+        inventory = await load_inventory(services.router, op_store, app_services=services)
         check = check_variant(
             services.router, experiment, inventory, text_storage=store.persist_text
         )

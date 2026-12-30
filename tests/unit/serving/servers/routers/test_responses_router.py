@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.protocols.request_limits import MAX_MESSAGES
+from serving.protocols.request_limits import MAX_BODY_VALUES, MAX_MESSAGES
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
@@ -119,20 +119,50 @@ class ToolAdapter(BaseAdapter):
 
     async def stream_chat_completion(self, messages: list[dict[str, Any]], **params):
         mid = self.config.id
-        yield (
-            'data: {"id":"t","object":"chat.completion.chunk","created":1,"model":"'
-            + mid
-            + '","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
-            '"type":"function","function":{"name":"get_weather","arguments":""}}]},'
-            '"finish_reason":null}]}\n\n'
-        )
-        yield (
-            'data: {"id":"t","object":"chat.completion.chunk","created":1,"model":"'
-            + mid
-            + '","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"id":null,"type":null,"function":{"name":null,"arguments":"{}"}}]},'
-            '"finish_reason":"tool_calls"}]}\n\n'
-        )
+        yield {
+            "id": "t",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": mid,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": ""},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "t",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": mid,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": None,
+                                "type": None,
+                                "function": {"name": None, "arguments": "{}"},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
         yield make_final_usage_chunk(model=mid, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -303,6 +333,32 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
 
 
 @pytest.mark.asyncio
+async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_counted(
+    responses_client,
+):
+    """Two turns, each within the bound: the second continues the first, which the store keeps."""
+
+    def call(call_id: str) -> dict[str, Any]:
+        arguments = json.dumps({"rows": [0] * (MAX_BODY_VALUES // 3)})
+        return {"type": "function_call", "call_id": call_id, "name": "f", "arguments": arguments}
+
+    async def ask(**fields: Any):
+        body = {"model": TEXT_MODEL, **fields}
+        return await responses_client.post("/v1/responses", json=body, headers=_auth())
+
+    first = await ask(input=[call("c1")])
+    assert first.status_code == 200
+    TextAdapter.last_messages = []
+    second = await ask(input=[call("c2")], previous_response_id=first.json()["id"])
+
+    assert second.status_code == 413
+    error = second.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
+    assert TextAdapter.last_messages == []
+
+
+@pytest.mark.asyncio
 async def test_the_dropped_tools_warning_names_a_few_short_types(responses_client, caplog):
     """A request may send any number of hosted tools, of any type: the warning stays short."""
     tools = [{"type": f"hosted_{i}"} for i in range(20)]
@@ -345,7 +401,7 @@ async def test_streaming_tool_call_events(responses_client):
         async for chunk in r.aiter_bytes():
             collected += chunk
     text = collected.decode()
-    assert '"type": "function_call"' in text
+    assert '"type":"function_call"' in text or '"type": "function_call"' in text
     assert "event: response.function_call_arguments.done" in text
     assert "event: response.completed" in text
     completed = next(
@@ -438,6 +494,18 @@ async def test_another_user_cannot_read_a_stored_response(responses_client):
 
     assert g.status_code == 404
     assert "my secret" not in g.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escape", [r"\u0000", r"\ud800"])
+async def test_a_previous_response_id_no_row_can_have_is_a_404(responses_client, escape):
+    r = await responses_client.post(
+        "/v1/responses",
+        content=f'{{"model":"{TEXT_MODEL}","input":"hi","previous_response_id":"r{escape}"}}',
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert r.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -538,8 +606,12 @@ async def test_a_store_failure_does_not_fail_the_request(responses_client, respo
         (b"{not json", "Invalid JSON in request body"),
         (b'["a", "list"]', "Request body must be a JSON object"),
         (json.dumps({"model": TEXT_MODEL}).encode(), "Missing required parameter: 'input'"),
+        (
+            json.dumps({"model": TEXT_MODEL, "input": "hi", "previous_response_id": 1}).encode(),
+            "Invalid 'previous_response_id': expected a string",
+        ),
     ],
-    ids=["not-json", "not-an-object", "no-input"],
+    ids=["not-json", "not-an-object", "no-input", "previous-response-not-a-string"],
 )
 async def test_a_malformed_request_is_a_400(responses_client, content, detail):
     r = await responses_client.post(
@@ -572,20 +644,24 @@ async def test_a_non_dict_chat_result_is_a_502(responses_client, monkeypatch, re
 # --- a stream the client walks away from ----------------------------------------------
 
 
-def _chunk(content: str | None = None, finish: str | None = None) -> bytes:
+def _chunk(content: str | None = None, finish: str | None = None) -> dict[str, Any]:
     delta = {"content": content} if content is not None else {}
-    payload = {
+    return {
         "id": "c",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": TEXT_MODEL,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
-    return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 async def _open_stream(
-    monkeypatch, store, chunks: list[bytes], *, keep: bool = True, hang: bool = True
+    monkeypatch,
+    store,
+    chunks: list[dict[str, Any] | str],
+    *,
+    keep: bool = True,
+    hang: bool = True,
 ):
     """Re-frame a chat stream that yields ``chunks``, then hangs unless ``hang`` is false."""
     import asyncio
@@ -642,6 +718,54 @@ async def test_a_stream_the_client_leaves_is_kept_as_interrupted(monkeypatch, re
     ]
 
 
+def _tool_chunk(arguments: str, *, index: int = 0, finish: str | None = None) -> dict[str, Any]:
+    chunk = _chunk(finish=finish)
+    call = {
+        "index": index,
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "write", "arguments": arguments},
+    }
+    chunk["choices"][0]["delta"] = {"tool_calls": [call]}
+    return chunk
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_cut_off_by_the_client_is_not_stored(monkeypatch, responses_store):
+    """Its arguments end mid-JSON: the next turn would replay a call no provider accepts."""
+    events = await _open_stream(
+        monkeypatch,
+        responses_store,
+        [_chunk("Hello"), _tool_chunk('{"a":1}'), _tool_chunk('{"path":"/t', index=1)],
+    )
+
+    await _read_until(events, "/t")
+    await events.aclose()
+    await _drain_background()
+
+    row = responses_store.data["resp_walked_away"]
+    assert row["response"]["status"] == "incomplete"
+    assert [item["type"] for item in row["response"]["output"]] == ["message", "function_call"]
+    assert [call["id"] for call in row["messages"][-1]["tool_calls"]] == ["call_0"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_the_model_finished_is_stored_when_the_client_leaves(
+    monkeypatch, responses_store
+):
+    """A call of a tool with no parameters may carry no arguments at all."""
+    events = await _open_stream(
+        monkeypatch, responses_store, [_tool_chunk("", finish="tool_calls"), _chunk("x")]
+    )
+
+    await _read_until(events, '"x"')
+    await events.aclose()
+    await _drain_background()
+
+    message = responses_store.data["resp_walked_away"]["messages"][-1]
+    assert [call["id"] for call in message["tool_calls"]] == ["call_0"]
+
+
 @pytest.mark.asyncio
 async def test_a_finished_stream_cut_off_while_it_is_stored_stays_completed(
     monkeypatch, responses_store
@@ -662,7 +786,7 @@ async def test_a_finished_stream_cut_off_while_it_is_stored_stays_completed(
     events = await _open_stream(
         monkeypatch,
         responses_store,
-        [_chunk("Hello"), _chunk(finish="stop"), b"data: [DONE]\n\n"],
+        [_chunk("Hello"), _chunk(finish="stop"), "data: [DONE]\n\n"],
         hang=False,
     )
 
@@ -697,9 +821,9 @@ async def test_a_stream_left_with_store_false_keeps_nothing(monkeypatch, respons
 @pytest.mark.asyncio
 async def test_a_stream_the_upstream_failed_keeps_nothing(monkeypatch, responses_store):
     """An upstream error mid-stream is a failed turn, whether or not the client stays."""
-    error = b'data: {"error": {"code": "overloaded", "message": "try later"}}\n\n'
+    error = {"error": {"code": "overloaded", "message": "try later"}}
     # The keepalive after the error tells the test the error has been read.
-    events = await _open_stream(monkeypatch, responses_store, [_chunk("Hel"), error, b": ping\n\n"])
+    events = await _open_stream(monkeypatch, responses_store, [_chunk("Hel"), error, ": ping\n\n"])
 
     await _read_until(events, "keepalive")
     await events.aclose()
@@ -714,7 +838,7 @@ async def test_a_failed_stream_ends_with_response_failed_and_keeps_nothing(
 ):
     async def upstream():
         yield _chunk("Hel")
-        yield b'data: {"error": {"code": "overloaded", "message": "try later"}}\n\n'
+        yield {"error": {"code": "overloaded", "message": "try later"}}
 
     events = responses._response_events(
         upstream(),

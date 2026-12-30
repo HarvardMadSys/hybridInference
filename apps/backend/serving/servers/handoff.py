@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import enum
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -63,6 +64,8 @@ from typing import TYPE_CHECKING, Any
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = get_logger(__name__)
@@ -110,14 +113,22 @@ class Handoff:
     #: Requests started since the process did, and since it last began to drain.
     admitted: int = 0
     admitted_since_drain: int = 0
-    #: When the last request started (wall clock, ISO 8601), whatever the state.
-    last_admitted_at: str | None = None
+    #: Wall-clock epoch seconds when the last request started; formatted lazily
+    #: by :attr:`last_admitted_at` so the hot path avoids per-request ISO formatting.
+    _last_admitted_ts: float | None = None
     #: Requests refused because the process was sealed.
     refused_after_seal: int = 0
     draining_since: str | None = None
     sealed_at: str | None = None
     #: Every change of state, newest last, so a status shows what happened.
     history: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def last_admitted_at(self) -> str | None:
+        """When the last request started (wall clock, ISO 8601), whatever the state."""
+        if self._last_admitted_ts is None:
+            return None
+        return datetime.fromtimestamp(self._last_admitted_ts, tz=UTC).isoformat()
 
     def enter(self, control: bool) -> None:
         """Count a request (or a control call) that is starting."""
@@ -128,7 +139,7 @@ class Handoff:
         self.admitted += 1
         if self.state is not State.SERVING:
             self.admitted_since_drain += 1
-        self.last_admitted_at = _now()
+        self._last_admitted_ts = time.time()
 
     def leave(self, control: bool, streaming: bool) -> None:
         """Count a request (or a control call) that has ended."""
@@ -269,7 +280,23 @@ def _batch(services: Any) -> dict[str, Any]:
 def _experiments(services: Any) -> dict[str, Any]:
     runner = getattr(services, "experiment_runner", None)
     if runner is None:
+        from serving.experiments.feature import (
+            feature_enabled,
+            site_config_stale,
+            site_config_valid,
+        )
+
         return {
+            "runner_configured": False,
+            "site_config_valid": site_config_valid(),
+            "site_config_fresh": not site_config_stale(),
+            "settings_fresh": False,
+            "snapshot_fresh": False,
+            "kill_switch_loaded": False,
+            "kill_switch_off": False,
+            "feature_enabled": feature_enabled(),
+            "enabled": False,
+            "watching": False,
             "running": 0,
             "pending_pairs": 0,
             "unwritten": 0,
@@ -450,19 +477,19 @@ class HandoffMiddleware:
         handoff.enter(control)
         streaming = False
 
-        async def marked_send(message: Message) -> None:
+        def marked_send(message: Message) -> Awaitable[None]:
             nonlocal streaming
             if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
+                headers = message.get("headers") or ()
                 if not control and _is_event_stream(headers):
                     streaming = True
                     handoff.streams += 1
                 if handoff.state is not State.SERVING and not _has_connection_close(headers):
                     # Replaces a ``Connection: keep-alive`` the response set.
-                    headers = [(k, v) for k, v in headers if k.lower() != b"connection"]
-                    headers.append((b"connection", b"close"))
-                    message = {**message, "headers": headers}
-            await send(message)
+                    updated = [(k, v) for k, v in headers if k.lower() != b"connection"]
+                    updated.append((b"connection", b"close"))
+                    message = {**message, "headers": updated}
+            return send(message)
 
         try:
             await self.app(scope, receive, marked_send)
@@ -470,14 +497,14 @@ class HandoffMiddleware:
             handoff.leave(control, streaming)
 
 
-def _is_event_stream(headers: list[tuple[bytes, bytes]]) -> bool:
+def _is_event_stream(headers: Any) -> bool:
     return any(
         name.lower() == b"content-type" and value.lower().startswith(b"text/event-stream")
         for name, value in headers
     )
 
 
-def _has_connection_close(headers: list[tuple[bytes, bytes]]) -> bool:
+def _has_connection_close(headers: Any) -> bool:
     return any(
         name.lower() == b"connection" and value.lower() == b"close" for name, value in headers
     )

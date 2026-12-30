@@ -11,7 +11,6 @@ penalty for an endpoint the request never reached.
 from __future__ import annotations
 
 import functools
-import json
 import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -37,6 +36,8 @@ REFUSALS = [
     pytest.param(lambda: KeyPoolExhausted("every key muted"), id="keys-exhausted"),
     pytest.param(lambda: KeyPoolRoleRestricted("reserved above tier"), id="role-restricted"),
 ]
+#: A full endpoint and an expired queue wait take the same path once classified.
+RE_SOLVED = [refusal for refusal in REFUSALS if refusal.id != "queue-wait"]
 
 
 def _warm(router: Any) -> None:
@@ -50,9 +51,9 @@ def _outcomes(router: Any, endpoint: str) -> int:
     return router._latency_profiles[endpoint].total_count(time.time())
 
 
-def _content(text: str, finish: str | None = None) -> str:
+def _content(text: str, finish: str | None = None) -> dict[str, Any]:
     choice: dict[str, Any] = {"index": 0, "delta": {"content": text}, "finish_reason": finish}
-    return "data: " + json.dumps({"choices": [choice]}) + "\n\n"
+    return {"choices": [choice]}
 
 
 @pytest.mark.unit
@@ -79,7 +80,7 @@ def test_an_endpoint_fault_is_not_marked():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)
@@ -99,7 +100,7 @@ async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_streaming_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)
@@ -123,7 +124,12 @@ async def test_a_streaming_refusal_is_re_solved_on_the_other_candidate(make):
         )
     ]
 
-    assert '"content": "hi"' in "".join(chunks)
+    assert any(
+        (c.get("delta") or {}).get("content") == "hi"
+        for chunk in chunks
+        if isinstance(chunk, dict)
+        for c in chunk.get("choices") or []
+    )
 
 
 @pytest.mark.unit

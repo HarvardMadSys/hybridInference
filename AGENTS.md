@@ -15,6 +15,22 @@ guide, `distributions/<name>/AGENTS.md`. Never add them here: this file ships
 with the source, so any URL or credential in it is published to everyone who
 clones the repository.
 
+### Core and distributions
+
+- **HybridInference core** owns reusable gateway capabilities such as inference,
+  routing, authentication, accounting and monitoring, even if only one
+  distribution currently uses them.
+- **Distributions** own deployment-specific product features, research workflows,
+  user analytics, branding, integrations and operations, including their UI,
+  backend code, database extensions and background jobs.
+- When a distribution needs core support, add the smallest reusable interface
+  to core and keep the business logic in the distribution.
+- A feature being off by default or depending on core internals does not justify
+  putting deployment-specific logic in core.
+
+When ownership is unclear, discuss the architectural boundary with the
+maintainers before implementation.
+
 ## 2. Repo map
 
 [contributing.md](docs/developer/contributing.md#repository-layout) describes
@@ -52,9 +68,13 @@ switching to an older branch, run `make test-db-local-reset`.
 
 - Branch off `dev`, never `main`, and target PRs at `dev`. Never commit to
   `main` or `dev` directly.
+- Keep each PR as small as possible: a single feature, fix or documentation
+  change, and nothing that it does not need. Split a larger change into several.
 - Every PR gets one or more agent reviews before it merges, and one that
   changes the architecture also gets another core developer's review. Address each finding; see
   [development-process.md](docs/developer/development-process.md).
+- Label every issue an agent files `agent`, in addition to any other label that
+  applies.
 - Name branches `<user>/<scope>/<feature-name>`, for example
   `jason/claude/add-x`.
 - Always work in a git worktree in `/tmp/claude/worktree/<feature-name>`, never
@@ -123,12 +143,28 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
 - [routing.hybrid.HybridRouter](apps/backend/routing/hybrid.py) is a concrete
   composition of a policy with backends, not the common interface. Bootstrap
   uses it only for a `router: fixed` model with both local and cloud candidates
-  and `router_params.hybrid_composition: true`; other Fixed models keep the
-  shared `FixedRouter`. Its `FixedPolicy` and `BackendSelection` can stay
-  internal, but keep public imports working if you rename them. It still
-  differs from `FixedRouter` in affinity, re-selection after a rejected primary
-  claim, and fallback circuit timing; resolve those before enabling it by
-  default.
+  and `router_params.hybrid_composition: true`; other Fixed models use a plain
+  `FixedRouter` over their bundle's own `route_table`. Its `FixedPolicy` and
+  `BackendSelection` can stay internal, but keep public imports working if you
+  rename them. It still differs from `FixedRouter` in affinity, re-selection
+  after a rejected primary claim, and fallback circuit timing; resolve those
+  before enabling it by default.
+- `LiveRoutingTable` ([routing_runtime/](apps/backend/serving/routing_runtime/))
+  is the sole runtime routing source of truth. Startup and live Admin/sync
+  updates compile and publish immutable `PublishedModelBundle` snapshots (each
+  carrying its own router, `FixedRouter` `route_table`, and compiled reasoning
+  policy). An administrator's `X-Route-Pin` on the chat path runs on the
+  `route_table`, whatever the model's router; other callers' pins are ignored.
+  Requests, shadow replays, and read-only lookups check out a bundle under a
+  reference-counted lease
+  ([checkout.py](apps/backend/serving/routing_runtime/checkout.py)) or read
+  published views ([view.py](apps/backend/serving/routing_runtime/view.py)); do
+  not reintroduce mutable per-model route mirrors. In-flight streams and
+  feedback finish on their leased bundle while retired routers and adapters
+  drain after active leases reach zero. At shutdown
+  ([bootstrap.py](apps/backend/serving/servers/bootstrap.py)), active
+  maintenance pauses and in-flight leases drain (with bounded abort on timeout)
+  before request loggers, spend ledgers, and database pools close.
 - Every attempt executes through a `LeafBackend`
   ([backends.py](apps/backend/routing/backends.py)): Fixed chat and stream,
   primary and fallback, RouteWise decisions and both hedge legs, and RouteWise's
@@ -149,7 +185,7 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   `llm_routewise.core` for algorithm primitives. Do not force it through the
   composition router, a Fixed domain split or a cloud-only pool.
 - For `router: nimbus`, omitting `router_params.routewise` or setting it to
-  `null` selects `FixedCloudBackend`. It uses the shared `FixedRouter` to pick
+  `null` selects `FixedCloudBackend`. It uses the bundle's `FixedRouter` to pick
   among `on_demand` cloud routes by weight and creates no RouteWise instance.
   An object (including `{}`) selects `RouteWiseCloudBackend`. Nimbus then
   manages the model's cloud `RouteWiseRouter`, which supports `quota` and
@@ -196,9 +232,7 @@ then the registered default. Catalog, routing-policy and alert-rule changes
 need a restart; Admin route edits synchronize across processes, and each
 process reports whether it applied them. Preserve request ownership and
 feedback across those updates. Nothing reads or imports the old YAML files.
-See
-[the accepted design](docs/agents/specs/2026-11-08-database-only-configuration.md)
-and [configuration.md](docs/operator/configuration.md).
+See [configuration.md](docs/operator/configuration.md).
 
 ### 6.4 Tests: markers and tiers
 
@@ -218,6 +252,14 @@ kept). To run anything else against that database, first run
 
 - SSE streaming lives in `apps/backend/serving/servers/`. Middleware order
   matters; middleware that buffers responses breaks streaming.
+- `POST /v1/chat/completions` normally skips FastAPI's dependency solver:
+  `_FastChatRoute.handle`
+  ([completions.py](apps/backend/serving/servers/routers/completions.py))
+  resolves the dependencies and calls `chat_completions` itself. When you
+  change that handler's parameters or dependencies, change both paths;
+  `test_fast_chat_route_equivalence.py` compares them. Setting
+  `app.dependency_overrides` in a test selects the native path, so such a test
+  does not cover the fast one.
 - Storage is PostgreSQL (asyncpg) in `apps/backend/serving/storage/`, with one
   SQL dialect: write Postgres. `DB_BACKEND` and `DB_DUAL_WRITE` are read by no
   code.
@@ -254,13 +296,17 @@ gateway's side of its contracts (backend paths relative to
   account. `API_KEY_AUTHORIZATION_RESERVED_MODELS` reserves models for the
   requests of one application: a key it created, sent with its secret from
   `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` (`reserved_models.py`, a reason
-  of the shared access check in `model_access.py`). An application listed in
+  of the shared access check in `model_access.py`); administrators reach them
+  too. An application listed in
   `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS` may also have accounts made for
   its own users (`servers/routers/application_accounts.py`,
   `/v1/auth/application-accounts`, rules in `utils/application_accounts.py`):
   with its secret and a random handle per user it gets a key on the account
   that handle is bound to (`application_accounts`), made the first time and
-  never matched by email. See
+  never matched by email. A user can instead link an account they already have
+  (`/link`, `application_account_links`), which needs, as well as the secret,
+  the identity token of a sign-in where they allowed the application a key
+  (`scope=api_key`), or take over the one made for them (`/open`). See
   [docs/operator/api-key-authorization.md](docs/operator/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the
@@ -282,32 +328,26 @@ create it, and `storage/postgres_operational.py` reads and writes it.
 [test_no_agent_tables.py](tests/unit/serving/storage/test_no_agent_tables.py) lists
 every agent table the gateway still creates, and why.
 
-### 6.7 The research platform (openEval)
+### 6.7 Distribution reports and research integrations
 
-The research platform lives in
-[openEval](https://github.com/HarvardMadSys/openEval), a separate service with
-its own database. **Do its work there: pages, applications, the data use
-agreement and its deployment.** This repository keeps only the gateway's side
-of the contract (backend paths relative to `apps/backend/serving/`):
+Keep report implementations, prompts, account classifications and public
+disclosure policy in distribution repositories. The gateway registers trusted
+extensions through `serving.analytics.site_reports`. See
+[Backend extensions](docs/developer/backend-extensions.md#site-reports).
+The optional console module is reviewed administrator code.
 
-- Research API: `servers/routers/research.py` (`/internal/research/*`), behind
-  the credential in `servers/routers/research_auth.py`
-  (`RESEARCH_PLATFORM_CREDENTIALS`). It answers with the allowlist models of
-  `servers/routers/research_schemas.py`: openEval sees a field only once a
-  research model declares it, so never return Admin's models there.
-- Experiment operations: `servers/routers/experiment_control.py`, shared by
-  Admin and the research API. Change a rule there, not in one router.
-- The research policy: `experiments/research_policy.py`. Research experiments
-  are the `oe-` ids; every save of one, from either side, keeps the policy,
-  and Admin creates no `oe-` id.
-- Sign-in: the identity client `openeval` in `utils/identity_tokens.py`
-  (`IDENTITY_CLIENTS`, `IDENTITY_OPENEVAL_REDIRECTS`), with its own callbacks
-  and token audience.
+- Keep platform-specific routes and projections with the distribution. The
+  gateway mounts the router under `/internal/research` with the dedicated
+  credential check in `servers/routers/research_auth.py`.
+- `servers/routers/experiment_control.py` serves both the platform and Admin.
+  Keep the `oe-` reservation and the protections for historical experiments
+  in `experiments/research_policy.py`. Only administrators may start them.
+- Sign-in and consent plug into `utils/identity_tokens.py` and
+  `auth/research_consent.py`. Preserve callback and audience isolation and
+  existing consent timestamps.
 
-openEval proposes and administrators start: the research credential never
-starts or widens an experiment. See
-[docs/operator/research-platform.md](docs/operator/research-platform.md) and
-the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
+Check both enabled and absent extensions. A saved flag alone must never add
+an administrator route, start an analysis job or copy a research request.
 
 ## 7. Common tasks
 

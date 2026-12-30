@@ -25,18 +25,30 @@ import concurrent.futures
 import contextlib
 import contextvars
 import enum
+import logging
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from routing.routers import RoutingObservation
-from serving.observability.tracked_tasks import tracked_task
-from serving.servers.routers.routing_info import RoutingInfo, merge_strategy_metadata
+from routing.feedback import (
+    RoutingExecutionOutcome,
+    extract_failed_attempt_outcomes,
+    outcome_from_routing_metadata,
+    record_routing_feedback,
+)
+from serving.experiments import isolation
+from serving.observability.tracked_tasks import (
+    record_tracked_task_outcome,
+    tracked_batch_task,
+    tracked_task,
+)
+from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.bounded_log import bound_log_payload
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from serving.experiments.context import ExperimentFork
 
@@ -50,6 +62,22 @@ _LOG_QUEUE_MAXSIZE = 1024
 # unbounded task factory. Four workers remove the single-writer throughput
 # ceiling while leaving the bounded queue as the source of admission control.
 _LOG_WORKERS = 4
+# Batch bounds when the backing store supports multi-row writes
+# (``PostgresLogStore.batch_log_requests``). One collector coalesces queued
+# rows for up to ``_LOG_BATCH_WINDOW_S`` (skipped immediately when a full
+# batch arrives or ``stop()`` starts) before handing the batch to PostgreSQL.
+# Keeping the window at 20 ms captures most persistent-disk fsync amortization
+# while bounding abrupt-crash (``SIGKILL``) log-queue exposure and dashboard
+# visibility delay; graceful shutdown drains synchronously via ``stop()``.
+_LOG_BATCH_MAX_SIZE = 64
+_LOG_BATCH_WINDOW_S = 0.020
+# A write the database was unavailable for is sent again after each of these
+# delays, whole (every INSERT skips a row already stored), unless
+# ``_LOG_RETRY_BUDGET_S`` would have passed since its first attempt: a database
+# that stays away must not hold the workers while the queue fills up.
+_LOG_RETRY_DELAYS_S: tuple[float, ...] = (0.1, 0.4)
+_LOG_RETRY_BUDGET_S = 2.0
+_UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
 _LOG_DRAIN_TIMEOUT_S = 10.0
 _LOG_DROP_WARN_EVERY = 100
 # Even when the cumulative count never reaches the next multiple of
@@ -150,10 +178,10 @@ class CompletionsLogger:
     Accounting boundary (issue #133 discussion): ``api_logs`` rows written
     here feed reports and analytics (billing, usage, and task/grant cost),
     not the quota-authoritative ledger. Quota enforcement reads
-    ``user_daily_cost``. ``CostTracker.charge`` (chat), the
-    embeddings surface's ``_schedule_cost_increment``, and the Anthropic
-    messages path schedule those increments as separate background
-    ``tracked_task`` writes on the request path, never through this queue.
+    ``user_daily_cost``. ``CostTracker.charge`` (chat) and
+    ``spend_ledger.charge`` (embeddings and Anthropic messages) schedule
+    those increments as separate background ``tracked_task`` writes on the
+    request path, never through this queue.
     A payload dropped under saturation therefore loses an ``api_logs`` row
     while the separately scheduled quota increment is insulated from this
     queue's eviction; that increment is not guaranteed to commit, but it is
@@ -175,6 +203,11 @@ class CompletionsLogger:
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._queue: asyncio.Queue[tuple[str, dict[str, Any], contextvars.Context]] | None = None
         self._queue_loop: asyncio.AbstractEventLoop | None = None
+        self._batch_lock: asyncio.Lock | None = None
+        self._batch_wake: asyncio.Event | None = None
+        # Set by stop(), so that it ends a retry's back-off.
+        self._stopping: asyncio.Event | None = None
+        self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE
         self._workers: tuple[asyncio.Task[None], ...] | None = None
         self._in_flight = 0
         self._stop_done: concurrent.futures.Future[None] | None = None
@@ -301,6 +334,9 @@ class CompletionsLogger:
             # a tracked-task window.
             self._queue = asyncio.Queue(maxsize=_LOG_QUEUE_MAXSIZE)
             self._queue_loop = loop
+            self._batch_lock = asyncio.Lock()
+            self._batch_wake = asyncio.Event()
+            self._stopping = asyncio.Event()
             self._workers = self._start_workers()
 
         # The producer's context, as a per-request task would have copied it:
@@ -336,6 +372,8 @@ class CompletionsLogger:
                             "queue_maxsize": _LOG_QUEUE_MAXSIZE,
                         },
                     )
+        if self._batch_wake is not None and self._queue.qsize() >= self._batch_wake_threshold:
+            self._batch_wake.set()
 
     def _start_workers(self) -> tuple[asyncio.Task[None], ...]:
         """Start the fixed worker pool on the current loop."""
@@ -370,38 +408,129 @@ class CompletionsLogger:
         return tuple(replaced)
 
     async def _drain_loop(self) -> None:
-        """Drain queued payloads into ``log_store.log_request`` (issue #133).
+        """Drain queued payloads into ``log_store`` (issue #133).
 
-        Each row write runs as its own ``tracked_task`` so the
-        ``tracked_task_completed`` success/failure events consumed by
-        ``TrackedTaskFailureRateRule`` keep flowing exactly as before the
-        queue existed. A fixed set of these loops may run concurrently; the
-        bounded queue, not worker count, remains the admission bound.
+        Each write runs as a ``tracked_task`` so the ``tracked_task_completed``
+        success/failure events consumed by ``TrackedTaskFailureRateRule`` keep
+        flowing. When the store advertises ``batch_log_requests = True``
+        (:class:`~serving.storage.postgres_log.PostgresLogStore`), one collector
+        coalesces bursts into multi-row transactions while up to
+        ``_LOG_WORKERS`` batches can write concurrently.
         """
         queue = self._queue
         if queue is None:  # pragma: no cover - schedule_log always creates it first
             return
+        use_batch = getattr(self._log_store, "batch_log_requests", False) is True
+        if not use_batch:
+            while True:
+                request_id, log_data, context = await queue.get()
+                self._in_flight += 1
+                try:
+                    # Created inside the row's context, the write task runs in a
+                    # copy of it: its log lines and ``tracked_task_completed``
+                    # event carry this row's request, and nothing it sets reaches
+                    # the producer or the next row.
+                    write = context.run(
+                        tracked_task, self._log_to_db(request_id, log_data), name="request_log"
+                    )
+                    await write
+                finally:
+                    self._in_flight -= 1
+                    queue.task_done()
+        batch_lock = self._batch_lock
+        batch_wake = self._batch_wake
+        if batch_lock is None or batch_wake is None:  # pragma: no cover
+            batch_lock = asyncio.Lock()
+            batch_wake = asyncio.Event()
         while True:
-            request_id, log_data, context = await queue.get()
-            self._in_flight += 1
+            batch: list[tuple[str, dict[str, Any], contextvars.Context]] = []
             try:
-                # Created inside the row's context, the write task runs in a
-                # copy of it: its log lines and ``tracked_task_completed``
-                # event carry this row's request, and nothing it sets reaches
-                # the producer or the next row.
-                write = context.run(
-                    tracked_task, self._log_to_db(request_id, log_data), name="request_log"
-                )
+                async with batch_lock:
+                    first = await queue.get()
+                    batch.append(first)
+                    self._in_flight += 1
+                    self._drain_ready_items(queue, batch)
+                    if (
+                        len(batch) < _LOG_BATCH_MAX_SIZE
+                        and self._lifecycle is _Lifecycle.RUNNING
+                        and _LOG_BATCH_WINDOW_S > 0
+                    ):
+                        if (
+                            queue.qsize() < _LOG_BATCH_MAX_SIZE - len(batch)
+                            and self._lifecycle is _Lifecycle.RUNNING
+                        ):
+                            self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE - len(batch)
+                            batch_wake.clear()
+                            try:
+                                await asyncio.wait_for(
+                                    batch_wake.wait(), timeout=_LOG_BATCH_WINDOW_S
+                                )
+                            except TimeoutError:
+                                pass
+                            finally:
+                                self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE
+                        self._drain_ready_items(queue, batch)
+                if len(batch) == 1:
+                    req_id, log_data, ctx = batch[0]
+                    write = ctx.run(
+                        tracked_task, self._log_to_db(req_id, log_data), name="request_log"
+                    )
+                else:
+                    write = contextvars.Context().run(
+                        tracked_batch_task, self._log_batch_to_db(batch), name="request_log"
+                    )
                 await write
             finally:
-                self._in_flight -= 1
-                queue.task_done()
+                if batch:
+                    count = len(batch)
+                    self._in_flight -= count
+                    for _ in range(count):
+                        queue.task_done()
+
+    def _drain_ready_items(
+        self,
+        queue: asyncio.Queue[tuple[str, dict[str, Any], contextvars.Context]],
+        batch: list[tuple[str, dict[str, Any], contextvars.Context]],
+    ) -> None:
+        while len(batch) < _LOG_BATCH_MAX_SIZE:
+            try:
+                batch.append(queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+            self._in_flight += 1
+
+    async def _write_with_retries(self, write: Callable[[], Awaitable[None]]) -> None:
+        """Run *write*, again after a short back-off while the database is unavailable.
+
+        Raises the last attempt's error. While ``stop`` drains the queue the
+        attempts follow each other at once: a back-off would use up its limit.
+        """
+        start = time.monotonic()
+        for delay in _LOG_RETRY_DELAYS_S:
+            try:
+                await write()
+                return
+            except Exception as exc:
+                if (
+                    not _store_unavailable(exc)
+                    or _pool_closed(exc)
+                    or time.monotonic() - start + delay > _LOG_RETRY_BUDGET_S
+                ):
+                    raise
+                logger.warning(f"Background DB logging is sent again after an error: {exc}")
+            if self._lifecycle is _Lifecycle.RUNNING and self._stopping is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), delay)
+        await write()
 
     async def _log_to_db(self, request_id: str, log_data: dict[str, Any]) -> None:
         try:
+            if isolation.breach(isolation.API_LOG):
+                return
             # In the row's own context (see _drain_loop): the request's
             # reservation, and what was charged to it by now.
-            await self._log_store.log_request(**_with_spend_reservation(log_data))
+            payload = _with_spend_reservation(log_data)
+            await self._write_with_retries(lambda: self._log_store.log_request(**payload))
             logger.debug(f"Background DB logging completed for request {request_id}")
         except Exception as exc:
             self._failed_count += 1
@@ -410,6 +539,95 @@ class CompletionsLogger:
                 exc_info=True,
             )
             raise  # let tracked_task record the failure
+
+    async def _log_batch_to_db(
+        self, batch: list[tuple[str, dict[str, Any], contextvars.Context]]
+    ) -> None:
+        start = time.monotonic()
+        debug_on = logger.isEnabledFor(logging.DEBUG)
+        eligible: list[tuple[str, dict[str, Any], contextvars.Context]] = []
+        payloads: list[dict[str, Any]] = []
+        for item in batch:
+            request_id, log_data, ctx = item
+            try:
+                if ctx.run(isolation.breach, isolation.API_LOG):
+                    ctx.run(record_tracked_task_outcome, "request_log", start=start)
+                    continue
+                payload = ctx.run(_with_spend_reservation, log_data)
+            except Exception as prep_exc:
+                self._failed_count += 1
+                ctx.run(
+                    logger.error,
+                    f"Background DB logging failed for request {request_id}: {prep_exc}",
+                    exc_info=prep_exc,
+                )
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=start,
+                    error=prep_exc,
+                )
+                continue
+            eligible.append(item)
+            payloads.append(payload)
+        if not eligible:
+            return
+        try:
+            await self._write_with_retries(lambda: self._log_store.log_requests(payloads))
+        except Exception as exc:
+            if _store_unavailable(exc):
+                self._failed_count += len(eligible)
+                for request_id, _, ctx in eligible:
+                    ctx.run(
+                        logger.error,
+                        f"Background DB logging failed for request {request_id}: {exc}",
+                        exc_info=exc,
+                    )
+                    ctx.run(
+                        record_tracked_task_outcome,
+                        "request_log",
+                        start=start,
+                        error=exc,
+                    )
+                return
+        else:
+            for request_id, _, ctx in eligible:
+                if debug_on:
+                    ctx.run(
+                        logger.debug,
+                        f"Background DB logging completed for request {request_id}",
+                    )
+                ctx.run(record_tracked_task_outcome, "request_log", start=start)
+            return
+
+        # A data/constraint error on one row must not discard valid siblings in
+        # the same batch: replay one by one so only the bad row(s) fail.
+        for (request_id, _, ctx), payload in zip(eligible, payloads, strict=True):
+            row_start = time.monotonic()
+            try:
+                await asyncio.create_task(
+                    self._log_store.log_request(**payload), context=ctx.copy()
+                )
+            except Exception as row_exc:
+                self._failed_count += 1
+                ctx.run(
+                    logger.error,
+                    f"Background DB logging failed for request {request_id}: {row_exc}",
+                    exc_info=row_exc,
+                )
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=row_start,
+                    error=row_exc,
+                )
+            else:
+                if debug_on:
+                    ctx.run(
+                        logger.debug,
+                        f"Background DB logging completed for request {request_id}",
+                    )
+                ctx.run(record_tracked_task_outcome, "request_log", start=row_start)
 
     def pending(self) -> dict[str, Any]:
         """Rows still to be written, for the release handoff (:mod:`serving.servers.handoff`).
@@ -462,6 +680,10 @@ class CompletionsLogger:
             return
 
         self._lifecycle = _Lifecycle.STOPPING
+        if self._batch_wake is not None:
+            self._batch_wake.set()
+        if self._stopping is not None:
+            self._stopping.set()
         done: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._stop_done = done
         workers, queue = self._workers, self._queue
@@ -568,64 +790,20 @@ class CompletionsLogger:
         nothing was sent, say); each earlier failed attempt says so in its
         record. Both reach the observation for the same reason.
         """
-        provider, endpoint_id, strategy_metadata = _extract_observation_keys(routing)
-        terminal_key = endpoint_id or provider or "unknown"
-        failed_attempts = _extract_failed_attempts(routing)
-        if not success and failed_attempts:
-            last_provider, last_endpoint = _extract_failed_attempt_keys(failed_attempts[-1])
-            if (last_endpoint or last_provider or "unknown") == terminal_key:
-                # The router lists the final attempt among the failed ones as
-                # well as naming it the endpoint: it is the terminal failure
-                # below, and reported twice it would count as two.
-                failed_attempts = failed_attempts[:-1]
-        seen_failed_attempts: set[tuple[str, str | None, str | None]] = set()
-        for attempt in failed_attempts:
-            failed_provider, failed_endpoint = _extract_failed_attempt_keys(attempt)
-            failed_key = failed_endpoint or failed_provider or "unknown"
-            dedupe_key = (
-                failed_key,
-                _string_or_none(attempt.get("error_type")),
-                _string_or_none(attempt.get("error")),
-            )
-            if dedupe_key in seen_failed_attempts:
-                continue
-            seen_failed_attempts.add(dedupe_key)
-            active_router.record_observation(
-                RoutingObservation(
-                    model_id=model_id,
-                    endpoint_id=failed_key,
-                    ttft_ms=None,
-                    total_latency_ms=0.0,
-                    token_count=prompt_tokens,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=0,
-                    success=False,
-                    request_id=request_id,
-                    terminal=False,
-                    cached_tokens=None,
-                    strategy_metadata={"routewise": {"quota_committed": 0.0}},
-                    status_code=_status_or_none(attempt.get("status_code")),
-                    uncharged=attempt.get("uncharged") is True,
-                )
-            )
-
-        obs = RoutingObservation(
+        outcome = _outcome_from_serving_routing(
             model_id=model_id,
-            endpoint_id=terminal_key,
+            routing=routing,
+            request_id=request_id,
             ttft_ms=ttft_ms,
             total_latency_ms=total_latency_ms,
-            token_count=prompt_tokens + completion_tokens,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             success=success,
-            request_id=request_id,
-            terminal=True,
             cached_tokens=cached_tokens,
-            strategy_metadata=strategy_metadata,
-            status_code=None if success else status_code,
-            uncharged=not success and uncharged,
+            status_code=status_code,
+            uncharged=uncharged,
         )
-        active_router.record_observation(obs)
+        record_routing_feedback(active_router, outcome)
 
     # -- DB params builder --------------------------------------------------
 
@@ -656,65 +834,66 @@ class CompletionsLogger:
         return _params
 
 
-def _extract_observation_keys(
-    routing: RoutingInfo | dict[str, Any] | None,
-) -> tuple[str | None, str | None, dict[str, Any]]:
-    """Return ``(provider, endpoint_id, strategy_metadata)`` from either type.
-
-    Mirrors the legacy lookup precedence the handler used:
-    ``endpoint_id`` > ``base_url`` > ``provider`` for the observation key.
-    """
-    if routing is None:
-        return None, None, {}
+def _outcome_from_serving_routing(
+    *,
+    model_id: str,
+    routing: RoutingInfo | Mapping[str, Any] | None,
+    request_id: str,
+    ttft_ms: float | None,
+    total_latency_ms: float,
+    prompt_tokens: int,
+    completion_tokens: int,
+    success: bool,
+    cached_tokens: int | None = None,
+    status_code: int | None = None,
+    uncharged: bool = False,
+) -> RoutingExecutionOutcome:
+    """Normalize serving-layer ``RoutingInfo`` or raw ``_routing`` into routing feedback input."""
     if isinstance(routing, RoutingInfo):
-        endpoint = routing.endpoint_id or routing.base_url
-        return routing.provider, endpoint, dict(routing.strategy_metadata or {})
-    # Legacy dict shape (used by exception._routing).
-    endpoint = routing.get("endpoint_id") or routing.get("base_url")
-    strategy_metadata: dict[str, Any] = {}
-    raw_strategy_metadata = routing.get("strategy_metadata")
-    if isinstance(raw_strategy_metadata, dict):
-        strategy_metadata = merge_strategy_metadata(strategy_metadata, raw_strategy_metadata)
-    routewise = routing.get("routewise")
-    if isinstance(routewise, dict):
-        strategy_metadata = merge_strategy_metadata(strategy_metadata, {"routewise": routewise})
+        return RoutingExecutionOutcome(
+            model_id=model_id,
+            request_id=request_id,
+            endpoint_id=routing.endpoint_id,
+            base_url=routing.base_url,
+            provider=routing.provider,
+            ttft_ms=ttft_ms,
+            total_latency_ms=total_latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            success=success,
+            cached_tokens=cached_tokens,
+            strategy_metadata=dict(routing.strategy_metadata or {}),
+            failed_attempts=extract_failed_attempt_outcomes(routing.extra.get("failed_attempts")),
+            status_code=status_code,
+            uncharged=uncharged,
+        )
+    raw_mapping = routing if isinstance(routing, Mapping) else None
+    return outcome_from_routing_metadata(
+        model_id=model_id,
+        routing=raw_mapping,
+        request_id=request_id,
+        ttft_ms=ttft_ms,
+        total_latency_ms=total_latency_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        success=success,
+        cached_tokens=cached_tokens,
+        status_code=status_code,
+        uncharged=uncharged,
+    )
+
+
+def _store_unavailable(exc: Exception) -> bool:
+    """Whether *exc* indicates the database or pool itself failed rather than one row."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    sqlstate_class = sqlstate[:2] if isinstance(sqlstate, str) else ""
     return (
-        routing.get("provider"),
-        endpoint,
-        strategy_metadata,
+        isinstance(exc, OSError | TimeoutError)
+        or sqlstate_class in _UNAVAILABLE_SQLSTATE_CLASSES
+        or type(exc).__name__ in {"DatabaseBusyError", "PoolClosedError", "InterfaceError"}
     )
 
 
-def _extract_failed_attempts(
-    routing: RoutingInfo | dict[str, Any] | None,
-) -> tuple[dict[str, Any], ...]:
-    if routing is None:
-        return ()
-    if isinstance(routing, RoutingInfo):
-        value = routing.extra.get("failed_attempts")
-    else:
-        value = routing.get("failed_attempts")
-    if not isinstance(value, list):
-        return ()
-    return tuple(attempt for attempt in value if isinstance(attempt, dict))
-
-
-def _extract_failed_attempt_keys(
-    attempt: dict[str, Any],
-) -> tuple[str | None, str | None]:
-    provider = _string_or_none(attempt.get("provider"))
-    endpoint = _string_or_none(attempt.get("endpoint_id")) or _string_or_none(
-        attempt.get("base_url")
-    )
-    return provider, endpoint
-
-
-def _string_or_none(value: Any) -> str | None:
-    return value if isinstance(value, str) and value else None
-
-
-def _status_or_none(value: Any) -> int | None:
-    """Return an HTTP status read back from a ``failed_attempts`` record, or None."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 100 <= value <= 599 else None
+def _pool_closed(exc: Exception) -> bool:
+    """Whether *exc* says the connection pool was closed, so no later attempt can succeed."""
+    return type(exc).__name__ == "PoolClosedError" or "pool is clos" in str(exc)

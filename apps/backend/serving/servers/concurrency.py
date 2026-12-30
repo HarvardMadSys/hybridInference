@@ -13,7 +13,8 @@ rejection logs stay coherent across role changes.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
@@ -54,6 +55,12 @@ COUNT_TOKENS_USER_CONCURRENCY_LIMIT = 4
 # that once decoded -- in memory waiting for that 429. An ordinary body is read
 # at once, so this binds only on bodies still arriving.
 INTAKE_USER_CONCURRENCY_LIMIT = 4
+
+# Per-user cap on ``POST /v1/batches`` requests in progress. Each holds its whole
+# body, up to ``BATCH_MAX_BODY_MB``, until the batch is stored, and the caps on
+# batches count only the stored ones. A budget of its own: checking tens of
+# thousands of requests takes a while, and must not hold up the user's inference.
+BATCH_CREATE_USER_CONCURRENCY_LIMIT = 4
 
 
 def _build_fallback_limits() -> dict[str, int]:
@@ -245,6 +252,7 @@ class UserConcurrencyLimiter:
                     "event": "concurrency_rejected",
                     "user_id": user_id,
                     "role": label,
+                    "limit": slot.capacity,
                 },
             )
         return granted, slot.capacity, label
@@ -260,9 +268,9 @@ class UserConcurrencyLimiter:
 # Dependency lives at the bottom of the module so it can reference the
 # limiter class defined above.
 
-from contextlib import contextmanager
+from contextlib import asynccontextmanager
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar
 
 from fastapi import Depends, HTTPException, Request
 from starlette.requests import ClientDisconnect
@@ -271,6 +279,10 @@ from serving import quota
 from serving.auto_mode import auto_mode_for
 from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoadTracker
 from serving.pricing import effective_pricing
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.shared_spend.ledger import AccountErased
 from serving.spend_ledger import Reservation, spend_check_of
 from serving.surfaces.context import InteractiveAdmission
@@ -287,7 +299,151 @@ from .deps import (
 from .request_body import decode_json_body
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+
+    from serving.routing_runtime.view import PublishedModelView
+    from serving.spend_ledger import SpendCheck
+
+_ModelViewLookup = Callable[[str], "PublishedModelView | None"]
+
+
+def _request_services(request: Any) -> Any | None:
+    """Return ``request.app.state.services`` when present without failing on bare scopes."""
+    scope = getattr(request, "scope", None)
+    app = scope.get("app") if isinstance(scope, Mapping) else None
+    state = getattr(app, "state", None)
+    return getattr(state, "services", None)
+
+
+def _make_model_view_lookup(
+    app_services: Any | None,
+    router: Any,
+) -> _ModelViewLookup | None:
+    """Return a per-request version-checked single-model lookup when ``LiveRoutingTable`` is active."""
+    active_table = resolve_active_live_routing_table(app_services, router)
+    if active_table is None:
+        return None
+    cache: dict[str, tuple[tuple[Any, ...], PublishedModelView | None]] = {}
+
+    def _current_stamp(model_or_alias: str) -> tuple[Any, ...]:
+        if active_table.is_model_retired(model_or_alias):
+            return ("retired", model_or_alias)
+        with active_table._lock:
+            bundle = active_table._bundles.get(model_or_alias)
+            if bundle is None:
+                canonical = active_table._alias_to_canonical.get(model_or_alias)
+                bundle = active_table._bundles.get(canonical) if canonical is not None else None
+            if bundle is None:
+                return ("missing", model_or_alias)
+            canonical_id = bundle.model_id
+            generation = active_table._model_generations.get(canonical_id, 0)
+            published = bool(getattr(bundle.route, "published", True))
+        if active_table.is_model_retired(canonical_id) or not published:
+            return ("retired", canonical_id, generation)
+        return (
+            canonical_id,
+            generation,
+            active_table.security_gate.disabled_providers,
+            active_table.effective_required_role_for_bundle(bundle),
+            active_table.security_gate.transition_block_for(canonical_id) is not None,
+        )
+
+    def _lookup(model_or_alias: str) -> PublishedModelView | None:
+        stamp = _current_stamp(model_or_alias)
+        cached = cache.get(model_or_alias)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        view = resolve_readonly_model_view(
+            app_services,
+            model_or_alias,
+            router,
+            live_table=active_table,
+        )
+        cache[model_or_alias] = (stamp, view)
+        return view
+
+    _lookup.current_stamp = _current_stamp  # type: ignore[attr-defined]
+    return _lookup
+
+
+_MAX_ADMISSION_CONVERGENCE_PASSES = 4
+
+
+def _current_model_token(
+    model: str | None,
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None,
+) -> tuple[str | None, Any]:
+    """Return ``(canonical_model_id, version_token)`` in O(1) without extra projections."""
+    if not model:
+        return None, None
+    canonical = canonical_model_id(
+        model,
+        router=router,
+        embedding_adapters=embedding_adapters,
+        model_view_lookup=model_view_lookup,
+    )
+    resolved = resolve_anthropic_alias(model)
+    names = (model,) if resolved == model else (model, resolved)
+    stamp_fn = getattr(model_view_lookup, "current_stamp", None)
+    if callable(stamp_fn):
+        return canonical, tuple(stamp_fn(name) for name in names)
+    routes = getattr(router, "routes", None)
+    embeddings = embedding_adapters or {}
+    return (
+        canonical,
+        tuple(
+            (
+                canonical if name == resolved else None,
+                id(routes.get(name))
+                if isinstance(routes, dict) and routes.get(name) is not None
+                else None,
+                id(embeddings.get(name)) if embeddings.get(name) is not None else None,
+            )
+            for name in names
+        ),
+    )
+
+
+def _reject_concurrency_429(
+    request: Request,
+    user: dict[str, Any],
+    *,
+    limit: int,
+    role_label: str,
+    scope: str | None = None,
+) -> None:
+    """Log and raise the standard 429 concurrency refusal."""
+    reason = (
+        f"scope={scope} limit={limit}" if scope is not None else f"limit={limit} role={role_label}"
+    )
+    detached_tasks.rejection_log(  # its row is written after the 4xx is sent
+        log_rejection(
+            request=request,
+            status_code=429,
+            error_code="concurrency_limit_exceeded",
+            reason=reason,
+            user=user,
+            prompt=_rejection_prompt(request),
+        )
+    )
+    error_detail: dict[str, Any] = {
+        "code": "concurrency_limit_exceeded",
+        "message": f"Too many concurrent requests (limit: {limit})",
+        "limit": limit,
+    }
+    if scope is not None:
+        error_detail["scope"] = scope
+    else:
+        error_detail["role"] = role_label
+    raise HTTPException(
+        status_code=429,
+        detail={"error": error_detail},
+        headers={"Retry-After": "1"},
+    )
+
 
 _Endpoint = TypeVar("_Endpoint", bound=Callable[..., Any])
 
@@ -302,9 +458,12 @@ OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         # The chat request (``ChatCompletionRequest``) reads ``max_tokens`` and
         # its alias ``max_completion_tokens``, the smaller when both are set,
-        # and drops ``max_output_tokens``; the legacy completions and the
-        # playground's chat are served as it.
+        # and drops ``max_output_tokens``; ``/completion`` and the playground's
+        # chat are served as it.
         "chat": ("max_tokens", "max_completion_tokens"),
+        # OpenAI's text completions (``TextCompletionRequest``) read
+        # ``max_tokens`` alone.
+        "completions": ("max_tokens",),
         # Required; forwarded as it is, or translated to the chat ``max_tokens``.
         "messages": ("max_tokens",),
         # Translated to the chat ``max_tokens``
@@ -316,16 +475,24 @@ OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 #: The attribute a route's endpoint names the API it serves with (:func:`estimated_as`).
 ESTIMATE_SURFACE_ATTRIBUTE = "estimate_surface"
+#: How long a request waits for the size of the stored conversation it continues
+#: (:func:`_stored_conversation_size`). PostgreSQL measures 17 MB of JSON in
+#: about 0.15 seconds; a store that is slower must not hold the request up.
+STORED_SIZE_TIMEOUT_SEC = 1.0
 
 
 async def _admit_spend(
     request: Request,
     user: dict[str, Any],
     *,
-    model: str | None = None,
-    router: Any = None,
-    embedding_adapters: dict[str, Any] | None = None,
-    operation: str = "request",
+    model: str | None,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    operation: str,
+    model_view_lookup: _ModelViewLookup | None,
+    existing_reservation: Any | None,
+    stored_bytes: int,
+    candidates: list[str] | None,
 ) -> Reservation | None:
     """Reserve the request's estimated cost against the check its gate made.
 
@@ -335,12 +502,14 @@ async def _admit_spend(
     is what keeps concurrent requests from all fitting into the same remaining
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
-    up to what the caller's limits have left: the output it allows read from
-    the fields its route's API reads (:func:`estimated_as`), and for an auto
-    model at the dearest model its tier may serve the caller
-    (:func:`_auto_candidates`), since which of them serves is decided only
-    after admission. ``None`` for a caller with no check (auth disabled, or a
-    gate that a test replaced): nothing to reserve against.
+    up to what the caller's limits have left: its prompt with the *stored_bytes*
+    of the conversation it continues (:func:`_stored_conversation_size`), the output
+    it allows read from the fields its route's API reads
+    (:func:`estimated_as`), and for an auto model at the dearest of *candidates*,
+    the models its tier may serve the caller
+    (:func:`_auto_candidates_with_scope`), since which of them serves
+    is decided only after admission. ``None`` for a caller with no check (auth
+    disabled, or a gate that a test replaced): nothing to reserve against.
 
     In the shared accounting mode the reservation is made in the database
     (:meth:`~serving.spend_ledger.SpendCheck.reserve`) and published in the
@@ -354,24 +523,44 @@ async def _admit_spend(
     check = spend_check_of(user)
     if check is None:
         return None
-    candidates = await _auto_candidates(request, user, model, router)
+    estimate = _reserved_cost(
+        request,
+        model,
+        router=router,
+        embedding_adapters=embedding_adapters,
+        candidates=candidates,
+        stored_bytes=stored_bytes,
+        model_view_lookup=model_view_lookup,
+    )
     try:
-        reservation, refusal = await check.reserve(
-            _reserved_cost(
-                request,
-                model,
-                router=router,
-                embedding_adapters=embedding_adapters,
-                candidates=candidates,
-            ),
-            operation=operation,
-        )
+        if existing_reservation is not None:
+            reservation, refusal = await check.reserve(
+                estimate,
+                operation=operation,
+                replacing=existing_reservation,
+            )
+        else:
+            reservation, refusal = await check.reserve(
+                estimate,
+                operation=operation,
+            )
     except AccountErased:
         raise HTTPException(
             status_code=401, detail="This account is no longer available."
         ) from None
+    # SpendCheck.reserve owns replacement. Only update the request's billing context here.
     if reservation is not None and getattr(reservation, "charge", None) is not None:
         req_ctx.update({req_ctx.SPEND_RESERVATION: reservation})
+    elif (
+        existing_reservation is not None
+        and reservation is not None
+        and reservation is not existing_reservation
+    ):
+        current_ctx = req_ctx.get()
+        if current_ctx.get(req_ctx.SPEND_RESERVATION) is existing_reservation:
+            updated_ctx = dict(current_ctx)
+            updated_ctx.pop(req_ctx.SPEND_RESERVATION, None)
+            req_ctx.set(updated_ctx)
     if refusal is not None:
         raise _quota_exceeded(
             request,
@@ -383,35 +572,137 @@ async def _admit_spend(
     return reservation
 
 
-async def _auto_candidates(
-    request: Request, user: dict[str, Any], model: str | None, router: Any
-) -> list[str] | None:
-    """The models an auto model's tier may serve this caller; None for any other model.
+def _declared_candidates_token(
+    declared_models: tuple[str, ...],
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None,
+) -> tuple[Any, ...]:
+    """Return a version token tuple over declared auto-tier candidates."""
+    return tuple(
+        _current_model_token(
+            candidate_model,
+            router=router,
+            embedding_adapters=embedding_adapters,
+            model_view_lookup=model_view_lookup,
+        )
+        for candidate_model in declared_models
+    )
 
-    The route chooses among them only after admission, so the request is
-    reserved at whichever of them may cost the most. They are the tier's
-    models the caller may use (:meth:`~serving.auto_mode.AutoMode.reachable`),
-    whether or not an endpoint of theirs is admitted now, and every model the
-    tier lists when that cannot be read. None while auto mode is off, when
-    the route answers the name as an unknown model. Never raises.
+
+async def _auto_candidates_with_scope(
+    request: Request,
+    user: dict[str, Any],
+    model: str | None,
+    router: Any,
+    *,
+    embedding_adapters: dict[str, Any] | None = None,
+    model_view_lookup: _ModelViewLookup | None = None,
+) -> tuple[
+    list[str] | None, tuple[str, ...] | None, tuple[str, ...] | None, tuple[Any, ...] | None
+]:
+    """Return ``(reachable_candidates, tracked_models, declared_models, pre_declared_token)``.
+
+    The candidates are the models an auto model's tier may serve this caller;
+    None for any other model. The route chooses among them only after
+    admission, so the request is reserved at whichever of them may cost the
+    most. They are the tier's models the caller may use
+    (:meth:`~serving.auto_mode.AutoMode.reachable`), whether or not an endpoint
+    of theirs is admitted now, and every model the tier lists when that cannot
+    be read. None while auto mode is off, when the route answers the name as an
+    unknown model. Never raises.
+
+    Capturing ``pre_declared_token`` before ``auto_mode.reachable()`` begins ensures any
+    candidate publication, retirement, or price update during an async visibility lookup
+    is detected before the spend reservation is finalized.
     """
     try:
-        services = getattr(request.app.state, "services", None)
+        services = _request_services(request)
         auto_mode = await auto_mode_for(model, services)
-        if auto_mode is None or router is None:
-            return None
+        if auto_mode is None or (router is None and model_view_lookup is None):
+            return None, None, None, None
+        profile = auto_mode.config.resolve(model)
+        declared = [candidate.model_id for candidate in profile.candidates] if profile else []
+        declared_tuple = tuple(dict.fromkeys(declared))
+        pre_declared_token = _declared_candidates_token(
+            declared_tuple,
+            router=router,
+            embedding_adapters=embedding_adapters,
+            model_view_lookup=model_view_lookup,
+        )
         try:
             reachable = await auto_mode.reachable(
-                model, router, user, getattr(services, "model_visibility_resolver", None)
+                model,
+                router,
+                user,
+                getattr(services, "model_visibility_resolver", None),
+                app_services=services,
+                model_view_lookup=model_view_lookup,
             )
         except Exception:
             logger.debug("user_concurrency: auto candidates unread", exc_info=True)
-            profile = auto_mode.config.resolve(model)
-            return [candidate.model_id for candidate in profile.candidates] if profile else []
-        return list(reachable)
+            return declared, declared_tuple, declared_tuple, pre_declared_token
+        reachable_list = list(reachable)
+        tracked = tuple(dict.fromkeys((*declared_tuple, *reachable_list)))
+        return reachable_list, tracked, declared_tuple, pre_declared_token
     except Exception:
         logger.debug("user_concurrency: auto candidates skipped", exc_info=True)
+        return None, None, None, None
+
+
+def _auto_scope_token(
+    candidates: list[str] | None,
+    tracked_models: tuple[str, ...] | None,
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None,
+) -> Any:
+    """Return a version token over an auto tier's candidates; None for fixed models."""
+    if candidates is None or tracked_models is None:
         return None
+    return (
+        tuple(candidates),
+        tuple(
+            _current_model_token(
+                candidate_model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+            for candidate_model in tracked_models
+        ),
+    )
+
+
+async def _stored_conversation_size(request: Request, user: dict[str, Any]) -> int:
+    """The size of the stored conversation a Responses request continues; 0 when it names none.
+
+    ``previous_response_id`` makes a conversation the gateway stored part of
+    the prompt, beside what the body holds. The route loads it after admission,
+    by the same owner; this reads its size only. A store that fails, or that
+    takes longer than :data:`STORED_SIZE_TIMEOUT_SEC`, counts as 0: an estimate
+    must not cost a request its admission.
+    """
+    body = getattr(request, "_json", None)
+    if not isinstance(body, dict) or _estimate_surface(request) != "responses":
+        return 0
+    response_id = body.get("previous_response_id")
+    if not isinstance(response_id, str) or not response_id:
+        return 0
+    try:
+        store = getattr(_request_services(request), "responses_store", None)
+        if store is None:
+            return 0
+        async with asyncio.timeout(STORED_SIZE_TIMEOUT_SEC):
+            size = await store.conversation_size(
+                response_id, user_id=user.get("user_id") or "anonymous"
+            )
+        return size or 0
+    except Exception:
+        logger.debug("user_concurrency: stored conversation not measured", exc_info=True)
+        return 0
 
 
 def estimated_as(surface: str) -> Callable[[_Endpoint], _Endpoint]:
@@ -454,14 +745,17 @@ def _reserved_cost(
     router: Any,
     embedding_adapters: dict[str, Any] | None,
     candidates: Iterable[str] | None = None,
+    stored_bytes: int = 0,
+    model_view_lookup: _ModelViewLookup | None = None,
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
 
-    :func:`request_cost_estimate` of the body the request sent and the JSON
-    read from it, read as the API its route serves reads it
-    (:func:`estimated_as`), for the model it names -- or, for an auto model,
-    for *candidates*: the models its tier may serve the caller
-    (:func:`_auto_candidates`). The flat minimum when the body was not read.
+    :func:`request_cost_estimate` of the body the request sent, the JSON read
+    from it, read as the API its route serves reads it (:func:`estimated_as`),
+    and the *stored_bytes* of the conversation it continues, for the model it
+    names -- or, for an auto model, for *candidates*: the models its tier may
+    serve the caller (:func:`_auto_candidates_with_scope`). The flat minimum when the body
+    was not read.
     """
     return request_cost_estimate(
         getattr(request, "_body", None),
@@ -470,6 +764,8 @@ def _reserved_cost(
         surface=_estimate_surface(request),
         router=router,
         embedding_adapters=embedding_adapters,
+        stored_bytes=stored_bytes,
+        model_view_lookup=model_view_lookup,
     )
 
 
@@ -481,6 +777,8 @@ def request_cost_estimate(
     surface: str | None,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    stored_bytes: int = 0,
+    model_view_lookup: _ModelViewLookup | None = None,
 ) -> float:
     """What a request may cost: what its admission reserves while it runs.
 
@@ -491,8 +789,9 @@ def request_cost_estimate(
     minimum is :func:`serving.quota.estimated_request_cost`.
 
     :func:`serving.quota.estimate_request_cost` of the prompt -- *body*, the
-    bytes the request sends, a token for every four, at most the context
-    window -- and of the output *payload*, the JSON they hold, allows. That
+    bytes the request sends, and *stored_bytes* of a stored conversation it
+    continues, a token for every four, at most the context window -- and of the
+    output *payload*, the JSON the body holds, allows. That
     is the smallest of the fields the request's API, *surface*, reads as its
     output limit (:data:`OUTPUT_LIMIT_FIELDS`: ``max_tokens`` or its alias
     ``max_completion_tokens`` for Chat Completions, ``max_tokens`` for
@@ -509,13 +808,16 @@ def request_cost_estimate(
     estimate must not cost a request its admission.
     """
     try:
-        if not isinstance(body, bytes) or router is None:
+        if not isinstance(body, bytes) or (router is None and model_view_lookup is None):
             return quota.estimated_request_cost()
         configs = [
             config
             for model in models
             for config in _route_configs(
-                model, router=router, embedding_adapters=embedding_adapters
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
             )
         ]
         prices = [price for price in map(_prices, configs) if price is not None]
@@ -525,7 +827,7 @@ def request_cost_estimate(
         output_limit = max(
             token_limit(getattr(config, "max_output_length", 0)) for config in configs
         )
-        prompt_tokens = len(body) // 4
+        prompt_tokens = (len(body) + stored_bytes) // 4
         if context_limit:
             prompt_tokens = min(prompt_tokens, context_limit)
         if surface == "embeddings" or all(
@@ -547,7 +849,11 @@ def request_cost_estimate(
 
 
 def _route_configs(
-    model: str | None, *, router: Any, embedding_adapters: dict[str, Any] | None
+    model: str | None,
+    *,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None = None,
 ) -> list[Any]:
     """The configs of the routes that may serve *model*: its chat routes', else its embedding's.
 
@@ -564,6 +870,28 @@ def _route_configs(
     if not isinstance(model, str):
         return []
     names = dict.fromkeys((model, resolve_anthropic_alias(model)))
+    if model_view_lookup is not None:
+        resolved_views = [model_view_lookup(name) for name in names]
+        configs = [
+            ep.config
+            for view in resolved_views
+            if view is not None and view.model_type != "embedding"
+            for ep in view.active_endpoints
+        ]
+        if configs:
+            return configs
+        emb_cfg = next(
+            (
+                view.primary_embedding_config
+                for view in resolved_views
+                if view is not None
+                and view.model_type == "embedding"
+                and view.has_embedding_adapter
+                and view.primary_embedding_config is not None
+            ),
+            None,
+        )
+        return [emb_cfg] if emb_cfg is not None else []
     configs = [
         adapter.config
         for route in (router.routes.get(name) for name in names)
@@ -588,8 +916,7 @@ def _prices(config: Any) -> tuple[float, float] | None:
         return None
 
 
-@contextmanager
-def _track_interactive_request(canonical: str | None) -> Iterator[InteractiveLoadTracker]:
+def _track_interactive_request(canonical: str | None) -> InteractiveLoadTracker:
     """Count this request as interactive load for its full lifetime.
 
     The tracker is retargetable: the route's execution moves the count to the
@@ -597,8 +924,7 @@ def _track_interactive_request(canonical: str | None) -> Iterator[InteractiveLoa
     :class:`~serving.surfaces.context.InteractiveAdmission` the dependency
     yields. A batch item holds no tracker; it is not interactive traffic.
     """
-    with INTERACTIVE_LOAD.track(canonical) as tracker:
-        yield tracker
+    return INTERACTIVE_LOAD.track(canonical)
 
 
 def _exempt_slot_key(user_id: str) -> str:
@@ -623,35 +949,41 @@ def intake_slot_key(user_id: str) -> str:
 
 
 async def _take_intake_slot(
-    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter
+    request: Request,
+    user: dict[str, Any],
+    limiter: UserConcurrencyLimiter,
+    *,
+    batch_create: bool = False,
 ) -> str:
     """Count a request whose body is read before admission against its caller's intake budget.
 
     Taken before anything of the body is read, and given back once the request
     has its slot or its 429 (:data:`INTAKE_USER_CONCURRENCY_LIMIT`). Returns the
     key to release. When the budget is spent the request is refused with the
-    concurrency 429 there and then, its body unread.
+    concurrency 429 there and then, its body unread. A *batch_create* counts
+    against a budget of its own (:data:`BATCH_CREATE_USER_CONCURRENCY_LIMIT`).
     """
     user_id = user["user_id"]
-    key = intake_slot_key(user_id)
+    if batch_create:
+        key, budget = f"{user_id}:batch_create", BATCH_CREATE_USER_CONCURRENCY_LIMIT
+        what, doing = "batch create", "batch creates in progress"
+    else:
+        key, budget = intake_slot_key(user_id), INTAKE_USER_CONCURRENCY_LIMIT
+        what, doing = "intake", "concurrent requests still sending their bodies"
     granted, limit, role_label = await limiter.try_acquire(
         key,
         user.get("role", "free") or "free",
         bool(user.get("is_admin", False)),
-        INTAKE_USER_CONCURRENCY_LIMIT,
+        budget,
     )
     if granted:
         return key
-    logger.info(
-        "per-user intake limit hit",
-        extra={"user_id": user_id, "role": role_label, "limit": limit, "route": request.url.path},
-    )
     detached_tasks.rejection_log(  # its row is written after the 4xx is sent
         log_rejection(
             request=request,
             status_code=429,
             error_code="concurrency_limit_exceeded",
-            reason=f"intake limit={limit} role={role_label}",
+            reason=f"{what} limit={limit} role={role_label}",
             user=user,
             prompt="",
         )
@@ -661,9 +993,7 @@ async def _take_intake_slot(
         detail={
             "error": {
                 "code": "concurrency_limit_exceeded",
-                "message": (
-                    f"Too many concurrent requests still sending their bodies (limit: {limit})"
-                ),
+                "message": f"Too many {doing} (limit: {limit})",
                 "limit": limit,
                 "role": role_label,
             }
@@ -672,11 +1002,43 @@ async def _take_intake_slot(
     )
 
 
+@asynccontextmanager
+async def intake_slot(
+    request: Request,
+    user: dict[str, Any],
+    limiter: UserConcurrencyLimiter | None,
+    *,
+    batch_create: bool = False,
+) -> AsyncIterator[None]:
+    """Hold one of the caller's intake slots while its body is read.
+
+    For a route outside inference admission that buffers a body: the budget the
+    inference routes read theirs under (:data:`INTAKE_USER_CONCURRENCY_LIMIT`),
+    taken before anything of the body is read, so a caller has only a few bodies
+    arriving and being decoded at once; past that the request is refused with
+    the concurrency 429, its body unread. Release it before the request takes
+    the caller's slots for work of its own, which must not wait on this one.
+    With *batch_create*, one of the caller's slots for creating batches instead,
+    which are few because a create holds its body until the batch is stored.
+    """
+    key = (
+        None
+        if limiter is None
+        else await _take_intake_slot(request, user, limiter, batch_create=batch_create)
+    )
+    try:
+        yield
+    finally:
+        if limiter is not None and key is not None:
+            limiter.release(key)
+
+
 def canonical_model_id(
     model: str | None,
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None = None,
 ) -> str | None:
     """Return the registry id of the model a request names, or None if unknown.
 
@@ -688,9 +1050,18 @@ def canonical_model_id(
     caller makes up comes back None, so arbitrary input never reaches a cache
     keyed by model.
     """
-    if not model or router is None:
+    if not model or (router is None and model_view_lookup is None):
         return None
     resolved = resolve_anthropic_alias(model)
+    if model_view_lookup is not None:
+        view = model_view_lookup(resolved)
+        if view is None:
+            return None
+        if view.model_type != "embedding":
+            return view.active_endpoints[0].config.id if view.active_endpoints else None
+        if view.has_embedding_adapter and view.primary_embedding_config is not None:
+            return view.primary_embedding_config.id
+        return None
     route = router.routes.get(resolved)
     canonical = route.adapters[0][0].config.id if route is not None and route.adapters else None
     if canonical is None and embedding_adapters:
@@ -704,6 +1075,7 @@ async def _request_model(
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    model_view_lookup: _ModelViewLookup | None = None,
 ) -> tuple[str | None, str | None]:
     """Read and canonicalize a POST body's model without breaking admission.
 
@@ -716,7 +1088,7 @@ async def _request_model(
     that is not valid JSON is admitted for the route to answer: its decode is
     not repeated there.
     """
-    if router is None or request.method != "POST":
+    if (router is None and model_view_lookup is None) or request.method != "POST":
         return None, None
     try:
         body = await decode_json_body(request)
@@ -729,7 +1101,12 @@ async def _request_model(
         return None, None
     try:
         model = body.get("model") if isinstance(body, dict) else None
-        canonical = canonical_model_id(model, router=router, embedding_adapters=embedding_adapters)
+        canonical = canonical_model_id(
+            model,
+            router=router,
+            embedding_adapters=embedding_adapters,
+            model_view_lookup=model_view_lookup,
+        )
         return model, canonical
     except Exception:
         logger.debug("user_concurrency: exemption check skipped", exc_info=True)
@@ -798,6 +1175,308 @@ def _rejection_prompt(request: Request) -> list[dict[str, Any]] | str:
         return ""
 
 
+@asynccontextmanager
+async def admit_interactive_request(
+    request: Request,
+    user: dict[str, Any],
+    *,
+    limiter: UserConcurrencyLimiter | None,
+    router: Any,
+    concurrency_resolver: Any,
+    embedding_adapters: dict[str, Any] | None,
+    operation: str = "request",
+    include_scoped_limits: bool = True,
+    warn_if_unconfigured_limiter: bool = True,
+    prepare_spend_check: Callable[[], Awaitable[SpendCheck | None]] | None = None,
+    reject_concurrency: Callable[[int, str, str | None], NoReturn] | None = None,
+) -> AsyncIterator[InteractiveAdmission]:
+    """Acquire interactive concurrency slots, interactive load, and converged spend reservation.
+
+    Shared by public API admission (:func:`enforce_user_concurrency`) and
+    console playground admission so both surfaces obey the same intake slot,
+    per-model exemption, bounded routing-version convergence loop, in-place
+    reservation replacement, and failure/cancellation cleanup semantics.
+    """
+    model_view_lookup = _make_model_view_lookup(_request_services(request), router)
+    parse_before_acquire = limiter is None or concurrency_resolver is not None
+    model: str | None = None
+    canonical: str | None = None
+    intake_key: str | None = None
+    held_user_slot: str | None = None
+    held_user_max: int | None = None
+    scoped_slots: list[str] = []
+    reservation: Reservation | None = None
+
+    def _reject_429(limit: int, role_label: str, scope: str | None = None) -> NoReturn:
+        if reject_concurrency is not None:
+            reject_concurrency(limit, role_label, scope)
+        _reject_concurrency_429(request, user, limit=limit, role_label=role_label, scope=scope)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _release_intake() -> None:
+        nonlocal intake_key
+        if limiter is not None and intake_key is not None:
+            key = intake_key
+            intake_key = None
+            limiter.release(key)
+
+    def _release_user_slot() -> None:
+        nonlocal held_user_slot, held_user_max
+        if limiter is not None and held_user_slot is not None:
+            key = held_user_slot
+            held_user_slot = None
+            held_user_max = None
+            limiter.release(key)
+
+    def _release_reservation() -> None:
+        nonlocal reservation
+        if reservation is not None:
+            res = reservation
+            reservation = None
+            current_ctx = req_ctx.get()
+            if current_ctx.get(req_ctx.SPEND_RESERVATION) is res:
+                updated_ctx = dict(current_ctx)
+                updated_ctx.pop(req_ctx.SPEND_RESERVATION, None)
+                req_ctx.set(updated_ctx)
+            res.release()
+
+    try:
+        role = str(user.get("role", "free") or "free")
+        is_admin = bool(user.get("is_admin", False))
+        tag_cap = tag_concurrency_cap(user)
+        scoped_acquired = not include_scoped_limits
+        stored_bytes: int | None = None
+
+        if limiter is None:
+            # If the limiter isn't configured (e.g., misconfigured deployment),
+            # fail open for per-user admission. Interactive load is independent and
+            # remains visible to the batch worker, including a later auto retarget;
+            # so is the cost reservation.
+            if warn_if_unconfigured_limiter:
+                logger.warning(
+                    "user_concurrency: limiter is None; passing request through unguarded"
+                )
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+        elif parse_before_acquire:
+            if (router is not None or model_view_lookup is not None) and request.method == "POST":
+                intake_key = await _take_intake_slot(request, user, limiter)
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+        else:
+            # Without an exempt resolver, acquire the normal user and project slots
+            # before reading the POST body so a slow body is still bounded by the cap.
+            normal_slot_key = str(user["user_id"])
+            normal_max = user.get("max_concurrent_requests")
+            granted, limit, role_label = await limiter.try_acquire(
+                normal_slot_key, role, is_admin, normal_max, tag_cap=tag_cap
+            )
+            if not granted:
+                _reject_429(limit, role_label)
+            held_user_slot = normal_slot_key
+            held_user_max = normal_max
+            if include_scoped_limits:
+                for scope, scoped_key, capacity in scope_concurrency_limits(user):
+                    s_granted, s_limit, _ = await limiter.try_acquire(
+                        scoped_key, role, is_admin, capacity
+                    )
+                    if not s_granted:
+                        _reject_429(s_limit, role, scope)
+                    scoped_slots.append(scoped_key)
+                scoped_acquired = True
+            model, canonical = await _request_model(
+                request,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+
+        spend_check_prepared = prepare_spend_check is None
+        check: SpendCheck | None = spend_check_of(user) if spend_check_prepared else None
+
+        converged = False
+        for _pass in range(_MAX_ADMISSION_CONVERGENCE_PASSES):
+            canonical, pass_token = _current_model_token(
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+
+            if limiter is not None and parse_before_acquire:
+                target_slot_key, target_max = await _slot_for_canonical(
+                    user, model, canonical, concurrency_resolver
+                )
+                if held_user_slot != target_slot_key or held_user_max != target_max:
+                    _release_user_slot()
+                    granted, limit, role_label = await limiter.try_acquire(
+                        target_slot_key, role, is_admin, target_max, tag_cap=tag_cap
+                    )
+                    _release_intake()
+                    if not granted:
+                        if model is not None:
+                            _, now_token = _current_model_token(
+                                model,
+                                router=router,
+                                embedding_adapters=embedding_adapters,
+                                model_view_lookup=model_view_lookup,
+                            )
+                            if now_token != pass_token:
+                                continue
+                        _reject_429(limit, role_label)
+                    held_user_slot = target_slot_key
+                    held_user_max = target_max
+                else:
+                    _release_intake()
+
+                if not scoped_acquired:
+                    for scope, scoped_key, capacity in scope_concurrency_limits(user):
+                        s_granted, s_limit, _ = await limiter.try_acquire(
+                            scoped_key, role, is_admin, capacity
+                        )
+                        if not s_granted:
+                            _reject_429(s_limit, role, scope)
+                        scoped_slots.append(scoped_key)
+                    scoped_acquired = True
+
+                if model is not None:
+                    _, mid_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if mid_token != pass_token:
+                        continue
+
+            if not spend_check_prepared:
+                assert prepare_spend_check is not None
+                check = await prepare_spend_check()
+                spend_check_prepared = True
+                if model is not None:
+                    _, post_prepare_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if post_prepare_token != pass_token:
+                        continue
+
+            auto_candidates: list[str] | None = None
+            auto_tracked: tuple[str, ...] | None = None
+            pre_auto_token: Any = None
+            if check is not None:
+                if stored_bytes is None:
+                    stored_bytes = await _stored_conversation_size(request, user)
+                (
+                    auto_candidates,
+                    auto_tracked,
+                    auto_declared,
+                    pre_declared_token,
+                ) = await _auto_candidates_with_scope(
+                    request,
+                    user,
+                    model,
+                    router,
+                    embedding_adapters=embedding_adapters,
+                    model_view_lookup=model_view_lookup,
+                )
+                if auto_declared is not None:
+                    mid_declared_token = _declared_candidates_token(
+                        auto_declared,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if mid_declared_token != pre_declared_token:
+                        continue
+                pre_auto_token = _auto_scope_token(
+                    auto_candidates,
+                    auto_tracked,
+                    router=router,
+                    embedding_adapters=embedding_adapters,
+                    model_view_lookup=model_view_lookup,
+                )
+                if model is not None:
+                    _, pre_reserve_token = _current_model_token(
+                        model,
+                        router=router,
+                        embedding_adapters=embedding_adapters,
+                        model_view_lookup=model_view_lookup,
+                    )
+                    if pre_reserve_token != pass_token:
+                        continue
+                reservation = await _admit_spend(
+                    request,
+                    user,
+                    model=model,
+                    router=router,
+                    embedding_adapters=embedding_adapters,
+                    operation=operation,
+                    model_view_lookup=model_view_lookup,
+                    existing_reservation=reservation,
+                    stored_bytes=stored_bytes,
+                    candidates=auto_candidates,
+                )
+
+            if model is None:
+                converged = True
+                break
+            post_canonical, post_token = _current_model_token(
+                model,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+            post_auto_token = _auto_scope_token(
+                auto_candidates,
+                auto_tracked,
+                router=router,
+                embedding_adapters=embedding_adapters,
+                model_view_lookup=model_view_lookup,
+            )
+            if (
+                post_token == pass_token
+                and post_canonical == canonical
+                and post_auto_token == pre_auto_token
+            ):
+                converged = True
+                break
+
+        if not converged:
+            raise HTTPException(
+                status_code=503,
+                detail="Service temporarily unavailable while model routing updates. Please try again.",
+                headers={"Retry-After": "1"},
+            )
+
+        with _track_interactive_request(canonical) as tracker:
+            yield InteractiveAdmission(tracker)
+    finally:
+        _release_reservation()
+        try:
+            if limiter is not None:
+                for acquired_key in reversed(scoped_slots):
+                    limiter.release(acquired_key)
+                _release_user_slot()
+                _release_intake()
+        except Exception:
+            # Never let cleanup break the request lifecycle.
+            logger.exception(
+                "user_concurrency: release failed",
+                extra={"user_id": user.get("user_id")},
+            )
+
+
 async def enforce_user_concurrency(
     request: Request,
     user: dict[str, Any] = Depends(verify_api_key),
@@ -843,136 +1522,15 @@ async def enforce_user_concurrency(
     # normal. Either changes who is admitted, so the order stays. What a caller
     # may have read this way at once is its intake budget (_take_intake_slot),
     # held until the request has its slot or its 429.
-    parse_before_acquire = limiter is None or concurrency_resolver is not None
-    model: str | None = None
-    canonical: str | None = None
-    intake_key: str | None = None
-    if parse_before_acquire:
-        if limiter is not None and router is not None and request.method == "POST":
-            intake_key = await _take_intake_slot(request, user, limiter)
-        try:
-            model, canonical = await _request_model(
-                request, router=router, embedding_adapters=embedding_adapters
-            )
-        except BaseException:
-            if limiter is not None and intake_key is not None:
-                limiter.release(intake_key)
-            raise
-
-    if limiter is None:
-        # If the limiter isn't configured (e.g., misconfigured deployment),
-        # fail open for per-user admission. Interactive load is independent and
-        # remains visible to the batch worker, including a later auto retarget;
-        # so is the cost reservation.
-        logger.warning("user_concurrency: limiter is None; passing request through unguarded")
-        reservation = await _admit_spend(
-            request, user, model=model, router=router, embedding_adapters=embedding_adapters
-        )
-        try:
-            with _track_interactive_request(canonical) as tracker:
-                yield InteractiveAdmission(tracker)
-        finally:
-            if reservation is not None:
-                reservation.release()
-        return
-
-    user_id = user["user_id"]
-    role = user.get("role", "free") or "free"
-    is_admin = bool(user.get("is_admin", False))
-    try:
-        slot_key, max_concurrent = await _slot_for_canonical(
-            user, model, canonical, concurrency_resolver
-        )
-        granted, limit, role_label = await limiter.try_acquire(
-            slot_key, role, is_admin, max_concurrent, tag_cap=tag_concurrency_cap(user)
-        )
-    finally:
-        if intake_key is not None:
-            limiter.release(intake_key)
-    if not granted:
-        logger.info(
-            "per-user concurrency limit hit",
-            extra={
-                "user_id": user_id,
-                "role": role_label,
-                "limit": limit,
-                "route": request.url.path,
-            },
-        )
-        detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-            log_rejection(
-                request=request,
-                status_code=429,
-                error_code="concurrency_limit_exceeded",
-                reason=f"limit={limit} role={role_label}",
-                user=user,
-                prompt=_rejection_prompt(request),
-            )
-        )
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "error": {
-                    "code": "concurrency_limit_exceeded",
-                    "message": f"Too many concurrent requests (limit: {limit})",
-                    "limit": limit,
-                    "role": role_label,
-                }
-            },
-            headers={"Retry-After": "1"},
-        )
-
-    reservation: Reservation | None = None
-    acquired_slots = [slot_key]
-    try:
-        for scope, scoped_key, capacity in scope_concurrency_limits(user):
-            granted, limit, _ = await limiter.try_acquire(scoped_key, role, is_admin, capacity)
-            if not granted:
-                detached_tasks.rejection_log(  # its row is written after the 4xx is sent
-                    log_rejection(
-                        request=request,
-                        status_code=429,
-                        error_code="concurrency_limit_exceeded",
-                        reason=f"scope={scope} limit={limit}",
-                        user=user,
-                        prompt=_rejection_prompt(request),
-                    )
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "error": {
-                            "code": "concurrency_limit_exceeded",
-                            "message": f"Too many concurrent requests (limit: {limit})",
-                            "scope": scope,
-                            "limit": limit,
-                        }
-                    },
-                    headers={"Retry-After": "1"},
-                )
-            acquired_slots.append(scoped_key)
-        if not parse_before_acquire:
-            model, canonical = await _request_model(
-                request, router=router, embedding_adapters=embedding_adapters
-            )
-        # After the body is read: what is reserved is estimated from it.
-        reservation = await _admit_spend(
-            request, user, model=model, router=router, embedding_adapters=embedding_adapters
-        )
-        with _track_interactive_request(canonical) as tracker:
-            yield InteractiveAdmission(tracker)
-    finally:
-        if reservation is not None:
-            reservation.release()
-        try:
-            for acquired_key in reversed(acquired_slots):
-                limiter.release(acquired_key)
-        except Exception:
-            # Never let cleanup break the request lifecycle.
-            logger.exception(
-                "user_concurrency: release failed",
-                extra={"user_id": user_id},
-            )
+    async with admit_interactive_request(
+        request,
+        user,
+        limiter=limiter,
+        router=router,
+        concurrency_resolver=concurrency_resolver,
+        embedding_adapters=embedding_adapters,
+    ) as admission:
+        yield admission
 
 
 async def enforce_count_tokens_concurrency(
@@ -1006,10 +1564,6 @@ async def enforce_count_tokens_concurrency(
         slot_key, user.get("role", "free") or "free", bool(user.get("is_admin", False)), cap
     )
     if not granted:
-        logger.info(
-            "per-user count_tokens limit hit",
-            extra={"user_id": user_id, "limit": limit, "route": request.url.path},
-        )
         raise HTTPException(
             status_code=429,
             detail={

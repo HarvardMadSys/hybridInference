@@ -20,9 +20,10 @@ import pytest
 
 from routing import prefill_load, routers as routers_module
 from routing.prefill_load import PrefillLoadTracker
+from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -51,7 +52,7 @@ class _Capturing(BaseAdapter):
         self.seen: list[Any] = []
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
-        self.seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+        self.seen.append(attempt_context.get_attempt_state().priority)
         if self.fail:
             raise RuntimeError("down")
         return self.format_response(content="ok", model=self.config.id)
@@ -59,19 +60,26 @@ class _Capturing(BaseAdapter):
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[str, None]:
-        self.seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+        self.seen.append(attempt_context.get_attempt_state().priority)
         if self.fail:
             raise RuntimeError("down")
         yield self.format_stream_chunk(model=self.config.id, content="ok")
 
 
-async def _turn(router: FixedRouter, content: str, *, stream: bool) -> None:
+async def _turn(
+    router: FixedRouter,
+    content: str,
+    *,
+    stream: bool,
+    affinity_key: str | None = None,
+) -> None:
     messages = [{"role": "user", "content": content}]
+    options = RoutingRequestOptions(affinity_key=affinity_key) if affinity_key else None
     if stream:
-        async for _ in router.stream_chat_completion("m", messages):
+        async for _ in router.stream_chat_completion("m", messages, routing_options=options):
             pass
     else:
-        await router.chat_completion("m", messages)
+        await router.chat_completion("m", messages, routing_options=options)
 
 
 _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
@@ -134,9 +142,8 @@ async def test_a_prompt_that_cannot_be_anchored_is_still_served(monkeypatch, str
     adapter = _Capturing(_cfg("sglang", priority_scheduling=True))
     router = FixedRouter()
     router.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
 
-    await _turn(router, _HUGE, stream=stream)
+    await _turn(router, _HUGE, stream=stream, affinity_key="u1")
 
     assert adapter.seen == [prefill_load.PRIORITY_ELEPHANT]
     assert router.prefill_load.backlog("sglang") == 0

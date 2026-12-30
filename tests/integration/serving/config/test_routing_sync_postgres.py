@@ -12,11 +12,11 @@ import pytest
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
-from serving.config import live
+from serving.config import app_config, live
+from serving.config.app_config_store import AppConfigStore
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.routing_runtime import provider_specs as runtime_provider_specs
 from serving.servers.deps import AppServices
-from serving.servers.routers.admin import provider_routes
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
 
@@ -45,6 +45,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
 ):
     async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=4)
+        app_config.attach(AppConfigStore(pool))
         router = FixedRouter()
         services = AppServices(
             router=router,
@@ -89,16 +90,11 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
             )
             # This process starts as bootstrap starts it: definitions, then routes.
             await provider_registry.apply_provider_definitions_at_boot(store)
-            await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
-            await provider_routes.apply_persisted_provider_route_candidates(services, store)
-            sync = RoutingSynchronizer(
-                services,
-                pool,
-                reconcile_model=provider_routes.reconcile_model_from_store,
-            )
+            await services.routing_reconciler.reconcile_all(op_store=store, is_cold_start=True)
+            sync = RoutingSynchronizer(services, pool)
             await sync.refresh()
             assert sync.state == "applied"
-            assert MODEL in router.routes
+            assert services.live_routing_table.resolve(MODEL) is not None
             assert GPU_BOX in dynamic_keys.get_known_providers()
 
             # The other process deletes the model, and its route with it, then
@@ -109,7 +105,7 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
             await sync.refresh()
 
             assert sync.state == "applied"
-            assert MODEL not in router.routes
+            assert services.live_routing_table.resolve(MODEL) is None
             assert GPU_BOX not in dynamic_keys.get_known_providers()
         finally:
             for managed in list(services.managed_routers):

@@ -1,8 +1,8 @@
 import { adminTitle } from '@/config/site-metadata.server';
-import { UserPortraitsTab } from '@/components/features/admin/UserPortraitsTab';
+import { PortraitsPage } from '@/report-ui/ReportPages';
 
 export const generateMetadata = adminTitle('Portraits', 'Users');
 
 export default function UserPortraitsPage() {
-  return <UserPortraitsTab />;
+  return <PortraitsPage />;
 }

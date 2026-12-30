@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.exceptions import AccountKeysSuspendedError
+from serving.exceptions import AccountKeysSuspendedError, ProjectLimitReachedError
 from serving.servers.deps import (
     get_current_user,
     get_embedding_adapters,
@@ -46,7 +46,6 @@ def op_store():
     store.update_project = AsyncMock(return_value=dict(_ROW))
     store.archive_project = AsyncMock(return_value=2)
     store.get_project_spend = AsyncMock(return_value=(1.5, 10.0))
-    store.count_project_keys = AsyncMock(return_value=3)
     store.get_account_budgets = AsyncMock(return_value=(100.0, 500.0))
     return store
 
@@ -73,6 +72,23 @@ async def test_create_project_rejects_a_budget_above_the_account(client, op_stor
 
     assert response.status_code == 422
     op_store.create_project.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_concurrency_cap_past_the_limit_is_refused_before_the_database(client, op_store):
+    """The column is a 4-byte integer: a larger number used to end in a 500."""
+    body = {"name": "Eval", "max_concurrent_requests": 2_147_483_648}
+
+    created = await client.post("/user/projects", json=body)
+    updated = await client.patch("/user/projects/proj_eval", json=body)
+
+    for response in (created, updated):
+        assert response.status_code == 422
+        assert [e["loc"] for e in response.json()["detail"]] == [
+            ["body", "max_concurrent_requests"]
+        ]
+    op_store.create_project.assert_not_awaited()
+    op_store.update_project.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -104,6 +120,16 @@ async def test_a_name_another_create_took_meanwhile_is_a_409(client, op_store):
 
 
 @pytest.mark.asyncio
+async def test_a_project_past_the_limit_is_a_409(client, op_store):
+    op_store.create_project.side_effect = ProjectLimitReachedError(100)
+
+    response = await client.post("/user/projects", json={"name": "One more"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "An account may hold at most 100 active projects."
+
+
+@pytest.mark.asyncio
 async def test_renaming_to_a_name_in_use_is_a_409(client, op_store):
     op_store.update_project.side_effect = _refused_by("idx_projects_user_name")
 
@@ -131,6 +157,7 @@ async def test_create_project_returns_it(client, op_store):
             json={
                 "name": "Eval",
                 "description": "Evaluation jobs",
+                "max_concurrent_requests": 2_147_483_647,
                 "budget_daily_usd": 10,
                 "allowed_models": ["m-1"],
             },
@@ -144,6 +171,7 @@ async def test_create_project_returns_it(client, op_store):
     assert kwargs["user_id"] == "user-1"
     assert kwargs["name"] == "Eval"
     assert kwargs["description"] == "Evaluation jobs"
+    assert kwargs["max_concurrent_requests"] == 2_147_483_647
     assert kwargs["allowed_models"] == ["m-1"]
 
 

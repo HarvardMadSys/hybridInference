@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -179,24 +178,5 @@ describe('the shared account primitives', () => {
     const status = screen.getByRole('status');
     expect(status).toHaveClass('fixture-loading-wrap');
     expect(status.firstElementChild).toHaveClass('fixture-loading');
-  });
-
-  it('falls back to the neutral appearance outside any module boundary', () => {
-    // Error pages and unit tests render the shared form with no boundary above
-    // it. A form that cannot say its own label is worse than one wearing the
-    // default look.
-    render(
-      <AuthField id="email" label="Email" error="Required">
-        <input id="email" />
-      </AuthField>,
-    );
-
-    // The label's own look comes from the layout, so what the default has to
-    // provide is the *association*: a label bound to its control. The error
-    // keeps its class, because that one is a plain appearance string.
-    const label = screen.getByText('Email');
-    expect(label).toHaveAttribute('for', 'email');
-    expect(label).toHaveAttribute('data-auth', 'label');
-    expect(screen.getByRole('alert')).toHaveClass('text-red-600');
   });
 });

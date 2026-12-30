@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 _ctx: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
 
@@ -76,6 +77,13 @@ BATCH_MORE_QUEUED = "batch_more_queued"
 # entry in REQUEST_SCOPED_KEYS.
 UPSTREAM_QUEUE_DEADLINE = "upstream_queue_deadline"
 
+# req_ctx key holding the seconds a pooled request may still queue for an outbound
+# slot, whichever keys it queued on before. The OpenAI-compatible adapter pushes
+# it around each wait of one request, and ``upstream_limiter`` reads it for a
+# dispatch without UPSTREAM_QUEUE_DEADLINE or UPSTREAM_NO_WAIT, which bound the
+# wait themselves. Only ever pushed, like UPSTREAM_QUEUE_DEADLINE.
+UPSTREAM_SLOT_WAIT_LEFT = "upstream_slot_wait_left"
+
 # req_ctx key set (True) for a dispatch that takes an outbound slot only if one
 # is free at once and never waits for one: an experiment's shadow
 # (``serving.experiments.context``). No router sets it, so unlike
@@ -99,6 +107,13 @@ EXPERIMENT_FORK = "experiment_fork"
 # which raises no alert for a shadow. Only that seed sets it; cleared anyway so
 # no later scope on a task could read as a shadow.
 SHADOW_RUN = "shadow_run"
+
+# req_ctx key holding the session id the client declared
+# (``serving.utils.session_identity``), or None. Each request surface publishes
+# it beside ``affinity_key``; an adapter whose provider wants a session id with
+# every request derives one from it (``serving.adapters.opencode_go``). A
+# leftover value would join the next request to another client's session.
+CLIENT_SESSION = "client_session"
 
 # When this gateway received the request, as a ``time.monotonic()`` time. Seeded
 # by ``RequestIdMiddleware``, the outermost one, so it counts everything the
@@ -153,6 +168,27 @@ UPSTREAM_DISPATCH_RECORD = "upstream_dispatch_record"
 # place up for the next request. Only ever pushed, like the watch above.
 UPSTREAM_ENGINE_HOLD = "upstream_engine_hold"
 
+# req_ctx key holding a callback installed by a dispatch boundary
+# (LeafBackend, Anthropic Messages, or Embeddings) so pooled/queued adapters
+# re-verify RoutingSecurityGate and the selected credential immediately after
+# outbound slot waits and on every internal key-rotation attempt.
+UPSTREAM_SEND_VALIDATOR = "upstream_send_validator"
+
+
+def validate_upstream_send(adapter: Any, *, api_key: str | None = None) -> None:
+    """Re-verify outbound dispatch security and selected credential right before HTTP send."""
+    from serving.adapters import attempt_context
+
+    attempt_validator = attempt_context.get_attempt_state().send_validator
+    attempt_context.validate_upstream_send(adapter, api_key=api_key)
+    ctx = _ctx.get()
+    if not ctx:
+        return
+    validator = ctx.get(UPSTREAM_SEND_VALIDATOR)
+    if callable(validator) and validator is not attempt_validator:
+        validator(adapter, api_key)
+
+
 # req_ctx key holding the ``anthropic-version`` a batch item was created under
 # (serving/batch/profiles.py). Published only by the Messages execution for a
 # batch item (``MessagesConstraints.for_batch_item``), in the request scope the
@@ -189,6 +225,7 @@ REQUEST_SCOPED_KEYS = (
     # request (health probe, warmup) to the previous caller's upstream key.
     "auth_key_hash",
     "affinity_key",
+    CLIENT_SESSION,
     USER_ROLE,
     # Seeded for every HTTP request; cleared so a scope that seeds nothing, a batch
     # item on the same task, cannot report the previous request's arrival as its own.
@@ -228,11 +265,42 @@ REQUEST_SCOPED_KEYS = (
     BATCH_MORE_QUEUED,
 )
 
+_REQUEST_SCOPED_KEYS_SET: frozenset[str] = frozenset(REQUEST_SCOPED_KEYS)
+
 
 def get() -> dict[str, Any]:
     """Return the current request-scoped context dict (empty if unset)."""
     value = _ctx.get()
     return value if value is not None else {}
+
+
+def caller() -> str | None:
+    """Return who the current request is for, to tell one caller's failures from everyone's.
+
+    The account, whichever of its API keys or inference grants the request came
+    with; without an account, the affinity key, which is then the client's
+    address bucket. None for a request nobody is behind, a health probe say.
+    """
+    ctx = get()
+    user_id = ctx.get("user_id")
+    if user_id and user_id != "anonymous":
+        return f"account:{user_id}"
+    return ctx.get("affinity_key") or None
+
+
+def caller_label() -> str | None:
+    """Identify the user behind the current request, for affected-caller reporting."""
+    ctx = get()
+    user_id = ctx.get("user_id")
+    raw_name = ctx.get("user_name")
+    user_name = " ".join(str(raw_name).split()) if raw_name else None
+    if user_id and user_name:
+        return f"{user_name} ({user_id})"
+    if user_id:
+        return str(user_id)
+    if user_name:
+        return user_name
+    return None
 
 
 def set(values: dict[str, Any]) -> None:
@@ -260,6 +328,20 @@ def push(**values: Any) -> Iterator[None]:
         _ctx.reset(token)
 
 
+def get_bundle_lease() -> Any | None:
+    """Return the active request's bound ``_BundleLease``, if any."""
+    from serving.adapters import attempt_context
+
+    return attempt_context.get_bundle_lease()
+
+
+def push_bundle_lease(lease: Any | None, *, bind_task: bool = True) -> AbstractContextManager[None]:
+    """Bind *lease* into its own ContextVar without touching ``req_ctx``."""
+    from serving.adapters import attempt_context
+
+    return attempt_context.push_bundle_lease(lease, bind_task=bind_task)
+
+
 def reset_request_scope(**seed: Any) -> None:
     """Drop every per-request key, then merge ``seed`` into the context.
 
@@ -277,8 +359,10 @@ def reset_request_scope(**seed: Any) -> None:
     back afterwards, so a key the middleware always sets stays present.
     """
     current_value = _ctx.get()
-    current = current_value if current_value is not None else {}
-    values = {k: v for k, v in current.items() if k not in REQUEST_SCOPED_KEYS}
+    if not current_value:
+        _ctx.set(dict(seed))
+        return
+    values = {k: v for k, v in current_value.items() if k not in _REQUEST_SCOPED_KEYS_SET}
     values.update(seed)
     _ctx.set(values)
 
@@ -336,11 +420,15 @@ __all__ = [
     "REQUEST_SCOPED_KEYS",
     "ROUTER_PROVIDER_SENTINEL",
     "USER_ROLE",
+    "caller",
+    "caller_label",
     "get",
+    "get_bundle_lease",
     "mark_model_not_found",
     "mark_model_queued",
     "publish_upstream_provider",
     "push",
+    "push_bundle_lease",
     "reset_request_scope",
     "set",
     "update",

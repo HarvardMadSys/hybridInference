@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -127,7 +126,10 @@ beforeEach(() => {
   vi.mocked(getMyWebhook).mockResolvedValue({ configured: false });
   vi.mocked(listMyWebhookEvents).mockResolvedValue({ data: [] });
 });
-afterEach(cleanup);
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+});
 
 describe('BatchesView', () => {
   it('shows useful progress and unknown costs without routine technical metadata', async () => {
@@ -304,6 +306,13 @@ describe('BatchesView', () => {
           endpoint: '/v1/embeddings',
           models: ['embed-1'],
         }),
+        batch('batch_c', {
+          api_surface: 'openai_file',
+          input: 'file',
+          target: 'completions',
+          endpoint: '/v1/completions',
+          models: ['base-1'],
+        }),
       ]),
     );
     render(<BatchesView />);
@@ -313,6 +322,7 @@ describe('BatchesView', () => {
     const file = screen.getByTestId('batch-batch_f');
     expect(file).toHaveTextContent('Embeddings · embed-1');
     expect(file).not.toHaveTextContent('JSONL file');
+    expect(screen.getByTestId('batch-batch_c')).toHaveTextContent('Text completions · base-1');
     // No vendor-named products, no separate API surfaces.
     for (const text of [/OpenAI batch/, /Anthropic/, /Message Batch/, /\/v1\/messages\/batches/]) {
       expect(screen.queryByText(text)).toBeNull();
@@ -797,12 +807,14 @@ describe('WebhookSettings', () => {
       'href',
       '/dashboard/batches/new',
     );
+    vi.useFakeTimers();
     fireEvent.change(screen.getByLabelText('Search by name or batch ID'), {
       target: { value: 'eval' },
     });
-    await waitFor(() =>
-      expect(listMyBatches).toHaveBeenLastCalledWith(null, 20, { category: '', q: 'eval' }),
-    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(listMyBatches).toHaveBeenLastCalledWith(null, 20, { category: '', q: 'eval' });
   });
 
   it('filters by four categories plus All, asked of the server', async () => {
@@ -862,25 +874,5 @@ describe('WebhookSettings', () => {
     const row = await screen.findByTestId('batch-batch_paused');
     expect(row.querySelector('[data-category]')).toHaveTextContent('Processing');
     expect(row).toHaveTextContent(/Paused: your daily quota is spent/);
-  });
-});
-
-describe('the category labels in Chinese', () => {
-  it('are the agreed five', () => {
-    const slots = catalog as unknown as Record<string, { text: string }>;
-    expect(
-      [
-        'batches.filter.all',
-        'batches.category.processing',
-        'batches.category.completed',
-        'batches.category.issues',
-        'batches.category.cancelled',
-      ].map((slot) => slots[slot].text),
-    ).toEqual(['全部', '处理中', '已完成', '有异常', '已取消']);
-    expect(
-      ['batches.note.partial', 'batches.note.expired', 'batches.note.cancelling'].map(
-        (slot) => slots[slot].text,
-      ),
-    ).toEqual(['部分请求失败', '超过执行期限', '正在取消，进行中的请求会完成']);
   });
 });

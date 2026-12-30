@@ -13,7 +13,7 @@ These are the application defaults. The standalone Docker stack supplies its own
 | Variable | Default | Notes |
 |---|---|---|
 | `DB_ENABLED` | `true` | `false`, `0` or `no` disables the database entirely |
-| `DB_HOST` | `localhost` | Compose sets `postgres` inside the backend container |
+| `DB_HOST` | `localhost` | Compose sets `postgres` inside the gateway container |
 | `DB_PORT` | `5432` | Under Compose, the host side of the port mapping; the container always uses 5432 |
 | `DB_NAME` | `hybridinference` | Defaults to `hybridinference` in the standalone stack |
 | `DB_USER` | `postgres` | Supplied by the standalone stack |
@@ -24,7 +24,7 @@ privacy** (**Privacy**, or **Advanced** for `ERASURE_FENCE_*`):
 
 | Setting | Default | Notes |
 |---|---|---|
-| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a backend restart. See [Request logging and privacy](#request-logging-and-privacy) |
+| `DB_STORE_FULL_CONTENT` | `false` | Store prompts and responses; applies after a gateway restart. See [Request logging and privacy](#request-logging-and-privacy) |
 | `ERASURE_FENCE_SECRET` | *(empty)* | Key for the records that keep deleted accounts deleted; can never change once set. See [Secrets for deleting accounts](#secrets-for-deleting-accounts) |
 | `ERASURE_FENCE_PROTOCOL_READY` | `false` | Turns on permanent account deletion |
 
@@ -106,8 +106,9 @@ background instead, so they don't block request logging.
 | Request history | `api_logs`, `api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, `user_usage_daily*`, `daily_activity`, `admin_view_*` | One row per request (model, provider, tokens, latency, TTFT, status, cost), the hourly and daily rollups behind the dashboards, and cached results of the slowest admin views |
 | Public statistics | `public_stats_snapshots`, `api_log_retained_*` | The snapshots behind `GET /public-stats`, and totals kept for requests pruned from `api_logs`, without account ids |
 | Settings | `app_config`, `site_settings`, `config_*`, `routing_config_revisions` | Stored settings and documents, secrets included; runtime switches and the setup marker; the counters that spread changes to every process. See [Settings and first-run setup](#settings-and-first-run-setup) |
-| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, projects, API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (stored as token hashes), phone codes, authenticators and recovery codes, single sign-on identities, [organizations](organizations.md) with their SSO connections and members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and accounts applications created for their users, by the hash of each user's handle |
+| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `application_account_links`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, projects, API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (stored as token hashes), phone codes, authenticators and recovery codes, single sign-on identities, [organizations](organizations.md) with their SSO connections and members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and the accounts applications created for their users or their users linked, by the hash of each user's handle |
 | User tags | `user_tags`, `user_tag_members` | Named groups of accounts and their members' limits |
+| Join codes | `join_codes`, `join_code_redemptions` | Codes, stored as hashes, that let a [class or workshop](join-codes.md) sign up without approval, and the accounts each made |
 | User portraits | `user_portraits`, `user_portrait_runs`, `user_portrait_summaries` | The model-written portrait of each account whose daily spend crossed the line, each day's latest sweep, and each account's latest summary of its past month; see [User portraits](user-portraits.md) |
 | Admin | `admin_audit_log`, `signup_allowed_domains`, `site_updates`, `email_broadcast*` | Audited admin changes, signup policy, announcements and broadcasts |
 | Routing overrides | `provider_definitions`, `provider_api_keys`, `provider_route_*`, `provider_weight_overrides`, `provider_env_key_min_roles`, `disabled_provider*`, `model_visibility_overrides`, `model_concurrency_exemptions` | Runtime Admin changes to providers, routes and models; see [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console) |
@@ -233,6 +234,10 @@ original value; never delete fence rows to get past it.
 Leave `ERASURE_FENCE_PROTOCOL_READY` off until every process that writes
 `api_logs` runs a version that checks the fence.
 
+The fingerprint is written before anything is deleted. If the deletion fails
+after that, permanently delete the user again: it goes on from where it
+stopped, and the account can no longer be resumed.
+
 ## Backup
 
 ```bash
@@ -255,13 +260,26 @@ in it, from other accounts on the host:
   sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hybridinference-$(date +%F).dump)
 ```
 
-To restore over a running database, stop only the backend first,
-`docker stop hybridinference-backend` (`make down` stops Postgres too):
+To restore, first run `make restore-check` on the dump: the command below
+deletes the whole database, with everything written since the backup, and
+creates it again from the dump. Then stop every client of the database: the
+gateway with `docker stop hybridinference-gateway`, pgAdmin and your own tools
+(`make down` stops Postgres too).
 
 ```bash
 docker exec -i hybridinference-postgres \
-  sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hybridinference-2026-01-01.dump
+  sh -c 'exec pg_restore -U "$POSTGRES_USER" -d postgres --clean --if-exists --create --exit-on-error' < hybridinference-2026-01-01.dump
 ```
+
+If a client is still connected, the command stops and changes nothing. After
+any other error the database is incomplete: fix the cause and run the command
+again. If the error names a role this server lacks, create the role or add
+`--no-owner --no-privileges`.
+
+The database returns with the name and schema revision it had then. `make up`
+migrates it to the installed release and starts the gateway again. To go back
+to an older release, run `make rollback` instead, or `make build` in that
+release's checkout: `make up` would migrate the backup forward again.
 
 ```{warning}
 The database stores every setting in plaintext, including provider keys, the
@@ -289,8 +307,9 @@ anything but `127.0.0.1:...`, it listens beyond this host.
 ## Optional: pgAdmin
 
 pgAdmin is in the Compose file's `admin` profile. Pass the profile on every
-command, `make down` included, or set `COMPOSE_PROFILES=admin` in `.ops.env`;
-otherwise `make up` skips pgAdmin and `make down` leaves it running.
+command, or set `COMPOSE_PROFILES=admin` in `.ops.env`; otherwise `make up`
+skips pgAdmin. `make down` always stops it on a standard source checkout; with
+a distribution or pinned images, it needs the profile too.
 
 ```bash
 make up   COMPOSE_PROFILES=admin

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -80,6 +79,19 @@ describe('ServiceAccountCreate', () => {
     vi.mocked(createServiceAccount).mockResolvedValue(created);
   });
   afterEach(() => cleanup());
+
+  it('cannot be closed while the account is created, which would lose its only key', async () => {
+    twoFactor.status = { enabled: true };
+    let finish!: (value: typeof created) => void;
+    vi.mocked(createServiceAccount).mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    open();
+    submit();
+    expect(await screen.findByRole('button', { name: 'Creating…' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+
+    finish(created);
+    expect(await screen.findByText('hyi-secret-key')).toBeVisible();
+  });
 
   it('asks an administrator with only a password for it, and sends it', async () => {
     const onCreated = open();

@@ -17,7 +17,7 @@ CNY amounts are never converted to USD and back; `*_usd` equivalents are derived
 
 ## Model prices
 
-`pricing` and `pricing_schedule` are in the model's or route's `pricing_currency` (default `USD`): tokens per million, `request` per request, `image` per image. Ledger-currency prices are charged as written, USD prices on a CNY ledger are converted at the fixed rate, and anything else is refused.
+`pricing` and `pricing_schedule` are in the model's or route's `pricing_currency` (default `USD`), per million tokens. Only tokens are charged: `request` and `image` prices never apply. Ledger-currency prices are charged as written, USD prices on a CNY ledger are converted at the fixed rate, and anything else is refused.
 
 Automatic DeepSeek prices are never converted: a USD ledger reads the [English pricing page](https://api-docs.deepseek.com/quick_start/pricing/), a CNY ledger the [Chinese one](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/), and a snapshot in another currency is refused. See [Automatic DeepSeek prices](adding-models.md#automatic-deepseek-prices).
 
@@ -38,7 +38,7 @@ Role default quotas (`user_daily_quota_<role>`) are stored in USD, but Admin sho
 Every request (chat, Responses, Anthropic `/v1/messages`, embeddings, playground, batches, inference grants, on-behalf requests) is charged at one billing point:
 
 1. **Admission** checks the API key's budgets, then its project's, then the account's daily and monthly quotas.
-2. The request **reserves** an estimate between the flat minimum and the reservation ceiling.
+2. The request **reserves** an estimate between the flat minimum and the reservation ceiling. The stored conversation that `previous_response_id` names counts as part of the prompt.
 3. When it finishes, its **cost** goes to the account, key and project counters.
 
 A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks. A non-streamed request cut off by the gateway's timeout after it went upstream, embeddings included, pays for its estimated input.
@@ -82,7 +82,7 @@ The tool issues no DDL and fetches no rate: you pass a positive `--usd-to-curren
 
    The read-only preview shows both policies and, per monetary column, row counts, the USD total and the proposed native total. Reconcile each table separately, since logs and rollups overlap.
 4. Run the same command with `--apply`. In one serializable transaction it fills every native amount, records `accounting:policy` and `accounting:migration` in `site_settings` and writes an audit row to `accounting_currency_migrations`, leaving `*_usd` values alone. Keep the JSON result and check that `applied` and `migration_complete` are true. Rerunning the same policy returns `already_applied`; any other policy or rate is refused.
-5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the backend image:
+5. Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, for example with `python -m serving.config.manage set SITE_CONFIGURATION '<json>'` in the gateway image:
 
    ```json
    {"schema_version": 1, "distribution": {"id": "<id>"}, "accounting": {"currency": "CNY"}}

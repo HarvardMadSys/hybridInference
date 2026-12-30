@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 
 import pytest
@@ -129,8 +128,9 @@ async def test_fixed_recovered_preference_has_bound_fallback_attribution(monkeyp
     assert original.chat_calls + original.stream_calls == 1
     assert replacement.chat_calls + replacement.stream_calls == 0
     if streaming:
-        blocks = [json.loads(chunk.removeprefix("data: ")) for chunk in result]
-        routing = [block["_routing"] for block in blocks if "_routing" in block][-1]
+        routing = [
+            chunk["_routing"] for chunk in result if isinstance(chunk, dict) and "_routing" in chunk
+        ][-1]
     else:
         routing = result["_routing"]
     assert routing["base_url"] == original.config.base_url

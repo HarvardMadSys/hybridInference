@@ -9,7 +9,6 @@ socket is opened for a refused address.
 
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import pytest
@@ -29,6 +28,10 @@ EMBEDDED_INSIDE = [
     "2002:a00:5::1",  # 6to4 of 10.0.0.5
     "2001:0:4136:e378:8000:63bf:3fff:fdd2",  # Teredo
 ]
+
+#: The checks share one address predicate, which the saved-URL test tries on every
+#: spelling; the others need only show that they ask it.
+ONE_PER_CHECK = ["::169.254.169.254", "64:ff9b::10.0.0.5"]
 
 PUBLIC_IPV6 = ["2606:4700::6810:84e5", "64:ff9b::808:808", "2002:808:808::1"]
 
@@ -68,19 +71,14 @@ def test_a_metadata_host_name_is_refused():
         webhooks.check_url("https://metadata.tencentyun.com/latest", allow_private=False)
 
 
-@pytest.mark.parametrize("address", EMBEDDED_INSIDE)
+@pytest.mark.parametrize("address", ONE_PER_CHECK)
 async def test_a_name_resolving_to_an_embedded_internal_address_is_refused(monkeypatch, address):
-    loop = asyncio.get_running_loop()
-
-    async def resolve(host, port, **kwargs):
-        return [_addr_info(address)]
-
-    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [_addr_info(address)])
     with pytest.raises(webhooks.WebhookTargetRefused):
         await webhooks.check_resolves_public("https://inside.example.com/h", allow_private=False)
 
 
-@pytest.mark.parametrize("address", EMBEDDED_INSIDE)
+@pytest.mark.parametrize("address", ONE_PER_CHECK)
 def test_the_socket_guard_refuses_an_embedded_internal_address(monkeypatch, address):
     def no_socket(*args, **kwargs):
         raise AssertionError("a socket must not be created for a refused address")
@@ -104,6 +102,10 @@ def test_the_socket_guard_refuses_metadata_and_unspecified_with_private_allowed(
 
 
 @pytest.mark.parametrize("address", PUBLIC_IPV6)
-def test_the_socket_guard_lets_a_public_ipv6_address_through(address):
+def test_the_socket_guard_lets_a_public_ipv6_address_through(monkeypatch, address):
+    # Asked for, not opened: a machine without IPv6 has no such socket.
+    monkeypatch.setattr(socket, "socket", lambda **wanted: wanted)
+
     sock = webhooks.guarded_socket(allow_private=False)(_addr_info(address))
-    sock.close()
+
+    assert sock == {"family": socket.AF_INET6, "type": socket.SOCK_STREAM, "proto": 6}

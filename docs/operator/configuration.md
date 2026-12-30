@@ -26,9 +26,9 @@ audit, security confirmation and backup as other settings:
 
 | Setting | Contents | Edit in | Applies |
 |---|---|---|---|
-| `MODEL_CATALOG` | Model metadata, aliases, router parameters and base routes | **Admin → Routing → Models** | After a backend restart |
-| `ROUTING_POLICY` | Optional deployment routing policy | **Routing** tab | After a backend restart |
-| `ALERT_RULES` | Optional alert thresholds and rule switches | **Alerts** tab | After a backend restart |
+| `MODEL_CATALOG` | Model metadata, aliases, router parameters and base routes | **Admin → Routing → Models** | After a gateway restart |
+| `ROUTING_POLICY` | Optional deployment routing policy | **Routing** tab | After a gateway restart |
+| `ALERT_RULES` | Optional alert thresholds and rule switches | **Alerts** tab | After a gateway restart |
 | `SITE_CONFIGURATION` | Public site identity and feature restrictions | **General** tab, as **Site & features** | On settings refresh |
 | `SITE_BRANDING` | Public branding | **General** tab | On settings refresh |
 | `SSO_PROVIDERS` | Identity providers for [single sign-on](sso.md) | **Sign-in & security** tab | On settings refresh |
@@ -62,7 +62,7 @@ stored value.
 
 ## Model and routing documents in the database
 
-When you upgrade from a release that read YAML files:
+When you upgrade from a release that read YAML files (`20261107.1` was the last):
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves
@@ -76,7 +76,7 @@ When you upgrade from a release that read YAML files:
   thresholds, so signup or RAG that the old manifest turned off is on. Store
   them before you open the release to users, in **Admin → Settings** or with
   `python -m serving.config.manage document <kind> <file>` (`distribution`,
-  `branding` or `alerts`) in a one-off container of the new backend image.
+  `branding` or `alerts`) in a one-off container of the new gateway image.
 
 ## The model registry
 
@@ -152,10 +152,13 @@ empty for the default), and changes apply after a restart:
 The model catalog is the baseline; runtime models, routes, overrides, weights
 and availability apply on top of it without editing it.
 
-- Provider, key and route changes reach every backend process within about ten
-  seconds. **Applied in each backend process** (**Admin → Routing → Models**)
-  shows which have; compare it with your own list, since a stale process never
-  counts as updated. Changes marked **Restart required** need a restart.
+- Provider, key and route changes reach every gateway process within about ten
+  seconds. **Applied in each gateway process** (**Admin → Routing → Models**)
+  shows how many reporting processes applied the current revision. Expand
+  **Missing heartbeats** to inspect the last reports from other processes.
+  They may still serve requests. Check your deployment's process list before
+  assuming the change reached every process.
+  Changes marked **Restart required** need a restart.
 - A process that can't apply a model's change keeps its old routes, shows the
   model as not applied and retries. A route whose host doesn't resolve holds
   back only itself, keeps its previous target, and is retried about once a
@@ -223,7 +226,7 @@ are write-only.
 | Section | What it does |
 |---|---|
 | **Keys** | Adds, verifies, disables and removes keys, reserves one for a user tier, and shows upstream concurrency per key |
-| **Quotas** | Each key's use of its plan's limits, where a quota extension reports them |
+| **Quotas** | Each key's use of its plan's limits, read when you open or refresh the page. OpenCode Go works out of the box; other providers need a quota extension |
 | **Availability** | Takes a provider out of routing for every model, and back |
 
 Custom providers can't use reserved names (built-in adapter kinds,
@@ -231,6 +234,11 @@ catalog-owned providers, and providers with environment keys such as
 `deepseek` for `DEEPSEEK_API_KEY`), so they can't receive the gateway's keys.
 One added under such a name before the rule keeps loading with a startup
 warning; re-add it under another name, move its routes and delete it.
+
+Deleting a built-in provider removes its routes from the model catalog, along
+with any model left without a catalog route and that model's stored settings. The
+delete is refused with 409 while such a model has a route on another provider or
+a Nimbus engine.
 
 ##### Renaming a provider and changing its Base URL
 
@@ -298,6 +306,24 @@ address, email, sign-up, API access and alerts. The other tabs:
 Tabs with nothing to set are hidden, and tuning settings sit under **Advanced
 settings**. Search finds a setting by its label or variable.
 
+#### Opening the Playground
+
+`playground_min_role` (**Admin → Settings → Sign-in & security**) is the lowest
+role that may use the Playground, **Chat** in the console: `internal` by
+default. Set it to `free` for every active account, or to `pro`. It applies in
+every process within about ten seconds, and a console page already open offers
+**Chat** once it's reloaded.
+
+An account it lets in calls the models its role may already call, within its own
+quota and concurrency limit, and needs no API key. It can't pin a route, isn't
+told which endpoint answered, and has no MCP tools: the gateway calls MCP servers
+from its own address, for internal users only. To stop one account, suspend it
+or set its daily quota to 0; revoking its API keys doesn't close the Playground.
+
+A Playground request's `api_logs` row has `"playground": true` in its metadata
+and no API key. `log_rejected_requests` doesn't cover the Playground: a request
+refused for its quota or concurrency limit leaves no row.
+
 ## Settings stored in the database
 
 ### Confirming a security-relevant change
@@ -319,7 +345,9 @@ and override, without secrets; **Backup with secrets** includes them after
 another confirmation. Restore previews security-relevant changes and applies
 the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
-documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
+documents and `CATALOG_SECRET_*` credentials, which you reset yourself. The
+[ledger currency](accounting.md) belongs to the database: the bundle names it,
+and a restore never changes it.
 
 This isn't a database backup. It leaves out accounts, sessions, request history
 and [user tags](user-tags.md) with their limits; for those, run
@@ -330,7 +358,7 @@ and [user tags](user-tags.md) with their limits; for those, run
 ### When a change applies
 
 Ordinary settings apply within about ten seconds. The model catalog, routing
-policy, alert rules and catalog route credentials need a backend restart,
+policy, alert rules and catalog route credentials need a gateway restart,
 which interrupts requests in flight, streams included.
 
 ### Settings that apply without a restart
@@ -355,14 +383,14 @@ still need a restart.
 #### Activating a live group
 
 Until activated, the group's settings are marked **Restart required**. Activate
-it once every backend process runs a build that supports it:
+it once every gateway process runs a build that supports it:
 
 1. Deploy the build everywhere, and check that each process registered:
    `python -m serving.config.manage live status`.
 2. Preview the activation:
    `python -m serving.config.manage live preview alerts.runtime`.
    Values saved while a restart was pending apply as soon as you activate.
-3. Activate with the version the preview printed and your number of backend
+3. Activate with the version the preview printed and your number of gateway
    processes:
    `python -m serving.config.manage live activate alerts.runtime --expect <epoch>:<revision> --expect-instances <N>`.
    It refuses if the configuration changed, a process doesn't support the
@@ -396,7 +424,7 @@ to pass a pipe:
 
 ```bash
 read -rs VALUE
-printf '%s' "$VALUE" | docker exec -i hybridinference-backend \
+printf '%s' "$VALUE" | docker exec -i hybridinference-gateway \
   python -m serving.config.manage set API_KEY_SECRET --value-file -
 ```
 
@@ -440,12 +468,32 @@ History**. Recipients still marked `pending` were not reached, except that up to
 50 of them, the batch being sent, may have got the mail. A new broadcast goes to
 everyone its roles and statuses select; it can't be limited to those pending.
 
+Open a broadcast under **Send History** to see why deliveries failed. Once it
+has ended, **Retry failed** sends it again to the failed recipients only, now or
+at a chosen time. It never mails those marked `sent` or `pending`, and leaves out
+addresses the provider reported as undeliverable and accounts deleted or
+suspended since. A delivery that timed out counts as failed but may have arrived,
+so a retry can send a second copy. Nothing is retried automatically. If the
+gateway is killed during a retry, the recipients it had not recorded stay
+`pending`, and can't be retried.
+
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,
 so binding or removing one needs the password (or a fresh identity-provider
 sign-in) and notifies the verified email. Removing it signs out other sessions,
 and isn't allowed if it's the account's only way in. Administrators can remove
 numbers in **Admin → Users**.
+
+Before you turn it on:
+
+1. Set up the captcha, a Cloudflare Turnstile widget: first its site key, as
+   `signup.turnstile_site_key` in
+   [`SITE_BRANDING`](distribution-customization.md#runtime-branding), then its
+   secret key, as `TURNSTILE_SECRET_KEY`. Every request for a code then needs a
+   solved captcha, and so does sign-up by email. With the secret key alone, the
+   console shows no captcha and the gateway refuses those requests.
+2. Set `SMS_ALLOWED_PREFIXES` to the country codes you accept numbers from,
+   such as `+86`.
 
 ### SMTP
 

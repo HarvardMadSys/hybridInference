@@ -24,6 +24,7 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.config.app_config_store import CONFIG_WRITE_LOCK_SQL, AppConfigStore
+from serving.config.provider_names import current_provider_name, stored_provider_names
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
@@ -40,11 +41,16 @@ from serving.exceptions import (
     KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
-    PreferencesTooLargeError,
+    ProjectLimitReachedError,
     ProjectNotFoundError,
     SelfDeleteRefused,
 )
 from serving.storage import user_usage_rollup
+from serving.storage.application_bindings import (
+    disconnect_application,
+    lock_application_accounts,
+    retire_made_account,
+)
 from serving.storage.audit_schema import (
     SELECT_COLUMNS as AUDIT_SELECT_COLUMNS,
     insert_audit_row,
@@ -60,19 +66,21 @@ from serving.storage.base import (
     PasswordChangedError,
     ProviderDefinitionRow,
     ProviderKeyRow,
+    ProviderKeyState,
     ResetRedemption,
     Row,
     SettingsLimitReached,
     SignupConsent,
 )
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
+from serving.storage.join_codes import PostgresJoinCodesMixin, record_redemption, take_use
 from serving.storage.organizations import (
     PostgresOrganizationsMixin,
     member_quota_join,
     signs_in_through_sso_only,
     suspended_for,
 )
-from serving.storage.phone_auth import PostgresPhoneAuthMixin
+from serving.storage.phone_auth import INSERT_SESSION_SQL, PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
@@ -338,6 +346,11 @@ ORDER BY provider
 """
 
 
+def _with_current_provider(row: asyncpg.Record) -> Row:
+    """A stored row as a dict, its ``provider`` under the name it goes by now."""
+    return {**row, "provider": current_provider_name(row["provider"])}
+
+
 def _preferences_subset(column: str, *keys: str) -> str:
     """SQL for the entries *keys* of the preferences *column*, as a JSON object.
 
@@ -368,10 +381,10 @@ _ADMIN_EMAILS_PROMOTION_SQL = f"action = '{ADMIN_EMAILS_PROMOTION}'"
 # The preferences entries a request acts on: the models an administrator has
 # disabled for the account (serving.model_access.DISABLED_MODELS_PREFERENCE_KEY)
 # and, for the console, its interface language. The lookups every request makes
-# select these and never the whole document. Its other entries (the prober
-# layout) are the account holder's to fill, and decoding them on every request,
-# and copying them on every cache hit, would put work in proportion to their
-# size on the event loop each time.
+# select these and never the whole document. An older version let the account
+# holder fill other entries, and decoding them on every request, and copying
+# them on every cache hit, would put work in proportion to their size on the
+# event loop each time.
 _REQUEST_PREFERENCE_KEYS = ("disabled_models", "locale")
 _USER_ROW_PREFERENCES = _preferences_subset("preferences", *_REQUEST_PREFERENCE_KEYS)
 #: With the list of the member's organization (``om``, the membership that
@@ -426,14 +439,13 @@ _USER_SELECT = ", ".join(
 _USER_TAGS_JOIN = user_tags_join("users.id")
 
 # A stored preferences document this large (its stored size, which reading
-# costs nothing) is one written before writes were bounded; a whole-document
-# read takes the request entries alone from it. Far above
-# USER_PREFERENCES_MAX_BYTES, so an administrator's entries added to a full
-# document never push it over.
+# costs nothing) is one an older version wrote; a whole-document read takes the
+# request entries alone from it. Far above USER_PREFERENCES_MAX_BYTES, so an
+# ordinary document never reaches it.
 _PREFERENCES_READ_MAX_BYTES = 4 * USER_PREFERENCES_MAX_BYTES
 
 # The preferences column as a JSON object, whatever an older row holds there
-# (SQL NULL, or a JSON scalar), so a key can be set on it or removed from it.
+# (SQL NULL, or a JSON scalar), so a key can be set on it.
 _PREFERENCES_OBJECT = (
     "(CASE WHEN jsonb_typeof(preferences) = 'object' THEN preferences ELSE '{}'::jsonb END)"
 )
@@ -666,7 +678,7 @@ _KEY_SPEND_JOIN = (
 #: quota of the account, which the platform administrator sets, and what the
 #: organization has for the member -- the limit it set on the membership
 #: (``om``), else its default (``o``), and nothing for an administrator
-#: (``ou`` is the member's account). An organization so brings a quota down
+#: (``u`` is the joined account row). An organization so brings a quota down
 #: and never above the platform administrator's. Its limits are read here,
 #: with the lookup, and never copied onto the account, so a change of one
 #: reaches its members at once.
@@ -690,12 +702,11 @@ _ACCOUNT_QUOTA_JOIN = (
     "LEFT JOIN account_quotas aq ON aq.user_id = k.user_id "
     "LEFT JOIN org_memberships om ON om.user_id = k.user_id "
     "LEFT JOIN orgs o ON o.id = om.organization_id "
-    "LEFT JOIN users ou ON ou.id = om.user_id "
     + member_quota_join(
         own=(_OWN_MONTHLY_QUOTA, _OWN_MONTHLY_QUOTA_AMOUNT),
         member="om",
         organization="o",
-        account_role="ou.role",
+        account_role="u.role",
     )
 )
 
@@ -720,7 +731,7 @@ _ACCOUNT_QUOTA_JOIN = (
 #: (:data:`_ORGANIZATION_STATUS_COLUMNS`).
 _ORGANIZATION_STATUS_COLUMNS = (
     "o.id AS organization_id, o.name AS organization_name, "
-    f"COALESCE({suspended_for('o', 'ou')}, FALSE) AS organization_suspended"
+    f"COALESCE({suspended_for('o', 'u')}, FALSE) AS organization_suspended"
 )
 _ORGANIZATION_SCOPE_COLUMNS = (
     f"{_ORGANIZATION_STATUS_COLUMNS}, "
@@ -817,6 +828,96 @@ _SCOPE_SPEND_JOIN = (
     " AND pm.period = 'm:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM') "
 )
 
+_AUTH_CONTEXT_BY_KEY_HASH_SQL = (
+    "SELECT k.id, k.user_id, k.user_name, "
+    f"{_PROJECT_SCOPE_COLUMNS}, {_PROJECT_SCOPE_NATIVE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
+    f"{_KEY_NATIVE_COLUMNS}, {_ORGANIZATION_SCOPE_COLUMNS}, "
+    f"{_JOINED_USER_IDENTITY}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
+    "u.max_concurrent_requests, u.research_consent_at, "
+    "ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_AUTH_CONTEXT_WITH_SPEND_SQL = (
+    "SELECT k.id, k.user_id, k.user_name, "
+    f"{_PROJECT_SCOPE_COLUMNS}, am.account_spent_month_usd, "
+    f"{_AUTH_KEY_COLUMNS}, ks.key_spent_today_usd, ks.key_spent_month_usd, "
+    f"{_SCOPE_SPEND_COLUMNS}, "
+    f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+    f"{_KEY_NATIVE_COLUMNS}, am.account_spent_month_amount, "
+    "ks.key_spent_today_amount, ks.key_spent_month_amount, "
+    f"{_ORGANIZATION_COLUMNS}, "
+    f"{_JOINED_USER_IDENTITY}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
+    "u.max_concurrent_requests, u.research_consent_at, "
+    "COALESCE(s.cost_usd, 0) AS cost_usd, "
+    "COALESCE(s.cost_amount, s.cost_usd * $2::numeric, 0) AS cost_amount, "
+    "ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    "LEFT JOIN user_daily_cost s "
+    "  ON s.user_id = k.user_id "
+    " AND s.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_SPEND_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    f"{_ACCOUNT_MONTH_SPEND_JOIN}"
+    f"{_SCOPE_SPEND_JOIN}"
+    f"{_ORGANIZATION_SPEND_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_AUTH_CONTEXT_LIGHTWEIGHT_SQL = (
+    f"SELECT k.user_id, {_JOINED_USER_IDENTITY}, u.role, u.email_verified, "
+    f"{_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, k.allowed_models, "
+    f"{_KEY_APPLICATION_COLUMN}, "
+    "p.allowed_models AS project_allowed_models, ut.tag_policies, "
+    f"{_ORGANIZATION_STATUS_COLUMNS} "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_PROJECT_SCOPE_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.key_hash = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "  AND (k.project_id IS NULL OR p.id IS NOT NULL)"
+)
+
+_QUOTA_CONTEXT_FOR_USER_SQL = (
+    "SELECT k.id, k.user_id, p.id AS project_id, "
+    "p.name AS project_name, p.allowed_models AS project_allowed_models, "
+    "p.budget_daily_usd AS project_budget_daily_usd, "
+    "p.budget_monthly_usd AS project_budget_monthly_usd, "
+    "p.max_concurrent_requests AS project_max_concurrent_requests, "
+    f"{_SCOPE_SPEND_COLUMNS}, "
+    f"{_ACCOUNT_QUOTA_COLUMNS}, u.role, "
+    f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
+    f"{_ORGANIZATION_COLUMNS}, "
+    "k.accounting_currency, ut.tag_policies "
+    "FROM api_keys k "
+    "INNER JOIN users u ON u.id = k.user_id AND u.status = 'active' "
+    f"{_ACCOUNT_QUOTA_JOIN}"
+    "LEFT JOIN projects p "
+    "  ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
+    f"{_SCOPE_SPEND_JOIN.replace('k.project_id', 'p.id')}"
+    f"{_ORGANIZATION_SPEND_JOIN}"
+    f"{_KEY_USER_TAGS_JOIN}"
+    "WHERE k.user_id = $1 "
+    "  AND k.status = 'active' "
+    "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
+    "ORDER BY k.created_at, k.id "
+    "LIMIT 1"
+)
+
 #: Postgres types the project write paths cast their bound
 #: values to. A bare ``SET status = $1`` leaves the parameter's type unknown
 #: to asyncpg's prepare step, so every assignment names it.
@@ -837,6 +938,22 @@ _COLUMN_CASTS = {
 #: account's keys, exclusive by a write that spans accounts. The per-account
 #: keys are ``'hybridinference:api-keys:' || account_id``.
 _ALL_ACCOUNT_KEYS_LOCK = "hashtextextended('hybridinference:api-keys', 0)"
+
+
+#: The account an application's handle stands for: the one its owner linked, else the one made.
+_APPLICATION_ACCOUNT_SQL = (
+    "SELECT COALESCE("
+    "(SELECT user_id FROM application_account_links WHERE application = $1 AND handle_hash = $2), "
+    "(SELECT user_id FROM application_accounts WHERE application = $1 AND handle_hash = $2))"
+)
+
+
+#: Whether the account ``u`` has no way in that is its user's: a password alone is none, as
+#: nobody could reset it.
+_UNOPENED_SQL = (
+    "(u.email IS NULL AND u.phone IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id))"
+)
 
 
 async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
@@ -1176,7 +1293,7 @@ async def _insert_key(
         metadata = json.dumps(metadata)
 
     await _lock_account_keys(conn, user_id)
-    # A suspension or a deletion revokes every key of the account under this
+    # A suspension or a deletion revokes every active key of the account under this
     # lock. A create that waited for it (a delete of the account's organization
     # holds the lock of all accounts) would insert a live key after that, one
     # that works once the account is resumed. An id with no account row, which
@@ -1279,7 +1396,9 @@ def _coerce_user_row(row: Any) -> Row | None:
         return None
     d = dict(row)
     val = d.get("preferences")
-    if isinstance(val, str):
+    if val == "{}":
+        d["preferences"] = {}
+    elif isinstance(val, str):
         try:
             parsed = json.loads(val)
             d["preferences"] = parsed if isinstance(parsed, dict) else {}
@@ -1290,11 +1409,14 @@ def _coerce_user_row(row: Any) -> Row | None:
     for field in ("allowed_models", "project_allowed_models", "organization_disabled_models"):
         models = d.get(field)
         if isinstance(models, str):
-            try:
-                parsed = json.loads(models)
-            except (json.JSONDecodeError, TypeError):
-                parsed = []
-            d[field] = parsed if isinstance(parsed, list) else []
+            if models == "[]":
+                d[field] = []
+            else:
+                try:
+                    parsed = json.loads(models)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = []
+                d[field] = parsed if isinstance(parsed, list) else []
     return d
 
 
@@ -1312,6 +1434,9 @@ REQUEST_PATH_READS = (
     "get_auth_context_with_spend",
     "get_auth_context_lightweight",
     "get_key_spend",
+    "get_key_spend_amount",
+    "get_project_spend",
+    "get_project_spend_amount",
     "session_is_live",
     "get_quota_context_for_user",
     "get_account_quota",
@@ -1320,11 +1445,21 @@ REQUEST_PATH_READS = (
     "get_model_visibility_override",
     "get_model_concurrency_exemption",
     "get_user_cost_today",
+    "get_user_cost_today_amount",
+    "get_user_cost_month_amount",
     "get_user_cost_period",
     "get_organization_month_spend",
     "get_organization_spend_scope",
     "get_suspended_organization",
 )
+
+
+def _keep_strictest(roles: dict[str, str], raw_key: str, min_role: str | None) -> None:
+    """Record *raw_key*'s tier in *roles*, unless a row holding the same key had a stricter one."""
+    role = min_role or "free"
+    current = roles.get(raw_key)
+    if current is None or ROLE_RANK.get(role, 0) > ROLE_RANK.get(current, 0):
+        roles[raw_key] = role
 
 
 class PostgresOperationalStore(
@@ -1333,6 +1468,7 @@ class PostgresOperationalStore(
     PostgresOrganizationsMixin,
     PostgresTwoFactorMixin,
     PostgresUserTagsMixin,
+    PostgresJoinCodesMixin,
     OperationalStore,
 ):
     """OperationalStore backed by an asyncpg connection pool."""
@@ -1490,15 +1626,20 @@ class PostgresOperationalStore(
         login_name: str | None = None,
         is_service_account: bool = False,
         signup_consent: SignupConsent | None = None,
+        join_code_id: str | None = None,
     ) -> None:
         """Insert a new user row and its Default project.
 
         Research consent given at sign-up is recorded at the row's own
-        ``created_at``: both are the transaction's ``NOW()``.
+        ``created_at``: both are the transaction's ``NOW()``. A sign-up with a
+        join code takes one of its uses and gives the account its tag in the
+        same transaction, so an account exists only with both.
         """
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
+            if join_code_id is not None:
+                await take_use(conn, join_code_id)
             await conn.execute(
                 "INSERT INTO users (id, email, password_hash, user_name, "
                 "email_verified, status, signup_reason, login_name, is_service_account, "
@@ -1517,6 +1658,8 @@ class PostgresOperationalStore(
                 signup_consent,
             )
             await ensure_default_project(conn, user_id=user_id)
+            if join_code_id is not None:
+                await record_redemption(conn, join_code_id, user_id)
 
     async def get_or_create_setup_code(
         self,
@@ -1696,10 +1839,12 @@ class PostgresOperationalStore(
                 raise LoginNameTakenError(login_name.lower()) from exc
             raise
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
-        """Update one or more columns on the users table for *user_id*."""
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
+        """Update columns of *user_id*'s row, only while its status is *from_status* if given."""
         if not fields:
-            return
+            return False
         from .base import USERS_MUTABLE_COLUMNS
 
         invalid = set(fields) - USERS_MUTABLE_COLUMNS.keys()
@@ -1712,8 +1857,11 @@ class PostgresOperationalStore(
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
         sql = f"UPDATE users SET {', '.join(set_parts)} WHERE id = $1"
+        if from_status is not None:
+            params.append(from_status)
+            sql += f" AND status = ${len(params)}"
         async with self._pool.acquire() as conn:
-            await conn.execute(sql, *params)
+            return await conn.execute(sql, *params) == "UPDATE 1"
 
     async def promote_listed_account(
         self,
@@ -1741,20 +1889,31 @@ class PostgresOperationalStore(
             await _audit_promotion(conn, row["id"], row["email"], trigger)
         return True
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
-        """Suspend *user_id* and revoke its keys and sessions atomically.
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
+        """Suspend *user_id* and revoke its active keys and sessions atomically.
 
         A suspension made here is the platform's. If an organization removed
         this member earlier, the mark of that removal goes, so the
         organization cannot undo this suspension as its own.
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            if from_status is not None:
+                # In the order a deletion takes its locks: the keys, then the row.
+                await _lock_account_keys(conn, user_id)
+                status = await conn.fetchval(
+                    "SELECT status FROM users WHERE id = $1 FOR UPDATE", user_id
+                )
+                if status != from_status:
+                    return False
             await self._suspend_user_on(conn, user_id, **fields)
             await conn.execute(
                 "UPDATE org_memberships SET removed_at = NULL, removed_by = NULL "
                 "WHERE user_id = $1 AND removed_at IS NOT NULL",
                 user_id,
             )
+        return True
 
     async def _lock_account_on(self, conn: asyncpg.Connection, user_id: str) -> None:
         """Take the lock every write to *user_id*'s keys takes first."""
@@ -1765,7 +1924,7 @@ class PostgresOperationalStore(
         await _lock_all_account_keys(conn)
 
     async def _suspend_user_on(self, conn: asyncpg.Connection, user_id: str, **fields: Any) -> None:
-        """Suspend *user_id* and revoke its keys and sessions, in the caller's transaction."""
+        """Suspend *user_id* and revoke its active keys and sessions, in the caller's transaction."""
         _suspension_columns(fields)  # an unknown column is refused before the lock is taken
         await _lock_account_keys(conn, user_id)
         await self._suspend_accounts_on(conn, [user_id], **fields)
@@ -1773,7 +1932,7 @@ class PostgresOperationalStore(
     async def _suspend_accounts_on(
         self, conn: asyncpg.Connection, user_ids: Sequence[str], **fields: Any
     ) -> None:
-        """Suspend accounts and revoke their keys and sessions, in the caller's transaction.
+        """Suspend accounts and revoke their active keys and sessions, in the caller's transaction.
 
         Three statements however many accounts. The caller holds the key lock:
         of each account (:func:`_lock_account_keys`), or of all
@@ -1787,7 +1946,13 @@ class PostgresOperationalStore(
             ids,
             *columns.values(),
         )
-        await conn.execute(f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[])", ids)
+        # Not a key an administrator suspended: that one serves nothing as it is, and
+        # is what still holds the account's keys suspended once the account is back
+        # (``update_key``). An organization, which can remove a member and restore it,
+        # must not lift that.
+        await conn.execute(
+            f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[]) AND status = 'active'", ids
+        )
         await conn.execute(
             "UPDATE auth_sessions SET revoked = TRUE "
             "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
@@ -2729,26 +2894,8 @@ class PostgresOperationalStore(
 
         Returns full projection in a single round-trip.
         """
-        identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT k.id, k.user_id, k.user_name, "
-                f"{_PROJECT_SCOPE_COLUMNS}, {_PROJECT_SCOPE_NATIVE_COLUMNS}, {_AUTH_KEY_COLUMNS}, "
-                f"{_KEY_NATIVE_COLUMNS}, {_ORGANIZATION_SCOPE_COLUMNS}, "
-                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
-                "u.research_consent_at, "
-                "ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_BY_KEY_HASH_SQL, key_hash)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_with_spend(self, key_hash: str) -> Row | None:
@@ -2768,41 +2915,9 @@ class PostgresOperationalStore(
         (``account_spent_month_usd``; see ``_ACCOUNT_MONTH_SPEND_JOIN``). Still
         one round-trip.
         """
-        identity = _JOINED_USER_IDENTITY
+        rate = get_accounting_policy().usd_to_currency_rate
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT k.id, k.user_id, k.user_name, "
-                f"{_PROJECT_SCOPE_COLUMNS}, am.account_spent_month_usd, "
-                f"{_AUTH_KEY_COLUMNS}, ks.key_spent_today_usd, ks.key_spent_month_usd, "
-                f"{_SCOPE_SPEND_COLUMNS}, "
-                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
-                f"{_KEY_NATIVE_COLUMNS}, am.account_spent_month_amount, "
-                "ks.key_spent_today_amount, ks.key_spent_month_amount, "
-                f"{_ORGANIZATION_COLUMNS}, "
-                f"{identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, u.max_concurrent_requests, "
-                "u.research_consent_at, "
-                "COALESCE(s.cost_usd, 0) AS cost_usd, "
-                "COALESCE(s.cost_amount, s.cost_usd * $2::numeric, 0) AS cost_amount, "
-                "ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                "LEFT JOIN user_daily_cost s "
-                "  ON s.user_id = k.user_id "
-                " AND s.day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD') "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_SPEND_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                f"{_ACCOUNT_MONTH_SPEND_JOIN}"
-                f"{_SCOPE_SPEND_JOIN}"
-                f"{_ORGANIZATION_SPEND_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-                get_accounting_policy().usd_to_currency_rate,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_WITH_SPEND_SQL, key_hash, rate)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
@@ -2813,25 +2928,8 @@ class PostgresOperationalStore(
         organization is suspended for it: the join for the project's scope
         reads the organization already.
         """
-        identity = _JOINED_USER_IDENTITY
         async with self._request_connection() as conn:
-            row = await conn.fetchrow(
-                f"SELECT k.user_id, {identity}, u.role, u.email_verified, {_KEY_AUTH_PREFERENCES}, "
-                "u.max_concurrent_requests, k.allowed_models, "
-                f"{_KEY_APPLICATION_COLUMN}, "
-                "p.allowed_models AS project_allowed_models, ut.tag_policies, "
-                f"{_ORGANIZATION_STATUS_COLUMNS} "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_PROJECT_SCOPE_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.key_hash = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "AND (k.project_id IS NULL OR p.id IS NOT NULL)",
-                key_hash,
-            )
+            row = await conn.fetchrow(_AUTH_CONTEXT_LIGHTWEIGHT_SQL, key_hash)
         return tighten_identity(_coerce_user_row(row))
 
     async def get_key_owner_for_audit(self, key_hash: str) -> Row | None:
@@ -2901,7 +2999,7 @@ class PostgresOperationalStore(
 
     async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
         """:meth:`get_key_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2::numeric)) FILTER ("
                 "         WHERE day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
@@ -3087,12 +3185,16 @@ class PostgresOperationalStore(
         max_concurrent_requests: int | None = None,
         budget_daily_amount: Decimal | None = None,
         budget_monthly_amount: Decimal | None = None,
+        max_active_projects: int | None = None,
     ) -> Row:
         """Create a project owned by the account.
 
         The budgets are written in the ledger's columns
         (:func:`_ledger_budget_changes`): the native ``budget_*_amount``, when
         given, on a non-USD ledger.
+
+        Raises:
+            ProjectLimitReachedError: The account already holds ``max_active_projects``.
         """
         budgets = _ledger_budget_changes(
             {
@@ -3106,7 +3208,17 @@ class PostgresOperationalStore(
         placeholders = ", ".join(
             f"${index}::{_COLUMN_CASTS[column]}" for index, column in enumerate(columns, start=7)
         )
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            # Counted under the account lock, so that creates arriving together
+            # each see the projects of the ones before them.
+            await _lock_account_keys(conn, user_id)
+            if max_active_projects is not None:
+                active = await conn.fetchval(
+                    "SELECT COUNT(*) FROM projects WHERE user_id = $1 AND status = 'active'",
+                    user_id,
+                )
+                if active >= max_active_projects:
+                    raise ProjectLimitReachedError(max_active_projects)
             row = await conn.fetchrow(
                 "INSERT INTO projects "
                 f"(id, user_id, name, allowed_models, max_concurrent_requests, description, "
@@ -3274,18 +3386,9 @@ class PostgresOperationalStore(
             row = await conn.fetchrow(ACCOUNT_QUOTA_SOURCE_SQL, user_id)
         return dict(row) if row is not None else None
 
-    async def count_project_keys(self, project_id: str) -> int:
-        """Count active keys attached to a project."""
-        async with self._pool.acquire() as conn:
-            count = await conn.fetchval(
-                "SELECT COUNT(*) FROM api_keys WHERE project_id = $1 AND status <> 'revoked'",
-                project_id,
-            )
-        return int(count or 0)
-
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """Read the project's current UTC daily and monthly spend."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, cost_usd FROM spend_counters "
                 "WHERE scope_id = $1 AND period IN ("
@@ -3303,7 +3406,7 @@ class PostgresOperationalStore(
 
     async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
         """:meth:`get_project_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, COALESCE(cost_amount, cost_usd * $2::numeric) AS amount "
                 "FROM spend_counters "
@@ -3395,7 +3498,13 @@ class PostgresOperationalStore(
                 key_prefix,
             )
             if revoked is not None:
-                return AccountKeyDeleteResult("revoked", revoked["user_id"] or account_id)
+                # The application this key was for would ask for another one.
+                disconnected = await disconnect_application(
+                    conn, user_id=account_id, key_prefix=key_prefix
+                )
+                return AccountKeyDeleteResult(
+                    "revoked", revoked["user_id"] or account_id, disconnected
+                )
 
             status = await conn.fetchval(
                 "SELECT status FROM api_keys WHERE account_id = $1 AND key_prefix = $2",
@@ -3407,8 +3516,9 @@ class PostgresOperationalStore(
             if status != "revoked":
                 return AccountKeyDeleteResult("invalid_status")
 
-            # A revoked key can still carry an administrator's limits for the
-            # next key. Do not discard them while there is no other live key.
+            # Without another live key, a revoked key can still be the only place
+            # that has an administrator's limits: what ``account_quotas`` does
+            # not record, the next key takes from it (ACCOUNT_QUOTA_SOURCE_SQL).
             deleted = await conn.fetchrow(
                 """
                 DELETE FROM api_keys AS k
@@ -3418,8 +3528,15 @@ class PostgresOperationalStore(
                       SELECT 1 FROM api_keys AS live
                       WHERE live.user_id = k.user_id AND live.status <> 'revoked'
                     )
+                    OR EXISTS (
+                      SELECT 1 FROM account_quotas AS q
+                      WHERE q.user_id = k.user_id AND q.quota_daily_cost_usd IS NOT NULL
+                    )
                     OR (
-                      k.quota_monthly_cost_usd IS NULL
+                      (
+                        k.quota_monthly_cost_usd IS NULL
+                        OR EXISTS (SELECT 1 FROM account_quotas AS q WHERE q.user_id = k.user_id)
+                      )
                       AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
                     )
                   )
@@ -3705,8 +3822,6 @@ class PostgresOperationalStore(
         *,
         session_id: str,
         user_id: str,
-        refresh_token_hash: str,
-        jti: str,
         sid: str,
         expires_at: datetime,
         password_hash: str | None = None,
@@ -3734,18 +3849,7 @@ class PostgresOperationalStore(
                     or await signs_in_through_sso_only(conn, user_id)
                 ):
                     return False
-            await conn.execute(
-                "INSERT INTO auth_sessions "
-                "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                session_id,
-                user_id,
-                refresh_token_hash,
-                jti,
-                sid,
-                expires_at,
-                False,
-            )
+            await conn.execute(INSERT_SESSION_SQL, session_id, user_id, sid, expires_at)
         return True
 
     async def session_is_live(self, user_id: str, sid: str) -> bool:
@@ -3765,22 +3869,11 @@ class PostgresOperationalStore(
                 )
             )
 
-    async def rotate_session(
-        self,
-        session_id: str,
-        *,
-        new_refresh_token_hash: str,
-        new_jti: str,
-    ) -> None:
-        """Update the session with a new refresh token hash and JTI."""
+    async def touch_session(self, session_id: str) -> None:
+        """Set ``last_used_at = NOW()`` on the session."""
         async with self._pool.acquire() as conn:
             await conn.execute(
-                "UPDATE auth_sessions "
-                "SET last_used_at = NOW(), jti = $1, refresh_token_hash = $2 "
-                "WHERE id = $3",
-                new_jti,
-                new_refresh_token_hash,
-                session_id,
+                "UPDATE auth_sessions SET last_used_at = NOW() WHERE id = $1", session_id
             )
 
     async def revoke_session(self, session_id: str) -> str | None:
@@ -3852,16 +3945,13 @@ class PostgresOperationalStore(
         *,
         current_secret_hash: str,
         new_secret_hash: str,
-        expires_at: datetime | None = None,
     ) -> bool:
         """Replace the cookie hash if it is still *current_secret_hash*."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE browser_sessions SET secret_hash = $1, last_used_at = NOW(), "
-                "expires_at = GREATEST(expires_at, COALESCE($2, expires_at)) "
-                "WHERE id = $3 AND secret_hash = $4 AND NOT revoked RETURNING id",
+                "UPDATE browser_sessions SET secret_hash = $1, last_used_at = NOW() "
+                "WHERE id = $2 AND secret_hash = $3 AND NOT revoked RETURNING id",
                 new_secret_hash,
-                expires_at,
                 browser_session_id,
                 current_secret_hash,
             )
@@ -4215,7 +4305,9 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM password_reset_tokens WHERE user_id = $1", user_id)
 
-    async def redeem_reset_token(self, token_hash: str, *, password_hash: str) -> ResetRedemption:
+    async def redeem_reset_token(
+        self, token_hash: str, *, password_hash: str, unopened: bool = False
+    ) -> ResetRedemption:
         """Spend the reset link whose token hashes to *token_hash*; see the base class.
 
         The account row is locked before any link is read under a lock, as the
@@ -4234,6 +4326,10 @@ class PostgresOperationalStore(
             if owner is None:
                 return ResetRedemption("invalid")
             if await conn.fetchval("SELECT id FROM users WHERE id = $1 FOR UPDATE", owner) is None:
+                return ResetRedemption("invalid")
+            if unopened and not await conn.fetchval(
+                f"SELECT {_UNOPENED_SQL} FROM users u WHERE u.id = $1", owner
+            ):
                 return ResetRedemption("invalid")
             link = await conn.fetchrow(
                 "SELECT used_at, expires_at < NOW() AS expired FROM password_reset_tokens "
@@ -4300,19 +4396,21 @@ class PostgresOperationalStore(
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         """Insert a one-time cross-service authorization code."""
         async with self._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO identity_auth_codes "
-                "(code_hash, user_id, client_id, redirect_uri, code_challenge, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6)",
+                "(code_hash, user_id, client_id, redirect_uri, code_challenge, expires_at, scope) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 code_hash,
                 user_id,
                 client_id,
                 redirect_uri,
                 code_challenge,
                 expires_at,
+                scope,
             )
             # Codes live 60 seconds and are written once per sign-in, so the
             # table would grow forever for no reason. Sweeping here keeps it
@@ -4327,7 +4425,7 @@ class PostgresOperationalStore(
             row = await conn.fetchrow(
                 "UPDATE identity_auth_codes SET used_at = NOW() "
                 "WHERE code_hash = $1 AND used_at IS NULL AND expires_at > NOW() "
-                "RETURNING user_id, client_id, redirect_uri, code_challenge",
+                "RETURNING user_id, client_id, redirect_uri, code_challenge, scope",
                 code_hash,
             )
         return dict(row) if row else None
@@ -4380,8 +4478,7 @@ class PostgresOperationalStore(
         """Return the account bound to *application*'s handle, or ``None`` before one is made."""
         async with self._pool.acquire() as conn:
             return await conn.fetchval(
-                "SELECT user_id FROM application_accounts "
-                "WHERE application = $1 AND handle_hash = $2",
+                _APPLICATION_ACCOUNT_SQL,
                 application,
                 handle_hash,
             )
@@ -4400,14 +4497,9 @@ class PostgresOperationalStore(
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock("
-                "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
-                application,
-            )
+            await lock_application_accounts(conn, application)
             bound = await conn.fetchval(
-                "SELECT user_id FROM application_accounts "
-                "WHERE application = $1 AND handle_hash = $2",
+                _APPLICATION_ACCOUNT_SQL,
                 application,
                 handle_hash,
             )
@@ -4438,20 +4530,72 @@ class PostgresOperationalStore(
             )
         return user_id, True
 
+    async def unopened_application_account(
+        self, *, application: str, handle_hash: str
+    ) -> str | None:
+        """The account made for *application*'s handle, while nobody signs in to it."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                "SELECT u.id FROM application_accounts a JOIN users u ON u.id = a.user_id "
+                "WHERE a.application = $1 AND a.handle_hash = $2 "
+                f"AND {_UNOPENED_SQL} "
+                "AND NOT EXISTS (SELECT 1 FROM application_account_links l "
+                "WHERE l.application = a.application AND l.handle_hash = a.handle_hash)",
+                application,
+                handle_hash,
+            )
+
+    async def link_application_account(
+        self, *, application: str, handle_hash: str, user_id: str
+    ) -> str | None:
+        """Bind *application*'s handle to an account its owner linked."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await lock_application_accounts(conn, application)
+            before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
+            # One handle an account: also when it was made for another one.
+            await retire_made_account(
+                conn, application=application, user_id=user_id, keep_handle=handle_hash
+            )
+            await conn.execute(
+                "DELETE FROM application_account_links "
+                "WHERE application = $1 AND (handle_hash = $2 OR user_id = $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+            await conn.execute(
+                "INSERT INTO application_account_links (application, handle_hash, user_id) "
+                "VALUES ($1, $2, $3)",
+                application,
+                handle_hash,
+                user_id,
+            )
+        return before
+
+    async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
+        """Forget the account an owner linked to *application*'s handle, if any."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM application_account_links WHERE application = $1 AND handle_hash = $2",
+                application,
+                handle_hash,
+            )
+
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*."""
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             revoked = await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-                "WHERE user_id = $1 AND status = 'active' AND id < $3 "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 AND id >= $4 "
                 "AND metadata->>'created_by' = 'api_key_authorization' "
                 "AND metadata->>'callback_host' = $2",
                 user_id,
                 application,
                 newer_than,
+                oldest,
             )
         return _parse_command_tag_count(revoked)
 
@@ -4464,36 +4608,9 @@ class PostgresOperationalStore(
         quota (see :func:`_sync_account_quota`), so any one of them answers;
         the oldest is taken so repeated lookups read the same row.
         """
+        rate = get_accounting_policy().usd_to_currency_rate
         async with self._request_connection() as conn:
-            rows = await conn.fetch(
-                "SELECT k.id, k.user_id, p.id AS project_id, "
-                "p.name AS project_name, p.allowed_models AS project_allowed_models, "
-                "p.budget_daily_usd AS project_budget_daily_usd, "
-                "p.budget_monthly_usd AS project_budget_monthly_usd, "
-                "p.max_concurrent_requests AS project_max_concurrent_requests, "
-                f"{_SCOPE_SPEND_COLUMNS}, "
-                f"{_ACCOUNT_QUOTA_COLUMNS}, u.role, "
-                # The native amounts beside them (``$2``: the fixed policy rate).
-                f"{_PROJECT_SCOPE_NATIVE_COLUMNS}, {_SCOPE_SPEND_NATIVE_COLUMNS}, "
-                f"{_ORGANIZATION_COLUMNS}, "
-                "k.accounting_currency, ut.tag_policies "
-                "FROM api_keys k "
-                "LEFT JOIN users u ON u.id = k.user_id "
-                f"{_ACCOUNT_QUOTA_JOIN}"
-                "LEFT JOIN projects p "
-                "  ON p.user_id = k.user_id AND p.is_default AND p.status = 'active' "
-                f"{_SCOPE_SPEND_JOIN.replace('k.project_id', 'p.id')}"
-                f"{_ORGANIZATION_SPEND_JOIN}"
-                f"{_KEY_USER_TAGS_JOIN}"
-                "WHERE k.user_id = $1 "
-                "  AND k.status = 'active' "
-                "  AND (k.expires_at IS NULL OR k.expires_at > NOW()) "
-                "  AND u.id IS NOT NULL AND u.status = 'active' "
-                "ORDER BY k.created_at, k.id "
-                "LIMIT 1",
-                user_id,
-                get_accounting_policy().usd_to_currency_rate,
-            )
+            rows = await conn.fetch(_QUOTA_CONTEXT_FOR_USER_SQL, user_id, rate)
         return [tighten_identity(_coerce_user_row(row)) for row in rows]
 
     async def upsert_agent_grant(
@@ -4558,12 +4675,12 @@ class PostgresOperationalStore(
         return _decode_grant(row) if row else None
 
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
-        """Extend a live grant's expiry, returning the updated row."""
+        """Extend a live grant's expiry, never shortening it, and return the row."""
         async with self._pool.acquire() as conn:
             # Liveness is in the WHERE clause, not a prior read: a grant that
             # is revoked or lapsed between check and write must not be renewed.
             row = await conn.fetchrow(
-                "UPDATE agent_grants SET expires_at = $2 "
+                "UPDATE agent_grants SET expires_at = GREATEST(expires_at, $2) "
                 "WHERE grant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() "
                 "RETURNING grant_id, user_id, external_job_id, external_attempt_id, "
                 "          allowed_models, created_at, expires_at, revoked_at",
@@ -4675,47 +4792,16 @@ class PostgresOperationalStore(
         coerced = _coerce_user_row(row)
         return coerced["preferences"] if coerced else {}
 
-    async def set_user_preference(
-        self, user_id: str, key: str, value: Any, *, max_total_bytes: int | None = None
-    ) -> bool:
-        """Set one preference key in place, leaving every other key as it is.
-
-        The size bound is in the UPDATE's WHERE, so it is measured on the
-        document as it is when the write lands, other keys' concurrent writes
-        included.
-        """
-        updated = f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true)"
+    async def set_user_preference(self, user_id: str, key: str, value: Any) -> bool:
+        """Set one preference key in place, leaving every other key as it is."""
         async with self._pool.acquire() as conn:
-            if max_total_bytes is None:
-                status = await conn.execute(
-                    f"UPDATE users SET preferences = {updated} WHERE id = $1",
-                    user_id,
-                    key,
-                    json.dumps(value),
-                )
-                return status == "UPDATE 1"
-            written = await conn.fetchval(
-                f"UPDATE users SET preferences = {updated} "
-                f"WHERE id = $1 AND octet_length({updated}::text) <= $4 RETURNING true",
+            status = await conn.execute(
+                f"UPDATE users SET preferences = "
+                f"jsonb_set({_PREFERENCES_OBJECT}, ARRAY[$2::text], $3::jsonb, true) "
+                "WHERE id = $1",
                 user_id,
                 key,
                 json.dumps(value),
-                max_total_bytes,
-            )
-            if written:
-                return True
-            exists = await conn.fetchval("SELECT true FROM users WHERE id = $1", user_id)
-        if exists:
-            raise PreferencesTooLargeError(max_total_bytes)
-        return False
-
-    async def delete_user_preference(self, user_id: str, key: str) -> bool:
-        """Remove one preference key in place, leaving every other key as it is."""
-        async with self._pool.acquire() as conn:
-            status = await conn.execute(
-                f"UPDATE users SET preferences = {_PREFERENCES_OBJECT} - $2::text WHERE id = $1",
-                user_id,
-                key,
             )
         return status == "UPDATE 1"
 
@@ -5053,12 +5139,22 @@ class PostgresOperationalStore(
         return [dict(r) for r in rows]
 
     async def list_disabled_providers(self) -> list[Row]:
-        """Return all disabled-provider rows ordered by provider."""
+        """Return all disabled-provider rows ordered by provider.
+
+        One row per provider, under its current name: a provider switched off
+        under a name it no longer goes by stays off.
+        """
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT provider, updated_at, updated_by FROM disabled_providers ORDER BY provider"
             )
-        return [dict(r) for r in rows]
+        by_provider: dict[str, Row] = {}
+        for stored in rows:
+            row = _with_current_provider(stored)
+            # Of two rows, the one under the current name says who switched it off last.
+            if row["provider"] == stored["provider"] or row["provider"] not in by_provider:
+                by_provider[row["provider"]] = row
+        return [by_provider[provider] for provider in sorted(by_provider)]
 
     async def set_provider_disabled(self, provider: str, updated_by: str | None) -> None:
         """Mark an upstream provider disabled (upsert)."""
@@ -5068,16 +5164,20 @@ class PostgresOperationalStore(
                 "VALUES ($1, NOW(), $2) "
                 "ON CONFLICT (provider) DO UPDATE SET "
                 "updated_at = NOW(), updated_by = EXCLUDED.updated_by",
-                provider,
+                current_provider_name(provider),
                 updated_by,
             )
 
     async def clear_provider_disabled(self, provider: str) -> bool:
-        """Re-enable a provider by deleting its row. Returns True if removed."""
+        """Re-enable a provider by deleting its row. Returns True if removed.
+
+        A row stored under a former name of the provider goes too, or the
+        provider would stay off.
+        """
         async with self._pool.acquire() as conn:
             tag = await conn.execute(
-                "DELETE FROM disabled_providers WHERE provider = $1",
-                provider,
+                "DELETE FROM disabled_providers WHERE provider = ANY($1::text[])",
+                stored_provider_names(provider),
             )
         return _parse_command_tag_count(tag) > 0
 
@@ -5243,7 +5343,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_configs WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_configs(self) -> list[Row]:
         """Return all provider route override rows ordered by model_id and route_id."""
@@ -5254,7 +5354,7 @@ class PostgresOperationalStore(
                 "updated_by, deployment_type, deployment_type_inferred "
                 "FROM provider_route_configs ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def _guard_nimbus_target(
         self,
@@ -5378,7 +5478,7 @@ class PostgresOperationalStore(
                 "FROM provider_route_candidates WHERE model_id = $1 ORDER BY route_id",
                 model_id,
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def list_all_provider_route_candidates(self) -> list[Row]:
         """Return all runtime provider route candidate rows ordered by model and route."""
@@ -5389,7 +5489,7 @@ class PostgresOperationalStore(
                 "created_at, updated_at, updated_by, deployment_type, deployment_type_inferred, endpoint_id "
                 "FROM provider_route_candidates ORDER BY model_id, route_id"
             )
-        return [dict(r) for r in rows]
+        return [_with_current_provider(r) for r in rows]
 
     async def upsert_provider_route_candidate(
         self,
@@ -5542,6 +5642,16 @@ class PostgresOperationalStore(
             rows = await conn.fetch(
                 "SELECT model_id, route_id, disabled, removed, updated_at, updated_by "
                 "FROM provider_route_states ORDER BY model_id, route_id"
+            )
+        return [dict(r) for r in rows]
+
+    async def list_provider_route_states_for_model(self, model_id: str) -> list[Row]:
+        """Return stored route states for one model ordered by route."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT model_id, route_id, disabled, removed, updated_at, updated_by "
+                "FROM provider_route_states WHERE model_id = $1 ORDER BY route_id",
+                model_id,
             )
         return [dict(r) for r in rows]
 
@@ -5869,41 +5979,6 @@ class PostgresOperationalStore(
 
     # -- cost counters -------------------------------------------------------
 
-    async def increment_user_cost_amount(
-        self,
-        user_id: str,
-        cost: Decimal | float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically add native money to the counters, with its legacy USD equivalent.
-
-        :meth:`increment_user_cost` in the ledger currency: the account's, the
-        key's and the project's counters, in one statement
-        (:meth:`increment_user_costs`).
-        """
-        from datetime import datetime
-
-        amount = money_decimal(cost)
-        if day is None:
-            day = datetime.now(UTC).strftime("%Y-%m-%d")
-        await self.increment_user_costs(
-            [
-                CostIncrement(
-                    user_id,
-                    day,
-                    api_key_id,
-                    get_accounting_policy().to_usd(amount),
-                    requests,
-                    project_id,
-                    cost_amount=amount,
-                )
-            ]
-        )
-
     async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
         """Read today's primary native counter, retaining pre-migration USD fallback."""
         return await self._get_user_cost_period_amount(user_id, "today")
@@ -5920,7 +5995,7 @@ class PostgresOperationalStore(
             if period == "today"
             else "day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"
         )
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             value = await conn.fetchval(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2)), 0) "
                 f"FROM user_daily_cost WHERE user_id = $1 AND {predicate}",
@@ -5928,32 +6003,6 @@ class PostgresOperationalStore(
                 get_accounting_policy().usd_to_currency_rate,
             )
         return money_decimal(value)
-
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically increment the daily cost counters via upsert.
-
-        With ``api_key_id`` the key's own counter (``api_key_daily_cost``) is
-        bumped in the same statement: the key's budgets read it, so a write
-        that left it behind would let the key spend past them.
-        """
-        from datetime import datetime
-
-        if day is None:
-            day = datetime.now(UTC).strftime("%Y-%m-%d")
-        await self.increment_user_costs(
-            [CostIncrement(user_id, day, api_key_id, cost_usd, requests, project_id)]
-        )
-
-    atomic_cost_increments = True
 
     async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
         """Add a batch of increments to the counters in one transaction, exactly once.
@@ -6846,12 +6895,43 @@ class PostgresOperationalStore(
                 )
         strictest: dict[str, str] = {}
         for row in rows:
-            raw = row["api_key"]
-            role = row["min_role"] or "free"
-            current = strictest.get(raw)
-            if current is None or ROLE_RANK.get(role, 0) > ROLE_RANK.get(current, 0):
-                strictest[raw] = role
+            _keep_strictest(strictest, row["api_key"], row["min_role"])
         return strictest
+
+    async def list_provider_key_states(
+        self, providers: Sequence[str], *, bound_ids: set[str]
+    ) -> dict[str, ProviderKeyState]:
+        """Return every one of *providers*' key state, with one query for each table."""
+        states = {provider: ProviderKeyState(set(), set(), set(), {}, {}) for provider in providers}
+        wanted = list(states)
+        async with self._pool.acquire() as conn:
+            keys = await conn.fetch(
+                "SELECT provider, id, api_key, min_role FROM provider_api_keys "
+                "WHERE provider = ANY($1::text[]) AND status = 'active' "
+                "ORDER BY created_at ASC",
+                wanted,
+            )
+            disabled = await conn.fetch(
+                "SELECT provider, key_hash FROM disabled_provider_env_keys "
+                "WHERE provider = ANY($1::text[])",
+                wanted,
+            )
+            env_roles = await conn.fetch(
+                "SELECT provider, key_hash, min_role FROM provider_env_key_min_roles "
+                "WHERE provider = ANY($1::text[])",
+                wanted,
+            )
+        for row in keys:
+            state = states[row["provider"]]
+            state.active.add(row["api_key"])
+            if row["id"] not in bound_ids:
+                state.shared.add(row["api_key"])
+            _keep_strictest(state.key_min_roles, row["api_key"], row["min_role"])
+        for row in disabled:
+            states[row["provider"]].disabled_env_hashes.add(row["key_hash"])
+        for row in env_roles:
+            states[row["provider"]].env_min_roles[row["key_hash"]] = row["min_role"]
+        return states
 
     async def get_provider_key_full(self, key_id: str) -> tuple[str, str] | None:
         """Return ``(provider, raw_key)`` for *key_id*, or None if absent."""
@@ -6903,12 +6983,7 @@ class PostgresOperationalStore(
 
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(CONFIG_WRITE_LOCK_SQL)
-            if key_id in nimbus_routes.pinned_keys(
-                await nimbus_routes.load(self.on_connection(conn))
-            ):
-                raise nimbus_routes.NimbusRouteConflict(
-                    "Unbind the API key from its Nimbus engine first"
-                )
+            await nimbus_routes.refuse_pinned_key(self.on_connection(conn), key_id)
             tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE id = $1",
                 key_id,

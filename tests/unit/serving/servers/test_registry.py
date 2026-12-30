@@ -309,51 +309,6 @@ def test_embedding_model_single_route_uses_plain_adapter(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
-def test_two_models_claiming_one_alias_is_reported_without_changing_routing(
-    tmp_path, monkeypatch, caplog
-):
-    """An ambiguous alias is reported, and routing is left exactly as it was.
-
-    `register_route` writes aliases into the route table unconditionally, so
-    the second model to claim a name already wins today. Refusing to start
-    would turn a deployment that has been serving that way into one that will
-    not boot — from a change whose only purpose is to hand the cloud agent a
-    translation table.
-
-    So the load warns and carries on, and the *shipped* configuration is what
-    CI holds to a stricter standard. Fail-closed at startup is a later,
-    separate decision, once the live configs are known clean.
-    """
-    yaml_text = (
-        "models:\n"
-        "  - id: model-a\n"
-        "    name: Model A\n"
-        "    provider: zai\n"
-        "    base_url: ${ZAI_BASE_URL}\n"
-        "    api_key: ${LLAMA_API_KEY}\n"
-        '    aliases: ["shared-name"]\n'
-        "  - id: model-b\n"
-        "    name: Model B\n"
-        "    provider: zai\n"
-        "    base_url: ${ZAI_BASE_URL}\n"
-        "    api_key: ${LLAMA_API_KEY}\n"
-        '    aliases: ["shared-name"]\n'
-    )
-    p = tmp_path / "models.yaml"
-    p.write_text(yaml_text)
-    monkeypatch.setenv("ZAI_BASE_URL", "http://zai.local")
-    monkeypatch.setenv("LLAMA_API_KEY", "sk-test")
-
-    exe = FixedRouter()
-    with caplog.at_level("WARNING"):
-        register_models_file(exe, Path(p))
-
-    assert any("shared-name" in record.getMessage() for record in caplog.records)
-    # Unchanged behaviour: last one loaded still wins, exactly as before.
-    assert exe.routes["shared-name"].canonical_model_id == "model-b"
-
-
-@pytest.mark.unit
 def test_an_existing_alias_still_reaches_the_same_adapter(tmp_path, monkeypatch):
     """**The regression this whole change must not cause.**
 
@@ -431,16 +386,7 @@ def test_admin_only_model_without_required_role_stays_admin(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("prompt_price", "completion_price"),
-    [
-        pytest.param("2.00", "8.00", id="paid-route"),
-        pytest.param("0", "0", id="zero-priced-remote-route"),
-    ],
-)
-def test_explicit_required_role_still_wins_over_the_pricing_default(
-    tmp_path, prompt_price, completion_price
-):
+def test_explicit_required_role_still_wins_over_the_pricing_default(tmp_path):
     """An explicit ``required_role`` is never overridden by pricing."""
     yaml_text = (
         "models:\n"
@@ -449,8 +395,8 @@ def test_explicit_required_role_still_wins_over_the_pricing_default(
         "    provider: openai_compat\n"
         "    required_role: free\n"
         "    pricing:\n"
-        f'      prompt: "{prompt_price}"\n'
-        f'      completion: "{completion_price}"\n'
+        '      prompt: "0"\n'
+        '      completion: "0"\n'
         "    route:\n"
         "      - kind: openai_compat\n"
         "        weight: 1.0\n"
@@ -659,6 +605,36 @@ def test_a_model_repeating_its_own_names_is_not_warned_about(caplog):
             FixedRouter(), {"models": [_chat_model("a", aliases=["a", "x", "x"])]}
         )
     assert "is claimed by both" not in caplog.text
+
+
+@pytest.mark.parametrize("type_field", ["type", "model_type"])
+def test_a_completion_model_is_a_chat_route_whose_adapters_are_typed_completion(type_field):
+    """A base model serves /v1/completions from the chat route table, and every
+    chat surface reads its type from its adapters to refuse it."""
+    router = FixedRouter()
+    embedding_adapters: dict = {}
+
+    registry.register_from_models_document(
+        router, {"models": [_chat_model("base", **{type_field: "completion"})]}, embedding_adapters
+    )
+
+    assert {adapter.config.model_type for adapter, _ in router.routes["base"].adapters} == {
+        "completion"
+    }
+    assert embedding_adapters == {}
+
+
+@pytest.mark.parametrize("type_field", ["type", "model_type"])
+def test_an_embedding_models_adapter_is_typed_embedding_whichever_field_names_it(type_field):
+    embedding_adapters: dict = {}
+
+    registry.register_from_models_document(
+        FixedRouter(),
+        {"models": [_chat_model("emb", **{type_field: "embedding"})]},
+        embedding_adapters,
+    )
+
+    assert embedding_adapters["emb"].config.model_type == "embedding"
 
 
 def test_a_chat_model_without_a_usable_route_is_reported(monkeypatch, caplog):

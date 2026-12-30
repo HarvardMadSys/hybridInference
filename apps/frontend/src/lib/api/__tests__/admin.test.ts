@@ -12,6 +12,7 @@ import {
   removeProviderRoute,
   getGeoAnalytics,
   getRoutewiseDecisions,
+  listModelProviderRoutes,
   listProviderKeyProviders,
   listOpenRouterProviderOptions,
   listProviderRoutes,
@@ -883,6 +884,24 @@ describe('provider route client', () => {
     expect(String(url)).toMatch(/\/admin\/routing\/provider-routes$/);
   });
 
+  it('lists the routes of one model with its whole id encoded once', async () => {
+    const data = { model_id: 'org/chat a', strategy: 'fixed', provider_options: [], routes: [] };
+    fetchMock.mockResolvedValueOnce(Response.json(data));
+
+    expect(await listModelProviderRoutes(data.model_id)).toEqual(data);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/admin\/routing\/provider-routes\/org%2Fchat%20a$/);
+    expect(init.method ?? 'GET').toBe('GET');
+  });
+
+  it.each([
+    { model_id: 'other', routes: [] },
+    { model_id: 'wanted', routes: [{ model_id: 'other' }] },
+  ])('rejects a route snapshot for the wrong model (%j)', async (data) => {
+    fetchMock.mockResolvedValueOnce(Response.json(data));
+    await expect(listModelProviderRoutes('wanted')).rejects.toThrow(/different model/);
+  });
+
   it('listOpenRouterProviderOptions hits model endpoint discovery', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -1663,8 +1682,6 @@ describe('routewise decisions client', () => {
           range: '7d',
           bucket_seconds: 21600,
           total_requests: 512,
-          unattributed_requests: 3,
-          lp_status_counts: { optimal: 498, cheapest_fallback: 14 },
           selection_share: [
             {
               endpoint: 'minimax-fast:openrouter[wandb]-api',
@@ -1677,7 +1694,6 @@ describe('routewise decisions client', () => {
             hedge_rate: 0.1875,
             backup_won: 61,
             backup_win_rate: 0.6354,
-            median_hedge_delay_ms: 975.0,
           },
           buckets: [
             {
@@ -1695,13 +1711,10 @@ describe('routewise decisions client', () => {
 
     expect(out.bucket_seconds).toBe(21600);
     expect(out.total_requests).toBe(512);
-    expect(out.unattributed_requests).toBe(3);
-    expect(out.lp_status_counts).toEqual({ optimal: 498, cheapest_fallback: 14 });
     expect(out.selection_share[0].endpoint).toBe('minimax-fast:openrouter[wandb]-api');
     expect(out.hedge_summary.hedged).toBe(96);
     expect(out.hedge_summary.hedge_rate).toBeCloseTo(0.1875);
     expect(out.hedge_summary.backup_win_rate).toBeCloseTo(0.6354);
-    expect(out.hedge_summary.median_hedge_delay_ms).toBe(975.0);
     expect(out.buckets[0].counts['minimax-fast:openrouter[wandb]-api']).toBe(10);
     expect(out.buckets[0].hedge).toEqual({
       not_hedged: 10,

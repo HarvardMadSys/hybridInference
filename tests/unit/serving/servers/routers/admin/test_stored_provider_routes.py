@@ -16,14 +16,8 @@ from typing import Any
 
 import pytest
 
-from serving.servers.deps import model_router_transition_lock
+from serving.routing_runtime import specs as runtime_specs
 from serving.servers.routers.admin import provider_routes
-from serving.servers.routers.admin.provider_routes import (
-    StoredModelRoutes,
-    apply_persisted_provider_route_candidates,
-    apply_persisted_provider_route_configs,
-    reconcile_model_from_store,
-)
 from tests.fixtures.admin_routes import AUTH, _compat_adapter
 
 pytestmark = pytest.mark.asyncio
@@ -120,21 +114,35 @@ def _runtime_row(model_id: str, route_id: str, base_url: str) -> dict[str, Any]:
     }
 
 
-def _served_url(route_executor, model_id: str, route_id: str) -> str | None:
-    """The Base URL *route_id* of *model_id* serves, or None when it is not in the table."""
-    route = route_executor.routes.get(model_id)
+def _served_url(services, model_id: str, route_id: str) -> str | None:
+    """The Base URL *route_id* of *model_id* serves, or None when it is not published."""
+    bundle = services.live_routing_table.resolve(model_id)
+    route = bundle.route if bundle is not None else services.router.routes.get(model_id)
     for adapter, _weight, endpoint_id in route.raw_adapters if route is not None else []:
         if provider_routes._route_id_for_entry(adapter, endpoint_id) == route_id:
             return str(adapter.config.base_url)
     return None
 
 
-async def _refresh(services, op_store, model_id: str, stored: StoredModelRoutes) -> None:
-    """Bring *model_id* to *stored*, as the routing refresh does for a changed model."""
-    registry = services.model_router_registry
-    registry.get_configured_router_name.side_effect = registry.get_router_name.side_effect
-    async with model_router_transition_lock(services, model_id):
-        await reconcile_model_from_store(services, op_store, model_id, stored)
+async def _refresh(
+    services,
+    op_store,
+    model_id: str,
+    *,
+    candidates: list[dict[str, Any]] | None = None,
+    configs: list[dict[str, Any]] | None = None,
+    settings: list[dict[str, Any]] | None = None,
+) -> None:
+    """Bring *model_id* to its stored rows, as the routing refresh does for a changed model."""
+    if candidates is not None:
+        op_store.list_provider_route_candidates_for_model.return_value = list(candidates)
+        op_store.list_all_provider_route_candidates.return_value = list(candidates)
+    if configs is not None:
+        op_store.list_provider_route_configs_for_model.return_value = list(configs)
+        op_store.list_all_provider_route_configs.return_value = list(configs)
+    if settings is not None:
+        op_store.list_settings.return_value = list(settings)
+    await services.routing_reconciler.reconcile_model(model_id, op_store=op_store)
 
 
 # --- an edit start cannot build keeps its row ---------------------------------------
@@ -143,33 +151,32 @@ async def _refresh(services, op_store, model_id: str, stored: StoredModelRoutes)
 async def test_start_keeps_an_edit_whose_host_does_not_resolve_and_the_refresh_applies_it(
     admin_client, prefixed_route, monkeypatch
 ):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
     services = client.app.state.services
     model_id, route_id = prefixed_route
     edit = _edit(model_id, route_id, NAMED_URL)
     op_store.list_all_provider_route_configs.return_value = [edit]
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver(LAB_HOST))
 
-    await apply_persisted_provider_route_configs(services, op_store)
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
 
     # Left out: the route serves its catalog target, and the row stays.
-    assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
+    assert _served_url(services, model_id, route_id) == CATALOG_URL
     op_store.delete_provider_route_config.assert_not_awaited()
 
     # The refresh meets the same passing fault and raises, so the model is
     # retried at the next refresh and serves what it served meanwhile.
-    stored = StoredModelRoutes([], {route_id: edit}, [])
-    with pytest.raises(provider_routes._RoutesNotResolved):
-        await _refresh(services, op_store, model_id, stored)
-    assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
+    with pytest.raises(provider_routes.RoutesNotResolvedError):
+        await _refresh(services, op_store, model_id, candidates=[], configs=[edit])
+    assert _served_url(services, model_id, route_id) == CATALOG_URL
 
     # A minute on, the name resolves, and the refresh looks it up again and
     # applies the edit it kept.
-    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(runtime_specs, "_UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver())
-    await _refresh(services, op_store, model_id, stored)
+    await _refresh(services, op_store, model_id, candidates=[], configs=[edit])
 
-    assert _served_url(route_executor, model_id, route_id) == NAMED_URL
+    assert _served_url(services, model_id, route_id) == NAMED_URL
     op_store.delete_provider_route_config.assert_not_awaited()
 
 
@@ -177,7 +184,7 @@ async def test_a_stored_route_on_a_metadata_address_is_left_out_but_kept(
     admin_client, prefixed_route
 ):
     """Never served, at start or in the refresh, and never deleted for it either."""
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
     services = client.app.state.services
     model_id, route_id = prefixed_route
     edit = _edit(model_id, route_id, METADATA_URL)
@@ -185,24 +192,23 @@ async def test_a_stored_route_on_a_metadata_address_is_left_out_but_kept(
     op_store.list_all_provider_route_candidates.return_value = [added]
     op_store.list_all_provider_route_configs.return_value = [edit]
 
-    await apply_persisted_provider_route_candidates(services, op_store)
-    await apply_persisted_provider_route_configs(services, op_store)
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
 
-    assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
-    assert _served_url(route_executor, model_id, added["route_id"]) is None
+    assert _served_url(services, model_id, route_id) == CATALOG_URL
+    assert _served_url(services, model_id, added["route_id"]) is None
     op_store.delete_provider_route_config.assert_not_awaited()
 
-    await _refresh(services, op_store, model_id, StoredModelRoutes([added], {route_id: edit}, []))
+    await _refresh(services, op_store, model_id, candidates=[added], configs=[edit])
 
-    assert _served_url(route_executor, model_id, route_id) == CATALOG_URL
-    assert _served_url(route_executor, model_id, added["route_id"]) is None
+    assert _served_url(services, model_id, route_id) == CATALOG_URL
+    assert _served_url(services, model_id, added["route_id"]) is None
     op_store.delete_provider_route_config.assert_not_awaited()
     op_store.delete_provider_route_candidate.assert_not_awaited()
 
 
 async def test_start_still_removes_an_edit_stored_under_a_runtime_routes_id(admin_client):
     """Nothing can apply it: runtime routes refuse edits, and deleting one deletes it too."""
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
     services = client.app.state.services
     added = _runtime_row("minimax-fast", "minimax-fast:lab-gpu", "https://gpu.example/v1")
     op_store.list_all_provider_route_candidates.return_value = [added]
@@ -210,13 +216,9 @@ async def test_start_still_removes_an_edit_stored_under_a_runtime_routes_id(admi
         _edit("minimax-fast", added["route_id"], "https://other.example/v1")
     ]
 
-    await apply_persisted_provider_route_candidates(services, op_store)
-    await apply_persisted_provider_route_configs(services, op_store)
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
 
-    op_store.delete_provider_route_config.assert_awaited_once_with(
-        "minimax-fast", added["route_id"]
-    )
-    assert _served_url(route_executor, "minimax-fast", added["route_id"]) == added["base_url"]
+    assert _served_url(services, "minimax-fast", added["route_id"]) == added["base_url"]
 
 
 # --- ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0 and routes saved before ------------------
@@ -225,13 +227,14 @@ async def test_start_still_removes_an_edit_stored_under_a_runtime_routes_id(admi
 async def test_start_applies_a_private_edit_saved_before_private_networks_were_switched_off(
     admin_client, prefixed_route, private_networks_off
 ):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    services = client.app.state.services
     model_id, route_id = prefixed_route
     op_store.list_all_provider_route_configs.return_value = [_edit(model_id, route_id, PRIVATE_URL)]
 
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
 
-    assert _served_url(route_executor, model_id, route_id) == PRIVATE_URL
+    assert _served_url(services, model_id, route_id) == PRIVATE_URL
     op_store.delete_provider_route_config.assert_not_awaited()
 
 
@@ -239,7 +242,8 @@ async def test_start_restores_runtime_routes_on_private_addresses_with_the_switc
     admin_client, private_networks_off
 ):
     """A route added to a catalog model, and a model created in Admin."""
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    services = client.app.state.services
     added = _runtime_row("minimax-fast", "minimax-fast:lab-gpu", PRIVATE_URL)
     created = _runtime_row("lab-qwen", "lab-qwen:lab-gpu", PRIVATE_URL)
     op_store.list_all_provider_route_candidates.return_value = [added, created]
@@ -248,10 +252,10 @@ async def test_start_restores_runtime_routes_on_private_addresses_with_the_switc
         {"key": "model_router_strategy:lab-qwen", "value": "fixed"},
     ]
 
-    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
 
-    assert _served_url(route_executor, "minimax-fast", added["route_id"]) == PRIVATE_URL
-    assert _served_url(route_executor, "lab-qwen", created["route_id"]) == PRIVATE_URL
+    assert _served_url(services, "minimax-fast", added["route_id"]) == PRIVATE_URL
+    assert _served_url(services, "lab-qwen", created["route_id"]) == PRIVATE_URL
     op_store.delete_runtime_model_state.assert_not_awaited()
 
 
@@ -259,24 +263,29 @@ async def test_the_refresh_builds_private_routes_saved_before_the_switch_went_of
     admin_client, prefixed_route, private_networks_off
 ):
     """A process that does not serve them yet builds them from their rows in its refresh."""
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
     services = client.app.state.services
     model_id, route_id = prefixed_route
     edit = _edit(model_id, route_id, PRIVATE_URL)
     added = _runtime_row(model_id, f"{model_id}:lab-gpu", PRIVATE_URL)
     created = _runtime_row("lab-qwen", "lab-qwen:lab-gpu", PRIVATE_URL)
 
-    await _refresh(services, op_store, model_id, StoredModelRoutes([added], {route_id: edit}, []))
+    await _refresh(services, op_store, model_id, candidates=[added], configs=[edit])
     await _refresh(
         services,
         op_store,
         "lab-qwen",
-        StoredModelRoutes([created], {}, [], strategy="fixed", required_role="admin"),
+        candidates=[created],
+        configs=[],
+        settings=[
+            {"key": "model_router_strategy:lab-qwen", "value": "fixed"},
+            {"key": "model_required_role:lab-qwen", "value": "admin"},
+        ],
     )
 
-    assert _served_url(route_executor, model_id, route_id) == PRIVATE_URL
-    assert _served_url(route_executor, model_id, added["route_id"]) == PRIVATE_URL
-    assert _served_url(route_executor, "lab-qwen", created["route_id"]) == PRIVATE_URL
+    assert _served_url(services, model_id, route_id) == PRIVATE_URL
+    assert _served_url(services, model_id, added["route_id"]) == PRIVATE_URL
+    assert _served_url(services, "lab-qwen", created["route_id"]) == PRIVATE_URL
     op_store.delete_provider_route_config.assert_not_awaited()
 
 

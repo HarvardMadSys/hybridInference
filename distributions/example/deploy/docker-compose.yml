@@ -2,7 +2,7 @@ name: hybridinference-example
 
 services:
   backend:
-    container_name: ${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-backend}
+    container_name: ${EXAMPLE_BACKEND_CONTAINER_NAME:-hybridinference-example-gateway}
     environment:
       DB_ENABLED: "false"
       USER_AUTH_ENABLED: "false"
@@ -36,6 +36,9 @@ services:
       context: ../..
       dockerfile: distributions/example/fixtures/fake-openai-provider/Dockerfile
     container_name: ${EXAMPLE_PROVIDER_CONTAINER_NAME:-hybridinference-example-provider}
+    # Python as PID 1 ignores SIGTERM, so without an init every stop waited the
+    # full 10 s grace period for SIGKILL.
+    init: true
     restart: unless-stopped
     command:
       - --host

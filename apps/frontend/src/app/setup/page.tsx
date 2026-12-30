@@ -30,7 +30,7 @@ const STEPS = [
 ] as const;
 
 const SUBTITLES: Record<(typeof STEPS)[number]['kind'], string> = {
-  create: 'Create the first administrator. Only someone who can read the backend log can do this.',
+  create: 'Create the first administrator. Only someone who can read the gateway log can do this.',
   configure: 'Fill in what this deployment needs now. Everything else can wait.',
   finish: 'Almost done.',
 };
@@ -112,7 +112,7 @@ export default function SetupPage() {
         <Card>
           <h1 className="text-2xl font-bold tracking-tight text-gray-900">Setup</h1>
           <p className="mt-2 text-sm text-red-700" role="alert">
-            Could not reach the backend to check whether setup is pending: {stage.message}
+            Could not reach the gateway to check whether setup is pending: {stage.message}
           </p>
           <Button type="button" variant="secondary" className="mt-6" onClick={() => void check()}>
             Try again

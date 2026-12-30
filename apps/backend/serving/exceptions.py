@@ -18,7 +18,7 @@ from serving.utils import context as req_ctx
 from serving.utils.errors import TRUNCATED_SUFFIX
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 
 class HybridInferenceError(Exception):
@@ -33,6 +33,15 @@ class SelfDeleteRefused(Exception):
     Raised from inside the soft-delete transaction when, under the row lock,
     the account is no longer active or has become an administrator since the
     route checked it. Nothing has been changed when it is raised.
+    """
+
+
+class JoinCodeUnavailableError(Exception):
+    """The join code had no use left when the account was being created.
+
+    Raised from inside the account's transaction, so nothing was stored: the
+    code expired, was revoked, lost its tag, or gave its last use to another
+    sign-up after the route looked it up.
     """
 
 
@@ -145,6 +154,14 @@ class ProjectNotFoundError(UserFacingError):
     """The project is absent, archived, or owned by another account."""
 
 
+class ProjectLimitReachedError(UserFacingError):
+    """The account already holds as many active projects as it may."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        super().__init__(f"An account may hold at most {limit} active projects")
+
+
 class APIKeyLimitReachedError(UserFacingError):
     """The account already holds as many active API keys as it may."""
 
@@ -218,14 +235,6 @@ class AmbiguousAPIKeyError(UserFacingError):
 
     def __init__(self) -> None:
         super().__init__("The account holds several active API keys; name one by its prefix")
-
-
-class PreferencesTooLargeError(UserFacingError):
-    """A preference write would leave the account's preferences over their size bound."""
-
-    def __init__(self, limit_bytes: int):
-        self.limit_bytes = limit_bytes
-        super().__init__(f"An account's saved preferences may take at most {limit_bytes} bytes")
 
 
 #: The error ``code`` an on-demand deployment answers 503 with while the model
@@ -320,16 +329,61 @@ def is_upstream_timeout_body(body: str | None) -> bool:
 def model_queued_cause(exc: BaseException | None) -> UpstreamModelQueued | None:
     """Return the :class:`UpstreamModelQueued` behind ``exc``, if there is one.
 
-    Follows the ``__cause__`` / ``__context__`` chain: a route answers the
-    upstream's failure as an ``HTTPException`` raised from it.
+    Follows ``__cause__``: a route answers the upstream's failure as an
+    ``HTTPException`` raised from it. Not ``__context__``, which on a fallback's
+    error is the failure of the route tried before it.
     """
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         if isinstance(exc, UpstreamModelQueued):
             return exc
         seen.add(id(exc))
-        exc = exc.__cause__ or exc.__context__
+        exc = exc.__cause__
     return None
+
+
+def _refused_outright(status: object) -> bool:
+    """Whether a provider answered 4xx, having run nothing (408: it may have been running)."""
+    return isinstance(status, int) and 400 <= status < 500 and status != 408
+
+
+def mark_lost_answer(exc: BaseException, earlier: Iterable[BaseException]) -> None:
+    """Mark ``exc``, one key's failure, when an ``earlier`` key's call may have been charged.
+
+    Rotation raises only the last key's error, so what the others lost goes with
+    it. An earlier error of the gateway's own (no free slot) sent nothing.
+    """
+    if any(
+        isinstance(error, (TimeoutError, aiohttp.ClientError))
+        and (lost_answer(error) or not _refused_outright(getattr(error, "status", None)))
+        for error in earlier
+    ):
+        exc.earlier_answer_lost = True  # type: ignore[attr-defined]
+
+
+def lost_answer(exc: BaseException) -> bool:
+    """Return whether :func:`mark_lost_answer` marked ``exc``."""
+    return getattr(exc, "earlier_answer_lost", False) is True
+
+
+def upstreams_only_refused(exc: aiohttp.ClientResponseError) -> bool:
+    """Return whether every upstream attempt behind ``exc`` was answered with a refusal.
+
+    A provider that answered 4xx ran nothing. One that timed out (408, or no
+    answer) or failed may have run, and charged, before its answer was lost; the
+    attempts a router made besides the one it reports are in ``_routing``, and
+    those of the other keys of a route in :func:`mark_lost_answer`'s mark.
+    """
+    routing = getattr(exc, "_routing", None)
+    attempts = (routing.get("failed_attempts") if isinstance(routing, dict) else None) or ()
+    return (
+        _refused_outright(exc.status)
+        and not lost_answer(exc)
+        and all(
+            _refused_outright(attempt.get("status_code")) and not attempt.get("earlier_answer_lost")
+            for attempt in attempts
+        )
+    )
 
 
 # Upstream streaming faults
@@ -370,6 +424,7 @@ _GENERIC_MESSAGES_BY_STATUS: dict[int, str] = {
     400: "Invalid request",
     401: "Authentication failed",
     403: "Authentication failed",
+    413: "Request too large",
     422: "Invalid request",
     429: "Rate limit exceeded",
 }
@@ -381,6 +436,7 @@ _PROVIDER_NAME_TOKENS: tuple[str, ...] = (
     "anthropic",
     "openai",
     "openrouter",
+    "opencode",
     "deepseek",
     "minimax",
     "sglang",
@@ -517,6 +573,36 @@ def _reveals_upstream_quota(text: str) -> bool:
     return bool(_UPSTREAM_QUOTA_RE.search(normalized))
 
 
+# What names the operator's own account in an upstream's message, or says how
+# much of the account's rate limit is used. Such a message is suppressed as one
+# about a quota is. An account counts only with its id or name, in the form a
+# provider writes it: a message that merely speaks of a project, an organization
+# or a limit, or that quotes the caller's own JSON, is still shown.
+_UPSTREAM_ACCOUNT_RE = re.compile(
+    r"\b(?:"
+    # OpenAI and those that follow it: "in organization org-AbCdEfGhIjKl on
+    # tokens per min (TPM): Limit 30000, Used 29480", "Project `proj_AbCdEfGh`".
+    # An id has a digit or a capital, unlike the end of "org-specific".
+    r"(?-i:(?:org[-_]|proj_)(?=[a-z]*[A-Z0-9])[A-Za-z0-9]{8,})"
+    r"|limit \d[\d,]*, used \d"
+    # Anthropic: "your organization's rate limit of 30,000 input tokens per
+    # minute (org: 0a1b2c3d-1111-...)". Google: "project 123456789012",
+    # "project_number:123456789012".
+    r"|your organization['\u2019]s rate limit"
+    r"|(?:org(?:anization)?|team|account|projects?|project_number)(?:[ :/]|: | [(#])"
+    r"(?:\d{9,}|[0-9a-f]{8}-[0-9a-f]{4}-)"
+    # Google, by the project's name: "projects/my-project/locations/global",
+    # "Consumer 'project:my-project'", "enable billing on project #my-project".
+    r"|projects/[^/\s]+/locations/"
+    r"|consumer '?project:\S"
+    r"|(?:denied on resource|not been used in|permission to use|billing on) project \S"
+    # AWS: "arn:aws:sts::123456789012:assumed-role/gateway".
+    r"|arn:aws[a-z-]*:[^:\s]*:[^:\s]*:\d{12}"
+    r")",
+    re.IGNORECASE,
+)
+
+
 # Upstream error string shapes we know how to unwrap into a bare message.
 # Addresses on the gateway's own network, which a user is never shown
 # (``_strip_internal_addresses``): a socket address as Python prints one,
@@ -651,7 +737,8 @@ def _message_from_json(text: str) -> str | None:
     """Pull the human-readable message out of a JSON error body, if present.
 
     Handles the common OpenAI/Anthropic-style shapes:
-    ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``.
+    ``{"error": {"message": ...}}``, ``{"error": "..."}``, ``{"message": ...}``,
+    or an array that starts with one of them, which Google's APIs can send.
     Text that is not JSON has none, and neither has text nested deeper than the
     parser goes, which raises ``RecursionError``. The parser stops at about a
     thousand levels on Python 3.11 and ten thousand on 3.12 and 3.13: an
@@ -662,6 +749,8 @@ def _message_from_json(text: str) -> str | None:
         data = json.loads(text)
     except (ValueError, TypeError, RecursionError):
         return None
+    if isinstance(data, list) and data:
+        data = data[0]
     if not isinstance(data, dict):
         return None
     err = data.get("error")
@@ -836,8 +925,8 @@ def user_safe_upstream_error(
     """Return the upstream provider's message, with provider identity removed.
 
     Returns ``None`` when there is no usable message after scrubbing, or when the
-    message would reveal that the operator's own upstream account has hit a
-    quota/balance/billing limit, so callers can fall back to a generic
+    message would name the operator's own upstream account or reveal that it has
+    hit a quota/balance/billing limit, so callers can fall back to a generic
     status-based message. A message longer than :data:`_USER_SCRUB_MAX_CHARS`
     is read from its start only: a quota is looked for there and in a marker the
     cut falls in, and the start is scrubbed without what the cut leaves in
@@ -852,10 +941,11 @@ def user_safe_upstream_error(
     if not raw:
         return None
     extracted = _extract_upstream_message(raw)
-    # Never reveal that the operator's upstream account has hit a quota/balance
-    # limit — fall back to the caller's generic status-based message instead.
-    # A marker the cut falls in is read whole.
-    if _reveals_upstream_quota(extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]):
+    # Never name the operator's upstream account, or reveal that it has hit a
+    # quota/balance limit — fall back to the caller's generic status-based
+    # message instead. A marker the cut falls in is read whole.
+    head = extracted[: _USER_SCRUB_MAX_CHARS + _QUOTA_MARKER_MAX_CHARS]
+    if _reveals_upstream_quota(head) or _UPSTREAM_ACCOUNT_RE.search(head):
         return None
     msg = _scrub_start(extracted, _USER_SCRUB_MAX_CHARS, _scrub_for_user, cut=cut)
     if not msg:

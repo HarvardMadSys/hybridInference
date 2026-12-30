@@ -1,8 +1,8 @@
 """Tests for cache invalidation correctness under the auth hot path.
 
-Verifies that revoking or updating a key immediately invalidates the
-cache entry, so the next verify_api_key call sees the revocation even
-within the 30s TTL window.  Same for user status changes.
+Verifies that a user's status change or another account change invalidates
+what is cached about the account at once, within the 30s TTL window.
+``test_cache_per_account_invalidation.py`` covers which entries each write evicts.
 """
 
 from __future__ import annotations
@@ -27,10 +27,6 @@ def inner() -> MagicMock:
     store.get_auth_context_lightweight = AsyncMock()
     store.get_user_by_id = AsyncMock()
     store.get_user_preferences = AsyncMock(return_value={})
-    store.set_user_preference = AsyncMock(return_value=True)
-    store.delete_user_preference = AsyncMock(return_value=True)
-    store.set_user_preference_if_newer = AsyncMock(return_value={})
-    store.revoke_key = AsyncMock()
     store.update_user_fields = AsyncMock()
     return store
 
@@ -38,24 +34,6 @@ def inner() -> MagicMock:
 @pytest.fixture
 def cached(inner, cache) -> CachedOperationalStore:
     return CachedOperationalStore(inner, cache)
-
-
-class TestRevokeKeyInvalidation:
-    """Revoking a key must immediately invalidate cached auth context."""
-
-    async def test_revoke_clears_lightweight_cache(self, cached, inner):
-        inner.get_auth_context_lightweight.return_value = {
-            "user_id": "u1",
-            "email": "a@b.com",
-            "role": "admin",
-        }
-        await cached.get_auth_context_lightweight("key-hash")
-
-        await cached.revoke_key("u1")
-
-        inner.get_auth_context_lightweight.return_value = None
-        result = await cached.get_auth_context_lightweight("key-hash")
-        assert result is None
 
 
 class TestUserStatusChangeInvalidation:
@@ -86,27 +64,6 @@ class TestUserStatusChangeInvalidation:
             "auth cache was not invalidated after status change"
         )
 
-    async def test_role_change_also_clears_auth_cache(self, cached, inner):
-        """Promoting a user to admin must bust the auth cache immediately."""
-        key_hash = "key-for-promoted-user"
-        inner.get_auth_context_by_key_hash.return_value = {
-            "user_id": "u2",
-            "role": "user",
-        }
-        await cached.get_auth_context_by_key_hash(key_hash)
-        assert inner.get_auth_context_by_key_hash.await_count == 1
-
-        inner.get_auth_context_by_key_hash.return_value = {
-            "user_id": "u2",
-            "role": "admin",
-        }
-        await cached.update_user_fields("u2", role="admin")
-
-        await cached.get_auth_context_by_key_hash(key_hash)
-        assert inner.get_auth_context_by_key_hash.await_count == 2, (
-            "auth cache was not invalidated after role change"
-        )
-
     async def test_non_auth_field_change_does_not_clear_auth_cache(self, cached, inner):
         """Updating a field like preferences must NOT flush the auth cache."""
         key_hash = "key-for-pref-update"
@@ -121,38 +78,6 @@ class TestUserStatusChangeInvalidation:
         assert inner.get_auth_context_by_key_hash.await_count == 1, (
             "auth cache was unexpectedly flushed for a non-auth field update"
         )
-
-
-class TestUserPreferencesInvalidation:
-    """Disabled-model preference writes must invalidate auth cache."""
-
-    async def test_set_user_preference_clears_auth_caches(self, cached, inner):
-        key_hash = "key-for-disabled-model-update"
-        inner.get_auth_context_by_key_hash.return_value = {
-            "user_id": "u4",
-            "preferences": {},
-        }
-        inner.get_auth_context_lightweight.return_value = {
-            "user_id": "u4",
-            "email": "u4@example.com",
-            "role": "free",
-            "preferences": {},
-        }
-
-        await cached.get_auth_context_by_key_hash(key_hash)
-        await cached.get_auth_context_lightweight(key_hash)
-        assert inner.get_auth_context_by_key_hash.await_count == 1
-        assert inner.get_auth_context_lightweight.await_count == 1
-
-        await cached.set_user_preference("u4", "disabled_models", ["gpt-4o-mini"])
-
-        inner.get_auth_context_by_key_hash.return_value = None
-        inner.get_auth_context_lightweight.return_value = None
-        await cached.get_auth_context_by_key_hash(key_hash)
-        await cached.get_auth_context_lightweight(key_hash)
-
-        assert inner.get_auth_context_by_key_hash.await_count == 2
-        assert inner.get_auth_context_lightweight.await_count == 2
 
 
 class TestAccountChangesInvalidation:

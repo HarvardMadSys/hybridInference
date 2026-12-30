@@ -10,6 +10,8 @@ at once with ``refreshing`` set. The query itself is unchanged.
 from __future__ import annotations
 
 import asyncio
+import json
+import threading
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,6 +30,9 @@ from serving.servers.routers import admin
 from serving.servers.routers.admin import metrics
 
 pytestmark = pytest.mark.asyncio
+
+#: The view's own store, which the fixture below replaces.
+_STORED_VIEW = metrics.TTFT_SCATTER.store
 
 
 class _MemoryStore:
@@ -132,3 +137,58 @@ async def test_a_provider_gets_only_its_own_series_from_the_kept_scatter(monkeyp
     # Filtering a response leaves the kept scatter whole, and computes nothing.
     assert [m["model_id"] for m in everything["models"]] == ["a", "b", "c"]
     assert loader.await_count == 1
+
+
+async def test_the_stored_scatter_is_encoded_off_the_event_loop(monkeypatch):
+    """Up to 120,000 points: encoding them on the loop would hold up every request."""
+    stored = AsyncMock(return_value=True)
+    monkeypatch.setattr(metrics.admin_view_results, "write", stored)
+    threads = []
+    encode = AdminTtftScatterModel.model_dump_json
+
+    def recorded(self, **kwargs):
+        threads.append(threading.get_ident())
+        return encode(self, **kwargs)
+
+    monkeypatch.setattr(AdminTtftScatterModel, "model_dump_json", recorded)
+    scatter = _scatter(111)
+    scatter.models.append(scatter.models[0].model_copy(update={"provider": "q"}))
+
+    for value in (scatter, AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=[])):
+        assert await _STORED_VIEW.write(object(), value, value.generated_at, 0) is True
+
+        payload = stored.await_args.args[3]
+        assert isinstance(payload, str)
+        # What is stored is the response, without the state of the request it served.
+        assert json.loads(payload) == value.model_dump(
+            mode="json", exclude={"refreshing", "refresh_error"}
+        )
+    assert len(threads) == 2
+    assert threading.get_ident() not in threads
+
+
+async def test_a_scatter_yields_to_the_loop_between_two_series(monkeypatch):
+    now = datetime.now(UTC)
+    rows = [
+        {
+            "model_id": model_id,
+            "provider": "p",
+            "prompt_tokens": [10] * points,
+            "ttft_ms": [20] * points,
+            "cache_hit": [None] * points,
+            "timestamp": [now] * points,
+        }
+        for model_id, points in (("few", 1), ("many", 2))
+    ]
+    pool = MagicMock()
+    pool.acquire.return_value.__aenter__.return_value.fetch = AsyncMock(return_value=rows)
+
+    loading = asyncio.create_task(metrics._load_ttft_scatter(pool))
+    turns = 0
+    while not loading.done():
+        await asyncio.sleep(0)
+        turns += 1
+
+    assert turns > len(rows)
+    # The series with the most points comes first.
+    assert [m.model_id for m in loading.result().models] == ["many", "few"]

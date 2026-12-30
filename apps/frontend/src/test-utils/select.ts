@@ -30,9 +30,10 @@ export function chooseOption(name: string | RegExp, option: string | RegExp, roo
  * whose fixtures name options by value (provider ids, key ids).
  */
 export function chooseValue(trigger: HTMLElement, value: string) {
-  const option = within(openOptions(trigger))
-    .getAllByRole('option')
-    .find((candidate) => candidate.getAttribute('data-value') === value);
+  const listbox = openOptions(trigger);
+  const option = Array.from(listbox.querySelectorAll<HTMLElement>('[role="option"]')).find(
+    (candidate) => candidate.getAttribute('data-value') === value,
+  );
   if (!option) throw new Error(`No option with value "${value}" in the open list`);
   fireEvent.click(option);
   return trigger;

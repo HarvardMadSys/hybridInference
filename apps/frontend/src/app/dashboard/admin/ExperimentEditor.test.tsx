@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -382,6 +381,36 @@ describe('ExperimentEditor', () => {
     expect(within(editor).getByText(/apply to each gateway process/)).toBeInTheDocument();
   });
 
+  it('warns about a cap above the one over all experiments, and still saves it', async () => {
+    vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'candidate-b' }));
+    const editor = await openNew();
+    fillNew(editor);
+    const cap = within(editor).getByLabelText('Shadows at once');
+    const warning = () => within(editor).queryByText(/so this one never reaches/);
+
+    expect(
+      within(editor).getByText('Per process; at most 8 over all experiments.'),
+    ).toBeInTheDocument();
+    fireEvent.change(cap, { target: { value: '8' } });
+    expect(warning()).not.toBeInTheDocument();
+    // A value the field refuses gets the field's own error instead.
+    fireEvent.change(cap, { target: { value: '65' } });
+    expect(warning()).not.toBeInTheDocument();
+    fireEvent.change(cap, { target: { value: '64' } });
+    expect(warning()).toHaveTextContent('run at most 8 shadows at once per process');
+    expect(warning()).toHaveTextContent('never reaches 64');
+
+    // Shared capacity caps it at 2, below the global cap.
+    const shared = within(editor).getByRole('checkbox', { name: /shares capacity with users/ });
+    fireEvent.click(shared);
+    expect(warning()).not.toBeInTheDocument();
+    fireEvent.click(shared);
+
+    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
+    await waitFor(() => expect(savedPayloads()).toHaveLength(1));
+    expect(savedPayloads()[0].caps.max_in_flight).toBe(64);
+  });
+
   it("creates a prompt experiment, and offers it the source's own routes by weight", async () => {
     vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'concise' }));
     const editor = await openNew();
@@ -599,6 +628,10 @@ describe('ExperimentEditor', () => {
       name: 'Save and run experiment glm-candidate?',
     });
     expect(savedPayloads()[0].state).toBe('running');
+    // React shows the dialog before it runs its effects: it takes keys once Cancel has the focus.
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus(),
+    );
 
     fireEvent.keyDown(window, { key: 'Escape' });
 

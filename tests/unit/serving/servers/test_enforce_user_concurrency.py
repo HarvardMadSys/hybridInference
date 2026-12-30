@@ -8,6 +8,7 @@ isolation, including streaming-hold / disconnect / exception cleanup.
 from __future__ import annotations
 
 import asyncio
+import logging
 import types
 from typing import Any, ClassVar
 
@@ -500,8 +501,8 @@ async def test_non_exempt_embedding_model_falls_under_role_cap():
 
 
 @pytest.mark.asyncio
-async def test_concurrency_429_calls_log_rejection(monkeypatch):
-    """When a request is rejected with 429, log_rejection is fired off."""
+async def test_concurrency_429_calls_log_rejection(monkeypatch, caplog):
+    """A 429 fires off log_rejection and logs one line, which names the limit."""
     from unittest.mock import AsyncMock
 
     log_calls: list[dict] = []
@@ -529,8 +530,12 @@ async def test_concurrency_429_calls_log_rejection(monkeypatch):
         granted, _, _ = await limiter.try_acquire(user["user_id"], "free", False)
         assert granted
 
-        resp = await client.get("/probe")
+        with caplog.at_level(logging.INFO, logger="serving.servers.concurrency"):
+            resp = await client.get("/probe")
         assert resp.status_code == 429
+        [record] = [r for r in caplog.records if r.name == "serving.servers.concurrency"]
+        assert record.getMessage() == "concurrency_rejected"
+        assert (record.user_id, record.role, record.limit) == ("u1", "free", 1)
         # Yield to the event loop so the fire-and-forget create_task runs.
         await asyncio.sleep(0)
 

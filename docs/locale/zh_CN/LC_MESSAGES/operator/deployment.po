@@ -38,8 +38,8 @@ msgid "What the stack is"
 msgstr "服务栈的组成"
 
 #: ../operator/deployment.md:8
-msgid "`make up` starts three containers from `deploy/docker/docker-compose.yml`:"
-msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动三个容器："
+msgid "`make up` starts these containers from `deploy/docker/docker-compose.yml`:"
+msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动以下容器："
 
 #: ../operator/deployment.md:10
 msgid "Service"
@@ -86,6 +86,22 @@ msgstr ""
 #: ../operator/deployment.md:14
 msgid "`postgres:16.16`"
 msgstr ""
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager`"
+msgstr "`nimbus-manager`"
+
+#: ../operator/deployment.md:14
+msgid "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+msgstr "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+
+#: ../operator/deployment.md:14
+msgid "not published"
+msgstr "不发布"
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager` runs the Nimbus engines you enable in Admin and starts none by itself. `make up` leaves it out with `NIMBUS_MANAGER=0`, with a distribution and with pinned images; see [Managing Nimbus in Admin](routing.md#managing-nimbus-in-admin)."
+msgstr "`nimbus-manager` 运行你在管理后台启用的 Nimbus 引擎，自身不会启动任何引擎。设置 `NIMBUS_MANAGER=0`、使用发行版或固定镜像时，`make up` 不启动它，见[在管理后台管理 Nimbus](routing.md#managing-nimbus-in-admin)。"
 
 #: ../operator/deployment.md:14
 #, python-brace-format
@@ -253,6 +269,15 @@ msgid ""
 msgstr ""
 "网关只信任你授权的代理发来的转发请求头，并且从不改写它们；见[可信代理与客户端 IP](trusted-proxies-and-client-"
 "ips.md)。"
+
+#: ../operator/deployment.md:81
+msgid ""
+"The console itself refuses a request with more than 256 cookies (`431`; "
+"Chrome and Firefox keep at most 180 for one site) or more than 512 query "
+"parameters (`414`), and a WebSocket (`404`), which it doesn't forward."
+msgstr ""
+"控制台自身会拒绝携带超过 256 个 cookie（`431`；Chrome 和 Firefox 对一个站点最多保留 180 "
+"个）或超过 512 个查询参数（`414`）的请求，以及它不转发的 WebSocket（`404`）。"
 
 #: ../operator/deployment.md:81
 msgid "Cookies another host can set"
@@ -652,7 +677,7 @@ msgstr "在仓库根目录运行以下命令："
 #: ../operator/deployment.md:227
 msgid ""
 "`make up` and `make build` create the external volume "
-"`hybridinference_postgres_data` if needed and migrate with the backend "
+"`hybridinference_postgres_data` if needed and migrate with the gateway "
 "image before starting; `make restart` migrates nothing. Pass profiles on "
 "the command line, which outranks every env file: `make up "
 "COMPOSE_PROFILES=admin` (comma-separated). For lasting host-local choices"
@@ -660,21 +685,21 @@ msgid ""
 "`.ops.env` and uncomment what you need."
 msgstr ""
 "`make up` 和 `make build` 会在需要时创建外部卷 "
-"`hybridinference_postgres_data`，并在启动前用后端镜像执行迁移；`make restart` "
+"`hybridinference_postgres_data`，并在启动前用网关镜像执行迁移；`make restart` "
 "不执行任何迁移。在命令行上指定 profile，命令行的优先级高于所有 env 文件：`make up "
 "COMPOSE_PROFILES=admin`（逗号分隔）。要长期保留本机的选择（例如 profile 和 "
 "`PGADMIN_PUBLISH`），把 `.ops.env.example` 复制为 `.ops.env`，再取消注释需要的项。"
 
 #: ../operator/deployment.md:235
 msgid ""
-"The backend image includes the tokenizer file (tiktoken's `cl100k_base`) "
+"The gateway image includes the tokenizer file (tiktoken's `cl100k_base`) "
 "that token estimates use. A build that can't reach "
 "`openaipublic.blob.core.windows.net` only warns. The gateway then "
 "downloads the file in the background while it runs and, until it has it, "
 "estimates a token per 4 bytes of UTF-8 and sends no default output limit "
 "upstream."
 msgstr ""
-"后端镜像自带估算 token 用量所需的分词器文件（tiktoken 的 `cl100k_base`）。构建时若无法访问 "
+"网关镜像自带估算 token 用量所需的分词器文件（tiktoken 的 `cl100k_base`）。构建时若无法访问 "
 "`openaipublic.blob.core.windows.net`，只会给出警告；网关随后在运行期间于后台下载该文件，"
 "在下载完成之前按每 4 字节 UTF-8 计 1 个 token 估算，并且不向上游发送默认的输出上限。"
 
@@ -691,18 +716,16 @@ msgstr "为需要认证的推理检查设置 `GATEWAY_API_KEY`。如果发行版
 #: ../operator/deployment.md:254
 msgid ""
 "`make deploy` records what's running, pulls the pinned images, migrates "
-"with the new backend image, switches over and runs the acceptance smoke. "
+"with the new gateway image, switches over and runs the acceptance smoke. "
 "Any failure after the switch, interruption included, restores the "
 "previous images and re-runs acceptance on them."
 msgstr ""
 "`make deploy` "
-"会记录正在运行的内容，拉取固定的镜像，用新的后端镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
+"会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
 
 #: ../operator/deployment.md:258
-msgid ""
-"`make rollback` starts the recorded previous images without running their"
-" migrations."
-msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。"
+msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the accepted release again leaves that record alone."
+msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。重新部署已验收的版本不会改动这份记录。"
 
 #: ../operator/deployment.md:260
 msgid ""
@@ -1011,10 +1034,10 @@ msgstr "**Admin → Settings** 中的设置项"
 
 #: ../operator/deployment.md:346
 msgid ""
-"Nothing, unless marked **Restart required**: then **Restart backend**, or"
+"Nothing, unless marked **Restart required**: then **Restart gateway**, or"
 " `make restart s=backend`"
 msgstr ""
-"什么都不用做，除非它标有 **Restart required**：这时选择 **Restart backend**，或运行 `make "
+"什么都不用做，除非它标有 **Restart required**：这时选择 **Restart gateway**，或运行 `make "
 "restart s=backend`"
 
 #: ../operator/deployment.md:347
@@ -1181,13 +1204,13 @@ msgstr "本地推理服务器"
 
 #: ../operator/deployment.md:395
 msgid ""
-"The backend container reaches the host at `host.docker.internal` (mapped "
+"The gateway container reaches the host at `host.docker.internal` (mapped "
 "with `extra_hosts: host.docker.internal:host-gateway`). The gateway never"
 " rewrites provider URLs, so put that address in the route; a backend "
 "running on the host itself uses `localhost`. See [Adding a New Local "
 "Model](add-local-model.md)."
 msgstr ""
-"后端容器通过 `host.docker.internal` 访问主机（由 `extra_hosts: host.docker.internal"
+"网关容器通过 `host.docker.internal` 访问主机（由 `extra_hosts: host.docker.internal"
 ":host-gateway` 映射）。网关从不改写 provider URL，所以在路由中写这个地址；直接运行在主机上的后端使用 "
 "`localhost`。见[添加新的本地模型](add-local-model.md)。"
 
@@ -1302,8 +1325,8 @@ msgid "`ALERTS_ENABLED`"
 msgstr ""
 
 #: ../operator/deployment.md:464
-msgid "Turns the in-process engine on; applies after a backend restart"
-msgstr "开启进程内告警引擎；重启后端后生效"
+msgid "Turns the in-process engine on; applies after a gateway restart"
+msgstr "开启进程内告警引擎；重启网关后生效"
 
 #: ../operator/deployment.md:465
 msgid "`SLACK_ALERTS_WEBHOOK_URL`"
@@ -1332,21 +1355,24 @@ msgstr "企业微信群 webhook；同时启用失败请求检测器"
 #: ../operator/deployment.md:469
 msgid ""
 "Slack and WeCom are mutually exclusive. Webhook changes apply after a "
-"backend restart, or within about ten seconds once the `alerts.runtime` "
+"gateway restart, or within about ten seconds once the `alerts.runtime` "
 "live group is active ([Settings that apply without a "
 "restart](configuration.md#settings-that-apply-without-a-restart)). **Send"
 " test notification** saves nothing, and a URL typed there must be the "
 "platform's official HTTPS endpoint (`hooks.slack.com`, `hooks.slack-"
 "gov.com` or `qyapi.weixin.qq.com/cgi-bin/webhook/send`) so an admin "
 "session can't make the server call arbitrary addresses. A saved HTTPS URL"
-" may point elsewhere, such as a Slack-compatible Mattermost."
+" may point elsewhere, such as a Slack-compatible Mattermost. A WeCom "
+"message holds at most 4,096 bytes; a longer card says how many of its "
+"lines were cut to fit."
 msgstr ""
-"Slack 和企业微信只能二选一。webhook 的修改在重启后端后生效，或者在 `alerts.runtime` "
+"Slack 和企业微信只能二选一。webhook 的修改在重启网关后生效，或者在 `alerts.runtime` "
 "实时组启用后约十秒内生效（[无需重启即可生效的设置项](configuration.md#settings-that-apply-"
 "without-a-restart)）。**Send test notification** 不保存任何内容，在那里输入的 URL "
 "必须是该平台的官方 HTTPS 端点（`hooks.slack.com`、`hooks.slack-gov.com` 或 "
 "`qyapi.weixin.qq.com/cgi-bin/webhook/send`），这样管理员会话就不能让服务器访问任意地址。已保存的 "
-"HTTPS URL 可以指向别处，例如兼容 Slack 的 Mattermost。"
+"HTTPS URL 可以指向别处，例如兼容 Slack 的 Mattermost。企业微信的一条消息最多 4,096 "
+"字节；更长的卡片会注明为此截去了多少行。"
 
 #: ../operator/deployment.md:478
 msgid ""
@@ -1389,20 +1415,23 @@ msgstr "邮件或短信发不出去时"
 
 #: ../operator/deployment.md:497
 msgid ""
-"A failed email or SMS doesn't fail the sign-up, password reset or "
-"approval that triggered it. `outbound_delivery:<channel>:<provider>` "
-"(`rules.outbound_delivery`, on by default) pages at once when the "
-"provider refuses the gateway's settings, such as a revoked API token, and"
-" after three failures in a row in one backend process otherwise. A bounce"
-" or a suppressed address never counts. The card gives the reason, the "
-"failure count and since when. While failures continue it repeats at most "
-"hourly; it closes once a message goes out and five minutes pass without "
-"another failure. **Send test email** under **Admin → Settings → Email** "
-"shows the same reason on demand."
+"A failed email or SMS doesn't fail the sign-up, password reset, approval "
+"or phone code request that triggered it. Only a phone code that confirms "
+"a change to an account answers 503 when it can't be sent. "
+"`outbound_delivery:<channel>:<provider>` (`rules.outbound_delivery`, on "
+"by default) pages at once when the provider refuses the gateway's "
+"settings, such as a revoked API token, and after three failures in a row "
+"in one gateway process otherwise. A bounce or a suppressed address never "
+"counts. The card gives the reason, the failure count and since when. "
+"While failures continue it repeats at most hourly; it closes once a "
+"message goes out and five minutes pass without another failure. **Send "
+"test email** under **Admin → Settings → Email** shows the same reason on "
+"demand."
 msgstr ""
-"邮件或短信发送失败，不会让触发它的注册、密码重置或审批失败。`outbound_delivery:<channel>:<provider>`（`rules.outbound_delivery`，默认开启）在服务商拒绝网关的设置（例如"
+"邮件或短信发送失败，不会让触发它的注册、密码重置、审批或手机验证码请求失败。只有用于确认账号更改的手机验证码，在无法发送时会返回 "
+"503。`outbound_delivery:<channel>:<provider>`（`rules.outbound_delivery`，默认开启）在服务商拒绝网关的设置（例如"
 " API token "
-"已被吊销）时立即告警；其他情况下，同一后端进程内连续失败三次后告警。退信或被抑制的地址从不计入。告警卡片给出原因、失败次数和起始时间。失败持续期间，告警最多每小时重复一次；有消息发出、且五分钟内没有再次失败后，告警关闭。**Admin"
+"已被吊销）时立即告警；其他情况下，同一网关进程内连续失败三次后告警。退信或被抑制的地址从不计入。告警卡片给出原因、失败次数和起始时间。失败持续期间，告警最多每小时重复一次；有消息发出、且五分钟内没有再次失败后，告警关闭。**Admin"
 " → Settings → Email** 中的 **Send test email** 可以随时显示同样的原因。"
 
 #: ../operator/deployment.md:508
@@ -1443,11 +1472,11 @@ msgid ""
 "sign-in, failed sign-in or session action from an address the account "
 "hadn't used in 30 days, or the admin token acting from a new address. A "
 "session acting from an address the account never signed in from is "
-"flagged, as a stolen cookie would."
+"flagged, as a stolen cookie would. The card lists failed sign-ins last."
 msgstr ""
 "**Administrator access from a new address**（`admin_new_address`）：从该账号 30 "
 "天内没有用过的地址登录、登录失败或执行会话操作，或者管理员令牌从新地址执行操作。会话从该账号从未登录过的地址执行操作时会被标注，因为被盗的 "
-"cookie 就是这样。"
+"cookie 就是这样。卡片把失败的登录排在最后。"
 
 #: ../operator/deployment.md:529
 msgid ""
@@ -1464,15 +1493,18 @@ msgstr "账号和 key：删除账号；移除其身份验证器、手机号或�
 
 #: ../operator/deployment.md:535
 msgid ""
-"Data: exporting request logs, reading batch prompts, downloading or "
-"restoring a configuration backup."
-msgstr "数据：导出请求日志，读取批处理提示词，下载或恢复配置备份。"
+"Data: exporting request logs, reading or downloading users' batch prompts"
+" or results, downloading or restoring a configuration backup."
+msgstr "数据：导出请求日志，读取或下载用户的批处理提示词或结果，下载或恢复配置备份。"
 
 #: ../operator/deployment.md:537
 msgid ""
-"Providers and models: provider key or definition changes, creating or "
-"removing a model, adding or retargeting a route."
-msgstr "provider 和模型：修改 provider key 或 provider 定义，创建或删除模型，添加路由或改变路由目标。"
+"Providers and models: adding or removing a provider key or changing which"
+" roles it serves, provider definition changes, creating or removing a "
+"model, adding or retargeting a route."
+msgstr ""
+"provider 和模型：添加或删除 provider key，或更改它服务哪些角色；修改 provider "
+"定义；创建或删除模型；添加路由或改变路由目标。"
 
 #: ../operator/deployment.md:539
 msgid ""
@@ -1495,15 +1527,26 @@ msgstr "实验：启动实验或扩大其范围，开启实验或提高上限。
 
 #: ../operator/deployment.md:545
 msgid ""
-"Settings: alert routing, sign-in and sign-up policy, client-address "
-"trust, and any secret."
-msgstr "设置项：告警去向、登录和注册策略、客户端地址信任，以及任何机密设置项。"
+"Settings: any change that [needs "
+"confirming](configuration.md#confirming-a-security-relevant-change), such"
+" as to a secret, the model catalog, a provider's address, sign-in or "
+"sign-up policy, client-address trust or alert routing; changes to the "
+"signup allowlist; and making a [join code](join-codes.md)."
+msgstr ""
+"设置项：任何[需要确认](configuration.md#confirming-a-security-relevant-"
+"change)的修改，例如机密设置项、模型目录、provider 地址、登录或注册策略、客户端地址信任或告警去向；对注册允许列表的修改；以及创建[加入码](join-codes.md)。"
 
 #: ../operator/deployment.md:547
 msgid ""
 "An administrator's own sign-in: authenticator, recovery-code, single "
 "sign-on, email or mobile changes."
 msgstr "管理员自己的登录方式：修改身份验证器、恢复码、单点登录、邮箱或手机号。"
+
+#: ../operator/deployment.md:549
+msgid ""
+"Any change that needs confirming, when the confirmation is refused: a "
+"wrong password, too many attempts, or `ADMIN_TOKEN`, which can't confirm."
+msgstr "任何需要确认的更改，在确认被拒绝时：密码错误、尝试次数过多，或使用了无法确认的 `ADMIN_TOKEN`。"
 
 #: ../operator/deployment.md:550
 msgid ""
@@ -1623,9 +1666,9 @@ msgstr "在第一个管理员创建之前，后端拒绝所有注册，无论通
 
 #: ../operator/deployment.md:613
 msgid ""
-"Read the setup code from the backend log. It survives restarts until "
+"Read the setup code from the gateway log. It survives restarts until "
 "setup completes and is logged at every start, whatever `LOG_LEVEL` is:"
-msgstr "从后端日志中读取设置码。在设置完成之前，它跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
+msgstr "从网关日志中读取设置码。在设置完成之前，它跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
 
 #: ../operator/deployment.md:620
 msgid "Open the console; every page redirects to `/setup` until you're done."
@@ -1642,12 +1685,12 @@ msgstr ""
 
 #: ../operator/deployment.md:625
 msgid ""
-"Anyone who can read the backend log or the database can create this "
+"Anyone who can read the gateway log or the database can create this "
 "account, so keep both private. Wrong codes are limited to ten per client "
 "address per 15 minutes, but the right code always works. Afterwards you "
 "can close signup with the `signup_enabled` runtime setting."
 msgstr ""
-"能读取后端日志或数据库的人就能创建这个账号，所以两者都要保密。错误的设置码每个客户端地址每 15 "
+"能读取网关日志或数据库的人就能创建这个账号，所以两者都要保密。错误的设置码每个客户端地址每 15 "
 "分钟最多十次，但正确的设置码总能通过。之后可以用运行时设置 `signup_enabled` 关闭注册。"
 
 #: ../operator/deployment.md:630
@@ -1706,14 +1749,16 @@ msgid ""
 "(`<REFRESH_TOKEN_COOKIE_NAME>_device` without any `__Host-` or "
 "`__Secure-` prefix, valid 180 days, invalidated by changing "
 "`JWT_SECRET_KEY`) and five attempts per 15 minutes of its own, so others'"
-" guesses can't lock it out. Other browsers share their address's limits, "
-"and behind the bundled console every browser has the same address unless "
-"the gateway trusts your edge's header ([Behind the console](trusted-"
-"proxies-and-client-ips.md#behind-the-console))."
+" guesses can't lock it out. A signed-in session confirming a change with "
+"the password also has five of its own, within its address's hourly limit."
+" Other browsers share their address's limits, and behind the bundled "
+"console every browser has the same address unless the gateway trusts your"
+" edge's header ([Behind the console](trusted-proxies-and-client-ips.md"
+"#behind-the-console))."
 msgstr ""
 "曾经登录过该账号的浏览器持有一个设备 cookie（`<REFRESH_TOKEN_COOKIE_NAME>_device`，不带任何 "
 "`__Host-` 或 `__Secure-` 前缀，有效期 180 天，更改 `JWT_SECRET_KEY` 会使其失效），每 15 "
-"分钟有自己的五次尝试，别人的猜测不会把它锁住。其他浏览器共享其所在地址的限额；在自带的控制台后面，除非网关信任你边缘节点的请求头，所有浏览器的地址都相同（[在控制台之后"
+"分钟有自己的五次尝试，别人的猜测不会把它锁住。已登录的会话用密码确认更改时，也有自己的五次尝试，同时受其所在地址的每小时限额约束。其他浏览器共享其所在地址的限额；在自带的控制台后面，除非网关信任你边缘节点的请求头，所有浏览器的地址都相同（[在控制台之后"
 "](trusted-proxies-and-client-ips.md#behind-the-console)）。"
 
 #: ../operator/deployment.md:647
@@ -1850,6 +1895,16 @@ msgid ""
 msgstr ""
 "要立即控制已被攻破的管理员，请停用该账号，这会撤销它的会话和 API key。单独发送停用请求：同时把角色降为 `free` "
 "的请求会被整体拒绝，账号也不会被停用。"
+
+#: ../operator/deployment.md:723
+msgid ""
+"API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay "
+"suspended after you suspend and reactivate the account, so it can't make "
+"new ones. Send `{\"status\": \"active\"}` there to let the same keys work "
+"again, or `DELETE /admin/api-keys/{user_id}` to revoke them."
+msgstr ""
+"你用 `PATCH /admin/api-keys/{user_id}` 停用的 API key，在你停用并重新启用账号之后仍然是停用状态，账号也就不能新建 key。向该接口发送 "
+"`{\"status\": \"active\"}` 可让这些 key 重新生效，或用 `DELETE /admin/api-keys/{user_id}` 作废它们。"
 
 #: ../operator/deployment.md:723
 msgid "Roles other than `free` stay as you set them."
@@ -2138,12 +2193,12 @@ msgstr ""
 #: ../operator/deployment.md:851
 msgid ""
 "Once the database has a compatibility floor (`python -m migrations "
-"status`), never start an unlabelled backend image, even to roll back: it "
+"status`), never start an unlabelled gateway image, even to roll back: it "
 "ignores the floor and creates its own tables. `make rollback` and a "
 "failed `make deploy`'s restore refuse them."
 msgstr ""
 "数据库有了兼容下限之后（`python -m migrations "
-"status`），不要启动没有标签的后端镜像，回滚也不行：它会忽略兼容下限并自己建表。`make rollback` 和 `make "
+"status`），不要启动没有标签的网关镜像，回滚也不行：它会忽略兼容下限并自己建表。`make rollback` 和 `make "
 "deploy` 失败后的恢复都会拒绝这样的镜像。"
 
 #: ../operator/deployment.md:855

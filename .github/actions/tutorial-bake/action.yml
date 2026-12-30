@@ -1,0 +1,10 @@
+name: Build tutorial images
+description: Build both tutorial images on the current Buildx builder and load them into Docker.
+inputs:
+  mode:
+    description: Build in parallel (one Bake invocation) or serial (backend then frontend).
+    required: false
+    default: parallel
+runs:
+  using: node24
+  main: index.cjs

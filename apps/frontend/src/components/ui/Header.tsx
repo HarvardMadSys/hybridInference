@@ -111,16 +111,16 @@ export function Header() {
   for (const link of branding.navLinks) {
     links.push({ key: `nav:${link.url}`, href: link.url, label: link.label, external: true });
   }
+  if (features.rag && (state.isAuthenticated || features.ragPublic)) {
+    links.push({
+      key: 'chat',
+      href: '/chat',
+      label: t('chrome.header.docs_assistant', 'Docs Assistant'),
+      external: false,
+      prefetch: false,
+    });
+  }
   if (state.isAuthenticated) {
-    if (features.rag) {
-      links.push({
-        key: 'chat',
-        href: '/chat',
-        label: t('chrome.header.docs_assistant', 'Docs Assistant'),
-        external: false,
-        prefetch: false,
-      });
-    }
     links.push({
       key: 'dashboard',
       href: '/dashboard',

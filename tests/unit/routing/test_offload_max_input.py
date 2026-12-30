@@ -13,20 +13,19 @@ estimates at 100 tokens, over the max input of 99 most tests use.
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from routing.offload import OFFLOAD_LAST_RESORT, OffloadPolicy
 from routing.routers import AllCircuitsOpenError, FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
     upstream_slot,
 )
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -77,10 +76,18 @@ class _Route(BaseAdapter):
 
     def _record(self) -> None:
         self.calls += 1
-        ctx = req_ctx.get()
-        self.deadlines.append(ctx.get(req_ctx.UPSTREAM_QUEUE_DEADLINE, UNSET))
+        state = attempt_context.get_attempt_state()
+        self.deadlines.append(
+            state.queue_deadline
+            if attempt_context.is_attempt_field_set("queue_deadline")
+            else UNSET
+        )
         # The router's dispatch report; the first-token watch rides on it.
-        report = ctx.get(req_ctx.UPSTREAM_DISPATCH_WATCH, UNSET)
+        report = (
+            state.dispatch_watch
+            if attempt_context.is_attempt_field_set("dispatch_watch")
+            else UNSET
+        )
         self.watches.append(report if report is UNSET else report.watch)
 
     async def chat_completion(
@@ -94,7 +101,7 @@ class _Route(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._record()
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             if self.fail_with is not None:
@@ -104,12 +111,11 @@ class _Route(BaseAdapter):
             yield _chunk({"content": self.config.provider})
 
 
-def _chunk(delta: dict[str, str]) -> str:
-    payload = {
+def _chunk(delta: dict[str, str]) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 class _Policies:
@@ -159,15 +165,15 @@ async def _saturate(limiter: UpstreamConcurrencyLimiter, adapter: BaseAdapter):
     return await limiter.acquire(adapter.config.provider, KEY, base_url=adapter.config.base_url)
 
 
-async def _collect(stream) -> list[str]:
+async def _collect(stream) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
-def _content(chunks: list[str]) -> str:
-    payloads = [json.loads(chunk.removeprefix("data: ").strip()) for chunk in chunks]
+def _content(chunks: list[Any]) -> str:
     return "".join(
         (choice.get("delta") or {}).get("content") or ""
-        for payload in payloads
+        for payload in chunks
+        if isinstance(payload, dict)
         for choice in payload.get("choices") or []
     )
 

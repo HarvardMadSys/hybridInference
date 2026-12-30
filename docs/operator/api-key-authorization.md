@@ -45,7 +45,7 @@ keys are named: `app.example.org`, or `localhost:3000` when the port isn't the
 scheme's default. The model is its canonical id, and aliases follow their
 model. To reserve a model for several applications, give it one entry each. An
 entry with no application, which only an environment value can contain, keeps
-the model from everyone.
+the model from everyone but administrators.
 
 Then give the application a secret in
 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, a comma-separated list of
@@ -65,6 +65,10 @@ also left out of the public statistics and can't be used in a batch. The key
 alone isn't enough because users can read it, on the API keys page or wherever
 the application runs their code; copied elsewhere, it reaches only the
 account's unreserved models.
+
+Administrators are the exception: they reach every reserved model with any of
+their own keys, batches included, and in the console, without the application
+or its secret.
 
 Every user of the application reaches a reserved model, whatever their role,
 so you can give an internal-only model to one application's users by reserving
@@ -114,3 +118,20 @@ models, and each request revokes the account's earlier keys for that
 application. Suspend or delete such an account like any other, and the
 application gets no key for its handle; after a permanent delete, the handle
 gets a new account next time.
+
+Such an account has no email and no password. An application can offer its
+user to open it: the user then accepts the terms on the console's
+`/open-account` page and gives the account both. This needs `FRONTEND_URL`, and
+a mail service to confirm the email. Public sign-up can stay off.
+
+### Link an account the user already has
+
+If the application also signs its users in with this gateway, a user can link
+the account they already have, and the application's keys are then made on that
+one. List the application's sign-in callback in `IDENTITY_ALLOWED_REDIRECTS`,
+on the same host as the entry above. The application sends the user to
+`/authorize` with `scope=api_key`; the page says that the application will
+create an API key on the account and use its quota. The secret alone links
+nothing: the gateway needs its own signed token from that sign-in. An account
+the application had made earlier for the same user stays, with its history and
+its keys.

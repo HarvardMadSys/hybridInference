@@ -240,8 +240,8 @@ msgid "`make lint`"
 msgstr "`make lint`"
 
 #: ../developer/contributing.md
-msgid "`ruff format --check .`, `ruff check --no-fix .`, `pydocstyle`"
-msgstr "`ruff format --check .`、`ruff check --no-fix .`、`pydocstyle`"
+msgid "`ruff format --check .`, `ruff check --no-fix .`"
+msgstr "`ruff format --check .`、`ruff check --no-fix .`"
 
 #: ../developer/contributing.md
 msgid "`make test`"
@@ -270,24 +270,22 @@ msgstr "`format` + `check`"
 #: ../developer/contributing.md:164
 msgid ""
 "Nothing type-checks the backend. Ruff enforces style (line length 100, "
-"target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH` "
-"and `RUF`). pydocstyle checks Google-convention docstrings in "
-"`apps/backend` only (it skips `tests`, `.venv`, `node_modules`, "
-"`apps/frontend`, `ops` and `docs`)."
+"target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH`, "
+"`RUF` and `D`). The `D` rules check Google-convention docstrings everywhere "
+"except `tests`, `ops` and `docs`."
 msgstr ""
 "后端没有类型检查。Ruff 负责代码风格（行宽 100，目标 `py311`，规则 "
-"`E`、`W`、`F`、`I`、`UP`、`B`、`C4`、`SIM`、`TCH` 和 `RUF`）。pydocstyle 只检查 "
-"`apps/backend` 中的 Google 风格文档字符串（它跳过 "
-"`tests`、`.venv`、`node_modules`、`apps/frontend`、`ops` 和 `docs`）。"
+"`E`、`W`、`F`、`I`、`UP`、`B`、`C4`、`SIM`、`TCH`、`RUF` 和 `D`）。`D` 规则检查除 "
+"`tests`、`ops` 和 `docs` 以外所有代码的 Google 风格文档字符串。"
 
 #: ../developer/contributing.md:169
 msgid ""
-"The pre-commit hooks run ruff at the version CI uses, pydocstyle, "
+"The pre-commit hooks run ruff at the version CI uses, "
 "`gitleaks` secret scanning, the standard whitespace, YAML, JSON and TOML "
 "checks, and eslint and prettier for `apps/frontend`. `pre-commit run "
 "--all-files` runs them on the whole tree."
 msgstr ""
-"pre-commit 钩子会运行与 CI 相同版本的 ruff、pydocstyle、`gitleaks` 秘密扫描、标准的空白符以及 "
+"pre-commit 钩子会运行与 CI 相同版本的 ruff、`gitleaks` 秘密扫描、标准的空白符以及 "
 "YAML、JSON、TOML 检查，还有针对 `apps/frontend` 的 eslint 和 prettier。`pre-commit "
 "run --all-files` 会在整个仓库上运行它们。"
 
@@ -370,7 +368,7 @@ msgid ""
 "`tests/unit/` and `tests/integration/` mirror `apps/backend`: "
 "`serving/storage/` is tested in `tests/unit/serving/storage/`, and an "
 "HTTP-route test goes with its router under "
-"`tests/unit/serving/servers/routers/`. `deploy/`, `ops/` and `repo/` "
+"`tests/unit/serving/servers/routers/`. `benchmark/`, `deploy/`, `ops/` and `repo/` "
 "(documentation, repository-wide scans, the suite's helpers) cover the "
 "rest. Shared fixtures live in `tests/fixtures/`; `server_app.py` there "
 "has the app and client fixtures for the `serving/servers/` tests in both "
@@ -380,7 +378,7 @@ msgstr ""
 "`tests/unit/` 和 `tests/integration/` 与 `apps/backend` "
 "一一对应：`serving/storage/` 的测试在 `tests/unit/serving/storage/`，HTTP 路由的测试放在对应"
 " router 旁边，即 `tests/unit/serving/servers/routers/` 下。仓库其余部分由 "
-"`deploy/`、`ops/` 和 `repo/`（文档、全仓库扫描、测试套件自身的辅助代码）覆盖。共享 fixture 在 "
+"`benchmark/`、`deploy/`、`ops/` 和 `repo/`（文档、全仓库扫描、测试套件自身的辅助代码）覆盖。共享 fixture 在 "
 "`tests/fixtures/`，其中的 `server_app.py` 提供 `serving/servers/` "
 "测试在两层中都会用到的应用和客户端 fixture。`testpaths` 为 `[\"tests\", "
 "\"distributions\"]`，所以 overlay 的测试默认也会运行。"
@@ -399,18 +397,8 @@ msgstr ""
 "`from` 导入会让 ruff 把每个同名的测试参数都标记为重定义（F811）。"
 
 #: ../developer/contributing.md:213
-msgid ""
-"The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` "
-"needs no setup: it starts one container per machine (`hybridinference-"
-"test-postgres` on `127.0.0.1:54329`, data in memory), gives each checkout"
-" its own prepared database, and runs the tier with one worker per CPU, up"
-" to eight. The container and databases are kept, so a re-run takes about "
-"15 seconds."
-msgstr ""
-"`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local` "
-"无需任何准备：它为整台机器启动一个容器（`hybridinference-test-postgres`，监听 "
-"`127.0.0.1:54329`，数据保存在内存中），为每个检出目录准备一个独立的数据库，再以每个 CPU 一个 "
-"worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
+msgid "The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` needs no setup: it starts one container per machine (`hybridinference-test-postgres-16` on `127.0.0.1:54330`, data in memory), gives each checkout its own prepared database, and runs the tier with one worker per CPU, up to eight. The container and databases are kept, so a re-run takes about 15 seconds."
+msgstr "`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local` 无需任何准备：它为整台机器启动一个容器（`hybridinference-test-postgres-16`，监听 `127.0.0.1:54330`，数据保存在内存中），为每个检出目录准备一个独立的数据库，再以每个 CPU 一个 worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
 
 #: ../developer/contributing.md:228
 msgid ""
@@ -719,8 +707,8 @@ msgid "Backend Quality"
 msgstr "Backend Quality"
 
 #: ../developer/contributing.md
-msgid "`ruff format --check`, `ruff check --no-fix`, `pydocstyle`"
-msgstr "`ruff format --check`、`ruff check --no-fix`、`pydocstyle`"
+msgid "`ruff format --check`, `ruff check --no-fix`"
+msgstr "`ruff format --check`、`ruff check --no-fix`"
 
 #: ../developer/contributing.md
 msgid "Frontend Quality"
@@ -766,8 +754,9 @@ msgstr "Security Scan"
 #: ../developer/contributing.md
 msgid ""
 "`gitleaks detect` over the tree, then `pip-audit` against every exported "
-"requirement, development and documentation tools included"
-msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的全部依赖（含开发与文档工具）跑 `pip-audit`"
+"requirement, development and documentation tools and the optional Nimbus "
+"manager included"
+msgstr "对整棵代码树跑 `gitleaks detect`，再对导出的全部依赖（含开发与文档工具以及可选的 Nimbus 管理服务）跑 `pip-audit`"
 
 #: ../developer/contributing.md
 msgid "`docker-build`"
@@ -794,6 +783,15 @@ msgstr "CI Gate"
 #: ../developer/contributing.md
 msgid "aggregates the results of the jobs above into one check"
 msgstr "把上面各个 job 的结果汇总成一个检查项"
+
+#: ../developer/contributing.md:361
+msgid ""
+"CI installs the packages in `uv.lock`, as the backend image does, and "
+"fails if the file doesn't match `pyproject.toml`. After you change a "
+"dependency, run `uv lock` and commit both files."
+msgstr ""
+"CI 与后端镜像一样，安装 `uv.lock` 中的软件包；如果该文件与 `pyproject.toml` 不一致，CI 会失败。更改依赖后，请运行 `uv"
+" lock` 并提交这两个文件。"
 
 #: ../developer/contributing.md:361
 msgid ""

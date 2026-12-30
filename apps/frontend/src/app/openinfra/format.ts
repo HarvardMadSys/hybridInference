@@ -13,6 +13,40 @@ function isNumber(value: number | null | undefined): value is number {
   return typeof value === 'number' && !Number.isNaN(value);
 }
 
+type LocaleFormatters = {
+  digits: Intl.NumberFormat[];
+  twoPlaces: Intl.NumberFormat;
+  compactFormat: Intl.NumberFormat;
+  clockFormat: Intl.DateTimeFormat;
+};
+
+const formatterCache = new Map<string, LocaleFormatters>();
+
+function getLocaleFormatters(intl: string): LocaleFormatters {
+  let cached = formatterCache.get(intl);
+  if (!cached) {
+    cached = {
+      digits: [0, 1, 2].map((d) => new Intl.NumberFormat(intl, { maximumFractionDigits: d })),
+      twoPlaces: new Intl.NumberFormat(intl, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }),
+      compactFormat: new Intl.NumberFormat(intl, {
+        notation: 'compact',
+        maximumFractionDigits: 1,
+      }),
+      clockFormat: new Intl.DateTimeFormat(intl, {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+    };
+    formatterCache.set(intl, cached);
+  }
+  return cached;
+}
+
 /**
  * The page's numbers and times in the reader's language: whole and decimal
  * counts, percents, compact counts ("1.2M" / "120万"), seconds, and how long
@@ -23,15 +57,7 @@ export function useInfraFormat() {
   const t = useT();
   const intl = locale === 'zh-CN' ? 'zh-CN' : 'en-US';
   return useMemo(() => {
-    const digits = [0, 1, 2].map((d) => new Intl.NumberFormat(intl, { maximumFractionDigits: d }));
-    const twoPlaces = new Intl.NumberFormat(intl, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
-    const compactFormat = new Intl.NumberFormat(intl, {
-      notation: 'compact',
-      maximumFractionDigits: 1,
-    });
+    const { digits, twoPlaces, compactFormat, clockFormat } = getLocaleFormatters(intl);
 
     /** A number with at most `places` decimals. */
     const n = (value: number | null | undefined, places: 0 | 1 | 2 = 0): string =>
@@ -74,12 +100,7 @@ export function useInfraFormat() {
       if (!ts) return NONE;
       const d = new Date(ts);
       if (Number.isNaN(d.getTime())) return NONE;
-      return d.toLocaleTimeString(intl, {
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      });
+      return clockFormat.format(d);
     };
 
     return { t, intl, n, pct, compact, sec, ms, gb, ago, clock };

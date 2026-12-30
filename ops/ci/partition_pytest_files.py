@@ -19,6 +19,123 @@ if TYPE_CHECKING:
 DEFAULT_DURATION_SECONDS = 1.0
 DEFAULT_DURATION_PATH = Path("ops/ci/pytest-file-durations.json")
 REQUIRED_TEST_ROOTS = frozenset({"tests", "distributions"})
+TIER_CHOICES = ("all", "unit", "db")
+
+
+def _expr_has_mark(node: ast.AST, mark_name: str) -> bool:
+    """Return True if *node* references ``*.mark.<mark_name>`` or ``mark.<mark_name>``."""
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Attribute) or child.attr != mark_name:
+            continue
+        owner = child.value
+        if (isinstance(owner, ast.Attribute) and owner.attr == "mark") or (
+            isinstance(owner, ast.Name) and owner.id == "mark"
+        ):
+            return True
+    return False
+
+
+def _decorators_have_mark(decorators: Sequence[ast.expr], mark_name: str) -> bool:
+    return any(_expr_has_mark(decorator, mark_name) for decorator in decorators)
+
+
+def classify_test_file(path: Path) -> str:
+    """Classify a pytest file as ``unit``, ``db``, ``mixed``, or ``external``."""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PartitionError(f"cannot read test file {path}: {exc}") from exc
+
+    if "dbtest" not in source and "external" not in source:
+        return "unit"
+
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        # Fail safe: if a file cannot be parsed statically, keep it in both tiers
+        # so pytest's marker filter remains the source of truth.
+        return "mixed"
+
+    module_marks: list[ast.AST] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == "pytestmark"
+                for target in stmt.targets
+            ):
+                module_marks.append(stmt.value)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "pytestmark"
+            and stmt.value is not None
+        ):
+            module_marks.append(stmt.value)
+
+    if any(_expr_has_mark(expr, "external") for expr in module_marks):
+        return "external"
+    if any(_expr_has_mark(expr, "dbtest") for expr in module_marks):
+        return "db"
+
+    has_db = False
+    has_unit = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef) and stmt.name.startswith(
+            "test_"
+        ):
+            if _decorators_have_mark(stmt.decorator_list, "external"):
+                continue
+            if _decorators_have_mark(stmt.decorator_list, "dbtest"):
+                has_db = True
+            else:
+                has_unit = True
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            if _decorators_have_mark(stmt.decorator_list, "external"):
+                continue
+            if _decorators_have_mark(stmt.decorator_list, "dbtest"):
+                has_db = True
+                continue
+            methods = [
+                member
+                for member in stmt.body
+                if isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef)
+                and member.name.startswith("test_")
+            ]
+            if not methods and stmt.bases:
+                has_unit = True
+            for method in methods:
+                if _decorators_have_mark(method.decorator_list, "external"):
+                    continue
+                if _decorators_have_mark(method.decorator_list, "dbtest"):
+                    has_db = True
+                else:
+                    has_unit = True
+
+    if has_db and has_unit:
+        return "mixed"
+    if has_db:
+        return "db"
+    return "unit"
+
+
+def filter_test_files(
+    repo_root: Path,
+    test_files: Sequence[str],
+    tier: str = "all",
+) -> tuple[str, ...]:
+    """Filter discovered test files to the requested CI tier."""
+    if tier not in TIER_CHOICES:
+        raise PartitionError(f"unsupported tier: {tier!r}")
+    if tier == "all":
+        return tuple(test_files)
+
+    allowed = {"unit", "mixed"} if tier == "unit" else {"db", "mixed"}
+    selected = tuple(
+        relative for relative in test_files if classify_test_file(repo_root / relative) in allowed
+    )
+    if not selected:
+        raise PartitionError(f"no test files match tier {tier!r}")
+    return selected
 
 
 class PartitionError(ValueError):
@@ -294,6 +411,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="weight used when no usable historical duration exists",
     )
     parser.add_argument(
+        "--tier",
+        choices=TIER_CHOICES,
+        default="all",
+        help="filter discovered files by marker tier before partitioning (default: all)",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="write one test path per line here (default: stdout)",
@@ -315,7 +438,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root = args.repo_root.resolve()
         pyproject_path = _resolve_from_repo(repo_root, args.pyproject)
         duration_path = _resolve_from_repo(repo_root, args.durations)
-        test_files = discover_test_files(repo_root, pyproject_path)
+        test_files = filter_test_files(
+            repo_root,
+            discover_test_files(repo_root, pyproject_path),
+            tier=args.tier,
+        )
         durations, warning = load_duration_history(duration_path)
         shards, unknown_weight = partition_test_files(
             test_files,

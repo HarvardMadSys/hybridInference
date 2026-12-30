@@ -7,15 +7,16 @@ import traceback
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Iterable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, ParamSpec, TypeVar, cast
 from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
-from serving.stream import make_stream_chunk
+from serving.stream import StreamChunk, make_stream_chunk, new_completion_id
 from serving.utils.logging import get_logger
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 logger = get_logger(__name__)
 
@@ -58,6 +59,22 @@ def converts_client_body(convert: Callable[_P, _R]) -> Callable[_P, _R]:
             ) from exc
 
     return converted
+
+
+def estimate_request_prompt_tokens(messages: list[dict[str, Any]], tools: Any = None) -> int:
+    """Estimate the prompt a request is charged for when the upstream reports none.
+
+    All of its text, as for a cut-off request: the messages, the tool calls,
+    results and reasoning in them, and *tools*, the definitions sent along.
+    Bounded, so it may run on the event loop.
+    """
+    tool_texts: tuple[str, ...] = ()
+    if isinstance(tools, list) and tools:
+        with suppress(TypeError, ValueError, RecursionError):
+            tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    return estimate_prompt_tokens_bounded(
+        messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
+    )
 
 
 ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
@@ -174,7 +191,8 @@ class ModelConfig:
     # individual keys represent separate scarce resources, configure them as
     # separate route entries with distinct endpoint_id values instead.
     api_keys: list[str] | None = None
-    # Model type: "chat" for LLMs, "embedding" for embedding models.
+    # Model type: "chat" for LLMs, "completion" for LLMs with no chat template
+    # (base models: /v1/completions only), "embedding" for embedding models.
     model_type: str = "chat"
     # Public aliases that should also route to this adapter configuration.
     aliases: list[str] = field(default_factory=list)
@@ -228,6 +246,9 @@ class ModelConfig:
     # upstream as its value, whatever ``supported_params`` / ``reasoning_efforts``
     # say. Only adapters that forward the parameter may carry one.
     reasoning_effort_map: dict[str, str] = field(default_factory=dict)
+    strict_reasoning: bool = False
+    default_reasoning_effort: str | None = None
+    reasoning_off_mode: str = "effort_none"
     # Derived when the adapter is built. Never written into catalog documents
     # or capability overrides, and recomputed whenever the target changes.
     reasoning_effort_preset_label: str | None = None
@@ -439,6 +460,15 @@ class BaseAdapter(ABC):
     # Set by the factory; provider labels identify key pools and may differ.
     registered_kind: str | None = None
 
+    @property
+    def serves_text_completions(self) -> bool:
+        """Whether this route serves ``/v1/completions`` (``serving.protocols.text_completions``).
+
+        Only an adapter that sends the prompt to an engine's completions path
+        does; it then never receives a text completion it would serve as chat.
+        """
+        return False
+
     def __init__(self, config: ModelConfig):
         self.config = config
         self.http = AsyncHTTPClient.shared()
@@ -451,7 +481,7 @@ class BaseAdapter(ABC):
     @abstractmethod
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion request."""
         pass
 
@@ -564,31 +594,12 @@ class BaseAdapter(ABC):
         Default impl translates Anthropic -> OpenAI, calls self.chat_completion,
         translates OpenAI -> Anthropic. ``extra_headers`` is accepted for interface
         compatibility but ignored by OpenAI-backed adapters.
-
-        ``usage_sink``, when given, receives the upstream's OpenAI-shaped counts
-        under ``OPENAI_USAGE_SINK_KEY``: the reasoning count and total that the
-        Anthropic response has no field for, which the router logs and bills.
         """
-        from serving.adapters.anthropic_translator import (
-            OPENAI_USAGE_SINK_KEY,
-            ROUTING_SINK_KEY,
-            openai_response_to_anthropic,
-            openai_usage_record,
-        )
+        from serving.adapters.anthropic_translator import messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
         oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        resp = openai_response_to_anthropic(
-            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
-        )
-        if usage_sink is not None and isinstance(oai_resp, dict):
-            upstream_usage = oai_resp.get("usage")
-            if isinstance(upstream_usage, dict) and upstream_usage:
-                usage_sink[OPENAI_USAGE_SINK_KEY] = openai_usage_record(upstream_usage)
-            upstream_routing = oai_resp.get("_routing")
-            if isinstance(upstream_routing, dict) and upstream_routing:
-                usage_sink[ROUTING_SINK_KEY] = dict(upstream_routing)
-        return resp
+        return messages_from_chat(oai_resp, body, usage_sink)
 
     async def stream_messages(
         self,
@@ -598,109 +609,16 @@ class BaseAdapter(ABC):
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[bytes, None]:
-        """Anthropic Messages API streaming. Yields raw Anthropic SSE bytes.
-
-        ``usage_sink`` receives the Anthropic counts and, when the upstream
-        reported usage, its OpenAI-shaped counts under ``OPENAI_USAGE_SINK_KEY``
-        (see :meth:`messages`). Before the first event it also receives, under
-        ``INPUT_SEED_SINK_KEY``, the estimate message_start is seeded with.
-        """
-        from serving.adapters.anthropic_translator import (
-            ATTEMPT_START_SINK_KEY,
-            INPUT_SEED_SINK_KEY,
-            OPENAI_USAGE_SINK_KEY,
-            ROUTING_SINK_KEY,
-            OpenAIToAnthropicStreamTranslator,
-        )
-        from serving.utils.tokens import estimate_prompt_tokens_bounded
+        """Anthropic Messages API streaming. Yields raw Anthropic SSE bytes."""
+        from serving.adapters.anthropic_translator import stream_messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
         oai_params["stream"] = True
-        # Seed message_start.usage.input_tokens with an estimate: OpenAI streams
-        # report prompt tokens only in the final chunk, but Anthropic clients
-        # read input usage from message_start. The exact count replaces this in
-        # the terminal message_delta once the upstream reports it. Counted as
-        # count_tokens counts the request: the messages plus the serialized tool
-        # definitions, which are input too, and often most of a coding agent's
-        # prompt. Bounded, because this runs on the event loop for every
-        # streamed turn, and a full encode of a coding agent's context took tens
-        # of milliseconds there: exact up to INLINE_ESTIMATE_MAX_CHARS of text,
-        # sampled beyond.
-        tools = oai_params.get("tools")
-        try:
-            input_estimate = estimate_prompt_tokens_bounded(
-                oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
-            )
-        except Exception:
-            input_estimate = 0
-        if usage_sink is not None:
-            # A guess, not a count: declared so that a stream cut off after
-            # message_start is billed from the router's own estimate of the
-            # request rather than from this number.
-            usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
-        translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""),
-            input_tokens_estimate=input_estimate,
-            stop_sequences=body.get("stop_sequences"),
-        )
         upstream = self.stream_chat_completion(oai_messages, **oai_params)
-        # ``async for`` alone does not close the owned upstream generator when
-        # this generator is closed early (client disconnect / consumer aclose).
-        # ``aclosing`` makes the inner ``finally`` run on every exit -- normal
-        # end, upstream error, cancellation and GeneratorExit -- instead of
-        # leaving the provider stream to the event loop's finalizer.
-        async with aclosing(upstream) as upstream_iter:
-            try:
-                async for openai_chunk in upstream_iter:
-                    data = (
-                        openai_chunk.encode("utf-8")
-                        if isinstance(openai_chunk, str)
-                        else openai_chunk
-                    )
-                    frames = list(translator.feed(data))
-                    if usage_sink is not None:
-                        if translator.routing is not None:
-                            usage_sink[ROUTING_SINK_KEY] = translator.routing
-                        if translator.attempt_started_at is not None:
-                            usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
-                    for ant in frames:
-                        yield ant
-            except Exception:
-                # The upstream failed mid-stream. Emit content the translator
-                # had already received (deferred behind a tool block) before
-                # unwinding, but never run finalize(): a failed stream must not
-                # end with a fabricated message_delta/message_stop.
-                # Cancellation is a BaseException and deliberately skips this
-                # branch -- the client is gone and the upstream did not fail.
-                if usage_sink is not None and translator.routing is not None:
-                    usage_sink[ROUTING_SINK_KEY] = translator.routing
-                for ant in translator.abort():
-                    yield ant
-                raise
-            finally:
-                if usage_sink is not None and translator.routing is not None:
-                    usage_sink[ROUTING_SINK_KEY] = translator.routing
-        # Hand the accumulated usage to the router's DB-logging step. The
-        # upstream has finished and finalize() changes no count, so this is
-        # done before the terminal events are yielded: a client that leaves
-        # while they are in flight still gets its exact usage logged.
-        translator_usage = translator.usage
-        final_usage: dict[str, Any] = {
-            "input_tokens": translator_usage.get("input_tokens", 0),
-            "output_tokens": translator_usage.get("output_tokens", 0),
-        }
-        # Cache usage is optional. Materializing absent provider fields as zero
-        # would turn an unknown into a measured miss in /v1/messages logging.
-        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
-            if key in translator_usage:
-                final_usage[key] = translator_usage[key]
-        openai_usage = translator.openai_usage
-        if openai_usage is not None:
-            final_usage[OPENAI_USAGE_SINK_KEY] = openai_usage
-        if usage_sink is not None:
-            usage_sink.update(final_usage)
-        for ant in translator.finalize():
-            yield ant
+        relay = stream_messages_from_chat(upstream, body, oai_messages, oai_params, usage_sink)
+        async with aclosing(relay) as frames:
+            async for frame in frames:
+                yield frame
 
     def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Validate and clamp request parameters to provider limits.
@@ -776,8 +694,8 @@ class BaseAdapter(ABC):
         finish_reason: str | None = None,
         role: str | None = None,
         completion_id: str | None = None,
-    ) -> str:
-        """Format streaming chunk into SSE format.
+    ) -> dict[str, Any]:
+        """Build a structured streaming chunk payload.
 
         A stream passes the one ``completion_id`` it minted
         (:func:`serving.stream.new_completion_id`) to every chunk. Without one,
@@ -792,20 +710,16 @@ class BaseAdapter(ABC):
             completion_id=completion_id,
         )
 
-    def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> str:
-        """Format tool calls into OpenAI-compatible streaming chunk.
-
-        Args:
-            tool_calls: List of tool call deltas in OpenAI format
-            model: Model identifier
-
-        Returns:
-            SSE-formatted chunk containing tool_calls in delta
-        """
-        import json
-
-        chunk = {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
+    def format_tool_chunk(
+        self,
+        tool_calls: list[dict[str, Any]],
+        model: str,
+        *,
+        completion_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a structured streaming chunk containing tool_calls in delta."""
+        return {
+            "id": completion_id or new_completion_id(),
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": model,
@@ -817,7 +731,6 @@ class BaseAdapter(ABC):
                 }
             ],
         }
-        return f"data: {json.dumps(chunk)}\n\n"
 
 
 def key_pool_provider_label(config: Any) -> str:

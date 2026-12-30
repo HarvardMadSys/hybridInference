@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -54,16 +53,6 @@ const unload = () => {
 };
 
 describe('useLeaveGuard', () => {
-  it('follows the link once the administrator confirms', () => {
-    confirm.mockReturnValue(true);
-    render(<Page unsaved={1} />);
-
-    fireEvent.click(screen.getByText('Routing'));
-
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(followed).toHaveBeenCalledTimes(1);
-  });
-
   it('asks once when two editors of the page hold changes', () => {
     confirm.mockReturnValue(true);
     render(

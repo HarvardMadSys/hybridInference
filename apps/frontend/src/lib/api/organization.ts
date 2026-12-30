@@ -97,13 +97,6 @@ export interface Organization extends Money {
  */
 export type MemberLimitSource = 'member' | 'default' | 'platform' | 'none';
 
-/** What a member spent on one UTC day (`YYYY-MM-DD`). */
-export interface SpendDay extends Money {
-  day: string;
-  cost_usd: number;
-  cost?: number | null;
-}
-
 export interface OrganizationMember extends Money {
   user_id: string;
   email?: string | null;
@@ -142,8 +135,6 @@ export interface OrganizationMember extends Money {
   spent_7d?: number | null;
   spent_alltime_usd: number;
   spent_alltime?: number | null;
-  /** The spend of each of the last 7 UTC days, the oldest first, with today. */
-  spend_days: SpendDay[];
   /** The limit that applies, and which one it is. */
   monthly_limit_usd?: number | null;
   monthly_limit?: number | null;

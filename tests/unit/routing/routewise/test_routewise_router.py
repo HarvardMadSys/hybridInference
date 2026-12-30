@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
-import json
 import logging
 import threading
 import time
@@ -370,6 +369,70 @@ class TestRouteWiseRouterScaffold:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
         assert _bound_adapter(router._select_decision("test-model", {}).adapter) is api_adapter
 
+    def test_injected_worker_count_enforces_stateful_guard_without_env(self, monkeypatch):
+        """Explicit worker_count overrides env detection when validating stateful routes."""
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS", "WORKERS"):
+            monkeypatch.delenv(key, raising=False)
+
+        conc_adapter = _make_adapter(
+            provider_type="concurrency",
+            concurrency={"limit": 2},
+        )
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(conc_adapter, 1.0)])
+
+        with pytest.raises(RuntimeError, match="single backend worker"):
+            RouteWiseRouter(route_table=fr, config=RouteWiseConfig(), worker_count=2)
+
+        # Explicitly injecting worker_count=1 overrides multi-worker env vars.
+        monkeypatch.setenv("WEB_CONCURRENCY", "4")
+        router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig(), worker_count=1)
+        assert "test-model" in router.route_candidates
+
+    def test_workers_env_var_does_not_trigger_multiworker_guard(self, monkeypatch):
+        """WORKERS alone is not a worker-count env key (parity with serving.utils.workers)."""
+        from routing.dependencies import RouterBuildDependencies
+        from routing.endpoint_health import EndpointHealthRegistry
+        from routing.strategies import build_router
+        from serving.utils.workers import configured_worker_count
+
+        for key in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("WORKERS", "4")
+
+        conc_adapter = _make_adapter(
+            endpoint_id="test-model:conc",
+            provider_type="concurrency",
+            concurrency={"limit": 2},
+        )
+        quota_adapter = _make_adapter(
+            endpoint_id="test-model:quota",
+            provider_type="quota",
+            quota={"limit": 100},
+            quota_source={
+                "provider": "chutes",
+                "usage_label": "Daily requests",
+                "unit": "requests",
+            },
+        )
+        api_adapter = _make_adapter(endpoint_id="test-model:api", provider_type="on_demand")
+        fr = _FakeRouteTable()
+        fr.add("test-model", [(conc_adapter, 1.0), (quota_adapter, 1.0), (api_adapter, 1.0)])
+
+        direct_router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
+        assert "test-model" in direct_router.route_candidates
+
+        assert configured_worker_count() is None
+        deps = RouterBuildDependencies(
+            health_registry=EndpointHealthRegistry(),
+            worker_count=configured_worker_count() or 1,
+        )
+        built_router = build_router("routewise", {}, dependencies=deps)
+        assert isinstance(built_router, RouteWiseRouter)
+        assert built_router._worker_count == 1
+        built_router.attach_route_table(fr, model_scope={"test-model"})
+        assert "test-model" in built_router.route_candidates
+
     def _two_model_table(self):
         """Return a shared table holding this router's model plus a foreign one."""
         mine = _make_adapter(model_id="mine", endpoint_id="mine:api")
@@ -385,7 +448,7 @@ class TestRouteWiseRouterScaffold:
         table, mine, theirs = self._two_model_table()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         mine.stream_chat_completion = stream
         theirs.stream_chat_completion = AsyncMock(side_effect=AssertionError("probed foreign"))
@@ -427,6 +490,29 @@ class TestRouteWiseRouterScaffold:
 
         assert rebuild_depths == [1]
         assert commit_lock.depth == 0
+
+    def test_refresh_of_a_replaced_router_leaves_the_shared_pools_alone(self):
+        """Only the runtime-state owner, or a staged router, may rebuild on refresh."""
+        replaced, _conc, _api = _make_router_with_conc_and_api(concurrency_limit=4)
+        (pool_id,) = replaced.concurrency_pools
+        raised, _conc, _api = _make_router_with_conc_and_api(concurrency_limit=20)
+        owner = RouteWiseRouter(
+            config=RouteWiseConfig(),
+            runtime_state=replaced.runtime_state,
+            stage_runtime_state=True,
+        )
+        owner.attach_route_table(raised.route_table)
+
+        # The replaced router still owns the state, and a staged one may prepare its routes.
+        replaced.refresh_route_table()
+        owner.refresh_route_table()
+        assert replaced._resolve_concurrency_pool(pool_id).limit == 4
+        assert owner._staged_concurrency_limits == {pool_id: 20}
+
+        owner.activate_runtime_state()
+        replaced.refresh_route_table()
+
+        assert owner._resolve_concurrency_pool(pool_id).limit == 20
 
     def test_constructor_does_not_dispatch_to_overridden_public_refresh(self):
         route_table = _FakeRouteTable()
@@ -755,8 +841,8 @@ class TestRouteWiseLayer2:
 
         async def stream(messages, **params):
             calls.append({"messages": messages, "params": params})
-            yield 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
-            yield 'data: {"choices":[{"delta":{"reasoning":"thinking"}}]}\n\n'
+            yield {"choices": [{"delta": {"role": "assistant", "content": ""}}]}
+            yield {"choices": [{"delta": {"reasoning": "thinking"}}]}
 
         api_a.stream_chat_completion = stream
         router._endpoint_adapter = {"test-model:api-a": api_a}
@@ -802,7 +888,7 @@ class TestRouteWiseLayer2:
         router, api_a, api_b = _make_router_with_two_api()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         api_a.stream_chat_completion = stream
         api_b.config.on_demand = True
@@ -859,7 +945,7 @@ class TestRouteWiseLayer2:
         router, api_a, _api_b = _make_router_with_two_api()
 
         async def stream(_messages, **_params):
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
         api_a.stream_chat_completion = stream
         router._endpoint_adapter = {"test-model:api-a": api_a}
@@ -1174,7 +1260,7 @@ def _probe_router(
             # Hand the loop to whatever else wants to probe: without a shared
             # gate this is where a sibling's probe slips in alongside this one.
             await asyncio.sleep(0)
-            yield 'data: {"choices":[{"delta":{"content":"x"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "x"}}]}
 
     for adapter in adapters.values():
         adapter.stream_chat_completion = stream
@@ -1973,7 +2059,7 @@ class TestRouteWiseNoApiBaseline:
         async def _stream(*args, **kwargs):
             nonlocal stream_entered
             stream_entered = True
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
 
         conc.stream_chat_completion = _stream
 
@@ -1986,8 +2072,8 @@ class TestRouteWiseNoApiBaseline:
         )
         first = await stream.__anext__()
 
-        assert isinstance(first, str)
-        assert '"_routing"' in first
+        assert isinstance(first, dict)
+        assert "_routing" in first
         assert stream_entered is False
         assert _conc_pool(router).active == 1
 
@@ -2010,7 +2096,7 @@ class TestRouteWiseNoApiBaseline:
 
         async def _stream(*args, **kwargs):
             try:
-                yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+                yield {"choices": [{"delta": {"content": "hi"}}]}
                 await asyncio.Event().wait()
             finally:
                 inner_finalized.set()
@@ -2027,8 +2113,8 @@ class TestRouteWiseNoApiBaseline:
         )
         routing = await stream.__anext__()
         payload = await stream.__anext__()
-        assert '"_routing"' in routing
-        assert '"content":"hi"' in payload
+        assert isinstance(routing, dict) and "_routing" in routing
+        assert isinstance(payload, dict) and payload["choices"][0]["delta"]["content"] == "hi"
         assert pool.active == 2
 
         await stream.aclose()
@@ -2296,7 +2382,7 @@ class TestRouteWiseDecisionMetadata:
         router, quota, api = _make_router_with_quota_and_api()
 
         async def _fake_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
             yield "data: [DONE]\n\n"
 
         quota.stream_chat_completion = _fake_stream
@@ -2316,11 +2402,12 @@ class TestRouteWiseDecisionMetadata:
         # Find the routewise metadata chunk
         routewise_found = False
         for c in chunks:
-            if isinstance(c, str) and c.startswith("data: ") and "routewise" in c:
-                parsed = json.loads(c[6:])
-                assert "_routing" in parsed
-                assert "routewise" in parsed["_routing"]
-                assert parsed["_routing"]["routewise"]["selected_provider_type"] in (
+            if (
+                isinstance(c, dict)
+                and isinstance(c.get("_routing"), dict)
+                and "routewise" in c["_routing"]
+            ):
+                assert c["_routing"]["routewise"]["selected_provider_type"] in (
                     "quota",
                     "on_demand",
                 )
@@ -2351,11 +2438,11 @@ class TestRouteWiseDecisionMetadata:
         router = RouteWiseRouter(route_table=fr, config=RouteWiseConfig())
 
         async def _primary_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "partial"}}]}
             raise RuntimeError("primary stream failed mid-flight")
 
         async def _backup_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "backup"}}]}
             yield "data: [DONE]\n\n"
 
         primary.stream_chat_completion = _primary_stream
@@ -2366,7 +2453,7 @@ class TestRouteWiseDecisionMetadata:
 
         router._sample_solution = _choose_primary  # type: ignore[method-assign]
 
-        chunks: list[str] = []
+        chunks: list[Any] = []
         with pytest.raises(RuntimeError, match="primary stream failed mid-flight"):
             async for chunk in router.stream_chat_completion(
                 "test-model",
@@ -2375,8 +2462,14 @@ class TestRouteWiseDecisionMetadata:
             ):
                 chunks.append(chunk)
 
-        assert any("partial" in chunk for chunk in chunks)
-        assert not any("backup" in chunk for chunk in chunks)
+        contents = [
+            (choice.get("delta") or {}).get("content") or ""
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for choice in chunk.get("choices") or []
+        ]
+        assert any("partial" in text for text in contents)
+        assert not any("backup" in text for text in contents)
 
     @pytest.mark.asyncio
     async def test_stream_does_not_resolve_after_nonretryable_error(self):
@@ -2400,7 +2493,7 @@ class TestRouteWiseDecisionMetadata:
             yield
 
         async def _backup_stream(*args, **kwargs):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "backup"}}]}
             yield "data: [DONE]\n\n"
 
         def _choose(candidates, _solution):
@@ -2541,19 +2634,19 @@ class TestUpstreamPriorityIsNotPublished:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ("chat", "stream"))
     async def test_dispatch_publishes_no_priority(self, operation):
-        from serving.utils import context as req_ctx
+        from serving.adapters import attempt_context
 
         seen: list[Any] = []
         adapter = _make_adapter(provider="sglang", endpoint_id="test-model:local-8003")
         adapter.reports_leg_outcomes = False
 
         async def _chat(messages, **params):
-            seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
+            seen.append(attempt_context.get_attempt_state().priority)
             return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
 
         async def _stream(messages, **params):
-            seen.append(req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY))
-            yield json.dumps({"choices": [{"delta": {"content": "ok"}}]})
+            seen.append(attempt_context.get_attempt_state().priority)
+            yield {"choices": [{"delta": {"content": "ok"}}]}
 
         adapter.chat_completion = _chat
         adapter.stream_chat_completion = _stream
@@ -2850,7 +2943,6 @@ class TestRetiredPrefixCacheCostAdjustment:
     async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
         from routing.protocols import RoutingRequestOptions
         from routing.strategies import build_router
-        from serving.utils import context as req_ctx
 
         cheap = _make_adapter(
             prompt_price="0.30",
@@ -2890,43 +2982,44 @@ class TestRetiredPrefixCacheCostAdjustment:
             router._latency_profiles["test-model:dear"].record(now, 100.0)
 
         long_prefix = [{"role": "user", "content": "中文测试前缀内容 " * 600}]
-        with req_ctx.push(affinity_key="user-1"):
-            # Turn 1 explicitly runs on the dearer endpoint and records its
-            # success, which under the removed prefix-cache estimator warmed
-            # ``dear`` and discounted its Turn 2 effective cost to $0.
-            first = await router.chat_completion(
-                "test-model",
-                long_prefix,
-                routing_options=RoutingRequestOptions(
-                    preferred_endpoint_id="test-model:dear",
-                    require_target=True,
-                ),
-                session_id="sess-1",
+        # Turn 1 explicitly runs on the dearer endpoint and records its
+        # success, which under the removed prefix-cache estimator warmed
+        # ``dear`` and discounted its Turn 2 effective cost to $0.
+        first = await router.chat_completion(
+            "test-model",
+            long_prefix,
+            routing_options=RoutingRequestOptions(
+                preferred_endpoint_id="test-model:dear",
+                require_target=True,
+                affinity_key="user-1",
+            ),
+            session_id="sess-1",
+            request_id="req-1",
+        )
+        assert first["_routing"]["routewise"]["selected_endpoint"] == "test-model:dear"
+        router.record_observation(
+            RoutingObservation(
+                model_id="test-model",
+                endpoint_id="test-model:dear",
+                ttft_ms=100.0,
+                total_latency_ms=200.0,
+                token_count=100,
+                prompt_tokens=3000,
+                completion_tokens=100,
+                success=True,
                 request_id="req-1",
             )
-            assert first["_routing"]["routewise"]["selected_endpoint"] == "test-model:dear"
-            router.record_observation(
-                RoutingObservation(
-                    model_id="test-model",
-                    endpoint_id="test-model:dear",
-                    ttft_ms=100.0,
-                    total_latency_ms=200.0,
-                    token_count=100,
-                    prompt_tokens=3000,
-                    completion_tokens=100,
-                    success=True,
-                    request_id="req-1",
-                )
-            )
-            # Turn 2 lets the LP choose freely: even though dear's cached rate
-            # ($0.36/M) exceeds cheap's cold rate ($0.30/M), the removed estimator
-            # misrouted here; cold pricing must keep selecting cheap.
-            second = await router.chat_completion(
-                "test-model",
-                [*long_prefix, {"role": "user", "content": "追问一句"}],
-                session_id="sess-1",
-                request_id="req-2",
-            )
+        )
+        # Turn 2 lets the LP choose freely: even though dear's cached rate
+        # ($0.36/M) exceeds cheap's cold rate ($0.30/M), the removed estimator
+        # misrouted here; cold pricing must keep selecting cheap.
+        second = await router.chat_completion(
+            "test-model",
+            [*long_prefix, {"role": "user", "content": "追问一句"}],
+            routing_options=RoutingRequestOptions(affinity_key="user-1"),
+            session_id="sess-1",
+            request_id="req-2",
+        )
 
         meta = second["_routing"]["routewise"]
         assert meta["selected_endpoint"] == "test-model:cheap"
@@ -2946,8 +3039,6 @@ class TestRetiredPrefixCacheCostAdjustment:
 
     @pytest.mark.asyncio
     async def test_stream_cancellation_and_fallback_work_without_prefix_cache_state(self):
-        import json
-
         import aiohttp
 
         primary = _make_adapter(
@@ -2969,8 +3060,8 @@ class TestRetiredPrefixCacheCostAdjustment:
         async def _ok_stream(messages, **params):
             nonlocal backup_calls
             backup_calls += 1
-            yield 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-            yield 'data: {"choices":[{"delta":{"content":" there"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "hi"}}]}
+            yield {"choices": [{"delta": {"content": " there"}}]}
             yield "data: [DONE]\n\n"
 
         primary.stream_chat_completion = _fail_stream
@@ -2995,12 +3086,16 @@ class TestRetiredPrefixCacheCostAdjustment:
             )
         ]
         assert (primary_calls, backup_calls) == (1, 1)
-        assert any('"content":"hi"' in chunk for chunk in chunks)
-        assert any('"content":" there"' in chunk for chunk in chunks)
-        routing_frames = [
-            json.loads(chunk.removeprefix("data: "))["_routing"]
+        contents = [
+            (choice.get("delta") or {}).get("content") or ""
             for chunk in chunks
-            if chunk.startswith("data: {") and '"_routing"' in chunk
+            if isinstance(chunk, dict)
+            for choice in chunk.get("choices") or []
+        ]
+        assert "hi" in contents
+        assert " there" in contents
+        routing_frames = [
+            chunk["_routing"] for chunk in chunks if isinstance(chunk, dict) and "_routing" in chunk
         ]
         assert routing_frames[-1]["fallback"] is True
         assert routing_frames[-1]["failed_attempts"][0]["endpoint_id"] == "test-model:p1"
@@ -3012,7 +3107,7 @@ class TestRetiredPrefixCacheCostAdjustment:
         async def _slow_stream(messages, **params):
             upstream_started.set()
             try:
-                yield 'data: {"choices":[{"delta":{"content":"first-token"}}]}\n\n'
+                yield {"choices": [{"delta": {"content": "first-token"}}]}
                 await asyncio.Event().wait()
             finally:
                 upstream_closed.set()
@@ -3022,9 +3117,12 @@ class TestRetiredPrefixCacheCostAdjustment:
             "test-model", [{"role": "user", "content": "cancel me"}], session_id="s1"
         )
         lead_chunk = await gen.__anext__()
-        assert '"_routing"' in lead_chunk
+        assert isinstance(lead_chunk, dict) and "_routing" in lead_chunk
         payload_chunk = await gen.__anext__()
-        assert '"content":"first-token"' in payload_chunk
+        assert (
+            isinstance(payload_chunk, dict)
+            and payload_chunk["choices"][0]["delta"]["content"] == "first-token"
+        )
         assert upstream_started.is_set()
         await gen.aclose()
         await asyncio.wait_for(upstream_closed.wait(), timeout=1.0)

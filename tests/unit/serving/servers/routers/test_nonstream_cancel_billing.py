@@ -11,6 +11,7 @@ limiter's ``report_sent``), and logged as 504, or as 499 when the client left.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,11 +28,13 @@ from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.timeout import TimeoutMiddleware
-from serving.servers.routers import anthropic_messages, completions, embeddings, responses
+from serving.servers.routers import completions, responses
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.spend_ledger import ledger_for
 from serving.storage.utils import calculate_cost
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.batch_targets import EMBED, _owner, _setup
+from tests.fixtures.cost_increments import written_costs
 from tests.fixtures.embeddings_app import _build_app, _CapturingLogger, _CapturingOpStore
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
@@ -122,13 +125,17 @@ async def _logged_row(log_store: Any) -> dict[str, Any]:
     raise AssertionError("no request log row was written")
 
 
+#: The counters keep six places of a dollar, half a unit of the last away at most.
+_COUNTED_TO = 5.1e-7
+
+
 async def _charged(store: AsyncMock, tasks: set[asyncio.Task[Any]]) -> float | None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     await asyncio.sleep(0.01)
-    if not store.increment_user_cost.await_count:
+    if not store.increment_user_costs.await_count:
         return None
-    return float(store.increment_user_cost.await_args.args[1])
+    return float(written_costs(store)[-1].cost_usd)
 
 
 async def test_a_request_cut_off_before_it_was_sent_is_logged_but_not_billed(
@@ -178,7 +185,7 @@ async def test_a_reply_already_given_is_billed_with_the_retry_cut_off(monkeypatc
     assert row["usage"]["completion_tokens"] == 50
     assert row["usage"]["prompt_tokens"] > 1_000 + 10_000
     charged = await _charged(store, tracker._background_tasks)
-    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
+    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO)
 
 
 async def test_a_client_that_leaves_after_dispatch_is_billed_and_logged_as_499(
@@ -198,8 +205,48 @@ async def test_a_client_that_leaves_after_dispatch_is_billed_and_logged_as_499(
     assert row["status_code"] == 499
     assert row["metadata"]["terminal_state"] == "client_disconnect"
     assert await _charged(store, tracker._background_tasks) == pytest.approx(
-        calculate_cost(row["usage"], row["pricing"])
+        calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO
     )
+
+
+async def test_a_request_cut_off_is_billed_for_its_tool_calls(monkeypatch, mock_log_store):
+    """A tool call's arguments are input as the messages' text is."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, store, tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    call = {"id": "c1", "type": "function", "function": {"name": "edit", "arguments": PROMPT}}
+    messages = [
+        {"role": "user", "content": "Shorten the notes."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        response = await client.post("/v1/chat/completions", json=_chat(messages=messages))
+
+    assert response.status_code == 504
+    row = await _logged_row(mock_log_store)
+    assert row["usage"]["prompt_tokens"] == pytest.approx(estimate_text_tokens(PROMPT), rel=0.05)
+    assert await _charged(store, tracker._background_tasks) == pytest.approx(
+        calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO
+    )
+
+
+async def test_a_request_cut_off_pays_for_its_tool_definitions_as_written(
+    monkeypatch, mock_log_store
+):
+    """Not for the escapes of a description outside ASCII, which no upstream reads."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, _store, _tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    function = {"name": "weather", "description": "查询一个城市的天气预报。" * 100}
+    tools = [{"type": "function", "function": function}]
+    messages = [{"role": "user", "content": "hi"}]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        await client.post("/v1/chat/completions", json=_chat(messages=messages, tools=tools))
+
+    row = await _logged_row(mock_log_store)
+    as_written = estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
+    assert row["usage"]["prompt_tokens"] == pytest.approx(as_written, rel=0.05)
 
 
 async def test_a_responses_request_the_deadline_cuts_off_after_dispatch_is_billed(
@@ -221,7 +268,7 @@ async def test_a_responses_request_the_deadline_cuts_off_after_dispatch_is_bille
     assert (row["status_code"], row["metadata"]["terminal_state"]) == (504, "request_timeout")
     charged = await _charged(store, tracker._background_tasks)
     assert charged
-    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
+    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO)
 
 
 async def test_a_batch_attempt_cut_off_at_its_deadline_is_left_to_the_batch_worker():
@@ -232,7 +279,7 @@ async def test_a_batch_attempt_cut_off_at_its_deadline_is_left_to_the_batch_work
     log_store = MagicMock()
     log_store.log_request = AsyncMock()
     op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
+    op_store.increment_user_costs = AsyncMock()
     services = AppServices(router=router, log_store=log_store, operational_store=op_store)
     app = FastAPI()
     app.state.services = services
@@ -258,7 +305,7 @@ async def test_a_batch_attempt_cut_off_at_its_deadline_is_left_to_the_batch_work
     assert result.status_code == 504
     assert result.cost_status == "unknown"
     await asyncio.sleep(0.05)
-    op_store.increment_user_cost.assert_not_awaited()
+    op_store.increment_user_costs.assert_not_awaited()
     log_store.log_request.assert_not_awaited()
 
 
@@ -299,9 +346,10 @@ async def test_a_messages_request_the_deadline_cuts_off_after_dispatch_is_billed
     prompt_tokens = row["usage"]["prompt_tokens"]
     assert prompt_tokens > 10_000
     assert row["usage"]["completion_tokens"] == 0
-    charged = await _charged(mock_operational_store, set(anthropic_messages._cost_increment_tasks))
-    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
-    assert charged == pytest.approx(prompt_tokens * 0.6 / 1_000_000)
+    await ledger_for(mock_operational_store).flush()
+    charged = await _charged(mock_operational_store, set())
+    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO)
+    assert charged == pytest.approx(prompt_tokens * 0.6 / 1_000_000, abs=_COUNTED_TO)
 
 
 class _SlowEmbedder:
@@ -350,7 +398,7 @@ async def _embed_past_the_deadline(
             headers={"X-Probe": "synthetic"} if app_options else None,
         )
     assert response.status_code == 504
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
     return logger, store.increments
 
 
@@ -366,8 +414,10 @@ async def test_an_embedding_the_deadline_cuts_off_is_billed_and_logged(payload):
     assert row["usage"]["prompt_tokens"] == pytest.approx(exact, rel=0.1)
     ((user, charged),) = increments
     assert user == "user-emb"
-    assert charged == pytest.approx(row["usage"]["prompt_tokens"] * 1.0 / 1_000_000)
-    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
+    assert charged == pytest.approx(
+        row["usage"]["prompt_tokens"] * 1.0 / 1_000_000, abs=_COUNTED_TO
+    )
+    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]), abs=_COUNTED_TO)
 
 
 async def test_an_embedding_cut_off_before_it_was_sent_is_logged_but_not_billed():
@@ -391,7 +441,7 @@ async def test_a_cut_off_embedding_is_priced_at_the_fallback_in_flight():
     ((_, row),) = logger.calls
     assert (row["provider"], row["metadata"]["endpoint_id"]) == ("up", "emb-model:up")
     ((_, charged),) = increments
-    assert charged == pytest.approx(row["usage"]["prompt_tokens"] * 2 / 1_000_000)
+    assert charged == pytest.approx(row["usage"]["prompt_tokens"] * 2 / 1_000_000, abs=_COUNTED_TO)
 
 
 async def test_a_cut_off_embedding_probe_is_billed_but_its_row_stays_suppressed():
@@ -412,7 +462,7 @@ async def test_an_embedding_whose_client_left_is_billed_and_logged_as_499():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    await asyncio.gather(*embeddings._increment_tasks)
+    await ledger_for(store).flush()
 
     ((_, row),) = logger.calls
     assert (row["status_code"], row["metadata"]["terminal_state"]) == (499, "client_disconnect")
@@ -435,5 +485,5 @@ async def test_a_batch_embedding_cut_off_at_its_deadline_is_left_to_the_batch_wo
 
     assert (result.status_code, result.cost_status) == (504, "unknown")
     await asyncio.sleep(0.05)
-    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.operational_store.increment_user_costs.assert_not_awaited()
     services.log_store.log_request.assert_not_awaited()

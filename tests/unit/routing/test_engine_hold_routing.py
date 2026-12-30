@@ -16,7 +16,7 @@ wants.
 from __future__ import annotations
 
 import asyncio
-import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -24,6 +24,7 @@ import pytest
 from routing.offload import OFFLOAD_QUEUE_WAIT, OffloadPolicy
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.dispatch_watch import report_first_token
 from serving.adapters.upstream_limiter import (
@@ -33,7 +34,6 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
     upstream_slot,
 )
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -83,14 +83,14 @@ class _Engine(BaseAdapter):
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
     ) -> dict[str, Any]:
-        self.holds.append(req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD))
+        self.holds.append(attempt_context.get_attempt_state().engine_hold)
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             return self.format_response(content="engine", model=MODEL)
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
-        self.holds.append(req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD))
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
+        self.holds.append(attempt_context.get_attempt_state().engine_hold)
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             answered = asyncio.Event()
             self.answers.append(answered)
@@ -138,21 +138,20 @@ class _OffloadRoute(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls += 1
-        self.holds.append(req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD))
+        self.holds.append(attempt_context.get_attempt_state().engine_hold)
         if self.fail_with is not None:
             raise self.fail_with
         yield _chunk({"content": "offload"})
         yield _chunk({}, finish_reason="stop")
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 class _Policies:
@@ -198,7 +197,7 @@ def _first_draw_wins(monkeypatch):
     monkeypatch.setattr("random.random", lambda: 0.0)
 
 
-async def _collect(stream) -> list[str]:
+async def _collect(stream) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
@@ -207,23 +206,25 @@ def _stream(
     role: str,
     options: RoutingRequestOptions | None = None,
     messages: list[dict[str, str]] = MESSAGES,
-) -> asyncio.Task[list[str]]:
+) -> asyncio.Task[list[Any]]:
     """Start one caller's stream in a task of its own, as the serving layer runs one."""
 
-    async def run() -> list[str]:
-        with req_ctx.push(**{req_ctx.USER_ROLE: role}):
-            return await _collect(
-                router.stream_chat_completion(MODEL, messages, routing_options=options)
-            )
+    async def run() -> list[Any]:
+        opts = (
+            replace(options, caller_role=role)
+            if options is not None
+            else RoutingRequestOptions(caller_role=role)
+        )
+        return await _collect(router.stream_chat_completion(MODEL, messages, routing_options=opts))
 
     return asyncio.create_task(run())
 
 
-def _payloads(chunks: list[str]) -> list[dict[str, Any]]:
-    return [json.loads(chunk.removeprefix("data: ").strip()) for chunk in chunks]
+def _payloads(chunks: list[Any]) -> list[dict[str, Any]]:
+    return [chunk for chunk in chunks if isinstance(chunk, dict)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     return "".join(
         (choice.get("delta") or {}).get("content") or ""
         for payload in _payloads(chunks)
@@ -231,7 +232,7 @@ def _content(chunks: list[str]) -> str:
     )
 
 
-def _routing(chunks: list[str]) -> list[dict[str, Any]]:
+def _routing(chunks: list[Any]) -> list[dict[str, Any]]:
     return [payload["_routing"] for payload in _payloads(chunks) if "_routing" in payload]
 
 
@@ -280,8 +281,9 @@ async def test_a_response_that_arrives_whole_is_never_held():
     engine = _Engine()
     router = _router(engine, _OffloadRoute(), limit=1)
 
-    with req_ctx.push(**{req_ctx.USER_ROLE: "free"}):
-        response = await router.chat_completion(MODEL, MESSAGES)
+    response = await router.chat_completion(
+        MODEL, MESSAGES, routing_options=RoutingRequestOptions(caller_role="free")
+    )
 
     assert response["choices"][0]["message"]["content"] == "engine"
     assert engine.holds == [None]

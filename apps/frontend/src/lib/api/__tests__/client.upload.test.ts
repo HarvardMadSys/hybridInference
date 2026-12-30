@@ -1,7 +1,22 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Client = typeof import('../client');
+
+function makeStorage() {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+  };
+}
 
 const API = 'https://console.example';
 
@@ -59,8 +74,9 @@ let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(async () => {
   vi.resetModules();
+  vi.stubGlobal('sessionStorage', makeStorage());
+  vi.stubGlobal('window', new EventTarget());
   client = await import('../client');
-  sessionStorage.clear();
   fetchMock = vi.fn();
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('XMLHttpRequest', FakeXhr);

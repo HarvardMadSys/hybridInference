@@ -22,9 +22,17 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from fastapi import APIRouter, FastAPI
+
 from serving.servers.routers.agent_grants import router as grants_router
 from serving.servers.routers.internal_lookups import router as lookups_router
-from serving.servers.routers.research import router as research_router
+from serving.servers.routers.research import platform_router
+
+# The distribution chooses the resources. The gateway owns the prefix,
+# forwarding and credential for all of them.
+example = APIRouter()
+example.add_api_route("/experiments/{example_id}/pairs", lambda: None)
+research_router = platform_router(example)
 
 FRONTEND = Path(__file__).resolve().parents[5] / "apps" / "frontend"
 NEXT_CONFIG = FRONTEND / "next.config.js"
@@ -104,8 +112,11 @@ def _rewrite_sources() -> list[list[str]]:
 
 
 def _internal_paths() -> list[str]:
-    paths = set()
-    for router in (grants_router, lookups_router, research_router):
+    app = FastAPI()
+    app.include_router(research_router)
+    paths = set(app.openapi()["paths"])
+    assert "/internal/research/experiments/{example_id}/pairs" in paths
+    for router in (grants_router, lookups_router):
         for route in router.routes:
             # Already absolute: FastAPI applies the router's prefix when the
             # route is registered, so prepending it again doubles it — and the
@@ -161,11 +172,12 @@ def test_every_internal_route_carries_the_dispatch_token() -> None:
 def test_every_research_route_carries_the_research_credential() -> None:
     """The research API is forwarded whole, so its router must guard every route.
 
-    Its credential is the research platform's own, not the dispatch token: the
+    Experiments are opt-in, so the feature gate runs before the research
+    platform's own credential check; neither is the dispatch token, so the
     one cannot reach the other's routes.
     """
     names = [dependency.dependency.__name__ for dependency in research_router.dependencies]
-    assert names == ["require_research_platform"], (
-        f"{research_router.prefix} no longer guards every route with the research "
-        "credential at the router level, but its paths are forwarded from the public origin"
+    assert names == ["require_feature_enabled", "require_research_platform"], (
+        f"{research_router.prefix} no longer guards every route with the feature gate and "
+        "research credential at the router level, but its paths are forwarded from the public origin"
     )

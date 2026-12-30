@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 import aiohttp
 import pytest
 
+from serving.adapters.base import ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.observability.alert_rules import _is_failed_request
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.request_id import RequestIdMiddleware
@@ -30,6 +32,7 @@ from tests.fixtures.embeddings_app import (
     _ok_response,
     _post,
 )
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -179,6 +182,8 @@ async def test_synthetic_probe_not_logged_but_still_billed():
     assert logger.calls == []
     # ...but still billed (5 prompt tokens * $1.0 / 1M).
     assert op_store.increments == [("user-emb", pytest.approx(5 * 1.0 / 1_000_000))]
+    # To the key as well as to the account.
+    assert op_store.key_ids == [9]
 
 
 @pytest.mark.asyncio
@@ -324,6 +329,28 @@ async def test_embeddings_upstream_401_is_attributed_logged_and_counted(caplog):
     _, log_data = log_stub.calls[0]
     assert log_data["status_code"] == 401
     assert log_data["provider"] == "local-embed"
+
+
+@pytest.mark.asyncio
+async def test_embeddings_answered_with_a_web_page_is_a_502(monkeypatch):
+    """A 200 that is not JSON is an upstream fault, not a 200 with an error body."""
+    answer_with_a_web_page(monkeypatch)
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="emb-model",
+            name="emb-model",
+            provider="p",
+            base_url="https://emb.invalid/v1",
+            model_type="embedding",
+            api_key="k",
+        )
+    )
+    log_stub = _CapturingLogger()
+
+    resp = await _post(_build_app(adapter, log_stub), {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == 502
+    assert log_stub.calls[0][1]["status_code"] == 502
 
 
 @pytest.mark.asyncio

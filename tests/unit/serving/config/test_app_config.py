@@ -427,7 +427,10 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     import routing.prefill_load as prefill_load
     import routing.routers as routers
     from serving.adapters import openai_compat
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import (
+        preparation as messages_preparation,
+        streaming as messages_streaming,
+    )
 
     app_config._apply(
         {
@@ -452,17 +455,135 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     # A tracker built before the change follows it too.
     assert prefill_load.PrefillLoadTracker().is_elephant(1000)
     assert openai_compat._COMPLETION_TIMEOUT_S == 42.0
-    assert anthropic_messages._MAX_STREAM_IDLE == 100
+    assert messages_streaming._MAX_STREAM_IDLE == 100
     # Never less head room for the first frame than for the stream.
-    assert anthropic_messages._MAX_FIRST_FRAME_IDLE == 100
-    assert anthropic_messages._SMALL_MAXTOK_THRESHOLD == 0
+    assert messages_streaming._MAX_FIRST_FRAME_IDLE == 100
+    assert messages_preparation._SMALL_MAXTOK_THRESHOLD == 0
 
     app_config.reset_state()
 
     assert routers.AFFINITY_ENABLED is True
     assert prefill_load.ELEPHANT_TOKENS == 200_000
     assert openai_compat._COMPLETION_TIMEOUT_S == 600.0
-    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert messages_streaming._MAX_STREAM_IDLE == 240
+
+
+def test_endpoint_health_settings_sync_from_app_config_and_fallback_to_env(
+    config_env, monkeypatch
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "4")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "15")
+
+    app_config._apply(
+        {
+            "CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "7"),
+            "ROUTER_HEALTH_EWMA_ALPHA": row("ROUTER_HEALTH_EWMA_ALPHA", "0.25"),
+        },
+        boot=True,
+    )
+
+    cb = endpoint_health._CircuitBreaker("ep:1")
+    health = endpoint_health._ProviderHealth("ep:1")
+    # DB-backed row wins over environment; unset DB key still falls back to live env.
+    assert cb.failure_threshold == 7
+    assert cb.cooldown_seconds == 15.0
+    assert health.alpha == 0.25
+
+    app_config.reset_state()
+
+    cb_after_reset = endpoint_health._CircuitBreaker("ep:1")
+    health_after_reset = endpoint_health._ProviderHealth("ep:1")
+    assert cb_after_reset.failure_threshold == 4
+    assert cb_after_reset.cooldown_seconds == 15.0
+    assert health_after_reset.alpha == 0.1
+
+
+@pytest.mark.parametrize(
+    ("key", "db_value", "attr_owner", "attr_name", "expected"),
+    [
+        ("ROUTER_HEALTH_EWMA_ALPHA", "0.25", "health", "alpha", 0.25),
+        ("CIRCUIT_FAILURE_THRESHOLD", "7", "breaker", "failure_threshold", 7),
+        ("CIRCUIT_COOLDOWN_SECONDS", "45.5", "breaker", "cooldown_seconds", 45.5),
+        ("CIRCUIT_MIN_AVAILABILITY", "0.85", "breaker", "min_availability", 0.85),
+        ("CIRCUIT_CALLER_WINDOW_SECONDS", "120.0", "breaker", "caller_window_seconds", 120.0),
+    ],
+)
+def test_endpoint_health_db_override_precedence_over_invalid_env_all_fields(
+    config_env,
+    monkeypatch,
+    key: str,
+    db_value: str,
+    attr_owner: str,
+    attr_name: str,
+    expected: int | float,
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    monkeypatch.setenv(key, "not-a-number")
+    app_config._apply({key: row(key, db_value)}, boot=True)
+
+    registry = endpoint_health.EndpointHealthRegistry()
+    registry.ensure("ep")
+    target = registry._health["ep"] if attr_owner == "health" else registry._circuits["ep"]
+    assert getattr(target, attr_name) == expected
+
+
+def test_endpoint_health_all_five_db_overrides_survive_all_invalid_env_vars(
+    config_env, monkeypatch
+) -> None:
+    import routing.endpoint_health as endpoint_health
+
+    for key in (
+        "ROUTER_HEALTH_EWMA_ALPHA",
+        "CIRCUIT_FAILURE_THRESHOLD",
+        "CIRCUIT_COOLDOWN_SECONDS",
+        "CIRCUIT_MIN_AVAILABILITY",
+        "CIRCUIT_CALLER_WINDOW_SECONDS",
+    ):
+        monkeypatch.setenv(key, "invalid")
+
+    app_config._apply(
+        {
+            "ROUTER_HEALTH_EWMA_ALPHA": row("ROUTER_HEALTH_EWMA_ALPHA", "0.2"),
+            "CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "9"),
+            "CIRCUIT_COOLDOWN_SECONDS": row("CIRCUIT_COOLDOWN_SECONDS", "12.5"),
+            "CIRCUIT_MIN_AVAILABILITY": row("CIRCUIT_MIN_AVAILABILITY", "0.65"),
+            "CIRCUIT_CALLER_WINDOW_SECONDS": row("CIRCUIT_CALLER_WINDOW_SECONDS", "90.0"),
+        },
+        boot=True,
+    )
+
+    registry = endpoint_health.EndpointHealthRegistry()
+    registry.ensure("ep")
+    assert registry._health["ep"].alpha == 0.2
+    assert registry._circuits["ep"].failure_threshold == 9
+    assert registry._circuits["ep"].cooldown_seconds == 12.5
+    assert registry._circuits["ep"].min_availability == 0.65
+    assert registry._circuits["ep"].caller_window_seconds == 90.0
+
+
+def test_routing_config_from_serving_data_uses_db_and_static_defaults(
+    config_env, monkeypatch
+) -> None:
+    monkeypatch.delenv("CHUTES_BASE_URL", raising=False)
+    monkeypatch.setenv("ZAI_BASE_URL", "https://env.example")
+    app_config._apply({"ZAI_BASE_URL": row("ZAI_BASE_URL", "https://db.example")}, boot=True)
+
+    cfg = app_config.routing_config_from_serving_data(
+        {
+            "remote_deployment": [
+                {"endpoint": "${CHUTES_BASE_URL}", "models": ["glm-4.7"]},
+                {"endpoint": "${ZAI_BASE_URL}", "models": ["glm-4.6"]},
+            ]
+        }
+    )
+
+    assert [d.endpoint for d in cfg.remote_deployment] == [
+        "https://llm.chutes.ai/v1",
+        "https://db.example",
+    ]
 
 
 def test_log_level_and_format_follow_the_stored_value(config_env, monkeypatch) -> None:
@@ -1139,7 +1260,7 @@ async def test_values_within_the_limits_are_accepted(config_env) -> None:
 async def test_a_stored_value_outside_the_limits_is_reported_and_skipped(config_env) -> None:
     """A row the registry refuses never applies: the environment or default does."""
     import routing.prefill_load  # noqa: F401 — registers its listener
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import streaming as messages_streaming
 
     store = FakeAppConfigStore(
         [
@@ -1156,7 +1277,7 @@ async def test_a_stored_value_outside_the_limits_is_reported_and_skipped(config_
     assert settings.jwt_algorithm == "HS256"
     assert settings.jwt_refresh_token_expire_days == 30
     assert app_config.config_value("STREAM_MAX_IDLE_S") is None
-    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert messages_streaming._MAX_STREAM_IDLE == 240
     assert app_config.config_value("SITE_NAME") == "Still applied"
     entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
     assert entries["JWT_ALGORITHM"]["invalid"] == "must be one of HS256, HS384, HS512"

@@ -4,6 +4,7 @@ import { useMoney } from '@/lib/hooks/useMoney';
 import { useCallback, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -19,7 +20,8 @@ import {
 } from '@/lib/api/admin';
 import { SummaryCards } from './SummaryCards';
 import { UserTagsPanel } from './UserTagsPanel';
-import { DuplicateAccountsPanel } from './DuplicateAccountsPanel';
+import { JoinCodesPanel } from './JoinCodesPanel';
+import { useReports } from '@/report-ui/useReports';
 import { SavedViews } from './SavedViews';
 import { FilterBar } from './FilterBar';
 import { UserTable } from './UserTable';
@@ -33,7 +35,6 @@ import { useBulkTurnAverages } from './hooks/useUserTurnAverages';
 import { useBulkAskQuestionFractions } from './hooks/useUserAskQuestionFractions';
 import { useBulkAutomationScores } from './hooks/useUserAutomationScores';
 import { useBulkUserLabels } from './hooks/useUserLabels';
-import { compareByScore } from './lib/automation';
 import { COST_HISTORY_DAYS } from './lib/costHistory';
 import { DEFAULT_FILTER_STATE, filterStateFromUrl, filterStateToUrl } from './lib/filterTypes';
 import { useOrganizations } from './hooks/useOrganizations';
@@ -72,6 +73,8 @@ function listLabels(labels: string[]): string {
 
 export default function UsersTab() {
   const { currency } = useMoney();
+  const { joinCodesEnabled } = useSiteConfig();
+  const { DuplicateAccounts, portraits, automation } = useReports();
   const toast = useAccountToast();
   // Filter state — initialized from URL on mount so reload + shared links
   // preserve filters. `applyFilterState` (below) keeps state and URL in sync.
@@ -283,8 +286,8 @@ export default function UsersTab() {
   const askQuestionQuery = useBulkAskQuestionFractions(userIds, columnShown('askQuestion'));
   const askQuestionFractions = askQuestionQuery.data ?? {};
   // Labels show only in the comfortable view, so the compact one need not fetch them.
-  const labelsQuery = useBulkUserLabels(userIds, density === 'comfortable');
-  const userLabels = labelsQuery.data ?? {};
+  const labelsQuery = useBulkUserLabels(userIds, !!portraits && density === 'comfortable');
+  const userLabels = portraits ? (labelsQuery.data ?? {}) : {};
 
   // Automation score (human vs. script) is computed on demand: the admin clicks
   // the "Automation" column header to run it for the current page, then can
@@ -292,8 +295,8 @@ export default function UsersTab() {
   // metric the server doesn't sort by).
   const [scoreRun, setScoreRun] = useState(false);
   const [scoreSortDir, setScoreSortDir] = useState<'desc' | 'asc' | null>(null);
-  const scoreQuery = useBulkAutomationScores(userIds, 30, scoreRun);
-  const automationScores = scoreQuery.data ?? {};
+  const scoreQuery = useBulkAutomationScores(userIds, !!automation && scoreRun);
+  const automationScores = automation ? (scoreQuery.data ?? {}) : {};
   const scoreState: 'idle' | 'loading' | 'loaded' = scoreQuery.isFetching
     ? 'loading'
     : scoreRun
@@ -323,8 +326,9 @@ export default function UsersTab() {
   };
 
   const byScore = (a: UserRow, b: UserRow) =>
-    compareByScore(automationScores[a.id], automationScores[b.id], scoreSortDir ?? 'desc');
-  const displayRows = scoreSortDir ? [...userRows].sort(byScore) : userRows;
+    automation?.compare(automationScores[a.id], automationScores[b.id], scoreSortDir ?? 'desc') ??
+    0;
+  const displayRows = automation && scoreSortDir ? [...userRows].sort(byScore) : userRows;
 
   // Card click → apply built-in view filter
   const onCardClick = (cardId: SummaryCardId) => {
@@ -441,7 +445,11 @@ export default function UsersTab() {
         onShowMembers={(tag) => changeFilters({ ...filterState, tag })}
       />
 
-      <DuplicateAccountsPanel />
+      {joinCodesEnabled && (
+        <JoinCodesPanel onShowMembers={(tag) => changeFilters({ ...filterState, tag })} />
+      )}
+
+      {DuplicateAccounts && <DuplicateAccounts />}
 
       {showServiceAccountCreate && (
         <ServiceAccountCreate

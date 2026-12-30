@@ -13,6 +13,7 @@ import math
 import re
 import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,13 +39,13 @@ from routing.routers import (
     UnsupportedInputModalityError,
 )
 from routing.strategies import build_router, validate_router_config
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     UpstreamConcurrencyLimiter,
     reset_upstream_limiter,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.routewise import _warm_envelope
 
@@ -98,7 +99,7 @@ class _Process(BaseAdapter):
         return len(self.told)
 
     def _asked(self) -> None:
-        self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
+        self.told.append(attempt_context.get_attempt_state().admission_terms)
         if self.answer_with is not None:
             raise self.answer_with
 
@@ -110,7 +111,7 @@ class _Process(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "engine"})
         yield _chunk({}, finish_reason="stop")
@@ -139,7 +140,7 @@ class _Cloud(BaseAdapter):
 
     def _asked(self) -> None:
         self.calls += 1
-        self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
+        self.told.append(attempt_context.get_attempt_state().admission_terms)
         if self.fail_with is not None:
             raise self.fail_with
 
@@ -151,7 +152,7 @@ class _Cloud(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "cloud"})
         yield _chunk({}, finish_reason="stop")
@@ -163,16 +164,21 @@ class _ServerError(Exception):
     status = 500
 
 
+class _Refusal(Exception):
+    """An upstream's 400."""
+
+    status = 400
+
+
 def _declined(decision: str = "declined_at_cutoff") -> EngineDeclined:
     return EngineDeclined(decision, ttft_left_ms=420.0, engine_request_id="r7")
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 def _fixed(*adapters: BaseAdapter) -> FixedRouter:
@@ -198,24 +204,27 @@ def _limiter():
     reset_upstream_limiter()
 
 
-async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[str]:
+async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[Any]:
     return [chunk async for chunk in router.stream_chat_completion(MODEL, messages, **params)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     text = ""
     for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
             text += (choice.get("delta") or {}).get("content") or ""
     return text
 
 
-def _routing(chunks: list[str]) -> dict[str, Any]:
+def _routing(chunks: list[Any]) -> dict[str, Any]:
     """Merge a stream's routing frames as the serving layer does."""
     merged: dict[str, Any] = {}
     for chunk in chunks:
-        routing = json.loads(chunk.removeprefix("data: ").strip()).get("_routing")
+        if not isinstance(chunk, dict):
+            continue
+        routing = chunk.get("_routing")
         if not isinstance(routing, dict):
             continue
         merged = dict(routing) if routing.get("fallback") else {**merged, **routing}
@@ -260,7 +269,11 @@ def test_nimbus_params_refuse_what_they_cannot_mean(params):
         ({"response_format": {"type": "structural_tag"}}, "response_format"),
         ({"tool_choice": "required"}, "tool_choice"),
         ({"tool_choice": {"type": "function", "function": {"name": "f"}}}, "tool_choice"),
-        ({"parallel_tool_calls": False}, "parallel_tool_calls"),
+        ({"parallel_tool_calls": False}, None),
+        ({"tools": [], "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "tool_choice": "none", "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "parallel_tool_calls": True}, None),
+        ({"tools": [{}], "parallel_tool_calls": False}, "parallel_tool_calls"),
         ({"functions": [{}]}, "functions"),
     ],
 )
@@ -423,39 +436,62 @@ async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monk
     router.attach_route_table(table, model_scope={MODEL})
     await router.start()
     try:
-        with req_ctx.push(affinity_key="caller"):
-            first = await router.chat_completion(
-                MODEL,
-                MESSAGES,
-                routing_options=RoutingRequestOptions(preferred_endpoint_id=PROCESS_ID),
-            )
-            assert first["_routing"]["endpoint_id"] == PROCESS_ID
-            pin = table._affinity["caller", MODEL]
-            gpu_a.answer_with = _declined()
-            options = RoutingRequestOptions(preferred_endpoint_id=CLOUD_ID)
-            if mode == "stream":
-                routing = _routing(await _stream(router, routing_options=options))
-            else:
-                routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
-                    "_routing"
-                ]
-            assert routing["endpoint_id"] == ("cloud-backup" if fail_primary else CLOUD_ID)
-            assert routing["offload"] == "declined_at_cutoff"
-            assert "routewise" not in routing
-            assert (gpu_a.calls, gpu_b.calls, primary.calls, backup.calls) == (
-                2,
-                0,
-                1,
-                int(fail_primary),
-            )
-            # A lucky draw on the next turn must not hide a lost pin.
-            assert table._affinity["caller", MODEL] is pin
-            gpu_a.answer_with = None
-            again = await router.chat_completion(MODEL, MESSAGES)
-            assert again["_routing"]["endpoint_id"] == PROCESS_ID
-            assert (gpu_a.calls, gpu_b.calls) == (3, 0)
+        first = await router.chat_completion(
+            MODEL,
+            MESSAGES,
+            routing_options=RoutingRequestOptions(
+                preferred_endpoint_id=PROCESS_ID,
+                affinity_key="caller",
+            ),
+        )
+        assert first["_routing"]["endpoint_id"] == PROCESS_ID
+        pin = table._affinity["caller", MODEL]
+        gpu_a.answer_with = _declined()
+        options = RoutingRequestOptions(preferred_endpoint_id=CLOUD_ID, affinity_key="caller")
+        if mode == "stream":
+            routing = _routing(await _stream(router, routing_options=options))
+        else:
+            routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+                "_routing"
+            ]
+        assert routing["endpoint_id"] == ("cloud-backup" if fail_primary else CLOUD_ID)
+        assert routing["offload"] == "declined_at_cutoff"
+        assert "routewise" not in routing
+        assert (gpu_a.calls, gpu_b.calls, primary.calls, backup.calls) == (
+            2,
+            0,
+            1,
+            int(fail_primary),
+        )
+        # A lucky draw on the next turn must not hide a lost pin.
+        assert table._affinity["caller", MODEL] is pin
+        gpu_a.answer_with = None
+        again = await router.chat_completion(
+            MODEL, MESSAGES, routing_options=RoutingRequestOptions(affinity_key="caller")
+        )
+        assert again["_routing"]["endpoint_id"] == PROCESS_ID
+        assert (gpu_a.calls, gpu_b.calls) == (3, 0)
     finally:
         await router.stop()
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_a_failing_engine_loses_the_callers_pin(mode, monkeypatch):
+    monkeypatch.setattr("routing.routers.AFFINITY_ENABLED", True)
+    process = _Process(answer_with=_ServerError("engine down"))
+    router = await _nimbus(process, _Cloud())
+    options = RoutingRequestOptions(affinity_key="caller")
+
+    if mode == "stream":
+        routing = _routing(await _stream(router, routing_options=options))
+    else:
+        routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+            "_routing"
+        ]
+
+    assert process.calls == 1
+    assert routing["endpoint_id"] == CLOUD_ID
+    assert ("caller", MODEL) not in router._fixed._affinity
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -826,6 +862,49 @@ async def test_failed_attempts_are_listed_in_the_order_they_ran(mode):
     ]
 
 
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+@pytest.mark.parametrize("surfaced", ["local", "cloud"])
+@pytest.mark.parametrize("cloud_router", ["fixed", "routewise"])
+async def test_a_failed_request_lists_every_attempt_in_the_order_they_ran(
+    mode, surfaced, cloud_router
+):
+    cloud_ids = [f"{MODEL}:cloud-1", f"{MODEL}:cloud-2"]
+    # A refusal of the request itself is surfaced over an earlier server error.
+    last = _ServerError("cloud down") if surfaced == "local" else _Refusal("bad request")
+    errors = iter([_ServerError("cloud down"), last])
+    clouds = [_Cloud(endpoint_id=endpoint) for endpoint in cloud_ids]
+    ran = [PROCESS_ID]
+
+    def fail(endpoint):
+        ran.append(endpoint)
+        raise next(errors)
+
+    for cloud in clouds:
+        cloud._asked = partial(fail, cloud.config.endpoint_id)
+    router = await _nimbus(
+        _Process(answer_with=_ServerError("engine down")),
+        *clouds,
+        routewise={} if cloud_router == "routewise" else None,
+    )
+    try:
+        with pytest.raises(_ServerError if surfaced == "local" else _Refusal) as caught:
+            if mode == "stream":
+                await _stream(router)
+            else:
+                await router.chat_completion(MODEL, MESSAGES)
+    finally:
+        await router.stop()
+
+    routing = caught.value._routing
+    assert routing["endpoint_id"] == (PROCESS_ID if surfaced == "local" else ran[-1])
+    assert len(ran) == 3
+    assert [(a["endpoint_id"], a["backend"]) for a in routing["failed_attempts"]] == [
+        (ran[0], "local"),
+        (ran[1], "cloud"),
+        (ran[2], "cloud"),
+    ]
+
+
 async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     process, cloud = _Process(answer_with=_ServerError("engine down")), _Cloud()
     router = await _nimbus(process, cloud)
@@ -859,7 +938,7 @@ async def test_only_one_process_is_asked():
     [
         {"response_format": {"type": "json_object"}},
         {"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"},
-        {"parallel_tool_calls": False},
+        {"tools": [{"type": "function", "function": {"name": "f"}}], "parallel_tool_calls": False},
     ],
 )
 async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
@@ -872,6 +951,13 @@ async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
     assert _routing(chunks)["nimbus"] == {"destination": "remote"}
     assert process.calls == 0
+
+
+async def test_serial_tool_flag_without_tools_stays_local():
+    process, cloud = _Process(supports_tools=False), _Cloud()
+    chunks = await _stream(await _nimbus(process, cloud), parallel_tool_calls=False)
+    assert _content(chunks) == "engine"
+    assert cloud.calls == 0
 
 
 async def test_tools_go_to_a_process_whose_route_takes_them_and_past_one_that_does_not():
@@ -1143,8 +1229,9 @@ async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refre
     assert (process.calls, resource.calls, cloud.calls) == (1, 0, 1)
 
 
-@pytest.mark.parametrize("metadata_only", [False, True])
-@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+@pytest.mark.parametrize(
+    ("provider_type", "metadata_only"), [("quota", False), ("concurrency", True)]
+)
 def test_route_problems_rejects_resource_provider_type_on_admission_route(
     provider_type, metadata_only
 ):

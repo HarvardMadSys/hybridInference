@@ -6,15 +6,19 @@ import asyncio
 import copy
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 
-from serving.config.settings import get_settings, has_role
+from serving.config.settings import get_settings
 from serving.observability import detached_tasks
 from serving.observability.alert_history import hooks as alert_history
 from serving.observability.alerts import AlertSeverity, alert_on_transition
 from serving.observability.state_alert_policy import db_disconnect_policy
+from serving.routing_runtime.view import (
+    published_provider_status,
+    published_route_exclusions,
+    resolve_readonly_routing_snapshot,
+)
 from serving.servers import handoff, restart
-from serving.servers.auth import is_user_auth_enabled, optional_verify_api_key
 from serving.servers.deps import (
     database_enabled,
     get_log_store,
@@ -321,10 +325,18 @@ def _for_caller(body: dict[str, Any], admin: bool) -> dict[str, Any]:
     return {"status": body["status"]}
 
 
+def _published_routes_count(services: Any, router_exec: Any) -> int:
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    if snapshot is not None:
+        return sum(1 for _name, view in snapshot.chat_entries() if view.published)
+    return sum(_route_is_published(route) for route in router_exec.routes.values())
+
+
 @router.get("/health")
 async def health(
     response: Response,
     router_exec=Depends(get_router),
+    services=Depends(get_services),
     op_store=Depends(get_operational_store),
     log_store=Depends(get_log_store),
     admin: bool = Depends(_admin_caller),
@@ -352,15 +364,20 @@ async def health(
     administrator is also shown the reason, this process's ``instance``, the
     route count and each store's state (:func:`_for_caller`).
     """
-    body = await _health_body(response, router_exec, op_store, log_store)
+    body = await _health_body(response, router_exec, op_store, log_store, services=services)
     return _for_caller(body, admin)
 
 
 async def _health_body(
-    response: Response, router_exec: Any, op_store: Any, log_store: Any
+    response: Response,
+    router_exec: Any,
+    op_store: Any,
+    log_store: Any,
+    *,
+    services: Any = None,
 ) -> dict[str, Any]:
     """The full ``/health`` answer, setting the status code on *response*."""
-    routes_count = sum(_route_is_published(route) for route in router_exec.routes.values())
+    routes_count = _published_routes_count(services, router_exec)
 
     store_health = await _cached_store_health(op_store, log_store)
     db_connected = store_health["healthy"]
@@ -505,15 +522,13 @@ async def deep_health(
     ``True``, so a direct call that leaves out the dependency gets the public
     answer.
     """
-    routes_count = sum(_route_is_published(route) for route in router_exec.routes.values())
+    routes_count = _published_routes_count(services, router_exec)
 
     # The probe /health shares: at most HEALTH_PROBE_TTL_SEC old.
     store_health = await _cached_store_health(op_store, log_store)
     db_connected = store_health["healthy"] and not _database_failed_at_startup(store_health)
 
-    provider_status = (
-        router_exec.get_provider_status() if hasattr(router_exec, "get_provider_status") else {}
-    )
+    provider_status = published_provider_status(services, router_exec)
 
     overall = "healthy"
     if not db_connected:
@@ -534,9 +549,7 @@ async def deep_health(
     # remediation differs per cause. Deliberately does NOT feed `overall`: an
     # operator zeroing a route is a decision, not an outage, and degrading the
     # deployment's health on it would page for a working gateway.
-    route_exclusions = (
-        router_exec.get_route_exclusions() if hasattr(router_exec, "get_route_exclusions") else []
-    )
+    route_exclusions = published_route_exclusions(services, router_exec)
     if admin is not True:
         route_exclusions = [_without_addresses(fact) for fact in route_exclusions]
 
@@ -591,31 +604,6 @@ def _spend_accounting(admin: bool) -> dict[str, Any]:
     return report
 
 
-@router.get("/health/model-activity")
-async def model_activity(
-    window: int = Query(default=10, ge=1, le=60),
-    user_ctx: dict[str, Any] | None = Depends(optional_verify_api_key),
-    log_store=Depends(get_log_store),
-) -> dict[str, Any]:
-    """Per-model, per-provider traffic activity over a recent window.
-
-    Internal+ endpoint used by the prober to decide whether to skip
-    synthetic probes when real user traffic provides sufficient signal.
-    Requires USER_AUTH_ENABLED=1 — always returns 403 in auth-disabled
-    deployments to prevent unintentional exposure of traffic stats.
-    """
-    if not is_user_auth_enabled():
-        raise HTTPException(status_code=403, detail="Requires USER_AUTH_ENABLED=1")
-
-    user_role = (user_ctx or {}).get("role", "free")
-    if not user_ctx or not has_role(user_role, "internal"):
-        raise HTTPException(status_code=403, detail="Internal access required")
-    if not log_store:
-        raise HTTPException(status_code=503, detail="Database not available")
-    routes = await log_store.get_model_activity(window_minutes=window)
-    return {"window_minutes": window, "routes": routes}
-
-
 @router.get("/routing")
 async def get_routing(
     router_exec=Depends(get_router),
@@ -631,17 +619,31 @@ async def get_routing(
     """
     show_addresses = admin is True
     routing_info: dict[str, Any] = {}
-    for model_id, route in router_exec.routes.items():
-        if not _route_is_published(route):
-            continue
-        entries: list[dict[str, Any]] = []
-        for adapter, weight in route.adapters:
-            entry: dict[str, Any] = {"provider": adapter.config.provider}
-            if show_addresses:
-                entry["base_url"] = adapter.config.base_url
-            entry["weight"] = f"{weight * 100:.0f}%"
-            entries.append(entry)
-        routing_info[model_id] = entries
+    snapshot = resolve_readonly_routing_snapshot(services, router_exec)
+    if snapshot is not None:
+        for model_id, view in snapshot.chat_entries():
+            if not view.published:
+                continue
+            entries: list[dict[str, Any]] = []
+            for ep in view.active_endpoints:
+                entry: dict[str, Any] = {"provider": ep.config.provider}
+                if show_addresses:
+                    entry["base_url"] = ep.config.base_url
+                entry["weight"] = f"{ep.configured_weight * 100:.0f}%"
+                entries.append(entry)
+            routing_info[model_id] = entries
+    else:
+        for model_id, route in router_exec.routes.items():
+            if not _route_is_published(route):
+                continue
+            entries = []
+            for adapter, weight in route.adapters:
+                entry = {"provider": adapter.config.provider}
+                if show_addresses:
+                    entry["base_url"] = adapter.config.base_url
+                entry["weight"] = f"{weight * 100:.0f}%"
+                entries.append(entry)
+            routing_info[model_id] = entries
 
     response: dict[str, Any] = {
         "routes": routing_info,

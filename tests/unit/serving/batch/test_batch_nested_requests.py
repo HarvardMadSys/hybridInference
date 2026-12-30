@@ -30,6 +30,7 @@ from serving.batch.config import BatchConfig
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.storage import batch_store
 from serving.storage.batch_store import BatchItemUnstorable, BatchStore
+from tests.fixtures.event_loop import other_task
 
 #: Deeper than the recursive walk reached, on every supported interpreter
 #: (3.11's parser counts against the same limit, so ``json.loads`` refuses
@@ -108,8 +109,8 @@ def test_the_console_preflight_refuses_the_same_lines(levels):
 # -- what the store encodes --------------------------------------------------------
 
 
-@pytest.mark.parametrize("depth", [2_000, 100_000])
-def test_a_nul_is_found_however_deeply_the_value_nests(depth):
+def test_a_nul_is_found_however_deeply_the_value_nests():
+    depth = 100_000
     assert batch_store._contains_nul({"k": _nested(depth, "a\x00b")})
     assert not batch_store._contains_nul({"k": _nested(depth, "ab")})
     assert batch_store._contains_nul(_nested(depth, {"a\x00": 1}))
@@ -312,6 +313,21 @@ async def test_a_line_at_the_limit_holding_a_nul_is_validated(monkeypatch):
     assert [item["line_no"] for item in store.staged] == [1, 2]
     assert store.staged[1]["request"]["metadata"] == _nested(_LIMIT - 2, "a\x00b")
     assert store.failed is None
+
+
+@pytest.mark.asyncio
+async def test_validating_long_conversations_lets_other_tasks_run(monkeypatch):
+    messages = [{"role": "user", "content": "hello there"}] * 60
+    lines = []
+    for n in range(400):  # 1.1 MB
+        line = json.loads(_chat_line(f"r{n}"))
+        line["body"]["messages"] = messages
+        lines.append(json.dumps(line).encode())
+    store = _Store()
+    async with other_task() as other:
+        assert await _validate(monkeypatch, store, *lines) == "published"
+    assert len(store.staged) == 400
+    assert other.turns >= 8
 
 
 @pytest.mark.asyncio

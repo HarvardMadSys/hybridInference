@@ -23,13 +23,13 @@ API_KEY = "vertex-secret-key-123"
 
 
 @pytest.mark.asyncio
-async def test_an_upstream_error_is_logged_without_the_api_key(caplog):
+async def test_an_upstream_error_is_logged_without_the_api_key_or_the_login(caplog):
     adapter = ClaudeAdapter(
         ModelConfig(
             id="claude-x",
             name="Claude X",
             provider="claude",
-            base_url="https://vertex.example.com",
+            base_url="https://gateway:made-up@vertex.example.com",
             api_key=API_KEY,
         )
     )
@@ -47,9 +47,14 @@ async def test_an_upstream_error_is_logged_without_the_api_key(caplog):
 
     adapter.http.stream_post = failing_stream
 
-    with caplog.at_level(logging.DEBUG), pytest.raises(aiohttp.ClientResponseError):
+    with (
+        caplog.at_level(logging.DEBUG, logger="serving"),
+        pytest.raises(aiohttp.ClientResponseError),
+    ):
         async for _ in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
             pass
 
     assert "overloaded" in caplog.text  # the error itself is still logged
     assert API_KEY not in caplog.text
+    assert "stream to: https://vertex.example.com/v1:streamRawPredict" in caplog.text
+    assert "made-up" not in caplog.text

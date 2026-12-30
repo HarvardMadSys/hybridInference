@@ -356,40 +356,46 @@ export function AuditTab() {
   // pause; a box bound to the URL itself would lose the keys typed before the
   // router catches up.
   const [userInput, setUserInput] = useState(auditUserFilter);
-  // The user filters this tab sent to the URL that have not shown up there yet.
-  const sentUserFiltersRef = useRef<string[]>([]);
+  const urlQuery = searchParams.toString();
+  // The queries this tab sent to the URL that have not shown up there yet.
+  const sentQueriesRef = useRef<string[]>([]);
+  /** The query as last asked for, which the URL may not show yet. */
+  const requestedParams = useCallback(
+    () => new URLSearchParams(sentQueriesRef.current.at(-1) ?? urlQuery),
+    [urlQuery],
+  );
 
   const setQueryParams = useCallback(
     (updates: Record<string, string | null>) => {
-      if ('user_id' in updates) sentUserFiltersRef.current.push(updates.user_id ?? '');
-      const params = new URLSearchParams(searchParams.toString());
+      const params = requestedParams();
       for (const [key, value] of Object.entries(updates)) {
         if (value === null || value === '') params.delete(key);
         else params.set(key, value);
       }
       const qs = params.toString();
+      sentQueriesRef.current.push(qs);
       router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
     },
-    [pathname, router, searchParams],
+    [pathname, requestedParams, router],
   );
 
   // Follow the URL when it changes from elsewhere (the back button, a link).
   // This tab's own update arriving leaves the box alone: it already shows that
   // text, or more typed since.
   useEffect(() => {
-    const sent = sentUserFiltersRef.current.indexOf(auditUserFilter);
-    sentUserFiltersRef.current = sent === -1 ? [] : sentUserFiltersRef.current.slice(sent + 1);
-    if (sent === -1) setUserInput(auditUserFilter);
-  }, [auditUserFilter]);
+    const sent = sentQueriesRef.current.indexOf(urlQuery);
+    sentQueriesRef.current = sent === -1 ? [] : sentQueriesRef.current.slice(sent + 1);
+    if (sent === -1) setUserInput(new URLSearchParams(urlQuery).get('user_id') ?? '');
+  }, [urlQuery]);
 
   useEffect(() => {
-    if (userInput === auditUserFilter) return undefined;
+    if (userInput === (requestedParams().get('user_id') ?? '')) return undefined;
     const timer = setTimeout(
       () => setQueryParams({ user_id: userInput || null, offset: null }),
       USER_FILTER_DEBOUNCE_MS,
     );
     return () => clearTimeout(timer);
-  }, [userInput, auditUserFilter, setQueryParams]);
+  }, [userInput, requestedParams, setQueryParams]);
 
   // The page on screen, with the query that produced it. When the filters or
   // offset change, these rows belong to the old query until the new one

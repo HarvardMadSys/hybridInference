@@ -123,10 +123,11 @@ async def test_the_overview_names_the_top_members_and_counts_the_tokens_of_each_
     _bob, _bob_headers, bob_id = state["bob"]
     _carol_browser, _carol_headers, carol_id = await _carol(app, idp, store)
     pool = clean_organizations
-    await _seed_usage(pool, store, alice_id, requests=2, cost="0.50")
-    await _seed_usage(pool, store, bob_id, requests=4, cost="1.50")
-    # A request counts from the instant of the membership, so Bob joined before this one.
+    # Bob joined before the cache read; seed both members on the clock that set joined_at.
     await _joined(pool, bob_id, 1)
+    at = await pool.fetchval("SELECT NOW()")
+    await _seed_usage(pool, store, alice_id, requests=2, cost="0.50", at=at)
+    await _seed_usage(pool, store, bob_id, requests=4, cost="1.50", at=at)
     await _request(pool, bob_id, ago=timedelta(minutes=1), prompt=1000, completion=10, cached=800)
     try:
         overview = await alice.get(f"{ORGANIZATION}/overview?period=7d", headers=headers)
@@ -149,6 +150,38 @@ async def test_the_overview_names_the_top_members_and_counts_the_tokens_of_each_
         assert by_model["model-a"]["cached_tokens"] == 800
         assert by_model["model-a"]["total_tokens"] == 1460
         assert by_model["model-b"]["cached_tokens"] == 0
+
+
+async def test_an_auto_request_is_shown_as_the_auto_model_it_asked_for(
+    app, idp, store, clean_organizations, members_sign_straight_in
+):
+    """Which model served an auto request is the deployment's, not the organization's, to see."""
+    state = await _organization_with_an_administrator(app, idp, store)
+    alice, headers, _ = state["alice"]
+    _bob, _bob_headers, bob_id = state["bob"]
+    pool = clean_organizations
+    await _joined(pool, bob_id, 1)
+    await _request(pool, bob_id, ago=timedelta(minutes=1))
+    await pool.execute(
+        "UPDATE api_logs SET metadata = $2::jsonb WHERE user_id = $1",
+        bob_id,
+        '{"auto": {"requested": "auto-balance"}}',
+    )
+
+    async def shown(path: str, key: str) -> list[str]:
+        answer = await alice.get(f"{ORGANIZATION}/{path}", headers=headers)
+        assert answer.status_code == 200, answer.text
+        assert "model-a" not in answer.text
+        return [row["model_id"] for row in answer.json()[key]]
+
+    assert await shown("overview?period=7d", "models") == ["auto-balance"]
+    assert await shown("usage/models?period=7d", "models") == ["auto-balance"]
+    assert await shown("usage/requests?period=7d", "requests") == ["auto-balance"]
+    assert await shown("usage/requests?period=7d&model=auto-balance", "requests") == [
+        "auto-balance"
+    ]
+    # Nor does the filter answer which it was.
+    assert await shown("usage/requests?period=7d&model=model-a", "requests") == []
 
 
 async def test_the_series_has_a_point_for_each_hour_when_it_is_asked_to(

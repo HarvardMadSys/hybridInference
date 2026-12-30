@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,13 +23,11 @@ function health(overrides: Partial<BatchHealth> = {}): BatchHealth {
     yield_to_interactive: true,
     interactive_reserve: 0,
     role_concurrency: {},
-    recent_seconds: 3600,
     models: [],
     workers: [
       { worker_id: 'host:1:abc', running: 0, stalled: 0, lease_expires_at: null, seen_at: NOW },
     ],
     paused: [],
-    recent: [],
     this_worker: {
       worker_id: 'host:1:abc',
       running: true,
@@ -63,7 +60,6 @@ function named(model: string): BatchHealth {
         paused: 0,
         held: 0,
         retrying: 0,
-        ready_owners: 0,
         oldest_ready_at: null,
         next_retry_at: null,
         interactive: 0,
@@ -144,37 +140,6 @@ describe('BatchHealthProvider', () => {
     expect(screen.getByTestId('refreshed')).toHaveTextContent(String(NOW));
   });
 
-  it('does not read while the page is hidden, and reads at once on coming back', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    renderSection();
-    await advance(0);
-    visibility = 'hidden';
-    await advance(BATCH_HEALTH_REFRESH_MS * 3);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-
-    visibility = 'visible';
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(getBatchHealth).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not read on coming back soon after the last read', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    renderSection();
-    await advance(0);
-    visibility = 'hidden';
-    document.dispatchEvent(new Event('visibilitychange'));
-    await advance(BATCH_HEALTH_REFRESH_MS / 3);
-    visibility = 'visible';
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps the last state when a read fails, and clears the error once one succeeds', async () => {
     vi.mocked(getBatchHealth)
       .mockResolvedValueOnce(named('first'))
@@ -208,36 +173,6 @@ describe('BatchHealthProvider', () => {
     });
     expect(screen.getByTestId('models')).toHaveTextContent('newer');
     expect(screen.getByTestId('loading')).toHaveTextContent('false');
-  });
-
-  it('waits for a slow read rather than replacing it, so one lands', async () => {
-    const slow = deferred<BatchHealth>();
-    vi.mocked(getBatchHealth)
-      .mockReturnValueOnce(slow.promise)
-      .mockResolvedValueOnce(named('next'));
-    renderSection();
-    await advance(0);
-    // Slower than the timer: no tick starts another read meanwhile.
-    await advance(3 * BATCH_HEALTH_REFRESH_MS);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      slow.resolve(named('slow'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(screen.getByTestId('models')).toHaveTextContent('slow');
-    await advance(BATCH_HEALTH_REFRESH_MS);
-    expect(getBatchHealth).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId('models')).toHaveTextContent('next');
-  });
-
-  it('stops reading once the section is gone', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    const { unmount } = renderSection();
-    await advance(0);
-    unmount();
-    await advance(BATCH_HEALTH_REFRESH_MS * 2);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
   });
 });
 

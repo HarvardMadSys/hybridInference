@@ -67,11 +67,16 @@ class _Pool:
     """A pool whose connection records every statement and answers ``rows``.
 
     ``fetch`` answers the page (or a summary's groups: none, for ``rows=()``)
-    and ``fetchrow`` the list's total.
+    and ``fetchrow`` the list's total. A user search's own lookup is answered
+    with the ids in ``accounts`` and kept in ``lookups``.
     """
 
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self, rows: list[dict[str, Any]] | None = None, accounts: tuple[str, ...] = ()
+    ) -> None:
         self.rows = list(rows or [])
+        self.accounts = accounts
+        self.lookups: list[tuple[str, tuple[Any, ...]]] = []
         self.fetches: list[tuple[str, tuple[Any, ...]]] = []
         self.counts: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -89,6 +94,9 @@ class _Pool:
         self.pool.acquire = MagicMock(return_value=acquire)
 
     async def _fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        if "FROM users WHERE" in query:
+            self.lookups.append((query, args))
+            return [{"id": account} for account in self.accounts]
         self.fetches.append((query, args))
         return list(self.rows)
 

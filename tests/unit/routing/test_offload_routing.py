@@ -25,6 +25,7 @@ from routing.offload import (
 )
 from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
@@ -33,7 +34,6 @@ from serving.adapters.upstream_limiter import (
     reset_upstream_limiter,
     upstream_slot,
 )
-from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -78,7 +78,12 @@ class _SlotAdapter(BaseAdapter):
 
     def _record(self) -> None:
         self.calls += 1
-        self.deadlines.append(req_ctx.get().get(req_ctx.UPSTREAM_QUEUE_DEADLINE, UNSET))
+        state = attempt_context.get_attempt_state()
+        self.deadlines.append(
+            state.queue_deadline
+            if attempt_context.is_attempt_field_set("queue_deadline")
+            else UNSET
+        )
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
@@ -91,7 +96,7 @@ class _SlotAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._record()
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             if self.fail_with is not None:
@@ -341,30 +346,24 @@ async def test_a_local_route_never_queues_so_never_offloads(limiter):
 # --------------------------------------------------------------- streaming
 
 
-async def _collect(stream) -> list[str]:
+async def _collect(stream) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
-def _content(chunks: list[str]) -> str:
-    import json
-
+def _content(chunks: list[Any]) -> str:
     text = ""
     for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
             text += (choice.get("delta") or {}).get("content") or ""
     return text
 
 
-def _routing_chunks(chunks: list[str]) -> list[dict[str, Any]]:
-    import json
-
-    blocks = []
-    for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        if "_routing" in payload:
-            blocks.append(payload["_routing"])
-    return blocks
+def _routing_chunks(chunks: list[Any]) -> list[dict[str, Any]]:
+    return [
+        chunk["_routing"] for chunk in chunks if isinstance(chunk, dict) and "_routing" in chunk
+    ]
 
 
 # ---------------------------------------------------- context-window refusals
@@ -466,7 +465,7 @@ class _BreaksMidStream(_SlotAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._record()
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             yield self.format_stream_chunk(content=self.config.provider, model=MODEL)
@@ -565,7 +564,7 @@ async def test_an_offload_route_that_breaks_mid_stream_is_marked_offloaded(limit
     offload = _BreaksMidStream("reserved", route_id="offload")
     router = _router([(primary, 1.0), (offload, 1.0)], _policy())
 
-    chunks: list[str] = []
+    chunks: list[Any] = []
     with pytest.raises(RuntimeError, match="mid-stream") as caught:
         async for chunk in router.stream_chat_completion(MODEL, MESSAGES):
             chunks.append(chunk)

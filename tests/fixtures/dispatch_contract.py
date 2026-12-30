@@ -71,13 +71,13 @@ class _RecordingAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.stream_calls += 1
         self.seen_params.append(dict(params))
         try:
             if self.stream_error is not None:
                 raise self.stream_error
-            yield 'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "ok"}}]}
         finally:
             self.stream_closed = True
 

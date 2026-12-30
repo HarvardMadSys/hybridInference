@@ -36,7 +36,6 @@ def upstream(monkeypatch):
 
 SERVER_TOOLS = [
     {"type": "web_search_20260209", "name": "web_search"},
-    {"type": "code_execution_20260521", "name": "code_execution"},
     {"type": "mcp_toolset", "mcp_server_name": "docs"},
     # A server tool that does not exist yet is refused too.
     {"type": "browser_20990101", "name": "browser"},
@@ -147,8 +146,8 @@ async def test_mcp_servers_and_containers_are_refused(upstream, extra):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("beta", ["mcp-client-2025-11-20", "code-execution-2025-08-25"])
-async def test_a_server_tool_beta_is_refused(upstream, beta):
+async def test_a_server_tool_beta_is_refused(upstream):
+    beta = "mcp-client-2025-11-20"
     headers = {"anthropic-beta": f"interleaved-thinking-2025-05-14, {beta}"}
 
     with pytest.raises(ServerToolRefused, match=beta):

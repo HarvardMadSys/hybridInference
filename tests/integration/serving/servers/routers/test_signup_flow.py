@@ -1,4 +1,4 @@
-"""Integration tests for the signup flow with domain allowlist.
+"""Integration tests for the signup flow with domain allowlist and join codes.
 
 Covers the four spec scenarios plus disposable-domain precedence:
 
@@ -7,14 +7,23 @@ Covers the four spec scenarios plus disposable-domain precedence:
 - Allowlisted wildcard match → ``active``.
 - Non-listed domain → ``pending_approval`` and admin notify email sent.
 - Disposable-domain blocklist precedes allowlist.
+
+And, for a sign-up with a join code: what it opens (approval, the per-client
+limit) and what it does not.
 """
 
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
 
+from serving.auth.join_codes import generate_join_code, hash_join_code
 from serving.auth.signup_policy import invalidate_allowlist_cache
+from serving.config.settings import get_settings
+from serving.utils.signup_rate_limit import JOIN_CODE_GUESSES_PER_HOUR
 from tests.fixtures.auth_factories import create_signup_request
 
 pytest_plugins = ["tests.fixtures.auth_backend"]
@@ -204,3 +213,201 @@ class TestSignupAllowlist:
         # User must not have been created.
         user = await op_store.get_user_by_email("eve@example.com")
         assert user is None
+
+
+CLASS_TAG = "signup-class"
+
+
+@pytest.fixture
+async def join_store(auth_app_services, clean_auth_tables, mock_email_service):
+    """The store, with a tag for a class and an allowlist that sends others to approval."""
+    op_store = auth_app_services.operational_store
+    await op_store.delete_user_tag(CLASS_TAG)
+    await op_store.create_user_tag(CLASS_TAG, {"max_concurrent_requests": 2})
+    await _add_domain(op_store, "trusted-corp.io")
+    invalidate_allowlist_cache()
+    yield op_store
+    await op_store.delete_user_tag(CLASS_TAG)
+
+
+async def _make_code(op_store, **fields) -> str:
+    code = generate_join_code()
+    values = {
+        "label": "CS 101",
+        "tag": CLASS_TAG,
+        "email_domain": None,
+        "max_uses": 5,
+        "expires_at": datetime.now(UTC) + timedelta(days=1),
+        "created_by": None,
+        **fields,
+    }
+    await op_store.create_join_code(
+        code_id=hash_join_code(code)[:26], code_hash=hash_join_code(code), **values
+    )
+    return code
+
+
+async def _sign_up(client: AsyncClient, code: str | None, **fields):
+    return await client.post("/auth/signup", json=create_signup_request(join_code=code, **fields))
+
+
+@pytest.mark.asyncio
+class TestSignupJoinCode:
+    """A code an administrator made is a second way past approval."""
+
+    async def test_a_code_approves_and_tags(self, auth_app_client, join_store):
+        code = await _make_code(join_store)
+        email = "ann@outside-vendor.net"
+
+        # As a person types it: no case, no dashes.
+        response = await _sign_up(auth_app_client, code.lower().replace("-", " "), email=email)
+
+        assert response.status_code == 201, response.text
+        assert response.json()["requires_approval"] is False
+        user = await join_store.get_user_by_email(email)
+        assert user["status"] == "active"
+        assert user["role"] == "free"
+        assert not user["email_verified"]
+        assert await join_store.get_tags_for_users([user["id"]]) == {user["id"]: [CLASS_TAG]}
+        (row,) = await join_store.list_join_codes()
+        assert row["uses"] == 1
+        _total, entries = await join_store.list_audit_log(target_user_id=user["id"])
+        details = json.loads(next(e["details"] for e in entries if e["action"] == "create_user"))
+        assert details["join_code"] == row["id"]
+        assert details["tag"] == CLASS_TAG
+        assert code not in str(entries)
+
+    async def test_the_address_is_still_verified(self, auth_app_client, join_store, monkeypatch):
+        monkeypatch.setattr(get_settings(), "signup_require_email_verification", True)
+        code = await _make_code(join_store)
+        signup = create_signup_request(join_code=code)
+        with patch("serving.servers.routers.auth_routes.is_email_enabled", return_value=True):
+            response = await auth_app_client.post("/auth/signup", json=signup)
+        assert response.status_code == 201, response.text
+        credentials = {"email": signup["email"], "password": signup["password"]}
+
+        refused = await auth_app_client.post("/auth/login", json=credentials)
+        assert refused.status_code == 403, refused.text
+
+        user = await join_store.get_user_by_email(signup["email"])
+        await join_store.mark_user_email_verified(user["id"])
+        assert (await auth_app_client.post("/auth/login", json=credentials)).status_code == 200
+
+    @pytest.mark.parametrize("why", ["unknown", "expired", "revoked", "used up"])
+    async def test_a_code_that_does_not_work_refuses_the_sign_up(
+        self, auth_app_client, join_store, why
+    ):
+        code = await _make_code(
+            join_store,
+            max_uses=1,
+            expires_at=datetime.now(UTC) + timedelta(days=-1 if why == "expired" else 1),
+        )
+        if why == "unknown":
+            code = generate_join_code()
+        elif why == "revoked":
+            await join_store.revoke_join_code(hash_join_code(code)[:26], revoked_by=None)
+        elif why == "used up":
+            assert (await _sign_up(auth_app_client, code)).status_code == 201
+
+        response = await _sign_up(auth_app_client, code, email="late@trusted-corp.io")
+
+        # One answer for them all, and no account waiting for approval instead.
+        assert response.status_code == 400
+        assert "join code does not work" in response.json()["detail"]
+        assert await join_store.get_user_by_email("late@trusted-corp.io") is None
+
+    async def test_two_sign_ups_racing_for_the_last_use(self, auth_app_client, join_store):
+        code = await _make_code(join_store, max_uses=1)
+
+        responses = await asyncio.gather(*(_sign_up(auth_app_client, code) for _ in range(4)))
+
+        assert sorted(r.status_code for r in responses) == [201, 400, 400, 400]
+        (row,) = await join_store.list_join_codes()
+        assert row["uses"] == 1
+
+    async def test_a_taken_address_uses_nothing_up(self, auth_app_client, join_store):
+        code = await _make_code(join_store)
+        email = "twice@outside-vendor.net"
+        assert (await _sign_up(auth_app_client, code, email=email)).status_code == 201
+
+        assert (await _sign_up(auth_app_client, code, email=email)).status_code == 409
+
+        (row,) = await join_store.list_join_codes()
+        assert row["uses"] == 1
+
+    @pytest.mark.parametrize(
+        ("rule", "email", "status"),
+        [
+            ("campus.edu", "a@campus.edu", 201),
+            ("campus.edu", "a@cs.campus.edu", 400),
+            ("*.campus.edu", "a@cs.campus.edu", 201),
+            ("*.campus.edu", "a@campus.edu", 400),
+            ("*.campus.edu", "a@not-campus.edu", 400),
+        ],
+    )
+    async def test_a_code_may_take_one_domain_only(
+        self, auth_app_client, join_store, rule, email, status
+    ):
+        code = await _make_code(join_store, email_domain=rule)
+        response = await _sign_up(auth_app_client, code, email=email)
+        assert response.status_code == status, response.text
+        if status == 400:
+            assert rule in response.json()["detail"]
+
+    async def test_a_code_opens_neither_a_disposable_domain_nor_an_admin_address(
+        self, auth_app_client, join_store, monkeypatch
+    ):
+        monkeypatch.setattr(get_settings(), "admin_emails", "boss@outside-vendor.net")
+        code = await _make_code(join_store)
+
+        disposable = await _sign_up(auth_app_client, code, email="eve@example.com")
+        admin = await _sign_up(auth_app_client, code, email="boss@outside-vendor.net")
+
+        assert (disposable.status_code, admin.status_code) == (400, 409)
+        (row,) = await join_store.list_join_codes()
+        assert row["uses"] == 0
+
+    async def test_a_code_does_not_open_a_closed_sign_up(
+        self, auth_app_client, join_store, monkeypatch
+    ):
+        monkeypatch.setattr(get_settings(), "signup_enabled", False)
+        response = await _sign_up(auth_app_client, await _make_code(join_store))
+        assert response.status_code == 403
+
+    async def test_a_whole_class_signs_up_from_one_address(self, auth_app_client, join_store):
+        """The per-client limit, five an hour by default, would stop a classroom."""
+        code = await _make_code(join_store, max_uses=12)
+
+        with_code = [(await _sign_up(auth_app_client, code)).status_code for _ in range(12)]
+        # Nor does the class spend what the address may do without a code.
+        without = [(await _sign_up(auth_app_client, None)).status_code for _ in range(6)]
+
+        assert with_code == [201] * 12
+        assert without == [201] * 5 + [429]
+
+    async def test_wrong_codes_are_limited(self, auth_app_client, join_store):
+        code = await _make_code(join_store)
+        for _ in range(JOIN_CODE_GUESSES_PER_HOUR):
+            wrong = await _sign_up(auth_app_client, generate_join_code())
+            assert wrong.status_code == 400
+
+        # Then even the right one is not looked up, so a guess learns nothing.
+        refused = await _sign_up(auth_app_client, code)
+        assert refused.status_code == 429
+        assert refused.headers["Retry-After"] == "3600"
+        assert (await _sign_up(auth_app_client, "  ")).status_code == 201
+
+    async def test_an_ended_code_does_not_lock_the_class_out_of_the_next(
+        self, auth_app_client, join_store
+    ):
+        """A room of students behind one address, still trying the code that ran out."""
+        old = await _make_code(join_store, max_uses=1)
+        assert (await _sign_up(auth_app_client, old)).status_code == 201
+        for _ in range(JOIN_CODE_GUESSES_PER_HOUR + 1):
+            assert (await _sign_up(auth_app_client, old)).status_code == 400
+
+        new = await _make_code(join_store)
+        assert (await _sign_up(auth_app_client, new)).status_code == 201
+
+    async def test_an_entry_that_is_no_code_is_refused(self, auth_app_client, join_store):
+        assert (await _sign_up(auth_app_client, "----")).status_code == 400

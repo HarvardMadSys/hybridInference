@@ -203,10 +203,8 @@ class Settings(BaseSettings):
     # Email the configured recipients when a new user registers and needs
     # approval. Set SIGNUP_ADMIN_NOTIFY_ENABLED=false to suppress these.
     signup_admin_notify_enabled: bool = True
-    # Ask users to consent to research use of their requests: at sign-up (the
-    # research version of the Terms and two more confirmations), and at the next
-    # sign-in of an account that has not consented. Off: neutral terms. A
-    # research deployment sets SIGNUP_RESEARCH_CONSENT=1.
+    # Request consent collection through the registered deployment policy.
+    # Without a policy, enabling this closes public registration.
     signup_research_consent: bool = False
 
     # Rate limiting
@@ -265,7 +263,8 @@ class Settings(BaseSettings):
     # on this path is the larger cost of the two. Set false to spend nothing.
     auth_failure_identify_caller: bool = True
 
-    # Cloudflare Turnstile (signup captcha). The console has its own site key.
+    # Cloudflare Turnstile, the captcha of email sign-up and of each request for
+    # an SMS code. The console has its own site key.
     turnstile_secret_key: str = ""
 
     # Email (optional). Provider names are validated against the built-in
@@ -622,6 +621,8 @@ class Settings(BaseSettings):
         case_sensitive = False
         # Allow extra fields for forward compatibility
         extra = "ignore"
+        # An error between settings would quote part of all their values, secrets included.
+        hide_input_in_errors = True
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod

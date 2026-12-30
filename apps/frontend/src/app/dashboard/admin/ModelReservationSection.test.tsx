@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -26,13 +25,11 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
   }),
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
-  ADMIN_REAUTH_PURPOSE: 'admin_action',
   useAdminSsoReauth: () => confirm.sso,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
       write(),
-  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
 }));
 
 const AGENT = 'agent.example.org';

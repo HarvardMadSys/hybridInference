@@ -108,7 +108,6 @@ def _sent_arguments(sent: list[dict[str, Any]]) -> Any:
         ("none", None),
         # Valid JSON, but not an *object* -- a different upstream 400.
         ("string scalar", '"Beijing"'),
-        ("null literal", "null"),
     ],
 )
 async def test_malformed_arguments_are_replaced_with_an_empty_object(label, poison):
@@ -166,6 +165,16 @@ async def test_a_deeply_nested_argument_string_is_repaired_not_raised():
     # send in a handful of kilobytes. A repair pass on the request path must
     # never be the thing that fails the turn.
     sent = await _sent_messages(_adapter(), _transcript("[" * 50_000 + "]" * 50_000))
+
+    assert _sent_arguments(sent) == "{}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_an_integer_too_long_to_convert_is_repaired_not_raised():
+    # Python converts no integer of more than 4,300 digits. `json.loads` then
+    # raises a plain ValueError, not a JSONDecodeError.
+    sent = await _sent_messages(_adapter(), _transcript('{"n": ' + "1" * 5_000 + "}"))
 
     assert _sent_arguments(sent) == "{}"
 

@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from serving.config.provider_names import by_current_provider
 from serving.observability import alerts as _alerts
 from serving.observability.alerts import (
     AlertSeverity,
@@ -587,6 +588,7 @@ class P95LatencyRule:
 
     def __init__(self, cfg: LatencyRule) -> None:
         self._cfg = cfg
+        self._overrides = by_current_provider(cfg.overrides)
         self._windows: dict[str, _LatencyWindow] = {}
 
     async def on_record(self, record: logging.LogRecord) -> None:
@@ -609,9 +611,7 @@ class P95LatencyRule:
         if samples < self._cfg.min_samples:
             return
         idx = int(0.95 * (samples - 1))
-        threshold = self._cfg.overrides.get(provider, {}).get(
-            "threshold_ms", self._cfg.threshold_ms
-        )
+        threshold = self._overrides.get(provider, {}).get("threshold_ms", self._cfg.threshold_ms)
         # p95 >= threshold, without sorting: the sorted window's value at idx
         # reaches the threshold exactly when no more than idx samples are below.
         breached = samples - win.at_or_above(threshold) <= idx
@@ -1230,10 +1230,11 @@ class ClientErrorBurstRule:
     message body). The endpoint and status are what an operator acts on; the
     text is one log query away and stays out of Slack.
 
-    **Distinct callers.** Each event carries an opaque ``caller`` (one per API
-    key, grant or anonymous address; ``unknown`` where none was set). A breach
-    also needs ``min_distinct_callers`` of them in the window, so a deployment
-    can refuse to let one key page it; the card says how many there were.
+    **Distinct callers.** Each event carries an opaque ``caller`` (one per
+    account, or per address for anonymous clients; ``unknown`` where none was
+    set). A breach also needs ``min_distinct_callers`` of them in the window, so
+    a deployment can refuse to let one account page it; the card says how many
+    there were.
     """
 
     name = "client_error_burst"
@@ -1829,6 +1830,7 @@ class ProviderHourlySpendJob:
 
     def __init__(self, cfg: ProviderHourlySpend, log_store: Any) -> None:
         self._cfg = cfg
+        self._budgets = by_current_provider(cfg.budgets)
         self._log_store = log_store
         #: The hours still to judge, oldest first, each with the providers already
         #: reported in it: the current one, and past ones whose last check failed.
@@ -1860,7 +1862,7 @@ class ProviderHourlySpendJob:
             log.exception("provider_hourly_spend query failed")
             return False
         for provider, spend in spends.items():
-            budget = self._cfg.budgets.get(provider)
+            budget = self._budgets.get(provider)
             if budget is None or spend < budget or provider in skip:
                 continue
             self._pending[hour].add(provider)

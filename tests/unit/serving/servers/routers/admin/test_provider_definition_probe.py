@@ -74,7 +74,7 @@ async def upstream(monkeypatch) -> AsyncIterator[Upstream]:
     app = web.Application()
     app.router.add_post("/v1/chat/completions", fake._chat)
     app.router.add_route("*", "/internal/chat/completions", fake._elsewhere)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -125,6 +125,25 @@ async def test_a_streaming_answer_reports_its_latency_and_preview(upstream):
     assert sent["headers"]["Authorization"] == "Bearer sk-test-key"  # stripped
     assert sent["body"]["model"] == "probe-model"
     assert sent["body"]["stream"] is True
+
+
+async def test_only_opencode_is_sent_its_session_and_user_agent(upstream, monkeypatch):
+    upstream.handler = lambda request: web.Response(body=_sse(_delta("Hello"), "[DONE]"))
+
+    await _probe(upstream)
+    monkeypatch.setattr(
+        provider_definitions, "is_opencode_url", lambda url: url == upstream.base_url
+    )
+    await _probe(upstream)
+    await _probe(upstream)
+
+    other, first, second = (sent["headers"] for sent in upstream.requests)
+    assert "x-opencode-session" not in other
+    assert other["User-Agent"] != "hybridinference/1.0"
+    assert first["User-Agent"] == second["User-Agent"] == "hybridinference/1.0"
+    # Each probe is a conversation of its own.
+    assert first["x-opencode-session"].startswith("ses_")
+    assert first["x-opencode-session"] != second["x-opencode-session"]
 
 
 async def test_the_preview_is_one_line_of_at_most_160_characters(upstream):

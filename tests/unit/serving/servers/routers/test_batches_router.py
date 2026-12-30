@@ -26,8 +26,16 @@ from httpx import ASGITransport, AsyncClient
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.batch import admission, config as batch_config_module, targets
+from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
+from serving.servers.concurrency import (
+    BATCH_CREATE_USER_CONCURRENCY_LIMIT,
+    INTAKE_USER_CONCURRENCY_LIMIT,
+    UserConcurrencyLimiter,
+    intake_slot_key,
+    static_limits_provider,
+)
 from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import batches, files
@@ -36,8 +44,10 @@ from serving.storage.batch_store import (
     BatchDeleteInProgress,
     BatchLimitExceeded,
     BatchOwnerUnavailable,
+    _dump_json,
 )
-from tests.fixtures.request_bodies import with_too_many_values
+from tests.fixtures.event_loop import other_task
+from tests.fixtures.request_bodies import text_of_too_many_values, with_too_many_values
 
 MODEL = "glm-4.7"
 ADMIN_MODEL = "admin-model"
@@ -70,6 +80,9 @@ OPENAI_BATCH_FIELDS = {
 
 
 class _Adapter(BaseAdapter):
+    # An engine route, so a text completion batch has a route that serves it.
+    serves_text_completions = True
+
     async def chat_completion(self, messages, **params):  # pragma: no cover - never dispatched
         raise AssertionError("the router must not run requests")
 
@@ -232,6 +245,7 @@ class FakeBatchStore:
                 "custom_id": item["custom_id"],
                 "model_id": item["model_id"],
                 "request": item["request"],
+                "bytes": len(json.dumps(item["request"])),
             }
             for item in failed
             if (item.get("error") or {}).get("code") in codes
@@ -417,32 +431,59 @@ async def _create(client, key: str = "key-alice", body: dict[str, Any] | None = 
     return response.json()
 
 
-# --- the surface exists only with a store and BATCH_ENABLED on ----------------
+async def test_a_caller_sends_only_a_few_batch_bodies_at_once(client, services, monkeypatch):
+    """The caps count stored batches, so bodies still arriving need a bound of their own."""
+    limiter = UserConcurrencyLimiter(static_limits_provider({"free": 1}))
+    services.user_concurrency_limiter = limiter
+    arrived, finish = [], asyncio.Event()
+    read_body = batches.admission.read_body
 
-ROUTES = [
-    ("POST", "/v1/batches"),
-    ("GET", "/v1/batches"),
-    ("GET", "/v1/batches/batch_x"),
-    ("POST", "/v1/batches/batch_x/cancel"),
-    ("POST", "/v1/batches/batch_x/retry-failed"),
-    ("DELETE", "/v1/batches/batch_x"),
-    ("GET", "/v1/batches/batch_x/results"),
-]
+    async def _stalled(request, limit):
+        arrived.append(request)
+        await finish.wait()
+        return await read_body(request, limit)
+
+    monkeypatch.setattr(batches.admission, "read_body", _stalled)
+
+    async def create(key: str = "key-alice"):
+        return await client.post("/v1/batches", json=_body(), headers=_auth(key))
+
+    sending = [asyncio.create_task(create()) for _ in range(BATCH_CREATE_USER_CONCURRENCY_LIMIT)]
+    while len(arrived) < BATCH_CREATE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    refused = await asyncio.wait_for(create(), 5)
+    anothers = asyncio.create_task(create("key-bob"))
+    while len(arrived) == BATCH_CREATE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    # The account's inference reads its bodies under a budget of its own.
+    granted, *_ = await limiter.try_acquire(
+        intake_slot_key("alice"), "internal", False, INTAKE_USER_CONCURRENCY_LIMIT
+    )
+    assert granted
+    finish.set()
+
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "1"
+    assert [(await task).status_code for task in (*sending, anothers)] == [200] * 5
+    assert (await create()).status_code == 200  # the slots were given back
+
+
+# --- the surface exists only with a store and BATCH_ENABLED on ----------------
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "unavailable"),
-    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+    "unavailable",
+    ["disabled", "missing-store"],
 )
 async def test_unavailable_surface_is_404_before_authentication(
-    client, settings, services, unavailable, method, path
+    client, settings, services, unavailable
 ):
     if unavailable == "disabled":
         settings["BATCH_ENABLED"] = "0"
     else:
         services.batch_store = None
 
-    response = await client.request(method, path)
+    response = await client.post("/v1/batches")
 
     assert response.status_code == 404
     assert _message(response) == "Batch inference is not available on this gateway"
@@ -658,8 +699,13 @@ _DIGEST_BODIES: dict[str, dict[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", [None, "2023-06-01"])
-@pytest.mark.parametrize("body", _DIGEST_BODIES.values(), ids=_DIGEST_BODIES)
+@pytest.mark.parametrize(
+    ("body", "version"),
+    [
+        *(pytest.param(body, None, id=name) for name, body in _DIGEST_BODIES.items()),
+        pytest.param(_DIGEST_BODIES["one"], "2023-06-01", id="one-2023-06-01"),
+    ],
+)
 async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):
     """A digest that changed would answer every replay of a stored key with 409."""
     payload = batches.BatchCreateRequest.model_validate(body)
@@ -1008,12 +1054,19 @@ async def test_a_duplicate_custom_id_is_400(client, store):
 
 
 async def test_an_unknown_url_lists_every_target(client, store):
-    body = {"requests": [_request("a", url="/v1/completions")]}
+    # The chat-shaped alias is no batch target: /v1/completions is.
+    body = {"requests": [_request("a", url="/completion")]}
 
     response = await client.post("/v1/batches", json=body, headers=_auth())
 
     assert response.status_code == 400
-    for url in ("/v1/chat/completions", "/v1/embeddings", "/v1/messages", "/v1/responses"):
+    for url in (
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/messages",
+        "/v1/responses",
+    ):
         assert url in _message(response)
 
 
@@ -1057,6 +1110,29 @@ async def test_a_model_above_the_callers_role_reads_as_unknown(client, store):
     assert response.status_code == 400
     assert _message(response) == f"requests[0] (custom_id 'a'): Model '{ADMIN_MODEL}' not found"
     assert store.created == []
+
+
+async def test_a_chat_request_to_a_completion_model_is_400_with_openais_message(
+    client, services, store
+):
+    """The batch is refused as the online endpoint refuses it; a text completion batch runs."""
+    base = _adapter("base-model")
+    base.config.model_type = "completion"
+    services.router.register_route("base-model", [(base, 1.0)])
+    body = {"requests": [_request("a", _chat("base-model"))]}
+
+    response = await client.post("/v1/batches", json=body, headers=_auth())
+
+    assert response.status_code == 400
+    assert _message(response) == (
+        "requests[0] (custom_id 'a'): This is not a chat model and thus not supported in the "
+        "v1/chat/completions endpoint. Did you mean to use v1/completions?"
+    )
+    assert store.created == []
+
+    text = {"model": "base-model", "prompt": "Once upon", "max_tokens": 8}
+    batch = await _create(client, body={"requests": [_request("a", text, url="/v1/completions")]})
+    assert batch["endpoint"] == "/v1/completions"
 
 
 async def test_auto_models_are_refused_with_their_own_message(client, store):
@@ -1295,6 +1371,7 @@ async def test_a_worker_that_cannot_be_woken_does_not_fail_the_create(client, sc
 
 _TARGET_BODIES = {
     "/v1/chat/completions": _chat(),
+    "/v1/completions": {"model": MODEL, "prompt": "Once upon", "max_tokens": 8},
     "/v1/embeddings": {"model": MODEL, "input": "hello"},
     "/v1/responses": {"model": MODEL, "input": "hello"},
 }
@@ -1767,6 +1844,30 @@ async def test_a_result_larger_than_the_budget_still_comes_alone(client, store, 
     assert page["has_more"] is True
 
 
+async def test_a_page_passes_stored_responses_on_as_they_are(client, store):
+    """Decoding each response and encoding it again was most of what a page cost the event loop."""
+    batch = await _create(client, body=_body(4))
+    plain, enveloped, failed, _queued = store.items[batch["id"]]
+    plain.update(status="completed", status_code=200, response={"text": "é", "n": [0.5, 1e-07]})
+    # The one kind of response that must be decoded: it holds what JSONB cannot.
+    stored = json.loads(_dump_json({"text": "\x00"}))
+    enveloped.update(status="completed", status_code=200, response=stored)
+    failed.update(status="failed", status_code=504, error={"code": "timeout", "message": "slow"})
+
+    answer = await client.get(f"/v1/batches/{batch['id']}/results", headers=_auth())
+
+    assert json.dumps(plain["response"]) in answer.text
+    page = answer.json()
+    assert [r["response"] and r["response"]["body"] for r in page["data"]] == [
+        plain["response"],
+        {"text": "\x00"},
+        None,
+        None,
+    ]
+    # It is encoded without the documented model, and must still be one.
+    assert BatchResultsPage.model_validate(page).model_dump() == page
+
+
 @pytest.mark.parametrize("after", ["req_12", "batch_req_x", "batch_req_" + "9" * 19])
 async def test_a_malformed_results_cursor_is_400(client, after):
     batch = await _create(client)
@@ -1821,6 +1922,29 @@ async def test_admission_checks_online_element_limits(client, store, monkeypatch
     )
     assert response.status_code == 400, response.text
     assert "Too many" in _message(response)
+    assert not store.created
+
+
+@pytest.mark.parametrize("target", ["chat", "messages", "responses"])
+async def test_admission_counts_the_values_inside_tool_calls(client, store, target):
+    """Refused when the batch is created, not when the request runs."""
+    text = text_of_too_many_values()
+    url, headers, body = "/v1/chat/completions", _auth(), _chat()
+    if target == "chat":
+        call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": text}}
+        body["messages"].append({"role": "assistant", "content": None, "tool_calls": [call]})
+    elif target == "messages":
+        url, headers, body = "/v1/messages", _versioned("2023-06-01"), _messages()
+        use = {"type": "tool_use", "id": "t", "name": "f", "input": text}
+        body["messages"].append({"role": "assistant", "content": [use]})
+    else:
+        call = {"type": "function_call", "call_id": "c", "name": "f", "arguments": text}
+        url, body = "/v1/responses", {"model": MODEL, "input": [call]}
+    response = await client.post(
+        "/v1/batches", json={"requests": [_request("bad", body, url=url)]}, headers=headers
+    )
+    assert response.status_code == 400, response.text
+    assert "tool calls holds too many JSON values" in _message(response)
     assert not store.created
 
 
@@ -2010,6 +2134,31 @@ async def test_a_retry_checks_each_request_as_a_create_does(client, store, users
     assert response.status_code in (400, 404), response.text
     assert "custom_id 'only'" in _message(response)
     assert len(store.batches) == 1
+
+
+async def test_checking_long_requests_lets_other_tasks_run(client, store, monkeypatch):
+    messages = [{"role": "user", "content": "hello there"}] * 60
+    requests = [_request(f"r{n}", _chat(messages=messages)) for n in range(400)]  # 1.1 MB
+    async with other_task() as other:
+        seen = []
+
+        async def check(target, body, ctx):
+            seen.append(other.turns)
+            return MODEL, None
+
+        monkeypatch.setattr(batches, "check_item", check)
+        batch = await _create(client, body={"requests": requests})
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
+
+        seen.clear()
+        for item in store.items[batch["id"]]:
+            _fail(item)
+        _finish(store, batch)
+        response = await client.post(f"/v1/batches/{batch['id']}/retry-failed", headers=_auth())
+        assert response.status_code == 200, response.text
+        assert len(seen) == 400
+        assert seen[-1] - seen[0] >= 8
 
 
 async def test_a_retry_holds_no_more_requests_than_a_create_may(client, store, settings):

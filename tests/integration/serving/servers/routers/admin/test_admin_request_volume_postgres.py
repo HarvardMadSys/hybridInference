@@ -483,6 +483,29 @@ async def test_an_hour_stored_under_another_definition_is_counted_again(
 
 
 @pytest.mark.asyncio
+async def test_hours_whose_logs_were_pruned_are_kept_under_any_definition(pool: asyncpg.Pool):
+    """Counted afresh, they would be stored as empty, and the hour the prune cut in part."""
+    now_minute = await _db_minute(pool)
+    cut = now_minute.replace(minute=30) - timedelta(days=2)
+    around = [cut - timedelta(minutes=5), cut + timedelta(minutes=5)]
+    await _seed(pool, [*_spread_stamps(now_minute, 800), *around])
+    await request_volume.backfill_missing(pool)
+
+    async def stored() -> dict[datetime, int]:
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT hour_bucket, request_count FROM request_volume_hourly")
+        return {row["hour_bucket"]: row["request_count"] for row in rows}
+
+    before = await stored()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM api_logs WHERE timestamp < $1", cut)
+        await conn.execute("UPDATE request_volume_hourly SET definition = 'retired'")
+
+    await request_volume.backfill_missing(pool)
+    assert await stored() == before
+
+
+@pytest.mark.asyncio
 async def test_completed_hours_are_stored_and_read_back(client: AsyncClient, pool: asyncpg.Pool):
     now_minute = await _db_minute(pool)
     await _seed(pool, _spread_stamps(now_minute, 500))

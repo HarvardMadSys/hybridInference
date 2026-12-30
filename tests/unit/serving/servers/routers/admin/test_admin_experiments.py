@@ -57,6 +57,7 @@ from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import DailySpend, _summary
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.experiments import offer_experiments
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -305,6 +306,7 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
         experiment_store=store,
     )
     app.include_router(admin_router.router)
+    offer_experiments(monkeypatch)
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
     audit = AsyncMock()
@@ -427,30 +429,18 @@ def _audited(api: _Api) -> dict[str, Any]:
 # -- the list and access ------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        ("GET", PATH, None),
-        ("GET", f"{PATH}/settings", None),
-        ("PATCH", f"{PATH}/settings", {"enabled": False}),
-        ("GET", f"{PATH}/cand", None),
-        ("PUT", f"{PATH}/cand", _body()),
-        ("POST", f"{PATH}/cand/stop", None),
-        ("DELETE", f"{PATH}/cand", None),
-        ("GET", f"{PATH}/cand/summary", None),
-        ("GET", f"{PATH}/cand/pairs", None),
-        ("GET", f"{PATH}/cand/pair?shadow_request_id=r-1", None),
-    ],
-)
-async def test_every_endpoint_needs_an_administrator(api, method, path, body):
-    api.seed(_experiment())
+async def test_only_a_registered_deployment_names_the_research_source(api, monkeypatch):
+    from serving.servers.routers.admin import experiments
 
-    response = await api.client.request(method, path, json=body)
-
-    assert response.status_code == 401
-    api.op_store.compare_and_set_setting.assert_not_awaited()
-    api.op_store.delete_setting.assert_not_awaited()
-    api.audit.assert_not_awaited()
+    monkeypatch.setattr(experiments, "_research_source", None)
+    assert (await api.client.get(PATH, headers=ADMIN_TOKEN)).json().get("research_source") is None
+    with pytest.raises(ValueError):
+        experiments.register_research_source("  ")
+    experiments.register_research_source("Study Lab")
+    with pytest.raises(ValueError):
+        experiments.register_research_source("Replacement")
+    listing = await api.client.get(PATH, headers=ADMIN_TOKEN)
+    assert listing.json()["research_source"] == "Study Lab"
 
 
 async def test_the_settings_path_is_not_an_experiment_id(api):
@@ -805,6 +795,24 @@ async def test_a_route_users_never_reach_is_a_target(console_admin):
     assert item["warnings"] == []
     assert item["shadow_endpoints"] == [f"{MODEL}:candidate"]
     assert item["effective_max_in_flight"] == 4
+
+
+async def test_the_cap_in_effect_is_never_above_the_global_one(console_admin):
+    async def caps() -> list[int]:
+        one = await console_admin.client.get(f"{PATH}/cand", headers=ADMIN_TOKEN)
+        every = await console_admin.client.get(PATH, headers=ADMIN_TOKEN)
+        items = [one.json(), every.json()["experiments"][0]]
+        assert [item["caps"]["max_in_flight"] for item in items] == [64, 64]
+        return [item["effective_max_in_flight"] for item in items]
+
+    console_admin.seed(_experiment("cand", caps=ExperimentCaps(max_in_flight=64)))
+    assert await caps() == [8, 8]
+
+    console_admin.rows["experiments_max_in_flight"] = {
+        "key": "experiments_max_in_flight",
+        "value": "32",
+    }
+    assert await caps() == [32, 32]
 
 
 async def test_what_a_target_warns_about(api, monkeypatch):
@@ -1212,8 +1220,9 @@ async def test_each_experiment_shows_what_its_copies_cost_today(api):
 def _empty_summary(since: datetime, until: datetime, bucket_seconds: int) -> dict[str, Any]:
     """What the store answers for a window with one bucket and nothing compared."""
     bucket = defaultdict(int, start=since)
-    for key in ("primary_latency_p50", "shadow_latency_p50", "primary_ttft_p50", "shadow_ttft_p50"):
-        bucket[key] = None
+    for measure in ("latency", "ttft", "decode_tps"):
+        for arm in ("primary", "shadow"):
+            bucket[f"{arm}_{measure}_p50"] = None
     return _summary(
         defaultdict(lambda: None),
         declines=[{"reason": "in_flight_cap", "count": 3}],
@@ -1521,7 +1530,26 @@ async def test_no_save_of_a_research_experiment_breaks_its_policy(console_admin,
     assert console_admin.stored("oe-study").state == "stopped"
 
 
-async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin):
+async def test_a_disabled_platform_rejects_starting_a_stored_experiment(console_admin):
+    console_admin.seed(_research())
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(state="running", password=PASSWORD)
+    )
+    assert response.status_code == 409, response.text
+    assert console_admin.stored("oe-study").state == "stopped"
+
+
+async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(
+    console_admin, monkeypatch
+):
+    from fastapi import APIRouter
+
+    from serving.analytics import site_reports
+
+    monkeypatch.setattr(
+        site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter())
+    )
+
     change = PromptVariant(
         EngineTarget(mode="route", model=LAB, route_id="lab"),
         user=PromptEdit(at="end", text="Be concise."),

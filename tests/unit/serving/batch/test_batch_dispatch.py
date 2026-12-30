@@ -9,9 +9,11 @@ charged and the log row it leaves.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
+import weakref
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -24,6 +26,7 @@ from tests.fixtures.batch_dispatch import (
     _setup,
     _Upstream,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -81,16 +84,16 @@ async def test_cost_and_request_id_are_captured_and_logged_against_the_batch():
     assert row["metadata"]["user_agent"] == BATCH_USER_AGENT
     assert row["status_code"] == 200
     for _ in range(100):
-        if services.operational_store.increment_user_cost.await_count:
+        if services.operational_store.increment_user_costs.await_count:
             break
         await asyncio.sleep(0.001)
-    services.operational_store.increment_user_cost.assert_awaited_once_with(
+    [cost] = written_costs(services.operational_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests, cost.project_id) == (
         "owner-1",
         pytest.approx(0.0002),
-        day=ANY,
-        requests=1,
-        api_key_id=41,
-        project_id="proj_batch",
+        41,
+        1,
+        "proj_batch",
     )
 
 
@@ -209,6 +212,42 @@ async def test_upstream_failures_may_be_retried(error, status, code):
     # The handler logged the failed request; its id comes back with the error.
     row = await _logged_row(services)
     assert result.request_id == row["request_id"]
+
+
+class _Unreachable(_Upstream):
+    async def chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+        # As the HTTP library does, keep the error in the frame that raises it.
+        refused = OSError("connection refused")
+        raise refused
+
+
+async def test_a_failed_item_releases_its_prompt():
+    """Its error, kept, would hold the prompt until a full garbage collection."""
+
+    class _Prompt(str):
+        """A prompt a weak reference can follow."""
+
+    app, services = _setup(_Unreachable())
+    services.log_store = None  # It keeps the row it was given, with the prompt.
+
+    async def item() -> weakref.ref[_Prompt]:
+        prompt = _Prompt("hello")
+        result = await _dispatch(
+            app, services, body=_body(messages=[{"role": "user", "content": prompt}])
+        )
+        assert result.error["code"] == "upstream_error"
+        return weakref.ref(prompt)
+
+    gc.collect()
+    gc.disable()
+    # pytest keeps each log record, and with it the error the record names.
+    logging.disable(logging.CRITICAL)
+    try:
+        prompt = await item()
+        assert prompt() is None
+    finally:
+        logging.disable(logging.NOTSET)
+        gc.enable()
 
 
 async def test_an_unexpected_exception_is_reported_not_raised(monkeypatch):

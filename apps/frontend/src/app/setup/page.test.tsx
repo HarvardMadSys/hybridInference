@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,7 +15,6 @@ const adoptSession = vi.fn();
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: replaceMock, push: vi.fn(), refresh: refreshMock }),
-  usePathname: () => '/setup',
 }));
 
 vi.mock('@/components/providers', () => ({
@@ -254,7 +252,7 @@ describe('opening /setup', () => {
     vi.mocked(getSetupStatus).mockRejectedValueOnce(new APIError('NETWORK_ERROR', 'offline'));
     renderPage();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not reach the backend/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not reach the gateway/);
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByLabelText('Setup code')).toBeInTheDocument();
   });
@@ -264,7 +262,7 @@ describe('opening /setup', () => {
 
     const code = await screen.findByLabelText('Setup code');
     expect(code).toHaveAccessibleDescription(
-      /docker logs hybridinference-backend 2>&1 \| grep 'setup code'.*The code stays the same until setup is complete/,
+      /docker logs hybridinference-gateway 2>&1 \| grep 'setup code'.*The code stays the same until setup is complete/,
     );
     expect(screen.getByRole('listitem', { current: 'step' })).toHaveTextContent(
       'Create administrator',
@@ -719,9 +717,9 @@ describe('step 3: finish', () => {
     expect(screen.getByRole('region', { name: 'Restart to apply' })).toHaveTextContent(
       'CORS_ALLOWED_ORIGINS',
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
-    const dialog = screen.getByRole('dialog', { name: 'Restart the backend?' });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
+    const dialog = screen.getByRole('dialog', { name: 'Restart the gateway?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart gateway' }));
 
     await waitFor(() => expect(restartBackend).toHaveBeenCalled());
     await waitFor(() => expect(navigateToMock).toHaveBeenCalledWith('/dashboard/admin/settings'));
@@ -730,7 +728,7 @@ describe('step 3: finish', () => {
   it('gives the manual command when the backend cannot restart itself', async () => {
     await reachFinish({ pending_restart: ['CORS_ALLOWED_ORIGINS'], restart_supported: false });
 
-    expect(screen.queryByRole('button', { name: 'Restart backend' })).not.toBeInTheDocument();
-    expect(screen.getByText('docker restart hybridinference-backend')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart gateway' })).not.toBeInTheDocument();
+    expect(screen.getByText('docker restart hybridinference-gateway')).toBeInTheDocument();
   });
 });

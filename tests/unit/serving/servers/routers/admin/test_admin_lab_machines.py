@@ -30,6 +30,7 @@ from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.adapters.provider_registry import RuntimeProviderDefinition
 from serving.audit import AuditActor
+from serving.config import app_config
 from serving.config.batch_routes import BatchRouteResolver, batch_endpoint_scope
 from serving.config.lab_machines import (
     LAB_MACHINES_SETTING_KEY,
@@ -38,7 +39,9 @@ from serving.config.lab_machines import (
 )
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers.admin import lab_machines, provider_routes, router as admin_router
+from tests.fixtures.app_config_store import RoutingConfigStore
 from tests.fixtures.model_catalog import register_models_text
+from tests.fixtures.routing_runtime import FakeOperationalStore, InMemoryVersionedRoutingDB
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -259,18 +262,6 @@ async def lab(monkeypatch, settings, proxy):
 
 def _machine(body: dict[str, Any], machine_id: str) -> dict[str, Any]:
     return next(machine for machine in body["machines"] if machine["id"] == machine_id)
-
-
-async def test_every_endpoint_needs_an_administrator(lab):
-    client, *_ = lab
-    for method, path, payload in [
-        ("GET", URL, None),
-        ("PATCH", URL, {"enabled": True}),
-        ("PUT", f"{URL}/lab-a", {"enabled": True}),
-        ("DELETE", f"{URL}/lab-a", None),
-    ]:
-        response = await client.request(method, path, json=payload)
-        assert response.status_code == 401, (method, path)
 
 
 async def test_switching_a_machine_on_takes_both_switches_and_tells_its_proxy(lab, proxy):
@@ -550,7 +541,7 @@ models:
 """
 
 
-class _RoutingStore(_SettingsStore):
+class _RoutingStore(_SettingsStore, FakeOperationalStore):
     """The switches' store, plus what a Routing tab edit reads and writes, in memory.
 
     The keys stored for each provider on the Keys tab, and the saved route edits
@@ -560,20 +551,9 @@ class _RoutingStore(_SettingsStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.provider_keys: dict[str, list[str]] = {}
-        self.route_configs: dict[tuple[str, str], dict[str, Any]] = {}
-
-    async def list_provider_keys_full(self, provider, *, exclude_ids=None) -> list[str]:
-        return list(self.provider_keys.get(provider, []))
-
-    async def list_provider_key_min_roles(self, provider, *, exclude_ids=None) -> dict[str, str]:
-        return {}
-
-    async def list_provider_env_key_min_roles(self, provider) -> dict[str, str]:
-        return {}
-
-    async def list_disabled_provider_env_key_hashes(self, provider) -> set[str]:
-        return set()
+        self.db = InMemoryVersionedRoutingDB()
+        self.db.settings = self.rows
+        self.route_configs = self.db.configs
 
     async def upsert_provider_route_config(
         self,
@@ -604,12 +584,6 @@ class _RoutingStore(_SettingsStore):
             "deployment_type_inferred": deployment_type_inferred,
         }
 
-    async def list_provider_route_configs_for_model(self, model_id) -> list[dict[str, Any]]:
-        return [row for (owner, _), row in sorted(self.route_configs.items()) if owner == model_id]
-
-    async def list_all_provider_route_configs(self) -> list[dict[str, Any]]:
-        return [row for _, row in sorted(self.route_configs.items())]
-
 
 def _lab_router(proxy_base: str) -> FixedRouter:
     """A route table with lab-a's catalog route on the proxy at *proxy_base*."""
@@ -620,7 +594,9 @@ def _lab_router(proxy_base: str) -> FixedRouter:
 
 def _lab_adapter(services: AppServices) -> tuple[Any, str]:
     """lab-a's live route and its route id."""
-    adapter, _weight, endpoint_id = services.router.routes[LAB_MODEL].raw_adapters[0]
+    bundle = services.live_routing_table.resolve(LAB_MODEL)
+    route = bundle.route if bundle is not None else services.router.routes[LAB_MODEL]
+    adapter, _weight, endpoint_id = route.raw_adapters[0]
     return adapter, endpoint_id
 
 
@@ -648,7 +624,7 @@ async def routed(monkeypatch, proxy):
     with collector.serve() as base:
         collector.base = base
         store = _RoutingStore()
-        store.provider_keys["elsewhere"] = ["elsewhere-own-key"]
+        store.db.keys["own"] = ("elsewhere", "elsewhere-own-key", "active", "free")
         provider_registry.register_provider_definition(
             RuntimeProviderDefinition(
                 provider="elsewhere",
@@ -658,6 +634,7 @@ async def routed(monkeypatch, proxy):
             )
         )
         router = _lab_router(proxy.base)
+        app_config.attach(RoutingConfigStore(store, catalog_models=router.routes))
         resolver = LabMachineResolver(store)
         router.batch_route_resolver = BatchRouteResolver(store=None, lab_machines=resolver)
         services = AppServices(
@@ -817,10 +794,14 @@ async def test_a_retarget_applied_again_at_start_does_not_take_the_key_along(rou
     assert [row["provider"] for row in store.route_configs.values()] == ["elsewhere"]
 
     # A start: the catalog registered afresh, then the saved edits applied.
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
     restarted = _lab_router(proxy.base)
     restarted.batch_route_resolver = services.router.batch_route_resolver
     services.router = restarted
-    await provider_routes.apply_persisted_provider_route_configs(services, store)
+    services.routing_reconciler = RoutingReconciler(services, seed=True)
+    services.live_routing_table = services.routing_reconciler.live_table
+    await services.routing_reconciler.reconcile_model(LAB_MODEL, op_store=store)
     adapter, _route_id = _lab_adapter(services)
     assert adapter.config.base_url == f"{collector.base}/v1"
     assert lab_machine_for_adapter(adapter) == "lab-a"

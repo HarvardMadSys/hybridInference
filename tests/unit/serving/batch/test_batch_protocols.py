@@ -761,6 +761,15 @@ _VALID_BODIES: dict[str, dict[str, Any]] = {
         "max_tokens": 5,
         "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
     },
+    "completions": {
+        "model": "m",
+        "prompt": "Once upon",
+        "max_tokens": 5,
+        "logprobs": 2,
+        "echo": True,
+        "stop": ["\n"],
+        "logit_bias": {"1": -1.0},
+    },
     "embeddings": {"model": "e", "input": ["a", "b"]},
     "messages": {
         "model": "m",
@@ -840,6 +849,8 @@ def _admission_context(profile: Any) -> targets.AdmissionContext:
 async def test_every_malformed_value_anywhere_is_refused_not_raised(monkeypatch, target):
     """Replace each value of a valid body by each wrong JSON type: ItemRejected or success only."""
     openai = _openai_adapter(supported_params=["reasoning_effort"], reasoning_efforts=["low"])
+    # An engine route, so a text completion has a route that serves it.
+    openai.serves_text_completions = True
     route = SimpleNamespace(adapters=[(openai, 1.0), (_NATIVE, 1.0)])
 
     async def admitted_model(model: Any, ctx: Any, target: str, resolver: Any = None) -> Any:
@@ -862,7 +873,6 @@ async def test_every_malformed_value_anywhere_is_refused_not_raised(monkeypatch,
     "content",
     [
         [{"type": []}],
-        [{"type": 3}],
         [{"type": "text", "text": "a"}, {"type": None}],
     ],
 )
@@ -894,6 +904,68 @@ async def test_responses_with_malformed_types_or_tools_are_refused(monkeypatch, 
     assert refused.value.param in ("input", "tools")
 
 
+async def test_chat_with_a_tool_the_client_does_not_run_is_refused(monkeypatch):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    body = _VALID_BODIES["chat"]
+    ctx = _admission_context(None)
+    assert await targets.admit_item("chat", body, ctx) == "m"
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("chat", {**body, "tools": [{"type": "web_search"}]}, ctx)
+    assert "tools.0: tool type 'web_search' is not supported" in refused.value.message
+
+
+async def test_chat_with_a_file_named_by_id_is_refused(monkeypatch):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    part = {"type": "file", "file": {"file_id": "file-abc"}}
+    body = {**_VALID_BODIES["chat"], "messages": [{"role": "user", "content": [part]}]}
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("chat", body, _admission_context(None))
+    assert "messages.0.content: part 0 names a file by file_id" in refused.value.message
+
+
+@pytest.mark.parametrize(
+    ("target", "extra", "named"),
+    [
+        (
+            "chat",
+            {"reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": False}},
+            "chat_template_kwargs.enable_thinking, reasoning_effort",
+        ),
+        ("chat", {"reasoning_effort": ""}, "reasoning_effort must be a non-empty string"),
+        ("responses", {"reasoning": {"effort": ""}}, "reasoning.effort must be a non-empty string"),
+        (
+            "messages",
+            {"thinking": {"type": "disabled", "budget_tokens": 1024}},
+            "thinking.type, thinking.budget_tokens",
+        ),
+        # Claude Code sends these two together, and the endpoint serves them.
+        ("messages", {"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}, None),
+    ],
+)
+async def test_reasoning_settings_the_endpoint_refuses_are_refused_at_creation(
+    monkeypatch, target, extra, named
+):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[(_NATIVE, 1.0)])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    body = {**_VALID_BODIES[target], **extra}
+    ctx = _admission_context(profiles.PROFILES["2023-06-01"])
+    canonical, problem = await targets.check_item(target, body, ctx)
+    if named is None:
+        assert (canonical, problem) == ("m", None)
+        return
+    assert canonical is None and problem is not None
+    assert (problem.code, problem.status) == ("invalid_request", 400)
+    assert named in problem.message
+
+
 async def test_a_messages_request_without_the_batchs_version_is_refused(monkeypatch):
     """Admission never runs a Messages request under no version's rules."""
 
@@ -917,9 +989,10 @@ async def test_a_messages_request_without_the_batchs_version_is_refused(monkeypa
         )
 
 
-def test_messages_is_a_target_of_v1_batches():
+def test_messages_and_text_completions_are_targets_of_v1_batches():
     assert targets.TARGET_URLS == {
         "/v1/chat/completions": "chat",
+        "/v1/completions": "completions",
         "/v1/embeddings": "embeddings",
         "/v1/messages": "messages",
         "/v1/responses": "responses",

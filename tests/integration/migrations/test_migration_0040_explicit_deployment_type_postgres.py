@@ -16,12 +16,11 @@ PREVIOUS = "0039_experiments"
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
 async def test_upgrade_backfills_auto_rows_marks_inferred_and_round_trips(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
     legacy_catalog = {
         "models": [
             {

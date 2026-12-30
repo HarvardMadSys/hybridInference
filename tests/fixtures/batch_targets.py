@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig, UsageInfo
 from serving.servers.deps import AppServices
+from tests.fixtures.cost_increments import written_costs
 
 MODEL = "target-model"
 
@@ -39,6 +40,9 @@ PRICING = {
 
 
 class _Upstream(BaseAdapter):
+    # An engine route, so it serves /v1/completions (a text completion) too.
+    serves_text_completions = True
+
     def __init__(self, model: str = MODEL) -> None:
         super().__init__(
             ModelConfig(
@@ -105,11 +109,7 @@ def _setup(
     log_store = MagicMock()
     log_store.log_request = AsyncMock()
     op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
-    # The native ledger function the accounting-aware billing points call on a
-    # non-USD deployment. Configured for every setup so a CNY test never awaits
-    # an unconfigured MagicMock; the USD tests still assert only the USD call.
-    op_store.increment_user_cost_amount = AsyncMock()
+    op_store.increment_user_costs = AsyncMock()
     services = AppServices(
         router=router,
         log_store=log_store,
@@ -136,6 +136,7 @@ def _owner() -> dict[str, Any]:
 
 _BODIES = {
     "chat": {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
+    "completions": {"model": MODEL, "prompt": "Once upon", "max_tokens": 8},
     "embeddings": {"model": EMBED, "input": "hello"},
     "messages": {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]},
     "responses": {"model": MODEL, "input": "hi", "store": False},
@@ -145,7 +146,7 @@ _BODIES = {
 async def _increments(services: AppServices) -> list[float]:
     for _ in range(50):
         await asyncio.sleep(0)
-    return [call.args[1] for call in services.operational_store.increment_user_cost.await_args_list]
+    return [cost.cost_usd for cost in written_costs(services.operational_store)]
 
 
 async def _logged(services: AppServices) -> dict[str, Any]:

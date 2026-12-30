@@ -15,16 +15,16 @@ if TYPE_CHECKING:
 from llm_routewise.core import CheckpointBackupDispatch, CheckpointBackupSelector
 
 from routing.endpoints import endpoint_id_for_adapter
+from routing.observability import TaskTracker, noop_task_tracker
+from routing.routers import drop_tracebacks
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
     chunk_buffer_size,
     has_non_empty_content,
 )
 from routing.telemetry import failed_attempt, routing_chunk
-from serving.adapters import dispatch_watch
+from serving.adapters import attempt_context, dispatch_watch
 from serving.adapters.base import BaseAdapter
-from serving.observability import detached_tasks
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -55,7 +55,9 @@ class HedgedAdapter(BaseAdapter):
     to produce a result wins; the loser is cancelled.
 
     Per-provider outcomes are recorded directly in the ``event_sink`` endpoint
-    health registry so circuit breakers see individual provider results.
+    health registry so circuit breakers see individual provider results. A leg
+    refused before anything was sent is recorded like any other: the registry
+    charges no endpoint for it, and logs it under the name alerts count.
 
     Attributes:
         primary: The primary adapter (launched immediately).
@@ -89,13 +91,16 @@ class HedgedAdapter(BaseAdapter):
         backup: BaseAdapter | None = None,
         hedge_threshold_sec: float | None = None,
         event_sink: EndpointHealthRegistry | None = None,
-        backup_start_hook: Callable[[], bool] | None = None,
         backup_release: Callable[[], None] | None = None,
         checkpoint_backup_selector: CheckpointBackupSelector[BaseAdapter] | None = None,
         hedge_checkpoints_sec: Sequence[float] = (),
         stream_race_deadline_sec: float | None = _STREAM_RACE_DEADLINE_SECONDS,
         primary_release_handoff: Callable[[], Callable[[], None]] | None = None,
         backup_after_primary_failure: Callable[[BaseException], bool] | None = None,
+        fork_bundle_lease: Callable[[], Any] | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
         if event_sink is None:
             raise TypeError("event_sink is required")
@@ -119,10 +124,13 @@ class HedgedAdapter(BaseAdapter):
             else _first_checkpoint(hedge_checkpoints_sec)
         )
         self.event_sink = event_sink
-        self.backup_start_hook = backup_start_hook
         self.backup_release = backup_release
         self.primary_release_handoff = primary_release_handoff
         self.backup_after_primary_failure = backup_after_primary_failure
+        self._fork_bundle_lease = fork_bundle_lease
+        self._task_tracker = task_tracker
+        self._caller_id = caller_id
+        self._caller_label = caller_label
         self._primary_released = False
         self._stream_primary_cleanup_task: asyncio.Task[None] | None = None
         self.checkpoint_backup_selector = checkpoint_backup_selector
@@ -138,7 +146,10 @@ class HedgedAdapter(BaseAdapter):
         self.failed_attempts: list[dict[str, Any]] = []
         # Each failed leg's endpoint and exception, in order: what
         # ``failed_attempts`` records, with the exception kept for the caller's
-        # retry rules (``routing.routers.request_refusals_end_fallback``).
+        # retry rules (``routing.routers.request_refusals_end_fallback``). The
+        # caller takes the list over: an exception's traceback holds this
+        # adapter, and the two would keep the request until a full garbage
+        # collection.
         self.leg_failures: list[tuple[str, BaseException]] = []
         self.leg_first_content_ttft_ms: dict[str, float] = {}
         # Event-loop time the leg that won the stream race was started.
@@ -192,8 +203,6 @@ class HedgedAdapter(BaseAdapter):
         else:
             if self.backup is None:
                 return None
-            if self.backup_start_hook is not None and not self.backup_start_hook():
-                return None
             dispatch = CheckpointBackupDispatch(
                 backup=self.backup,
                 elapsed_sec=float(elapsed_sec),
@@ -240,6 +249,9 @@ class HedgedAdapter(BaseAdapter):
         if release is not None:
             release()
 
+    async def _close_generator(self, gen: AsyncGenerator[Any, None]) -> None:
+        await _safe_aclose(gen, task_tracker=self._task_tracker)
+
     def _schedule_stream_primary_cleanup(
         self,
         primary_gen: AsyncGenerator[str, None],
@@ -259,18 +271,88 @@ class HedgedAdapter(BaseAdapter):
             _cancel_task(primary_next_task)
             return
 
-        async def _close_then_release() -> None:
-            try:
-                _cancel_task(primary_next_task)
-                await _safe_await_task(primary_next_task)
-                await _safe_aclose(primary_gen)
-            finally:
-                release()
+        bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+        cleaned_up = False
+        started = False
+        next_cancelled = False
 
-        task = asyncio.create_task(_close_then_release())
-        detached_tasks.track(task, name="hedge_cleanup")
+        def _cancel_primary_next_once() -> None:
+            nonlocal next_cancelled
+            if not next_cancelled:
+                next_cancelled = True
+                _cancel_task(primary_next_task)
+
+        def _release_primary_once() -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
+            try:
+                release()
+            finally:
+                if bundle_lease is not None:
+                    bundle_lease.release()
+
+        async def _run_primary_cleanup_body() -> None:
+            try:
+                with attempt_context.push_bundle_lease(bundle_lease):
+                    _cancel_primary_next_once()
+                    await _safe_await_task(primary_next_task)
+                    if primary_next_task is not None and not primary_next_task.done():
+                        _cancel_task(primary_next_task)
+                    await self._close_generator(primary_gen)
+            finally:
+                _release_primary_once()
+
+        async def _close_then_release() -> None:
+            nonlocal started
+            started = True
+            await _run_primary_cleanup_body()
+
+        try:
+            task = asyncio.create_task(_close_then_release())
+        except BaseException:
+            _release_primary_once()
+            raise
+        if bundle_lease is not None:
+            bind_task = getattr(bundle_lease, "bind_task", None)
+            if callable(bind_task):
+                bind_task(task, replace=True)
+        self._task_tracker(task, name="hedge_cleanup")
         self._stream_primary_cleanup_task = task
-        task.add_done_callback(_consume_task_result)
+
+        def _on_primary_cleanup_done(done_task: asyncio.Task[Any]) -> None:
+            _consume_task_result(done_task)
+            if started or cleaned_up:
+                return
+            # Cancelled before its first coroutine step while the parent stream
+            # already delegated generator ownership here: spawn one fallback
+            # cleanup task so capacity and bundle lease stay held while
+            # primary_next_task / primary_gen actually close.
+            _cancel_primary_next_once()
+            try:
+                loop = done_task.get_loop()
+                if loop.is_closed():
+                    raise RuntimeError("Event loop is closed")
+                fallback = loop.create_task(_run_primary_cleanup_body())
+            except BaseException:
+                _release_primary_once()
+                return
+            if bundle_lease is not None:
+                bind_task = getattr(bundle_lease, "bind_task", None)
+                if callable(bind_task):
+                    bind_task(fallback, replace=True)
+            self._task_tracker(fallback, name="hedge_cleanup")
+            self._stream_primary_cleanup_task = fallback
+
+            def _on_primary_fallback_done(fb_task: asyncio.Task[Any]) -> None:
+                if not cleaned_up:
+                    _release_primary_once()
+                _consume_task_result(fb_task)
+
+            fallback.add_done_callback(_on_primary_fallback_done)
+
+        task.add_done_callback(_on_primary_cleanup_done)
 
     def _finish_backup(
         self,
@@ -284,9 +366,12 @@ class HedgedAdapter(BaseAdapter):
         *,
         next_task: asyncio.Task[Any] | None = None,
         close_generator: bool = False,
+        captured_dispatch: CheckpointBackupDispatch[BaseAdapter] | None = None,
+        captured_generator: AsyncGenerator[str, None] | None = None,
+        cancel_next: bool = True,
     ) -> None:
         """Release a stream backup's capacity once its generator/task stops."""
-        dispatch = self._stream_backup_dispatch
+        dispatch = captured_dispatch or self._stream_backup_dispatch
         if dispatch is None or self._stream_backup_released:
             return
         cleanup_task = self._stream_backup_cleanup_task
@@ -297,11 +382,15 @@ class HedgedAdapter(BaseAdapter):
             return
         # Provider capacity remains held until the generator/task has
         # actually stopped.
+        gen_to_close = captured_generator or self._stream_backup_gen
         try:
-            _cancel_task(next_task)
+            if cancel_next:
+                _cancel_task(next_task)
             await _safe_await_task(next_task)
-            if close_generator and self._stream_backup_gen is not None:
-                await _safe_aclose(self._stream_backup_gen)
+            if next_task is not None and not next_task.done():
+                _cancel_task(next_task)
+            if close_generator and gen_to_close is not None:
+                await self._close_generator(gen_to_close)
         finally:
             self._stream_backup_released = True
             self._finish_backup(dispatch)
@@ -320,15 +409,113 @@ class HedgedAdapter(BaseAdapter):
         ):
             return
         self._stream_backup_cleanup_owns_generator = close_generator
-        task = asyncio.create_task(
-            self._finish_stream_backup(
-                next_task=next_task,
-                close_generator=close_generator,
-            )
-        )
-        detached_tasks.track(task, name="hedge_cleanup")
+        captured_dispatch = self._stream_backup_dispatch
+        captured_generator = self._stream_backup_gen
+        bundle_lease = self._fork_bundle_lease() if callable(self._fork_bundle_lease) else None
+        cleaned_up = False
+        started = False
+        next_cancelled = False
+
+        def _cancel_backup_next_once() -> None:
+            nonlocal next_cancelled
+            if not next_cancelled:
+                next_cancelled = True
+                _cancel_task(next_task)
+
+        def _release_backup_once() -> None:
+            nonlocal cleaned_up
+            if cleaned_up:
+                return
+            cleaned_up = True
+            try:
+                if not self._stream_backup_released:
+                    self._stream_backup_released = True
+                    self._finish_backup(captured_dispatch)
+            finally:
+                if bundle_lease is not None:
+                    bundle_lease.release()
+
+        async def _run_backup_cleanup_body() -> None:
+            try:
+                with attempt_context.push_bundle_lease(bundle_lease):
+                    _cancel_backup_next_once()
+                    await self._finish_stream_backup(
+                        next_task=next_task,
+                        close_generator=close_generator,
+                        captured_dispatch=captured_dispatch,
+                        captured_generator=captured_generator,
+                        cancel_next=False,
+                    )
+            finally:
+                _release_backup_once()
+
+        async def _drain_backup_then_release_lease() -> None:
+            nonlocal started
+            started = True
+            await _run_backup_cleanup_body()
+
+        try:
+            task = asyncio.create_task(_drain_backup_then_release_lease())
+        except BaseException:
+            _release_backup_once()
+            raise
+        if bundle_lease is not None:
+            bind_task = getattr(bundle_lease, "bind_task", None)
+            if callable(bind_task):
+                bind_task(task, replace=True)
+        self._task_tracker(task, name="hedge_cleanup")
         self._stream_backup_cleanup_task = task
-        task.add_done_callback(_consume_task_result)
+
+        def _on_backup_cleanup_done(done_task: asyncio.Task[Any]) -> None:
+            _consume_task_result(done_task)
+            if started or cleaned_up:
+                return
+            # Cancelled before its first coroutine step while the parent stream
+            # delegated backup generator ownership here: spawn one fallback
+            # cleanup task so capacity and bundle lease stay held while
+            # next_task / captured_generator actually close.
+            _cancel_backup_next_once()
+            try:
+                loop = done_task.get_loop()
+                if loop.is_closed():
+                    raise RuntimeError("Event loop is closed")
+                fallback = loop.create_task(_run_backup_cleanup_body())
+            except BaseException:
+                _release_backup_once()
+                return
+            if bundle_lease is not None:
+                bind_task = getattr(bundle_lease, "bind_task", None)
+                if callable(bind_task):
+                    bind_task(fallback, replace=True)
+            self._task_tracker(fallback, name="hedge_cleanup")
+            self._stream_backup_cleanup_task = fallback
+
+            def _on_backup_fallback_done(fb_task: asyncio.Task[Any]) -> None:
+                if not cleaned_up:
+                    _release_backup_once()
+                _consume_task_result(fb_task)
+
+            fallback.add_done_callback(_on_backup_fallback_done)
+
+        task.add_done_callback(_on_backup_cleanup_done)
+
+    def _record_sink_success(self, endpoint_id: str) -> None:
+        self.event_sink.record_success(endpoint_id, caller_id=self._caller_id)
+
+    def _record_sink_failure(
+        self,
+        endpoint_id: str,
+        *,
+        reason: str,
+        exc: BaseException,
+    ) -> None:
+        self.event_sink.record_failure(
+            endpoint_id,
+            reason=reason,
+            exc=exc,
+            caller_id=self._caller_id,
+            caller_label=self._caller_label,
+        )
 
     # ---------------------------------------------------------------
     # Non-streaming race
@@ -343,7 +530,7 @@ class HedgedAdapter(BaseAdapter):
 
         When backup wins, ``self.config`` is swapped to the backup adapter's
         config so that RouteWise execution reads the real winner's provider/endpoint_id
-        for ``_routing`` metadata and ``req_ctx``.
+        for ``_routing`` metadata.
         """
         primary_endpoint = _endpoint_id_from_adapter(self.primary)
 
@@ -403,7 +590,7 @@ class HedgedAdapter(BaseAdapter):
                     exc = task.exception()
                     if exc is not None:
                         if task is primary_task:
-                            self.event_sink.record_failure(
+                            self._record_sink_failure(
                                 primary_endpoint,
                                 reason=exc.__class__.__name__,
                                 exc=exc,
@@ -421,8 +608,7 @@ class HedgedAdapter(BaseAdapter):
                             # real request, let it continue.
                             if not backup_past_sleep:
                                 if backup_task in pending:
-                                    backup_task.cancel()
-                                    await _safe_await_task(backup_task)
+                                    await _stop_tasks(backup_task)
                                     pending.discard(backup_task)
                                 if self._backs_up_failure(exc):
                                     backup_task = asyncio.ensure_future(_run_backup_immediate())
@@ -430,7 +616,7 @@ class HedgedAdapter(BaseAdapter):
                         else:
                             if not isinstance(exc, HedgeBackupUnavailable):
                                 backup_endpoint = _endpoint_id_from_adapter(self.backup)
-                                self.event_sink.record_failure(
+                                self._record_sink_failure(
                                     backup_endpoint,
                                     reason=exc.__class__.__name__,
                                     exc=exc,
@@ -440,12 +626,12 @@ class HedgedAdapter(BaseAdapter):
                         # Winner found -- cancel the loser.
                         winner_result = task.result()
                         if task is primary_task:
-                            self.event_sink.record_success(primary_endpoint)
+                            self._record_sink_success(primary_endpoint)
                             # self.config stays as primary.config (already correct).
                             backup_task.cancel()
                             await _safe_await_task(backup_task)
                         else:
-                            self.event_sink.record_success(_endpoint_id_from_adapter(self.backup))
+                            self._record_sink_success(_endpoint_id_from_adapter(self.backup))
                             # Swap config so RouteWise attributes to the real winner.
                             assert self.backup is not None
                             self.config = self.backup.config
@@ -465,6 +651,11 @@ class HedgedAdapter(BaseAdapter):
             for t in pending:
                 await _safe_await_task(t)
             raise
+        finally:
+            # The primary's error, raised here, holds this frame: nothing in it
+            # may lead back to that error (see ``leg_failures``).
+            primary_error = exc = None
+            primary_task = task = done = None
 
     # ---------------------------------------------------------------
     # Streaming race
@@ -474,7 +665,7 @@ class HedgedAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[Any, None]:
         """Race primary against delayed backup for streaming completion.
 
         Algorithm:
@@ -496,14 +687,14 @@ class HedgedAdapter(BaseAdapter):
         self._backup_leg = dispatch_watch.Attempt("hedge-backup")
         self._winner_leg = None
 
-        primary_gen: AsyncGenerator[str, None] | None = None
-        winner_gen: AsyncGenerator[str, None] | None = None
-        loser_gen: AsyncGenerator[str, None] | None = None
+        primary_gen: AsyncGenerator[Any, None] | None = None
+        winner_gen: AsyncGenerator[Any, None] | None = None
+        loser_gen: AsyncGenerator[Any, None] | None = None
 
         try:
             primary_gen = self.primary.stream_chat_completion(messages, **params)
 
-            winner_buffer: list[str] = []
+            winner_buffer: list[Any] = []
 
             # Phase 1: race for first content chunk.
             winner_gen, loser_gen, winner_buffer = await self._race_streams(
@@ -514,18 +705,9 @@ class HedgedAdapter(BaseAdapter):
             )
 
             # After the race, self.config has been swapped to the winner's
-            # config (backup.config if backup won).  Update req_ctx so that
-            # completions.py caches the correct provider/endpoint_id on the
-            # first chunk it reads from us.
-            winner_endpoint_id = getattr(self.config, "endpoint_id", None)
-            winner_base_url = getattr(self.config, "base_url", None)
-            req_ctx.update(
-                {
-                    "provider": self.config.provider,
-                    "endpoint_id": winner_endpoint_id,
-                    "base_url": winner_base_url,
-                }
-            )
+            # config (backup.config if backup won). When backup won, emit a
+            # synthetic routing chunk so stream consumers update RoutingInfo
+            # and request-context attribution to the winning route.
             if self.backup_won:
                 yield routing_chunk(self)
 
@@ -558,7 +740,7 @@ class HedgedAdapter(BaseAdapter):
                         continue
                     if gen is not None and id(gen) not in seen:
                         seen.add(id(gen))
-                        await _safe_aclose(gen)
+                        await self._close_generator(gen)
             finally:
                 # A caller cancellation while closing an earlier generator must
                 # not strand the backup reservation behind this cleanup loop.
@@ -568,24 +750,24 @@ class HedgedAdapter(BaseAdapter):
 
     async def _race_streams(
         self,
-        primary_gen: AsyncGenerator[str, None],
+        primary_gen: AsyncGenerator[Any, None],
         primary_provider: str,
         messages: list[dict[str, Any]],
         params: dict[str, Any],
-    ) -> tuple[AsyncGenerator[str, None], AsyncGenerator[str, None] | None, list[str]]:
+    ) -> tuple[AsyncGenerator[Any, None], AsyncGenerator[Any, None] | None, list[Any]]:
         """Race two streams, returning (winner_gen, loser_gen, winner_buffer).
 
         The winner is the first stream to produce a chunk with non-empty
         content.  If primary produces content in the same batch as backup,
         primary wins (tiebreaker).
         """
-        primary_buffer: list[str] = []
-        backup_buffer: list[str] = []
+        primary_buffer: list[Any] = []
+        backup_buffer: list[Any] = []
         primary_buffer_bytes = 0
         backup_buffer_bytes = 0
         primary_done = False
         backup_started = False
-        backup_gen: AsyncGenerator[str, None] | None = None
+        backup_gen: AsyncGenerator[Any, None] | None = None
         backup_provider: str | None = None
         # Health/circuit outcomes are keyed by endpoint_id (what selection
         # consults), not the provider label used for logging.
@@ -600,8 +782,8 @@ class HedgedAdapter(BaseAdapter):
         backup_leg = self._backup_leg
 
         def _next_step(
-            gen: AsyncGenerator[str, None], leg: dispatch_watch.Attempt
-        ) -> asyncio.Task[str]:
+            gen: AsyncGenerator[Any, None], leg: dispatch_watch.Attempt
+        ) -> asyncio.Task[Any]:
             # The step's task copies the leg's scope: what the adapter reports
             # while it reads is the leg's (dispatch_watch.attempt).
             with dispatch_watch.attempt(leg):
@@ -661,8 +843,8 @@ class HedgedAdapter(BaseAdapter):
             backup_next_task = _next_step(backup_gen, backup_leg)
             return True
 
-        primary_next_task: asyncio.Task[str] | None = None
-        backup_next_task: asyncio.Task[str] | None = None
+        primary_next_task: asyncio.Task[Any] | None = None
+        backup_next_task: asyncio.Task[Any] | None = None
         hedge_timer_task = _next_checkpoint_task()
         race_deadline_task = (
             asyncio.ensure_future(asyncio.sleep(race_deadline_sec))
@@ -732,7 +914,7 @@ class HedgedAdapter(BaseAdapter):
                         primary_next_task = None
                         # Its answer, if any, will not be relayed.
                         dispatch_watch.report_attempt_ended(primary_leg)
-                        self.event_sink.record_failure(
+                        self._record_sink_failure(
                             primary_endpoint, reason=e.__class__.__name__, exc=e
                         )
                         self._record_leg_failure(self.primary, primary_endpoint, e)
@@ -783,9 +965,7 @@ class HedgedAdapter(BaseAdapter):
                         )
                         if not isinstance(e, HedgeBackupUnavailable):
                             endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                            self.event_sink.record_failure(
-                                endpoint, reason=e.__class__.__name__, exc=e
-                            )
+                            self._record_sink_failure(endpoint, reason=e.__class__.__name__, exc=e)
                             self._record_leg_failure(self.backup, endpoint, e)
                         backup_next_task = None
 
@@ -793,7 +973,7 @@ class HedgedAdapter(BaseAdapter):
                 if primary_has_content and backup_has_content:
                     # Tiebreaker: primary wins.
                     _decided(primary_leg)
-                    self.event_sink.record_success(primary_endpoint)
+                    self._record_sink_success(primary_endpoint)
                     # self.config stays as primary.config (already correct).
                     self._winner_started_at = schedule_start
                     self._schedule_stream_backup_cleanup(
@@ -805,7 +985,7 @@ class HedgedAdapter(BaseAdapter):
                     return primary_gen, backup_gen, primary_buffer
                 elif primary_has_content:
                     _decided(primary_leg)
-                    self.event_sink.record_success(primary_endpoint)
+                    self._record_sink_success(primary_endpoint)
                     self._winner_started_at = schedule_start
                     self._schedule_stream_backup_cleanup(
                         next_task=backup_next_task,
@@ -817,7 +997,7 @@ class HedgedAdapter(BaseAdapter):
                 elif backup_has_content:
                     _decided(backup_leg)
                     endpoint = backup_endpoint or _endpoint_id_from_adapter(self.backup)
-                    self.event_sink.record_success(endpoint)
+                    self._record_sink_success(endpoint)
                     # Swap config so RouteWise attributes to the real winner.
                     assert self.backup is not None
                     self.config = self.backup.config
@@ -872,7 +1052,7 @@ class HedgedAdapter(BaseAdapter):
 
             # Return primary's buffer (even if empty -- no content from either).
             _decided(primary_leg)
-            self.event_sink.record_success(primary_endpoint)
+            self._record_sink_success(primary_endpoint)
             self._winner_started_at = schedule_start
             _cancel_task(race_deadline_task)
             return primary_gen, backup_gen, primary_buffer
@@ -884,23 +1064,22 @@ class HedgedAdapter(BaseAdapter):
                 # client left while they ran, and what they did is billed.
                 dispatch_watch.report_attempt_ended(primary_leg)
                 dispatch_watch.report_attempt_ended(backup_leg)
-            _cancel_task(primary_next_task)
-            _cancel_task(backup_next_task)
-            _cancel_task(hedge_timer_task)
-            _cancel_task(race_deadline_task)
-            for task in (
-                primary_next_task,
-                backup_next_task,
-                hedge_timer_task,
-                race_deadline_task,
-            ):
-                if task is not None:
-                    await _safe_await_task(task)
-            await self._finish_stream_backup(
-                next_task=backup_next_task,
-                close_generator=True,
-            )
+            try:
+                await _stop_tasks(
+                    primary_next_task,
+                    backup_next_task,
+                    hedge_timer_task,
+                    race_deadline_task,
+                )
+            finally:
+                await self._finish_stream_backup(
+                    next_task=backup_next_task,
+                    close_generator=True,
+                )
             raise
+        finally:
+            # As in chat_completion: a leg's error holds this frame.
+            primary_error = done = None
 
 
 # ---------------------------------------------------------------------------
@@ -908,10 +1087,26 @@ class HedgedAdapter(BaseAdapter):
 # ---------------------------------------------------------------------------
 
 
-async def _safe_await_task(task: asyncio.Task[Any]) -> None:
-    """Await a task, suppressing any exception (CancelledError or otherwise)."""
-    with contextlib.suppress(BaseException):
-        await task
+async def _safe_await_task(task: asyncio.Task[Any] | None) -> None:
+    """Wait for a task to end, suppressing any exception (CancelledError or otherwise)."""
+    if task is None:
+        return
+    # Awaiting a task that has already failed would chain its error to the one a
+    # caller is handling.
+    if not task.done():
+        with contextlib.suppress(BaseException):
+            await task
+    _let_go_of_error(task)
+
+
+def _let_go_of_error(task: asyncio.Task[Any]) -> None:
+    """Drop the traceback of a task's error that ends here.
+
+    It holds the callers' frames, they hold the task, and the task holds the error:
+    a cycle that would keep the request until a full garbage collection.
+    """
+    if task.done() and not task.cancelled():
+        drop_tracebacks([task.exception()])
 
 
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -920,7 +1115,11 @@ def _consume_task_result(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
-async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
+async def _safe_aclose(
+    gen: AsyncGenerator[Any, None],
+    *,
+    task_tracker: TaskTracker = noop_task_tracker,
+) -> None:
     """Close a losing async generator without masking caller cancellation.
 
     A generator may raise ``CancelledError`` from its own cleanup even when
@@ -928,7 +1127,7 @@ async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
     must not abort the winning stream.  A cancellation delivered to this
     task, however, remains observable to the caller.
     """
-    close_task = detached_tasks.track(asyncio.ensure_future(gen.aclose()), name="hedge_cleanup")
+    close_task = task_tracker(asyncio.ensure_future(gen.aclose()), name="hedge_cleanup")
     try:
         await asyncio.shield(close_task)
     except asyncio.CancelledError:
@@ -936,11 +1135,10 @@ async def _safe_aclose(gen: AsyncGenerator[Any, None]) -> None:
             return
 
         close_task.cancel()
-        with contextlib.suppress(BaseException):
-            await close_task
+        await _safe_await_task(close_task)
         raise
     except Exception:
-        pass
+        _let_go_of_error(close_task)
 
 
 _chunk_buffer_size = chunk_buffer_size
@@ -965,6 +1163,32 @@ def _cancel_task(task: asyncio.Task[Any] | None) -> None:
     """Cancel a task if it exists and is not done."""
     if task is not None and not task.done():
         task.cancel()
+
+
+async def _stop_tasks(*tasks: asyncio.Task[Any] | None) -> None:
+    """Cancel the tasks and wait until they have stopped, whatever they end with.
+
+    As in ``_safe_aclose``, a cancellation delivered to this task remains
+    observable to the caller: it is raised once the tasks have stopped.
+    Awaiting a cancelled task would hide it, since both end that wait alike.
+    """
+    for task in tasks:
+        _cancel_task(task)
+    try:
+        if running := [task for task in tasks if task is not None and not task.done()]:
+            # Raises this task's own cancellation, and nothing the tasks end with.
+            await asyncio.wait(running)
+    except asyncio.CancelledError:
+        # Passed on to a task that is still closing, as in ``_safe_aclose``.
+        for task in running:
+            _cancel_task(task)
+        raise
+    finally:
+        for task in tasks:
+            if task is not None:
+                # Also reads the error of a task that had already failed, which
+                # asyncio would otherwise log as never retrieved.
+                await _safe_await_task(task)
 
 
 def _normalize_checkpoints(checkpoints: Sequence[float]) -> tuple[float, ...]:

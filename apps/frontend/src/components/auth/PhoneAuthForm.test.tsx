@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +12,17 @@ vi.mock('@/lib/api/auth', () => ({
   bindPhone: vi.fn(),
   signupPhone: vi.fn(),
 }));
+// Keep a compact slice of the real catalog for component rendering; the full
+// 245-country catalog and lookup rules are covered in src/lib/phone-countries.test.ts.
+vi.mock('@/lib/phone-countries', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/phone-countries')>();
+  const keep = new Set(['US', 'CA', 'GB', 'CN', 'LV']);
+  const compact = actual.PHONE_COUNTRY_CODES.filter((country) => keep.has(country.iso));
+  return {
+    ...actual,
+    PHONE_COUNTRY_CODES: compact,
+  };
+});
 
 import { sendPhoneCode, bindPhone, signupPhone } from '@/lib/api/auth';
 import { APIError } from '@/lib/utils/errors';

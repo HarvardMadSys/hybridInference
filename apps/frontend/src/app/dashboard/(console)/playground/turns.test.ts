@@ -60,10 +60,6 @@ describe('lastRequestHistory', () => {
       { role: 'assistant', content: '', toolCalls },
     ]);
   });
-
-  it('is empty before anything is sent', () => {
-    expect(lastRequestHistory([])).toEqual([]);
-  });
 });
 
 describe('decodeRate', () => {
@@ -72,6 +68,15 @@ describe('decodeRate', () => {
     expect(decodeRate(reply('x', { completionTokens: 100, durationMs: 3000, ttftMs: 1000 }))).toBe(
       50,
     );
+  });
+
+  it('leaves out reasoning tokens that were never streamed', () => {
+    // 2100 tokens, 2000 of them spent before the first answer token arrived.
+    const hidden = { completionTokens: 2100, reasoningTokens: 2000, durationMs: 11000 };
+    expect(decodeRate(reply('x', { ...hidden, ttftMs: 10000 }))).toBe(100);
+    // Streamed reasoning started the clock, so its tokens count.
+    expect(decodeRate(reply('x', { ...hidden, ttftMs: 1000, reasoningContent: 'hmm' }))).toBe(210);
+    expect(decodeRate(reply('x', { ...hidden, ttftMs: 10000, reasoningTokens: 2100 }))).toBeNull();
   });
 
   it('has no rate without a token count or decode time', () => {

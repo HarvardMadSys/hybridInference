@@ -33,7 +33,8 @@ from serving.openinfra.fields import CPU_FIELDS, ENGINE_METRICS, GPU_NUMBERS, RE
 
 #: GPUs one body may carry.
 MAX_GPUS = 64
-#: Engines one body may carry.
+#: Engines one body may carry, and models one engine's Prometheus text may name:
+#: the ingest reads each model's figures and gives it an engine row.
 MAX_ENGINES = 16
 #: Request events kept per engine and body; the rest are ignored.
 MAX_REQUESTS = 20

@@ -45,6 +45,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
+from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.utils.ip_classification import is_public_unicast, parse_ip, reachable_addresses
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_address, is_metadata_hostname
@@ -65,6 +66,8 @@ USER_AGENT = "hybridinference-batch-webhooks/1.0"
 CONCURRENCY = 8
 #: A failed delivery that took this long is a receiver timing out ...
 SLOW_FAILURE_SECONDS = REQUEST_TIMEOUT_SECONDS * 0.9
+#: ... as is one whose name nobody answered for, which the resolver gives up on sooner ...
+LOOKUP_TIMED_OUT = "The webhook host did not resolve in time."
 #: ... and after this many of those in a row its owner's events wait, first
 #: this long, then twice as long each time, up to the cap.
 SLOW_STREAK = 3
@@ -168,17 +171,16 @@ async def check_resolves_public(url: str, *, allow_private: bool) -> None:
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
         raise WebhookTargetRefused("The webhook URL is malformed.") from None
-    loop = asyncio.get_running_loop()
     try:
         host.encode("idna")
     except UnicodeError:
         raise WebhookTargetRefused("The webhook URL is malformed.") from None
     try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = await CALLER_HOST_RESOLVER.resolve(host, port, socket.AF_UNSPEC)
     except OSError as exc:
         raise WebhookTargetRefused("The webhook host does not resolve.") from exc
     for info in infos:
-        if _refused_address(info[4][0], allow_private=allow_private):
+        if _refused_address(info["host"], allow_private=allow_private):
             raise WebhookTargetRefused(
                 "The webhook host resolves to an address that is not allowed."
             )
@@ -228,6 +230,8 @@ def delivery_failure(exc: BaseException) -> str:
     if isinstance(exc, aiohttp.ClientSSLError):
         return "The TLS handshake with the receiver failed."
     if isinstance(exc, aiohttp.ClientConnectorDNSError):
+        if exc.os_error.errno == errno.ETIMEDOUT:
+            return LOOKUP_TIMED_OUT
         return "The webhook host does not resolve."
     if isinstance(exc, aiohttp.ClientConnectorError):
         refused = getattr(exc.os_error, "errno", None) == errno.EACCES
@@ -273,7 +277,9 @@ async def deliver(
     except WebhookTargetRefused as exc:
         return False, None, str(exc)
     connector = aiohttp.TCPConnector(
-        socket_factory=guarded_socket(allow_private=allow_private), force_close=True
+        socket_factory=guarded_socket(allow_private=allow_private),
+        resolver=CALLER_HOST_RESOLVER,
+        force_close=True,
     )
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     make_session = session_factory or aiohttp.ClientSession
@@ -324,11 +330,11 @@ class _SlowReceivers:
     """The users whose webhook receiver keeps failing slowly, held back for a while.
 
     Kept per process. A delivery that fails after about the whole request
-    timeout counts against its receiver; :data:`SLOW_STREAK` of them in a row
-    hold the owner's events back for :data:`SLOW_HOLD_SECONDS`, doubling with
-    each further slow failure up to :data:`SLOW_HOLD_CAP_SECONDS`. Their events
-    stay due and are sent once the hold ends; any delivery that is not a slow
-    failure clears the record.
+    timeout, or because the lookup of its host timed out, counts against its
+    receiver; :data:`SLOW_STREAK` of them in a row hold the owner's events back
+    for :data:`SLOW_HOLD_SECONDS`, doubling with each further slow failure up
+    to :data:`SLOW_HOLD_CAP_SECONDS`. Their events stay due and are sent once
+    the hold ends; any delivery that is not a slow failure clears the record.
     """
 
     def __init__(self) -> None:
@@ -495,7 +501,8 @@ async def _send_event(
     finished = time.monotonic()
     receivers.record(
         str(event["user_id"]),
-        slow_failure=not delivered and finished - started >= SLOW_FAILURE_SECONDS,
+        slow_failure=not delivered
+        and (error == LOOKUP_TIMED_OUT or finished - started >= SLOW_FAILURE_SECONDS),
         now=finished,
     )
     if delivered:

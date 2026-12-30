@@ -77,14 +77,18 @@ def native_body(**extra: Any) -> dict[str, Any]:
 
 
 def record_upstream(
-    monkeypatch: Any, *, message: dict[str, Any] = MESSAGE, stream: bytes = STREAM
+    monkeypatch: Any,
+    *,
+    message: dict[str, Any] = MESSAGE,
+    stream: bytes | list[bytes] = STREAM,
 ) -> list[dict[str, Any]]:
     """Answer every upstream call with *message* or *stream*, and record it.
 
-    Returns the list each call's ``json`` body and ``headers`` are appended to:
-    empty when nothing was sent.
+    A list as *stream* is the reads it arrives in. Returns the list each call's
+    ``json`` body and ``headers`` are appended to: empty when nothing was sent.
     """
     sent: list[dict[str, Any]] = []
+    reads = [stream] if isinstance(stream, bytes) else stream
 
     async def json_post(self, url, json=None, headers=None, **_kw):
         sent.append({"json": json, "headers": headers})
@@ -92,7 +96,8 @@ def record_upstream(
 
     class _Content:
         async def iter_any(self):
-            yield stream
+            for read in reads:
+                yield read
 
     class _Resp:
         status = 200
@@ -210,3 +215,22 @@ def claude_code_session_requests() -> list[tuple[str, dict[str, Any]]]:
         for name, session in claude_code_sessions(group).items()
         for index, request in enumerate(session["requests"])
     ]
+
+
+def claude_code_requests_with_thinking_off() -> list[tuple[str, dict[str, Any]]]:
+    """What Claude Code sends once its user has switched thinking off: a turn and a title.
+
+    Both disable thinking and name an effort (``xhigh`` and ``high``). The title is
+    as recorded, from the session whose title goes without thinking whatever the
+    user chose. The turn, from the same session, is changed as the client then
+    changes it: thinking disabled, and no ``context_management``, which only
+    edits thinking blocks.
+    """
+    turn, title = next(
+        session["requests"][:2]
+        for session in claude_code_sessions().values()
+        if {"thinking", "output_config"} <= session["requests"][1]["body"].keys()
+    )
+    body = {**turn["body"], "thinking": {"type": "disabled"}}
+    del body["context_management"]
+    return [("turn", {**turn, "body": body}), ("title", title)]

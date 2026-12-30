@@ -40,17 +40,26 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
  * pointer handlers here, which drive `scrollLeft` directly — 1:1 with the
  * finger/cursor. A drag that actually moved suppresses the trailing click so a
  * scroll gesture never toggles a clickable row.
+ *
+ * `drag="mouse"` is for a dense table read with a mouse: the mouse pans it, a
+ * finger scrolls it natively, with momentum. `topScrollbarLabel` also keeps a
+ * scrollbar in view above content taller than the screen.
  */
 export function DragScrollArea({
   children,
   className = '',
   ariaLabel,
+  drag: dragWith = 'touch',
+  topScrollbarLabel,
 }: {
   children: ReactNode;
   className?: string;
   ariaLabel?: string;
+  drag?: 'touch' | 'mouse';
+  topScrollbarLabel?: string;
 }): JSX.Element {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const topScrollRef = useRef<HTMLDivElement | null>(null);
   const clearMovedTimerRef = useRef<number | null>(null);
   const dragRef = useRef<DragState>({
     active: false,
@@ -60,18 +69,33 @@ export function DragScrollArea({
     startX: 0,
   });
   const [hasOverflow, setHasOverflow] = useState(false);
+  const [contentWidth, setContentWidth] = useState(0);
 
   const updateOverflow = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     setHasOverflow(el.scrollWidth > el.clientWidth + 1);
+    setContentWidth(el.scrollWidth);
   }, []);
 
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    // Only drag-scroll for touch/pen. Emulating drag for mouse would break
+  // A move made here calls this at once: the other scrollbar's `scroll` event
+  // comes a frame later, and would put the content back to the move before.
+  const syncScroll = (source: HTMLDivElement) => {
+    const target = source === scrollRef.current ? topScrollRef.current : scrollRef.current;
+    if (target && Math.abs(target.scrollLeft - source.scrollLeft) > 1) {
+      target.scrollLeft = source.scrollLeft;
+    }
+  };
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    // Only for the pointer `drag` names. Emulating drag for the mouse breaks
     // native text selection (copying request IDs, model names, errors), and
     // mouse/trackpad users can already scroll horizontally natively.
-    if (event.pointerType === 'mouse' || event.button !== 0 || isInteractiveTarget(event.target))
+    if (
+      (event.pointerType === 'mouse') !== (dragWith === 'mouse') ||
+      event.button !== 0 ||
+      isInteractiveTarget(event.target)
+    )
       return;
 
     const el = scrollRef.current;
@@ -93,9 +117,9 @@ export function DragScrollArea({
       startScrollLeft: el.scrollLeft,
       startX: event.clientX,
     };
-  }, []);
+  };
 
-  const handlePointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag.active || drag.pointerId !== event.pointerId) return;
 
@@ -120,8 +144,9 @@ export function DragScrollArea({
       }
     }
     el.scrollLeft = drag.startScrollLeft - deltaX;
+    syncScroll(el);
     event.preventDefault();
-  }, []);
+  };
 
   const endDrag = useCallback((event: PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
@@ -147,9 +172,10 @@ export function DragScrollArea({
     }
   }, []);
 
-  const handleKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const el = scrollRef.current;
-    if (!el) return;
+    // With a modifier the key is the browser's: Alt+Left goes back a page.
+    if (!el || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     // Arrow/Home/End scroll the focused region so keyboard-only users can pan
     // it (the tabIndex/role below only make it focusable — WCAG 2.1.1).
     const step = Math.max(48, el.clientWidth * 0.5);
@@ -158,9 +184,10 @@ export function DragScrollArea({
     else if (event.key === 'Home') el.scrollLeft = 0;
     else if (event.key === 'End') el.scrollLeft = el.scrollWidth;
     else return;
+    syncScroll(el);
     // Only prevent default for keys we handled, so Tab/typing still behave.
     event.preventDefault();
-  }, []);
+  };
 
   const handleClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
     if (!dragRef.current.moved) return;
@@ -199,24 +226,40 @@ export function DragScrollArea({
   }, [updateOverflow]);
 
   return (
-    <div
-      ref={scrollRef}
-      className={`touch-pan-y overflow-x-auto overscroll-x-contain ${
-        hasOverflow ? 'cursor-grab active:cursor-grabbing' : ''
-      } ${className}`}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onClickCapture={handleClickCapture}
-      onKeyDown={hasOverflow ? handleKeyDown : undefined}
-      aria-label={ariaLabel}
-      // Make the scrollable region keyboard-focusable when it overflows so
-      // keyboard-only users can scroll it with the arrow keys (WCAG 2.1.1).
-      tabIndex={hasOverflow ? 0 : undefined}
-      role={hasOverflow ? 'region' : undefined}
-    >
-      {children}
-    </div>
+    <>
+      {topScrollbarLabel && hasOverflow && (
+        <div className="sticky top-0 z-20 border-b border-gray-100 bg-white/95 backdrop-blur">
+          <div
+            ref={topScrollRef}
+            className="h-4 overflow-x-auto [scrollbar-width:thin]"
+            onScroll={(event) => syncScroll(event.currentTarget)}
+            tabIndex={0}
+            aria-label={topScrollbarLabel}
+          >
+            <div aria-hidden="true" className="h-px" style={{ width: contentWidth }} />
+          </div>
+        </div>
+      )}
+      <div
+        ref={scrollRef}
+        className={`${dragWith === 'touch' ? 'touch-pan-y ' : ''}overflow-x-auto overscroll-x-contain ${
+          hasOverflow ? 'cursor-grab active:cursor-grabbing' : ''
+        } ${className}`}
+        onScroll={topScrollbarLabel ? (event) => syncScroll(event.currentTarget) : undefined}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onClickCapture={handleClickCapture}
+        onKeyDown={hasOverflow ? handleKeyDown : undefined}
+        aria-label={ariaLabel}
+        // Make the scrollable region keyboard-focusable when it overflows so
+        // keyboard-only users can scroll it with the arrow keys (WCAG 2.1.1).
+        tabIndex={hasOverflow ? 0 : undefined}
+        role={hasOverflow ? 'region' : undefined}
+      >
+        {children}
+      </div>
+    </>
   );
 }

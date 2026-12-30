@@ -64,9 +64,10 @@ logged across machines you own and rent. The import root is `apps/backend`
                     │  OpenAI-compatible service                │
                     └──────────────────────────────────────────┘
 
-  Alongside every layer, both under apps/backend/serving/:
-    storage/        Postgres operational store + request log (api_logs)
-    observability/  structured logs, alert rules, Slack or WeCom alerts
+  Alongside every layer, under apps/backend/serving/:
+    routing_runtime/  LiveRoutingTable, PublishedModelBundle leases, shutdown drain
+    storage/          Postgres operational store + request log (api_logs)
+    observability/    structured logs, alert rules, Slack or WeCom alerts
 ```
 
 Public traffic reaches the gateway through a proxy, a CDN and the console's
@@ -142,8 +143,11 @@ budget; at most four bodies are read at once per caller). A body with more JSON
 values than any request needs gets `413` before decoding (`body_values_problem`
 in `apps/backend/serving/protocols/request_limits.py`). Only what is outside
 its strings counts, so a prompt's text costs nothing however much punctuation
-it holds, and the refusal gives the count. The body is decoded once and no raw
-copy is kept (`apps/backend/serving/servers/request_body.py`).
+it holds, and the refusal gives the count. Tool-call arguments are JSON in a
+string, which the conversion to a provider's format decodes, so the values in
+all of a request's calls are counted the same way once the body is decoded
+(`chat_limit_problem`, `messages_limit_problem`). The body is decoded once and
+no raw copy is kept (`apps/backend/serving/servers/request_body.py`).
 
 #### What a request keeps while it is served
 
@@ -207,9 +211,15 @@ A stream cut off by the client or a timeout is billed the upstream's reported
 usage or an estimate marked `metadata.usage_estimated`. A request the upstream
 fails isn't billed.
 
+- The estimate of the prompt counts all of its text: messages, tool calls and
+  their results, reasoning, documents and tool definitions. It has no cache
+  counts, so all of it is priced as uncached input.
 - A cut-off Gemini stream is billed the last usage its frames reported,
   thinking included, and at least an estimate of the relayed output; without
   frame usage it's estimated, without its thinking.
+- A Claude stream reports the size of its prompt as it starts. Cut off after
+  that, it's billed that prompt, with cache reads and writes at their own
+  prices, and an estimate of the output.
 - The estimate includes `<think>` blocks the `think_block` processor withheld
   from the client, here and for finished streams with no reported usage. A
   route uses that processor when its `processor` names it or, by default,
@@ -285,23 +295,30 @@ tags or inference grant, so callers can't probe by comparing `403` and `404`.
 
 ### 4. Router selection
 
-`ModelRouterRegistry` (`apps/backend/routing/model_router_registry.py`) builds
-and caches each model's router from `router` (default: `default_router` in
-`ROUTING_POLICY`) and `router_params`. The `fixed` router skips routes with
-weight `0` (including admin-disabled providers), routes that can't take the
-request's media and open circuits, then draws by weight, avoiding endpoints
-busy with prefill. A 5-minute per-caller affinity keeps a conversation on the
-endpoint holding its prefix cache. Admins can pin a request with
-`X-Route-Pin: <provider-or-endpoint-id>`; pinned requests never fall back.
-See [How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
+Each request checks out the model's current `PublishedModelBundle` from
+`LiveRoutingTable` (`apps/backend/serving/routing_runtime/`) under a
+reference-counted lease. When a bundle is compiled, `ModelRouterRegistry`
+(`apps/backend/routing/model_router_registry.py`) builds its router from
+`router` (default: `default_router` in `ROUTING_POLICY`) and `router_params`.
+The `fixed` router keeps its own `route_table`: it skips routes with weight
+`0` (including admin-disabled providers), routes that can't take the request's
+media and open circuits, then draws by weight, avoiding endpoints busy with
+prefill. A 5-minute per-caller affinity keeps a conversation on the endpoint
+holding its prefix cache. Admins can pin a request with
+`X-Route-Pin: <provider-or-endpoint-id>` through the bundle's `route_table`;
+pinned requests never fall back. See
+[How `FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint).
 
 ### 5. Dispatch, fallback, and the circuit breaker
 
-A thin wrapper around the chosen adapter keeps admin edits from redirecting a
-request in flight. Success adds an internal `_routing` block (provider, base
-URL, `endpoint_id`). On failure the router tries the model's other routes in
-order, recording each in `failed_attempts`; if all fail, the client gets the
-*primary* error.
+Execution, streaming, retries, and `RoutingObservation` feedback stay bound to
+the request's leased bundle and its `EndpointBinding` leaf. Live Admin or sync
+updates publish a new bundle for subsequent requests while in-flight requests
+finish on their leased version; retired routers and adapters drain and close
+only after their active leases drop to zero. Success adds an internal
+`_routing` block (provider, base URL, `endpoint_id`). On failure the router
+tries the model's other routes in order, recording each in `failed_attempts`;
+if all fail, the client gets the *primary* error.
 
 Each `endpoint_id` has a circuit breaker
 (`apps/backend/routing/endpoint_health.py`). Client errors don't trip it except
@@ -390,15 +407,17 @@ trying factories from [backend extensions](backend-extensions.md) first.
 | --- | --- | --- |
 | `openai_compat.py` | `OpenAICompatAdapter` | Every OpenAI-compatible service, including local vLLM, SGLang and Ollama, which have no adapter of their own |
 | `openrouter.py` | `OpenRouterAdapter` | OpenRouter; see [OpenRouter routes](../operator/adding-models.md#openrouter-routes) |
+| `opencode_go.py` | `OpenCodeGoAdapter` | OpenCode Go; see [OpenCode Go routes](../operator/adding-models.md#opencode-go-routes) |
 | `anthropic.py` | `AnthropicAdapter` | The Anthropic Messages API directly |
 | `claude.py` | `ClaudeAdapter` | Claude served through Google Vertex |
 | `gemini.py` | `GeminiAdapter` | The Gemini API |
 
 An `api_keys:` list gives a route a key pool. On 429, 401, 402, 403, 408, 425,
 a 5xx or a timeout the request moves to the next key, muting the failed key for
-20 seconds only when no untried key is left. Errors such as 400 and 422 aren't
-rotated. A completion is never re-sent to the same key, which would bill it
-twice.
+20 seconds only when no untried key is left. A 402 or 403 may be about the
+request, so it mutes the key for that caller alone until a second caller has met
+one there. Errors such as 400 and 422 aren't rotated. A completion is never
+re-sent to the same key, which would bill it twice.
 
 ### Streaming timeouts
 
@@ -428,8 +447,7 @@ models until configured. Documents reference secret settings as `${NAME}`.
 Admin route edits apply across processes without a restart, with in-flight
 requests keeping their router and feedback; catalog, routing-policy and
 alert-rule changes need a restart. See
-[Configuration](../operator/configuration.md) and the
-{download}`accepted design <../agents/specs/2026-11-08-database-only-configuration.md>`.
+[Configuration](../operator/configuration.md).
 
 ## Storage
 
@@ -489,7 +507,7 @@ There's no Prometheus exporter. The gateway reports through:
 
 | Group | Paths | Auth |
 | --- | --- | --- |
-| OpenAI-compatible inference | `POST /v1/chat/completions`, `/v1/completions`, `/completion`, `/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}` | API key |
+| OpenAI-compatible inference | `POST /v1/chat/completions`, `/v1/completions` (text completions, engine routes only: `serving/protocols/text_completions.py`), `/completion`, `/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}` | API key |
 | Anthropic-compatible inference | `POST /v1/messages`, `/anthropic/v1/messages`, `…/count_tokens` | API key |
 | [Batch inference](../user/batches.md) | `POST`, `GET /v1/batches`; `GET`, `DELETE /v1/batches/{id}`; `POST /v1/batches/{id}/cancel`, `/retry-failed`; `GET /v1/batches/{id}/results`, `/output.jsonl` | API key; creating needs `BATCH_MIN_ROLE` (default `internal`) |
 | [Batch files](../user/batches.md#batches-from-a-file) | `POST`, `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`; `GET /v1/files/{id}/content` | API key; uploading needs `BATCH_MIN_ROLE` |

@@ -29,6 +29,7 @@ from serving.adapters import (
     GeminiAdapter,
     ModelConfig,
     OpenAICompatAdapter,
+    OpenCodeGoAdapter,
     OpenRouterAdapter,
 )
 from serving.adapters.base import (
@@ -37,16 +38,19 @@ from serving.adapters.base import (
     validate_admission_lease_socket,
     validate_persisted_deployment_type,
 )
+from serving.adapters.opencode_go import is_opencode_url
 from serving.adapters.reasoning_effort import (
     EFFORT_MAP_FIELD,
     MAX_MAP_ENTRIES,
     validate_effort_map,
+    validate_off_mode,
 )
 from serving.adapters.upstream_limiter import infer_deployment_type
 from serving.config.app_config import cleared_by_admin, config_value
 from serving.config.app_config_registry import static_entry
 from serving.config.lab_machines import LAB_MACHINE_ID_PATTERN, is_valid_machine_id
 from serving.config.provider_labels import DISPLAY_NAME_METADATA_KEY
+from serving.config.provider_names import assign_kind_to_provider, current_provider_name
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.model_access import default_required_role_for_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
@@ -298,6 +302,7 @@ RESERVED_PROVIDER_LABELS = {
     "ollama",
     "openai",
     "openai_compat",
+    "opencode_go",
     "openrouter",
     "router",
     "sglang",
@@ -314,12 +319,18 @@ def register_adapter_factory(
     factory: Callable[[dict[str, Any]], Any],
     *,
     override: bool = False,
+    provider: str | None = None,
 ) -> None:
     """Register a trusted startup extension's adapter factory.
 
     Factories receive ModelConfig keyword arguments before built-in defaults.
     A built-in kind requires an explicit override; an extension kind can only
     be registered once. The kind also becomes a reserved provider label.
+
+    *provider* names the provider the kind's routes belong to when that is not
+    the kind itself: they carry its label, draw on its keys and are switched off
+    with it, and a route stored under the kind's name is read as its. Only an
+    extension's own kind can be given one.
     """
     if not isinstance(kind, str) or not _PROVIDER_LABEL_RE.fullmatch(kind):
         raise ValueError("Adapter kind must be a lowercase slug (max 64 characters)")
@@ -331,6 +342,12 @@ def register_adapter_factory(
         raise ValueError(f"Adapter kind is reserved: {kind}")
     if kind in _BUILT_IN_ADAPTER_KINDS and not override:
         raise ValueError(f"Overriding built-in adapter kind {kind!r} requires override=True")
+    if provider is not None and provider != kind:
+        if not isinstance(provider, str) or not _PROVIDER_LABEL_RE.fullmatch(provider):
+            raise ValueError("Provider must be a lowercase slug (max 64 characters)")
+        if kind in _BUILT_IN_ADAPTER_KINDS:
+            raise ValueError(f"Built-in adapter kind {kind!r} is its own provider")
+        assign_kind_to_provider(kind, provider)
     ADAPTER_FACTORIES[kind] = factory
     RESERVED_PROVIDER_LABELS.add(kind)
     logger.info(
@@ -374,7 +391,9 @@ def parse_openrouter_kind(kind: str) -> tuple[str, str | None]:
 # ``include_usage_in_stream`` explicitly, true or false, and that value wins.
 # The set is a statement about the protocol each kind speaks, never about who
 # owns the endpoint -- a provider label in the catalog says nothing about it.
-_STREAM_USAGE_DEFAULT_KINDS = frozenset({"deepseek", "zai", "kimi", "minimax", "sglang", "vllm"})
+_STREAM_USAGE_DEFAULT_KINDS = frozenset(
+    {"deepseek", "zai", "kimi", "minimax", "opencode_go", "sglang", "vllm"}
+)
 
 #: Why a route that hides its reasoning must ask for stream usage: the catalog
 #: refuses the declaration with it, and Admin's route editor a route it would
@@ -439,6 +458,7 @@ _ROUTE_ONLY_FIELDS = {
         ": whether an upstream reasons unasked and streams none of it is a fact about "
         "one endpoint, not about every route a model has"
     ),
+    "reasoning_off_mode": ": it specifies one server's switch",
     EFFORT_MAP_FIELD: ": it states which values one server accepts",
 }
 # Built-in kinds served by an adapter of their own rather than
@@ -601,6 +621,14 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
                 f"{name} must be declared on a route, not on the model (including shorthand "
                 f"models without a route list){reason} ({where})"
             )
+    strict = model.get("strict_reasoning", False)
+    default = model.get("default_reasoning_effort")
+    if not isinstance(strict, bool) or (strict and catalog_model_type(model) != "chat"):
+        raise RegistryConfigError(f"strict_reasoning must be a boolean for a chat model ({where})")
+    if default is not None and (not strict or not isinstance(default, str) or not default):
+        raise RegistryConfigError(
+            f"default_reasoning_effort requires strict_reasoning and a level ({where})"
+        )
     aliases = model.get("aliases")
     if aliases and (
         not isinstance(aliases, list)
@@ -638,6 +666,23 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
         raise RegistryConfigError(f"route must be a list of objects ({where})")
     for number, route in enumerate(routes, start=1):
         _check_route(model, route, f"{where}, route {number}")
+    if default is not None and routes:
+        # Without an explicit map the exact upstream may supply a preset.
+        # Resolve those after expansion, before registering this model.
+        for route in routes:
+            metadata = dict(model.get("route_metadata") or {})
+            if isinstance(route.get("route_metadata"), dict):
+                metadata.update(route["route_metadata"])
+            if metadata.get(LAB_MACHINE_METADATA_KEY):
+                continue
+            if EFFORT_MAP_FIELD not in route or default in validate_effort_map(
+                route[EFFORT_MAP_FIELD]
+            ):
+                break
+        else:
+            raise RegistryConfigError(
+                f"default_reasoning_effort requires a configured non-lab route ({where})"
+            )
     if model.get("router") == "nimbus":
         # Static Nimbus is built before runtime bindings are replayed. Check
         # both pools here and let attach_route_table recheck after expansion.
@@ -693,7 +738,11 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
 
 
 def catalog_model_type(model: dict[str, Any]) -> str:
-    """Resolve the model type used to choose the chat or embedding registry."""
+    """Resolve the model type: ``chat``, ``completion`` (no chat template) or ``embedding``.
+
+    An embedding model goes to the embedding registry; the others to the chat
+    route table, where a completion model serves ``/v1/completions`` alone.
+    """
     return model.get("type") or model.get("model_type") or "chat"
 
 
@@ -790,6 +839,14 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
         _check_embeddings_path(route["embeddings_path"], where)
     _check_bare_lab_machine(route, where)
     _check_lab_machine(model, route.get("route_metadata"), where)
+    if "strict_reasoning" in route or "default_reasoning_effort" in route:
+        raise RegistryConfigError(
+            f"strict_reasoning and default_reasoning_effort belong on the model ({where})"
+        )
+    try:
+        validate_off_mode(route.get("reasoning_off_mode", "effort_none"), route.get("admission"))
+    except ValueError as exc:
+        raise RegistryConfigError(f"{exc} ({where})") from exc
     if EFFORT_MAP_FIELD in route:
         _check_effort_map(route[EFFORT_MAP_FIELD], base_kind, where)
     _check_provider_label(model, route, kind, base_kind, where)
@@ -951,7 +1008,8 @@ def _check_provider_label(
     canonical = (
         "openai" if kind == "openai_compat" and model.get("provider") == "openai" else base_kind
     )
-    if label != canonical and label in RESERVED_PROVIDER_LABELS:
+    canonical = current_provider_name(canonical)
+    if current_provider_name(label) != canonical and label in RESERVED_PROVIDER_LABELS:
         raise RegistryConfigError(
             f"provider is reserved by a built-in provider; pick a distinct label such as "
             f"{canonical}-1 ({where})"
@@ -991,7 +1049,7 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
     Args:
         kind: Adapter kind (``"vllm"``, ``"sglang"``, ``"claude"``, ``"deepseek"``, ``"gemini"``, ``"zai"``,
               ``"kimi"``, ``"minimax"``, ``"chutes"``, ``"featherless"``, ``"ollama"``,
-              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
+              ``"cliproxy"``, ``"openai_compat"``, ``"staging"``, ``"opencode_go"``, ``"openrouter"``, ``"openrouter[<slug>]"``).
         cfg: ``ModelConfig`` keyword arguments.
 
     Returns:
@@ -1046,6 +1104,11 @@ def _build_adapter(kind: str, cfg: dict[str, Any]):
         cfg = {**cfg, "include_usage_in_stream": True}
 
     model_cfg = ModelConfig(**cfg)
+
+    # A custom provider is "openai_compat" whatever its Base URL, and OpenCode
+    # refuses chat requests without its own headers.
+    if kind == "opencode_go" or (kind == "openai_compat" and is_opencode_url(model_cfg.base_url)):
+        return OpenCodeGoAdapter(model_cfg)
 
     # All OpenAI-compatible services use the same adapter
     if kind in (
@@ -1129,13 +1192,15 @@ def parse_route_provider_label(
             f"Route provider label {raw_label!r} for model {model_id!r} must use "
             f"lowercase letters, numbers, dashes, or underscores (max 64 chars)"
         )
-    if raw_label != canonical_provider and raw_label in RESERVED_PROVIDER_LABELS:
+    # A label written while the kind was a provider of its own.
+    label = current_provider_name(raw_label)
+    if label != canonical_provider and raw_label in RESERVED_PROVIDER_LABELS:
         raise ValueError(
             f"Route provider label {raw_label!r} for model {model_id!r} is reserved "
             f"by a built-in provider; pick a distinct label such as "
             f"{canonical_provider}-1"
         )
-    return (raw_label, display_name)
+    return (label, display_name)
 
 
 def _dynamic_key_provider_name(kind: str, adapter_cfg: dict[str, Any]) -> str:
@@ -1225,7 +1290,7 @@ def route_key_provider(model: dict[str, Any], route: dict[str, Any]) -> str:
     if kind == "openai_compat" and model.get("provider") == "openai":
         canonical_provider = "openai"
     else:
-        canonical_provider = provider_for_cfg
+        canonical_provider = current_provider_name(provider_for_cfg)
     provider_label, _ = parse_route_provider_label(route, canonical_provider, str(model.get("id")))
     route_metadata = dict(model.get("route_metadata") or {})
     if isinstance(route.get("route_metadata"), dict):
@@ -1363,6 +1428,8 @@ def register_from_models_document(
                     "on_demand",
                     "supported_params",
                     "reasoning_efforts",
+                    "strict_reasoning",
+                    "default_reasoning_effort",
                     "pricing",
                     "pricing_schedule",
                     "pricing_source",
@@ -1571,8 +1638,12 @@ def register_from_models_document(
 
                 # Adapter config inherits from top-level model config
                 adapter_cfg = dict(top_cfg)
-                # "type" is routing-only metadata, not a ModelConfig field
+                # The catalog names the type ``type`` or ``model_type``; the
+                # adapter carries the one registration chose, as ``model_type``
+                # (not a ModelConfig field under the other name). Requests read
+                # it there: a completion model refuses chat.
                 adapter_cfg.pop("type", None)
+                adapter_cfg["model_type"] = catalog_model_type(top_cfg)
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
                 adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
@@ -1600,7 +1671,7 @@ def register_from_models_document(
                 if kind == "openai_compat" and top_cfg.get("provider") == "openai":
                     canonical_provider = "openai"
                 else:
-                    canonical_provider = provider_for_cfg
+                    canonical_provider = current_provider_name(provider_for_cfg)
                 # A route may relabel itself so that endpoints sharing a kind
                 # (e.g. two local GPU boxes on vLLM) stay separate cohorts in
                 # api_logs and every provider-scoped dashboard view.
@@ -1708,6 +1779,8 @@ def register_from_models_document(
                 # claim about which values one server accepts, and a model-level
                 # map would ride along to every fallback, translating levels for
                 # a server that never takes those names.
+                if "reasoning_off_mode" in r:
+                    adapter_cfg["reasoning_off_mode"] = r["reasoning_off_mode"]
                 if EFFORT_MAP_FIELD in r:
                     try:
                         adapter_cfg[EFFORT_MAP_FIELD] = validate_effort_map(r[EFFORT_MAP_FIELD])
@@ -1738,7 +1811,14 @@ def register_from_models_document(
                 # catalog is the operator declaring the upstream themselves, which
                 # is how the override-provider quota pattern is configured
                 # (route_provider != upstream_provider). Overwriting it here
-                # would silently undo that declaration.
+                # would silently undo that declaration. A name it gives that is
+                # now a kind of another provider means that provider: left as
+                # written beside the current name, the pair would read as an
+                # override provider.
+                for name_key in ("key_provider", "route_provider", "upstream_provider"):
+                    declared = route_metadata.get(name_key)
+                    if isinstance(declared, str):
+                        route_metadata[name_key] = current_provider_name(declared)
                 if provider_label != canonical_provider:
                     route_metadata.setdefault("key_provider", canonical_provider)
                     route_metadata.setdefault("route_provider", canonical_provider)
@@ -1872,6 +1952,26 @@ def register_from_models_document(
 
             model_id = str(top_cfg["id"])  # type: ignore
             aliases = (top_cfg.get("aliases") or []) or []
+
+            if m.get("strict_reasoning") and adapters_with_weights:
+                # Resolve presets only after building the actual adapters. Fail
+                # inside this entry's error boundary, before seeding or claiming
+                # its aliases and keys, so an invalid stored model stays repairable.
+                from routing.routers import RouteConfig
+                from serving.routing_runtime.errors import RoutingValidationError
+                from serving.routing_runtime.reasoning import compile_policy
+
+                try:
+                    compile_policy(
+                        RouteConfig(adapters=adapters_with_weights),
+                        disabled=frozenset(
+                            endpoint_id_for_adapter(a)
+                            for a, weight in adapters_with_weights
+                            if weight <= 0 and not is_lab_route(a)
+                        ),
+                    )
+                except RoutingValidationError as exc:
+                    raise RegistryConfigError(f"{exc} (model {model_id!r})") from exc
 
             # A name two entries claim is a configuration error, and it is
             # reported rather than enforced. `register_route` writes ids and

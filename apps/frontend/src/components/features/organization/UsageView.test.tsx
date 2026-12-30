@@ -1,6 +1,5 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   MemberList,
@@ -107,7 +106,6 @@ function usage(over: Partial<OrganizationMember>): OrganizationMember {
     spent_today_usd: 0,
     spent_7d_usd: 0,
     spent_alltime_usd: 0,
-    spend_days: [],
     ...over,
   };
 }
@@ -154,7 +152,10 @@ beforeEach(() => {
   state.refetch.mockReset();
   answerRequests({ requests: [request({})], next_before: null });
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe('the request volume of the organization', () => {
   it('shows the last hour, day, week and month, whatever the view and the period are', () => {
@@ -321,13 +322,15 @@ describe('the requests of the organization', () => {
   });
 
   it('searches by member once the typing pauses', async () => {
+    vi.useFakeTimers();
     render(<UsageView />);
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search by member' }), {
       target: { value: ' wang ' },
     });
     expect(asked()).toMatchObject({ search: undefined });
 
-    await waitFor(() => expect(asked()).toMatchObject({ search: 'wang' }));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(asked()).toMatchObject({ search: 'wang' });
   });
 
   it('offers to try again when the requests cannot be read', () => {
@@ -499,6 +502,7 @@ describe('the usage by member', () => {
   });
 
   it('says so when no member matches, and when there is none at all', async () => {
+    vi.useFakeTimers();
     state.members.mockReturnValue(hook<MemberList>({ total: 0, members: [] }));
 
     render(<UsageView />);
@@ -507,6 +511,7 @@ describe('the usage by member', () => {
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search by member' }), {
       target: { value: 'nobody' },
     });
-    expect(await screen.findByText('No member matches these filters.')).toBeInTheDocument();
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(screen.getByText('No member matches these filters.')).toBeInTheDocument();
   });
 });

@@ -34,7 +34,7 @@ import { moneyCurrency } from '@/lib/utils/money';
 
 import { AlertMutesSection } from './AlertMutesSection';
 import { AlertSnoozeSection } from './AlertSnoozeSection';
-import { UsageInsightsSettingsSection } from './UsageInsightsSettingsSection';
+import { useReports } from '@/report-ui/useReports';
 import { BatchConcurrencySection } from './BatchConcurrencySection';
 import { RoutewiseSettingsSection } from './RoutewiseSettingsSection';
 import { RuntimeSettingsSection } from './RuntimeSettingsSection';
@@ -223,6 +223,7 @@ export function SettingsTab({
   initialTab?: SettingsTabKey;
   initialMissingOnly?: boolean;
 }) {
+  const { insights } = useReports();
   const money = useMoney();
   const router = useRouter();
   const pathname = usePathname();
@@ -234,7 +235,13 @@ export function SettingsTab({
     excludeCategories: CATEGORIES_ELSEWHERE,
     sections: SETTINGS_SECTIONS,
     labelOf: configLabel,
+    onRestored: () => {
+      setRestores((count) => count + 1);
+      void loadRuntimeSettings();
+    },
   });
+  // A restored backup replaces what the other sections hold too: they start afresh.
+  const [restores, setRestores] = useState(0);
   // One confirmation for the page's confirmed writes, so only one is ever asked for.
   const confirmation = useConfirmAction();
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
@@ -491,6 +498,7 @@ export function SettingsTab({
           runtimeSettings.some((setting) => runtimeGroupOf(setting.key) === block.group)
         );
       case 'panel':
+        if (block.panel === 'usage-insights' && !insights) return false;
         return editor.config !== null || !needsConfiguration(block);
     }
   };
@@ -680,9 +688,8 @@ export function SettingsTab({
           />
         );
       case 'usage-insights':
-        return (
-          <UsageInsightsSettingsSection onToast={flashToast} onUnsavedChange={onUnsavedChange} />
-        );
+        if (!insights) return null;
+        return <insights.Settings onToast={flashToast} onUnsavedChange={onUnsavedChange} />;
       case 'signup-policy':
         return (
           <SignupPolicySection
@@ -719,7 +726,10 @@ export function SettingsTab({
   ): ReactNode => {
     // While a filter lists every tab's sections, each says where it lives.
     const tag = filtering ? (state === null ? tab.label : `${tab.label} · Advanced`) : undefined;
-    const key = blockKey(block);
+    const key =
+      block.kind === 'runtime' || block.kind === 'panel'
+        ? `${blockKey(block)}:${restores}`
+        : blockKey(block);
     let content: ReactNode;
     switch (block.kind) {
       case 'config':

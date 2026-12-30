@@ -137,13 +137,13 @@ msgstr "模型价格"
 #: ../operator/accounting.md:20
 msgid ""
 "`pricing` and `pricing_schedule` are in the model's or route's "
-"`pricing_currency` (default `USD`): tokens per million, `request` per "
-"request, `image` per image. Ledger-currency prices are charged as "
-"written, USD prices on a CNY ledger are converted at the fixed rate, and "
-"anything else is refused."
+"`pricing_currency` (default `USD`), per million tokens. Only tokens are "
+"charged: `request` and `image` prices never apply. Ledger-currency "
+"prices are charged as written, USD prices on a CNY ledger are converted at"
+" the fixed rate, and anything else is refused."
 msgstr ""
 "`pricing` 和 `pricing_schedule` 使用模型或路由的 `pricing_currency`（默认 "
-"`USD`）：token 按每百万计，`request` 按每次请求计，`image` 按每张图片计。账本币种的价格按原样计费，CNY 账本上的 "
+"`USD`），按每百万 token 计。只对 token 计费：`request` 和 `image` 价格从不生效。账本币种的价格按原样计费，CNY 账本上的 "
 "USD 价格按固定汇率换算，其他组合一律拒绝。"
 
 #: ../operator/accounting.md:22
@@ -246,8 +246,9 @@ msgstr "**准入**：依次检查 API 密钥的预算、其项目的预算，以
 #: ../operator/accounting.md:41
 msgid ""
 "The request **reserves** an estimate between the flat minimum and the "
-"reservation ceiling."
-msgstr "请求在固定最低值与预留上限之间**预留**一笔预估费用。"
+"reservation ceiling. The stored conversation that `previous_response_id` "
+"names counts as part of the prompt."
+msgstr "请求在固定最低值与预留上限之间**预留**一笔预估费用。`previous_response_id` 所指的已保存对话也计入提示词。"
 
 #: ../operator/accounting.md:42
 msgid ""
@@ -436,9 +437,9 @@ msgstr ""
 msgid ""
 "Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, "
 "for example with `python -m serving.config.manage set SITE_CONFIGURATION "
-"'<json>'` in the backend image:"
+"'<json>'` in the gateway image:"
 msgstr ""
-"在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在后端镜像中运行 `python -m "
+"在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在网关镜像中运行 `python -m "
 "serving.config.manage set SITE_CONFIGURATION '<json>'`："
 
 #: ../operator/accounting.md:110

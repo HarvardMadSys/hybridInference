@@ -18,12 +18,11 @@ POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fix
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database() as name:
         yield name
 
 
 async def test_a_limit_written_in_usd_gets_its_native_amount(scratch):
-    await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO orgs (id, name, monthly_limit_usd) VALUES ('o-1', 'Example One', 1000)"
@@ -68,7 +67,6 @@ async def test_a_limit_written_in_usd_gets_its_native_amount(scratch):
 
 
 async def test_the_startup_check_of_the_ledger_covers_the_limits(scratch):
-    await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         complete = await accounting_schema_problems(conn)
         await conn.execute("DROP TRIGGER orgs_accounting_amounts ON orgs")
@@ -91,7 +89,6 @@ async def test_the_offline_currency_migration_converts_the_limits_of_an_organiza
         return None
 
     monkeypatch.setattr("ops.accounting_currency._require_offline", offline)
-    await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         await conn.execute(
             "INSERT INTO orgs "

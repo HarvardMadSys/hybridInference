@@ -6,12 +6,13 @@ access. The native JSONResponse probes intentionally fail on the Chat-only base.
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
 from serving.batch import dispatch
-from serving.servers.routers import anthropic_messages
+from serving.surfaces.messages import execution as messages_execution
 from tests.fixtures.batch_dispatch import _body, _owner, _setup, _Upstream
 
 
@@ -20,11 +21,11 @@ async def test_batch_preserves_native_json_error_status(monkeypatch, status, ret
     """Native execution answers errors as values rather than raising HTTPException."""
     app, services = _setup(_Upstream())
     execute = AsyncMock(
-        return_value=anthropic_messages.MessagesError(
+        return_value=messages_execution.MessagesError(
             status=status, message="provider failed", error_type="api_error"
         )
     )
-    monkeypatch.setattr(anthropic_messages, "execute_messages", execute)
+    monkeypatch.setattr(messages_execution, "execute_messages", execute)
     result = await dispatch.dispatch_item(
         app=app,
         services=services,
@@ -35,18 +36,20 @@ async def test_batch_preserves_native_json_error_status(monkeypatch, status, ret
     )
     assert result.status_code == status
     assert result.response is None
-    assert result.error is not None
+    assert result.error["anthropic"] == {"type": "api_error", "message": "provider failed"}
     assert result.retryable is retryable
 
 
 async def test_batch_pinned_messages_model_cannot_use_small_budget_reroute(monkeypatch):
     """Run actual Messages handler with Batch execution context and tiny budget."""
+    from serving.surfaces.messages import preparation as messages_preparation
+
     upstream = _Upstream()
     upstream.config.supported_params = ["thinking", "max_tokens"]
     app, services = _setup(upstream)
     enabled = AsyncMock(return_value=True)
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", enabled)
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_THRESHOLD", 128)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", enabled)
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_THRESHOLD", 128)
     result = await dispatch.dispatch_item(
         app=app,
         services=services,
@@ -57,7 +60,7 @@ async def test_batch_pinned_messages_model_cannot_use_small_budget_reroute(monke
         protocol_profile="2023-06-01",
     )
     assert result.status_code == 200, result
-    assert result.response["model"] == "batch-model"
+    assert json.loads(result.response.text)["model"] == "batch-model"
     assert len(upstream.calls) == 1
     assert upstream.calls[0]["params"]["max_tokens"] == 64
     enabled.assert_not_awaited()

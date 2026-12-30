@@ -9,13 +9,6 @@ from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 NOW = datetime(2026, 7, 30, 20, 0, 0, tzinfo=UTC)
 
 
-def test_hyphenated_usage_limit_marker_is_detected():
-    # Separator variants of the usage-limit marker are still classified.
-    limit = detect_usage_limit("weekly usage-limit reached", now=NOW)
-    assert limit is not None
-    assert limit.window == "weekly"
-
-
 def test_reset_phrase_without_rate_limit_is_a_usage_limit():
     # A bare reset phrase with no "rate limit" qualifier is treated as a usage
     # limit (default window, since no named period is present).
@@ -98,6 +91,7 @@ def test_suppression_capped_to_max_window():
         ("5-hr usage limit reached", "5 hour", timedelta(hours=5)),
         ("daily usage limit reached; upgrade for $20/month", "daily", timedelta(days=1)),
         ("usage limit reached on the $20/month plan, resets weekly", "weekly", timedelta(weeks=1)),
+        ("weekly usage-limit reached", "weekly", timedelta(weeks=1)),
     ],
 )
 def test_window_spellings(detail, window, length):
@@ -121,3 +115,27 @@ def test_text_that_names_no_window_claims_none(detail):
     assert limit is not None
     assert (limit.window, limit.reset_at) == ("unspecified", None)
     assert limit.suppress_until == NOW + MIN_ALERT_GAP
+
+
+@pytest.mark.parametrize(
+    ("left", "expected"),
+    [
+        ("40min", timedelta(minutes=40)),
+        ("2 hours 15 minutes", timedelta(hours=2, minutes=15)),
+        ("1h30m", timedelta(hours=1, minutes=30)),
+        ("3 days, 4 hours and 5 mins", timedelta(days=3, hours=4, minutes=5)),
+    ],
+)
+def test_time_left_wins_over_the_named_window(left: str, expected: timedelta):
+    # OpenCode Go: a 429 of type GoUsageLimitError.
+    limit = detect_usage_limit(f"5-hour usage limit reached. Resets in {left}. More", now=NOW)
+    assert limit is not None
+    assert limit.reset_at == NOW + expected
+    assert limit.window == "5 hour"
+
+
+@pytest.mark.parametrize("left", ["a while", "5 models", "99999999999999999999 days", "0 min"])
+def test_unreadable_time_left_falls_back_to_the_window(left: str):
+    limit = detect_usage_limit(f"5-hour usage limit reached. Resets in {left}.", now=NOW)
+    assert limit is not None
+    assert limit.reset_at == NOW + timedelta(hours=5)

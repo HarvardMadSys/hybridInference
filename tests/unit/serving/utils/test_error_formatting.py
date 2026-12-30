@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import aiohttp
 import pytest
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from serving.exceptions import (
@@ -18,10 +19,26 @@ from serving.exceptions import (
 from serving.utils import errors as errors_module
 from serving.utils.errors import (
     ECHOED_VALUE_MAX_CHARS,
+    categorize_exception,
     echoed_value,
     format_exception_for_db,
     summarize_validation_error,
 )
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "category"),
+    [
+        (500, "Failed (request_id: req_9098d49b3f1246ebb0cfc522f7f78429)", "server_error"),
+        (400, "max_tokens must be at most 5000", "unknown"),
+        (404, "Model 'x-4290' not found", "unknown"),
+        (429, "Slow down", "rate_limited"),
+        (504, "The upstream timed out", "timeout"),
+    ],
+)
+def test_an_http_errors_category_comes_from_its_status(status, detail, category):
+    """The message can hold any number; a request id with 429 in it read as a rate limit."""
+    assert categorize_exception(HTTPException(status, detail)) == category
 
 
 @pytest.mark.unit

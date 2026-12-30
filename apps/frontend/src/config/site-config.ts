@@ -1,6 +1,23 @@
 import { branding as buildTimeBranding, type Branding } from './branding';
 
+import type { ConsentCopy } from './site-config-document.server';
+
 export interface RuntimeSiteConfig {
+  /** The default used when the administrator leaves the site key unset. */
+  experimentsDefaultOn?: boolean;
+  consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
+  reportPanels?: Partial<
+    Record<
+      | 'usage_insights'
+      | 'user_portraits'
+      | 'automation_score'
+      | 'duplicate_accounts'
+      | 'content_export'
+      | 'research_export',
+      string
+    >
+  >;
+  identityClients?: Readonly<Record<string, string>>;
   accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;
   agentsUrl: string;
@@ -18,6 +35,8 @@ export interface RuntimeSiteConfig {
     publicSignup: boolean;
     phoneAuth: boolean;
     rag: boolean;
+    /** Visitors who are not signed in may use the docs assistant too. */
+    ragPublic: boolean;
     agents: boolean;
     publicStats: boolean;
     /** The public OpenInfra page: live metrics of the deployment's own servers. */
@@ -27,18 +46,20 @@ export interface RuntimeSiteConfig {
      * On unless the deployment turns them off.
      */
     organizations: boolean;
-    /**
-     * The deployment asks new users to consent to research use of their
-     * requests (`signup_research_consent`): the research version of the
-     * console's terms and its four sign-up confirmations. Off: neutral terms
-     * and two confirmations.
-     */
+    /** The deployment requires additional confirmations before registration. */
     researchConsent: boolean;
+    /**
+     * Experiments: Admin's Experiments tab, the research experiment API and
+     * request shadow sampling. Off unless the deployment turns them on.
+     */
+    experiments: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
   setup: {
     required: boolean;
   };
+  /** Join codes are available unless the gateway opts out, independently of public signup. */
+  joinCodesEnabled: boolean;
   /** A required setting has no value. No setting names are published. */
   configuration: {
     incomplete: boolean;
@@ -66,13 +87,16 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     publicSignup: true,
     phoneAuth: false,
     rag: true,
+    ragPublic: false,
     agents: false,
     publicStats: false,
     openinfra: false,
     organizations: true,
     researchConsent: false,
+    experiments: false,
   },
   setup: { required: false },
+  joinCodesEnabled: true,
   configuration: { incomplete: false },
   sso: { enabled: false },
 };

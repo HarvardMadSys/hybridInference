@@ -1,7 +1,20 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import type { ReactNode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('recharts', () => ({
+  Bar: () => null,
+  CartesianGrid: () => null,
+  ComposedChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Legend: () => null,
+  Line: () => null,
+  LineChart: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  ResponsiveContainer: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Tooltip: () => null,
+  XAxis: () => null,
+  YAxis: () => null,
+}));
 
 vi.mock('@/lib/api/admin', () => ({
   getExperimentSummary: vi.fn(),
@@ -70,6 +83,20 @@ describe('ExperimentSummaryPanel', () => {
       '+250 ms to +370 ms',
       '80',
     ]);
+    const throughput = within(table).getByRole('row', { name: /^Throughput/ });
+    expect(
+      within(throughput)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual([
+      '120 tok/s',
+      '90.0 tok/s',
+      '240 tok/s / 360 tok/s',
+      '180 tok/s / 270 tok/s',
+      '−30.3 tok/s',
+      '−41.0 tok/s to −19.5 tok/s',
+      '25',
+    ]);
     // A measurement the gateway did not send has no row.
     expect(within(table).queryByRole('row', { name: /^Cost/ })).not.toBeInTheDocument();
   });
@@ -82,12 +109,31 @@ describe('ExperimentSummaryPanel', () => {
     expect(screen.getByText('Error · http_503')).toBeInTheDocument();
   });
 
+  it('says which setting the global cap is, and nothing beside the other reasons', async () => {
+    vi.mocked(getExperimentSummary).mockResolvedValue(
+      makeSummary({
+        declines: [
+          { reason: 'global_cap', count: 4 },
+          { reason: 'experiment_cap', count: 2 },
+        ],
+      }),
+    );
+    render(<ExperimentSummaryPanel experimentId="glm-candidate" hours={24} />);
+
+    const row = (await screen.findByText('Global in-flight cap')).closest('li')!;
+    expect(row).toHaveTextContent('under All experiments: "Shadows at once, per process"');
+    expect(screen.getByText("Experiment's in-flight cap").closest('li')).toHaveTextContent(
+      /^Experiment's in-flight cap2$/,
+    );
+  });
+
   it('breaks the samples down by the dimension chosen, the API first', async () => {
     render(<ExperimentSummaryPanel experimentId="glm-candidate" hours={24} />);
 
     const byApi = await screen.findByRole('table', { name: 'Samples by API' });
     expect(within(byApi).getByText('chat')).toBeInTheDocument();
     expect(within(byApi).getByText('responses')).toBeInTheDocument();
+    expect(within(byApi).getByText('−31.5 tok/s')).toBeInTheDocument();
 
     const dimensions = screen.getByRole('group', { name: 'Break down by' });
     fireEvent.click(within(dimensions).getByRole('button', { name: 'Stream mode' }));
@@ -241,6 +287,8 @@ describe("the trend charts' rows", () => {
       shadow_other: 4,
       declined: 6,
       primary_failed: 3,
+      primary_tps: 120,
+      shadow_tps: 90,
     });
     expect(
       counted.shadow_ok + counted.shadow_failed + counted.shadow_other + counted.declined,

@@ -14,7 +14,6 @@ import pytest
 import pytest_asyncio
 
 from serving.servers.routers import internal
-from serving.servers.routers.auth_routes import hash_refresh_token
 from serving.utils.jwt import get_jwt_secret
 from tests.fixtures.auth_helpers import seed_test_user
 
@@ -281,8 +280,6 @@ async def test_a_single_account_refresh_cookie_signs_nobody_in(browser, auth_bac
     await operational_store.create_session(
         session_id=str(uuid4()),
         user_id=test_user["id"],
-        refresh_token_hash=hash_refresh_token("single-account-refresh"),
-        jti=str(uuid4()),
         sid=str(uuid4()),
         expires_at=datetime.now(UTC) + timedelta(days=1),
     )

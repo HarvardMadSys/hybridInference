@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from serving.model_catalog import (
-    agent_model_reasoning_efforts,
+    agent_model_reasoning,
     agent_visible_models,
 )
 
@@ -81,6 +81,18 @@ async def test_unpublished_disabled_and_embedding_models_are_excluded():
     user_ctx = {"role": "internal", "disabled_models": ["banned"]}
 
     assert await agent_visible_models(router_exec, user_ctx=user_ctx) == ["usable"]
+
+
+async def test_completion_only_models_are_excluded_without_published_snapshot():
+    """Completion-only routes are excluded on standalone router_exec, matching snapshot mode."""
+    router_exec = _exec(
+        {
+            "chat-model": _route("chat-model"),
+            "base-model": _route("base-model", model_type="completion"),
+        }
+    )
+
+    assert await agent_visible_models(router_exec, user_ctx={"role": "free"}) == ["chat-model"]
 
 
 async def test_grant_catalog_never_offers_embedding_models():
@@ -160,14 +172,14 @@ async def test_reasoning_effort_domains_are_reported_per_model():
     )
     models = await agent_visible_models(router_exec, user_ctx={"role": "free"})
 
-    efforts = agent_model_reasoning_efforts(router_exec, models)
+    efforts, _defaults = agent_model_reasoning(router_exec, models)
 
     assert efforts == {"declares": ["low", "high", "max"]}
 
 
 async def test_reasoning_effort_domains_ignore_unknown_models():
     """A caller's stale model list must not raise, just describe nothing."""
-    assert agent_model_reasoning_efforts(_exec({}), ["gone"]) == {}
+    assert agent_model_reasoning(_exec({}), ["gone"]) == ({}, {})
 
 
 async def test_agent_effort_domain_intersects_all_eligible_routes():
@@ -188,4 +200,4 @@ async def test_agent_effort_domain_intersects_all_eligible_routes():
     routes = {"shared": shared, "blocked": blocked, "unknown": unknown}
     router_exec = _exec(routes)
     visible = await agent_visible_models(router_exec, user_ctx={"role": "free"})
-    assert agent_model_reasoning_efforts(router_exec, visible) == {"shared": ["high", "max"]}
+    assert agent_model_reasoning(router_exec, visible)[0] == {"shared": ["high", "max"]}

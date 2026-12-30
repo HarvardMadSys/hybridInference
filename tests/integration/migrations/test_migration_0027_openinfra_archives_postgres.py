@@ -16,7 +16,7 @@ T0 = 1_800_000_000_000
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database("0026_openinfra") as name:
         yield name
 
 
@@ -37,7 +37,6 @@ async def _six_second_samples(conn) -> None:
 
 
 async def test_six_second_samples_get_their_seconds(scratch):
-    await mig.upgrade(scratch, "0026_openinfra")
     async with mig.connected(scratch) as conn:
         await _six_second_samples(conn)
         # A sample of its own in the last one's second, written per second.
@@ -70,7 +69,6 @@ async def test_six_second_samples_get_their_seconds(scratch):
 
 async def test_its_statements_can_run_again(scratch):
     """Going back up after a downgrade, which keeps everything, still works."""
-    await mig.upgrade(scratch, "0026_openinfra")
     async with mig.connected(scratch) as conn:
         await _six_second_samples(conn)
     await mig.upgrade(scratch, REVISION)

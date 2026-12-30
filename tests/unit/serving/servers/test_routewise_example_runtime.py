@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib.util
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -18,13 +20,18 @@ from urllib.parse import urlparse
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 
 from routing.routers import FixedRouter
 from routing.routewise.candidates import QuotaSource
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
+from serving import extensions
 from serving.admin import provider_quotas
+from serving.config import app_config
+from serving.config.settings import get_settings
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
+from serving.servers.app import create_app
 from tests.fixtures.model_catalog import register_models_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -47,16 +54,10 @@ def _catalog_environment(path: Path) -> dict[str, str]:
     return {"MODEL_CATALOG": json.dumps(document), **secrets}
 
 
-def _start_example_fixture(response_text: str, delay_ms: float):
-    """Run the example's own provider fixture on a port the OS hands us.
-
-    Port 0 and then `server_port`: reserving a port and releasing it before
-    binding leaves a window in which a concurrent job -- four runner services
-    share each CI host -- or even the next call in this same test can take it.
-    Holding the listening socket from the start removes the window entirely.
-    """
+@functools.cache
+def _example_fixture_module():
     spec = importlib.util.spec_from_file_location(
-        f"_example_fixture_{id(response_text):x}",
+        "_example_fixture_server",
         _REPO_ROOT
         / "distributions"
         / "example"
@@ -66,6 +67,24 @@ def _start_example_fixture(response_text: str, delay_ms: float):
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _start_example_fixture(
+    response_text: str,
+    delay_ms: float,
+    *,
+    quota_limit: int | None = None,
+    quota_used: int = 0,
+):
+    """Run the example's own provider fixture on a port the OS hands us.
+
+    Port 0 and then `server_port`: reserving a port and releasing it before
+    binding leaves a window in which a concurrent job -- four runner services
+    share each CI host -- or even the next call in this same test can take it.
+    Holding the listening socket from the start removes the window entirely.
+    """
+    module = _example_fixture_module()
     # Per-server subclass: the fixture keeps its settings on the handler class,
     # so two servers with different delays cannot share one handler.
     handler = type(
@@ -74,8 +93,13 @@ def _start_example_fixture(response_text: str, delay_ms: float):
         {"response_text": response_text, "ttft_delay_ms": delay_ms},
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.quota_state = (
+        module.QuotaState(quota_limit, quota_used) if quota_limit is not None else None
+    )
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return server, int(server.server_port)
 
 
@@ -145,7 +169,7 @@ def _example_providers(tmp_path: Path):
 
     servers, ports = [], []
     try:
-        for text, delay in (("ROUTED_TO_PREMIUM", 0.0), ("ROUTED_TO_BUDGET", 400.0)):
+        for text, delay in (("ROUTED_TO_PREMIUM", 0.0), ("ROUTED_TO_BUDGET", 250.0)):
             server, port = _start_example_fixture(text, delay)
             servers.append(server)
             ports.append(port)
@@ -208,7 +232,11 @@ class TestRouteWiseExampleQuotaSourceChain:
 
         # The router's own pools, not a hand-built stand-in: this is the object
         # that decides at route time whether the quota leg is eligible.
-        router = RouteWiseRouter(route_table=fixed, config=RouteWiseConfig())
+        router = RouteWiseRouter(
+            route_table=fixed,
+            config=RouteWiseConfig(),
+            quota_fetcher_resolver=provider_quotas.resolve_serving_quota_fetcher,
+        )
         pool_id = route["quota_pool"]
         assert pool_id in router.quota_pools, (
             f"the router built no quota pool for {pool_id!r}: {sorted(router.quota_pools)}"
@@ -301,7 +329,7 @@ with TestClient(app) as client:
             break
         if expected == "ROUTED_TO_FALLBACK" and len(answers) >= 5:
             break
-        time.sleep(0.1)
+        time.sleep(0.02)
     router = app.state.services.model_router_registry.get_router("quota-demo")
     pool = router.quota_pools["example-daily"]
     result = {"cards": cards, "ready": pool.ready,
@@ -310,34 +338,111 @@ print(json.dumps(result))
 """
 
 
+def _run_quota_example_in_process(
+    monkeypatch: pytest.MonkeyPatch,
+    env_overrides: dict[str, str],
+    expected: str,
+) -> dict:
+    """Boot a fresh FastAPI app in-process with isolated extension/quota state."""
+    headers = {"Authorization": "Bearer local-quota-demo-only-not-for-production"}
+    with monkeypatch.context() as patch:
+        for key, value in env_overrides.items():
+            patch.setenv(key, value)
+        for proxy_var in (
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+        ):
+            patch.delenv(proxy_var, raising=False)
+        patch.setattr(extensions, "_loaded_modules", set())
+        provider_quotas.reset_quota_fetchers()
+        get_settings.cache_clear()
+        app_config.reset_state()
+        try:
+            app = create_app()
+            answers = []
+            with TestClient(app) as client:
+                quota_response = client.get("/admin/provider-quotas", headers=headers)
+                assert quota_response.status_code == 200, quota_response.text
+                cards = quota_response.json()["providers"]
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    response = client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "quota-demo",
+                            "max_tokens": 8,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+                    answers.append(response.json()["choices"][0]["message"]["content"])
+                    if expected == "ROUTED_TO_QUOTA" and expected in answers:
+                        break
+                    if expected == "ROUTED_TO_FALLBACK" and len(answers) >= 5:
+                        break
+                    time.sleep(0.02)
+                router = app.state.services.model_router_registry.get_router("quota-demo")
+                pool = router.quota_pools["example-daily"]
+                return {
+                    "cards": cards,
+                    "ready": pool.ready,
+                    "remaining": pool.remaining,
+                    "answers": answers,
+                }
+        finally:
+            provider_quotas.reset_quota_fetchers()
+            get_settings.cache_clear()
+            app_config.reset_state()
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("mode", ["available", "exhausted", "unregistered", "unavailable"])
-def test_neutral_quota_example_boots_and_routes(mode, tmp_path):
-    """Load the actual extension, query real HTTP usage, and serve a completion."""
+def test_neutral_quota_example_boots_and_routes(mode, tmp_path, monkeypatch):
+    """Load the actual extension, query real HTTP usage, and serve a completion.
+
+    The ``available`` mode boots both the provider fixture CLI and the gateway
+    in subprocesses to pin the CLI flag and cold-boot ``BACKEND_EXTENSIONS``
+    contract; the remaining modes run the same real HTTP providers and FastAPI
+    lifespan in-process so all four modes run without redundant interpreter
+    cold starts.
+    """
     fixture = _REPO_ROOT / "distributions/example/fixtures/fake-openai-provider/server.py"
-    extra_args = ()
-    if mode != "unavailable":
-        extra_args = ("--quota-limit", "100", "--quota-used", "100" if mode == "exhausted" else "0")
     processes = []
+    servers = []
     try:
-        fallback, fallback_port = _start_fixture_cli(fixture, "ROUTED_TO_FALLBACK", 100.0)
-        processes.append(fallback)
-        quota, quota_port = _start_fixture_cli(
-            fixture, "ROUTED_TO_QUOTA", None, extra_args=extra_args
-        )
-        processes.append(quota)
+        fallback_server, fallback_port = _start_example_fixture("ROUTED_TO_FALLBACK", 20.0)
+        servers.append(fallback_server)
+        if mode == "available":
+            quota_proc, quota_port = _start_fixture_cli(
+                fixture,
+                "ROUTED_TO_QUOTA",
+                None,
+                extra_args=("--quota-limit", "100", "--quota-used", "0"),
+            )
+            processes.append(quota_proc)
+        else:
+            quota_server, quota_port = _start_example_fixture(
+                "ROUTED_TO_QUOTA",
+                0.0,
+                quota_limit=None if mode == "unavailable" else 100,
+                quota_used=100 if mode == "exhausted" else 0,
+            )
+            servers.append(quota_server)
+
         document = yaml.safe_load(
             _rebind_example_to(_QUOTA_EXAMPLE.read_text(), [fallback_port, quota_port])
         )
         params = document["models"][0]["router_params"]
-        params["quota_snapshot_refresh_interval_sec"] = 0.1
-        params["routewise_probe_interval_sec"] = 0.1
+        params["quota_snapshot_refresh_interval_sec"] = 0.05
+        params["routewise_probe_interval_sec"] = 0.05
         config = tmp_path / "quota-example.yaml"
         config.write_text(yaml.safe_dump(document, sort_keys=False))
         expected = "ROUTED_TO_QUOTA" if mode == "available" else "ROUTED_TO_FALLBACK"
-        env = {
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join((str(_REPO_ROOT / "apps/backend"), str(_REPO_ROOT))),
+        env_overrides = {
             **_catalog_environment(config),
             "BACKEND_EXTENSIONS": (
                 "" if mode == "unregistered" else "distributions.example.quota_extension"
@@ -352,17 +457,28 @@ def test_neutral_quota_example_boots_and_routes(mode, tmp_path):
             "NO_PROXY": "*",
             "no_proxy": "*",
         }
-        proc = subprocess.run(
-            [sys.executable, "-c", _BOOT_QUOTA_EXAMPLE],
-            cwd=_REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-3500:]
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        if mode == "available":
+            env = {
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join((str(_REPO_ROOT / "apps/backend"), str(_REPO_ROOT))),
+                **env_overrides,
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", _BOOT_QUOTA_EXAMPLE],
+                cwd=_REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+            assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-3500:]
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+        else:
+            result = _run_quota_example_in_process(monkeypatch, env_overrides, expected)
     finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
         for process in processes:
             process.terminate()
             process.wait(timeout=10)
@@ -421,6 +537,30 @@ def ask(client):
     return response.json()["choices"][0]["message"]["content"], None
 
 
+def all_endpoints_probed():
+    services = getattr(app.state, "services", None)
+    if services is None:
+        return False
+    router = None
+    live_table = getattr(services, "live_routing_table", None)
+    if live_table is not None:
+        bundle = live_table.resolve("routewise-demo")
+        if bundle is not None:
+            router = bundle.router
+    if router is None:
+        registry = getattr(services, "model_router_registry", None)
+        if registry is not None:
+            router = registry.get_router("routewise-demo")
+    if router is None or not getattr(router, "_endpoint_adapter", None):
+        return False
+    now = time.time()
+    profiles = getattr(router, "_latency_profiles", {})
+    return all(
+        (prof := profiles.get(ep)) is not None and prof.total_count(now) > 0
+        for ep in router._endpoint_adapter
+    )
+
+
 # TestClient as a context manager runs the real lifespan: bootstrap builds the
 # routers, starts them, and the RouteWise probe loop begins polling upstreams.
 with TestClient(app) as client:
@@ -429,14 +569,17 @@ with TestClient(app) as client:
         print(json.dumps({"settled": None, "error": f"/v1/models {models.status_code}"}))
         sys.exit(0)
 
-    # Before the first probe cycle both endpoints are unprofiled and cost breaks
-    # the tie, so wait for the measurements rather than judging the cold answer.
+    # Before the first full probe cycle completes across every endpoint,
+    # unprofiled endpoints carry the 5s fallback and cost breaks ties; wait for
+    # all endpoints to be probed and for the expected winner to surface rather
+    # than starting the stability batch mid-probe.
     seen = None
     while time.monotonic() < deadline:
-        seen, error = ask(client)
-        if seen == expect:
-            break
-        time.sleep(0.5)
+        if all_endpoints_probed():
+            seen, error = ask(client)
+            if seen == expect:
+                break
+        time.sleep(0.1)
 
     # Then require the choice to be STABLE. One sighting proves nothing: a mixed
     # policy lands on both providers, so a single hit passes at any alpha.
@@ -564,18 +707,15 @@ class TestRouteWiseExampleProbeLifecycle:
 
     def test_alpha_zero_serves_budget_and_a_restart_at_one_serves_premium(self, tmp_path):
         with _example_providers(tmp_path) as bound:
-            cheap = _boot_and_ask(
-                _example_with_alpha(bound, tmp_path, 0.0, probe_interval=1.0),
-                expect="ROUTED_TO_BUDGET",
-            )
+            cheap_cfg = _example_with_alpha(bound, tmp_path, 0.0, probe_interval=0.5)
+            fast_cfg = _example_with_alpha(bound, tmp_path, 1.0, probe_interval=0.5)
+            # Two separate processes: neither shares measurements with the other.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cheap_future = pool.submit(_boot_and_ask, cheap_cfg, "ROUTED_TO_BUDGET")
+                fast_future = pool.submit(_boot_and_ask, fast_cfg, "ROUTED_TO_PREMIUM")
+                cheap = cheap_future.result()
+                fast = fast_future.result()
             _assert_settled_on(cheap, "ROUTED_TO_BUDGET", alpha=0.0)
-
-            # A separate process: the restart ROUTING.md asks for, with none of
-            # the first run's measurements carried over.
-            fast = _boot_and_ask(
-                _example_with_alpha(bound, tmp_path, 1.0, probe_interval=1.0),
-                expect="ROUTED_TO_PREMIUM",
-            )
             _assert_settled_on(fast, "ROUTED_TO_PREMIUM", alpha=1.0)
 
 
@@ -598,7 +738,7 @@ class TestExampleFixtureLatencyContract:
         """
         import urllib.request
 
-        delay_ms = 400.0
+        delay_ms = 120.0
         fixture = (
             _REPO_ROOT
             / "distributions"

@@ -5,11 +5,12 @@ import { useEffect, useId, useRef, useState } from 'react';
 
 import { buildCurlExample, pickExampleModel } from '@/components/landing/curlExample';
 import { useAuth } from '@/components/providers';
-import { hasRole } from '@/components/providers/AuthProvider';
+import { mayUsePlayground } from '@/components/providers/AuthProvider';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { config } from '@/config/env';
 import { fetchWithAuth } from '@/lib/api/client';
 import { useT, type Translate } from '@/components/providers/useT';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 import { sortModelsById } from '@/lib/utils/modelOrder';
 
@@ -74,9 +75,9 @@ function readGatewayStatus(result: JsonResult): GatewayStatus {
   return result.ok ? 'healthy' : 'unhealthy';
 }
 
-// The catalog lists embedding models beside chat models; the backend tags
-// them with the "embeddings" feature so the quickstart never posts one to
-// /v1/chat/completions.
+// The catalog lists embedding and completion models beside chat models; the
+// backend tags them with the "embeddings" or "completions" feature so the
+// quickstart never posts one to /v1/chat/completions.
 function readCatalog(payload: unknown): CatalogModel[] {
   const data = (payload as { data?: unknown } | null)?.data;
   if (!Array.isArray(data)) return [];
@@ -87,7 +88,10 @@ function readCatalog(payload: unknown): CatalogModel[] {
       supported_features?: unknown;
     };
     if (typeof id !== 'string' || !id.trim()) return [];
-    const chat = !(Array.isArray(features) && features.includes('embeddings'));
+    const chat = !(
+      Array.isArray(features) &&
+      (features.includes('embeddings') || features.includes('completions'))
+    );
     return [{ id, chat }];
   });
   return sortModelsById(models);
@@ -151,7 +155,7 @@ function homeLinks(
   const links: HomeLink[] = [
     { href: '/dashboard', label: t('chrome.header.dashboard', 'Dashboard'), primary: true },
   ];
-  if (hasRole(auth.user?.role, 'internal')) {
+  if (mayUsePlayground(auth.user)) {
     links.push({
       href: '/dashboard/playground',
       label: t('landing.home.playground', 'Playground'),
@@ -256,14 +260,10 @@ export function DeveloperHome({
   });
 
   async function handleCopy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(curlExample);
-      setCopied(true);
-      window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // The command remains selectable when the Clipboard API is unavailable.
-    }
+    if (!(await copyToClipboard(curlExample))) return; // The command is still selectable.
+    setCopied(true);
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
   }
 
   return (

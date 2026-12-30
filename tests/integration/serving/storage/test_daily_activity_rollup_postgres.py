@@ -16,10 +16,11 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import asyncpg
 import pytest
 import pytest_asyncio
 
-from serving.storage import daily_activity_rollup, user_usage_rollup
+from serving.storage import daily_activity_rollup, postgres_log, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import migrations as mig, postgres
 
@@ -241,6 +242,31 @@ async def test_dropped_or_redefined_days_are_counted_live_then_refilled(db):
     await _assert_matches_oracle(pool, today)
 
 
+@pytest.mark.parametrize(
+    "kept",
+    [timedelta(days=8), timedelta(days=2, hours=23, minutes=30)],
+    ids=["whole days", "a day cut in the middle"],
+)
+async def test_days_whose_logs_were_pruned_are_read_under_any_definition(db, kept):
+    """Nothing can count them again, so what they were stored as is all that is left of them."""
+    pool, _, settled, today = db
+    await _seed(pool, settled)
+    await daily_activity_rollup.backfill_missing(pool)
+    first = today - timedelta(days=89)
+    async with pool.acquire() as conn:
+        before = await daily_activity_rollup.load_days(conn, first, today)
+        await conn.execute(
+            "DELETE FROM api_logs WHERE timestamp < $1::timestamp AT TIME ZONE 'UTC'",
+            _midnight(settled) - kept,
+        )
+        await conn.execute("UPDATE daily_activity SET definition = 'retired'")
+        assert await daily_activity_rollup.load_days(conn, first, today) == before
+
+    await daily_activity_rollup.backfill_missing(pool)
+    async with pool.acquire() as conn:
+        assert await daily_activity_rollup.load_days(conn, first, today) == before
+
+
 async def test_clear_errors_drops_exactly_the_days_it_deleted_from(db):
     pool, log_store, settled, today = db
     await _seed(pool, settled)
@@ -284,6 +310,96 @@ async def test_hard_delete_drops_every_day_naming_the_user(db):
             )
             == 0
         )
+    await _assert_matches_oracle(pool, today)
+
+
+async def test_hard_delete_takes_the_user_off_days_whose_logs_were_pruned(db):
+    """Those days cannot be counted again: they keep their totals and lose the name."""
+    pool, log_store, settled, _ = db
+    await _seed(pool, settled)
+    await daily_activity_rollup.backfill_missing(pool)
+    pruned = settled - timedelta(days=40)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM api_logs WHERE timestamp < $1::timestamp AT TIME ZONE 'UTC'",
+            _midnight(settled - timedelta(days=8)),
+        )
+        before = await conn.fetchrow(
+            "SELECT requests, tokens FROM daily_activity WHERE day = $1 AND 'erased' = ANY(user_ids)",
+            pruned,
+        )
+    assert before is not None
+
+    await log_store.hard_delete_user_data("erased")
+
+    async with pool.acquire() as conn:
+        assert not await conn.fetchval(
+            "SELECT count(*) FROM daily_activity WHERE 'erased' = ANY(user_ids)"
+        )
+        assert before == await conn.fetchrow(
+            "SELECT requests, tokens FROM daily_activity WHERE day = $1", pruned
+        )
+
+
+async def test_hard_delete_keeps_the_day_whose_logs_were_pruned_in_part(db):
+    """The log begins inside that day: counting it again would lose what was pruned of it."""
+    pool, log_store, settled, _ = db
+    day = settled - timedelta(days=5)
+    async with pool.acquire() as conn:
+        for user_id in ("erased", "light"):
+            for hour in (1, 20):
+                await _log(conn, user_id, _midnight(day) + timedelta(hours=hour))
+    await daily_activity_rollup.backfill_missing(pool)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM api_logs WHERE timestamp < $1::timestamp AT TIME ZONE 'UTC'",
+            _midnight(day) + timedelta(hours=18),
+        )
+
+    await log_store.hard_delete_user_data("erased")
+    await daily_activity_rollup.backfill_missing(pool)
+
+    row = (await _stored(pool))[day]
+    assert (row["requests"], list(row["user_ids"])) == (4, ["light"])
+
+
+async def test_a_hard_delete_stopped_part_way_goes_on_from_there(db, monkeypatch):
+    """What it deleted stays deleted, and so does the fence; no statement deletes more than a slice."""
+    pool, log_store, settled, today = db
+    monkeypatch.setattr(postgres_log, "_ERASE_SLICE_ROWS", 1, raising=False)
+    await _seed(pool, settled)
+    await daily_activity_rollup.backfill_missing(pool)
+    async with pool.acquire() as conn:
+        # What the pool's timeout does to a statement that takes too long: here to
+        # each that deletes more than one row, and once to the second.
+        await conn.execute(
+            "CREATE SEQUENCE deletes; "
+            "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "IF (SELECT count(*) FROM gone) > 1 OR nextval('deletes') = 2 THEN "
+            "RAISE EXCEPTION USING ERRCODE = 'query_canceled'; END IF; RETURN NULL; END $$; "
+            "CREATE TRIGGER stop AFTER DELETE ON api_logs REFERENCING OLD TABLE AS gone "
+            "FOR EACH STATEMENT EXECUTE FUNCTION stop()"
+        )
+
+    async def rows_and_fences() -> tuple[int, int]:
+        async with pool.acquire() as conn:
+            return (
+                await conn.fetchval(
+                    "SELECT count(*) FROM api_logs "
+                    "WHERE user_id = 'erased' OR metadata->>'credential_owner_id' = 'erased'"
+                ),
+                await conn.fetchval("SELECT count(*) FROM erasure_fence"),
+            )
+
+    assert await rows_and_fences() == (3, 0)
+    with pytest.raises(asyncpg.QueryCanceledError):
+        await log_store.hard_delete_user_data("erased")
+    assert await rows_and_fences() == (2, 1)
+    await _assert_matches_oracle(pool, today)
+
+    counts = await log_store.hard_delete_user_data("erased")
+    assert counts["api_logs"] == 2
+    assert await rows_and_fences() == (0, 1)
     await _assert_matches_oracle(pool, today)
 
 

@@ -1,3 +1,4 @@
+import { consentTerms } from '@/test-utils/consent';
 import { describe, expect, it, vi } from 'vitest';
 import { buildTimeSiteConfig, withDefaultAssets } from './site-config';
 import { resolveRuntimeSiteConfig } from './site-config-document.server';
@@ -81,6 +82,22 @@ const runtimeDocument = {
 };
 
 describe('resolveRuntimeSiteConfig', () => {
+  it('accepts known report labels and drops malformed or unknown report options', () => {
+    expect(resolveRuntimeSiteConfig(runtimeDocument).reportPanels).toBeUndefined();
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        report_panels: { user_portraits: 'History', unknown_panel: 'Ignore' },
+      }).reportPanels,
+    ).toEqual({ user_portraits: 'History' });
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        report_panels: { automation_score: { enabled: true } },
+      }).reportPanels,
+    ).toBeUndefined();
+  });
+
   it('reads a phone-input policy only while the gateway publishes one', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).phoneAuthPolicy).toBeUndefined();
     expect(
@@ -95,6 +112,29 @@ describe('resolveRuntimeSiteConfig', () => {
         phone_auth_policy: { default_country_code: '+86' },
       }),
     ).toThrow();
+  });
+
+  it('defaults to join codes for older gateways and reads the opt-out outside features', () => {
+    expect(buildTimeSiteConfig.joinCodesEnabled).toBe(true);
+    const legacy = resolveRuntimeSiteConfig(runtimeDocument);
+    expect(legacy.joinCodesEnabled).toBe(true);
+    for (const enabled of [true, false]) {
+      const config = resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: enabled });
+      expect(config.joinCodesEnabled).toBe(enabled);
+      expect(config.features).toEqual(legacy.features);
+    }
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, join_codes_enabled: false },
+      }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
+  it.each(['false', 0, null])('refuses a non-boolean join-code flag: %j', (value) => {
+    expect(() =>
+      resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: value }),
+    ).toThrow(SiteConfigLoadError);
   });
 
   it('offers single sign-on only when the gateway publishes the block', () => {
@@ -156,6 +196,58 @@ describe('resolveRuntimeSiteConfig', () => {
     ).toThrow();
   });
 
+  it('requires distinct confirmations in each translation and only displays active terms', () => {
+    const document = {
+      ...runtimeDocument,
+      consent_terms: consentTerms,
+      identity_clients: { example: 'Example' },
+    };
+    expect(resolveRuntimeSiteConfig(document).consentTerms).toBeUndefined();
+    const enabled = { ...document, features: { ...document.features, research_consent: true } };
+    expect(resolveRuntimeSiteConfig(enabled).consentTerms).toEqual(consentTerms);
+    expect(resolveRuntimeSiteConfig(enabled).identityClients).toEqual({ example: 'Example' });
+    for (const [surface, confirmations] of [
+      ['signup', ['terms', 'study', 'publication']],
+      ['sign_in', ['terms', 'study']],
+      ['sign_in', ['terms', 'study', 'study']],
+      ['sign_in', ['terms', 'study', 'undeclared']],
+    ] as const) {
+      const copy = consentTerms.en;
+      const changed = { ...copy, [surface]: { ...copy[surface], confirmations } };
+      expect(() =>
+        resolveRuntimeSiteConfig({
+          ...enabled,
+          consent_terms: { en: changed },
+        }),
+      ).toThrow(SiteConfigLoadError);
+    }
+    const reordered = {
+      ...consentTerms.en.sign_in,
+      confirmations: ['terms', 'study', 'publication'],
+    };
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...enabled,
+        consent_terms: { ...consentTerms, 'zh-CN': { ...consentTerms.en, sign_in: reordered } },
+      }),
+    ).toThrow(SiteConfigLoadError);
+    const item = consentTerms.en.items[0];
+    for (const items of [[], [item, item], [{ ...item, id: 'terms' }]]) {
+      expect(() =>
+        resolveRuntimeSiteConfig({
+          ...enabled,
+          consent_terms: { en: { ...consentTerms.en, items } },
+        }),
+      ).toThrow(SiteConfigLoadError);
+    }
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...enabled,
+        consent_terms: { ...consentTerms, 'zh-CN': { ...consentTerms.en, items: [item] } },
+      }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
   it('reads research consent as opt-in: only an explicit true turns it on', () => {
     const withFeature = (research_consent: unknown) =>
       resolveRuntimeSiteConfig({
@@ -166,6 +258,50 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(withFeature(false)).toBe(false);
     expect(withFeature(null)).toBe(false);
     expect(resolveRuntimeSiteConfig(runtimeDocument).features.researchConsent).toBe(false);
+  });
+
+  it('keeps experiments available with an older gateway and respects the current gateway policy', () => {
+    vi.stubEnv('HI_EXPERIMENTS_DEFAULT_ON', '1');
+    try {
+      expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(true);
+      for (const default_on of [false, true]) {
+        const site = resolveRuntimeSiteConfig({
+          ...runtimeDocument,
+          experiments_policy: { default_on, enabled: false },
+        });
+        expect(site.features.experiments).toBe(false);
+        expect(site.experimentsDefaultOn).toBe(default_on);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        experiments_policy: { default_on: true, enabled: true },
+      }).features.experiments,
+    ).toBe(true);
+  });
+
+  it('reads experiments as opt-in: only an explicit true turns them on', () => {
+    const withFeature = (experiments: unknown) =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, experiments },
+      }).features.experiments;
+    expect(withFeature(true)).toBe(true);
+    expect(withFeature(false)).toBe(false);
+    expect(withFeature(null)).toBe(false);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(false);
+    expect(buildTimeSiteConfig.features.experiments).toBe(false);
+    expect(() => withFeature('true')).toThrow(SiteConfigLoadError);
+    // Strict /site-config features parsing keeps rejecting unknown sibling flags.
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, unknown_feature: true },
+      }),
+    ).toThrow(SiteConfigLoadError);
   });
 
   it('preserves build-time branding exactly when v1 branding is null', () => {

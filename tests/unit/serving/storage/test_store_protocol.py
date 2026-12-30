@@ -36,7 +36,13 @@ def test_method_signatures_match(abc_class: type, impl: type) -> None:
     """Concrete method signatures must accept the same parameters as the ABC."""
     for name in _get_abstract_methods(abc_class):
         abc_params = set(inspect.signature(getattr(abc_class, name)).parameters)
-        impl_params = set(inspect.signature(getattr(impl, name)).parameters)
+        impl_signature = inspect.signature(getattr(impl, name)).parameters
+        impl_params = set(impl_signature)
+        passed_on = {n for n, p in impl_signature.items() if p.kind is p.VAR_KEYWORD} - abc_params
+        if passed_on and impl is CachedOperationalStore:
+            # The cache hands the keywords it does not read to the store it wraps.
+            assert impl_params - passed_on <= abc_params, name
+            continue
         assert abc_params == impl_params, (
             f"{name}: signature mismatch — "
             f"ABC has {sorted(abc_params)}, impl has {sorted(impl_params)}"
@@ -47,6 +53,13 @@ def _public_methods(cls: type) -> set[str]:
     return {
         name for name, _ in inspect.getmembers(cls, inspect.isroutine) if not name.startswith("_")
     }
+
+
+def test_only_the_cache_evictions_have_a_default_body() -> None:
+    """Every store implements all the rest, so a default there would never run."""
+    evictions = {"invalidate_auth_caches", "invalidate_user_auth_caches"}
+    assert _public_methods(OperationalStore) - _get_abstract_methods(OperationalStore) == evictions
+    assert _public_methods(LogStore) == _get_abstract_methods(LogStore)
 
 
 def test_postgres_operations_are_declared_on_operational_store() -> None:

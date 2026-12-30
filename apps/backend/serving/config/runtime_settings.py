@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 from fastapi import Request  # noqa: TC002 — required at runtime for FastAPI Depends
-from pydantic import TypeAdapter, ValidationError
+from pydantic import FiniteFloat, TypeAdapter, ValidationError
 
 from serving.utils.logging import get_logger
 
@@ -37,14 +37,22 @@ logger = get_logger(__name__)
 #: worker reaches the others.
 REFRESH_INTERVAL_SECONDS = 10.0
 
-#: An entry marked ``"security_relevant": True`` decides who may sign in or
-#: register, whether inference needs a key, what is logged of a request, or how
-#: much each account may spend and run at once. A stolen console session or
-#: ``ADMIN_TOKEN`` must not change one on its own: ``PATCH /admin/settings``
-#: asks the signed-in administrator to confirm it first
+#: How long the last value read stands in after a read of the store fails,
+#: before the store is asked again.
+FAILED_READ_RETRY_SECONDS = 5.0
+
+#: An entry marked ``"security_relevant": True`` decides who may sign in,
+#: register or use the Playground, whether inference needs a key, what is logged
+#: of a request, or how much each account may spend and run at once. A stolen
+#: console session or ``ADMIN_TOKEN`` must not change one on its own:
+#: ``PATCH /admin/settings`` asks the signed-in administrator to confirm it first
 #: (:func:`serving.servers.routers.admin.reauthentication.confirm_administrator`).
 #: The rest -- analytics sections, routing behaviour -- change as they always
 #: have.
+#:
+#: An entry marked ``"fail_closed": True`` lets someone in, or is copied onto API
+#: keys: once its cached value has expired, a read the store does not answer
+#: raises. Any other setting then keeps its last value.
 RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "analytics_token_usage_enabled": {
         "type": "bool",
@@ -71,6 +79,20 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "security_relevant": True,
         "default": True,
         "description": "Require user API keys for inference requests (does not disable account login)",
+    },
+    # Read through ``get_choice``. The Playground's MCP proxy does not read it:
+    # that stays with the internal role (servers/routers/playground_mcp.py).
+    "playground_min_role": {
+        "type": "str",
+        "security_relevant": True,
+        "fail_closed": True,
+        "default": "internal",
+        "choices": ("free", "pro", "internal"),
+        "description": (
+            "Lowest role that may use the Playground (Chat in the console). With free, "
+            "every active account may: with the models it may already call, within its "
+            "own quota and concurrency limit. MCP tools stay with internal users."
+        ),
     },
     "signup_enabled": {
         "type": "bool",
@@ -99,16 +121,9 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "security_relevant": True,
         "default": False,
         "description": (
-            "Ask users to consent to research use of their requests. On: sign-up "
-            "shows the research version of the Terms of Service with four "
-            "confirmations (age, terms, research participation, research data "
-            "sharing) and is refused without research consent; an account that has "
-            "not consented (signed up while this was off, or through single sign-on "
-            "or first-run setup) is asked at its next console sign-in, before any "
-            "page but Admin, and signed out if it declines; the dashboard says "
-            "de-identified data may be published. Off: neutral terms and two "
-            "confirmations (age, terms). API keys work either way, and a research "
-            "export takes only requests sent after their account consented."
+            "Require the consent policy registered by a deployment extension. "
+            "Without a policy, enabling this blocks new registrations. Turning it "
+            "off stops collection and preserves previous consent timestamps."
         ),
     },
     "log_full_payload": {
@@ -199,6 +214,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_free": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -208,6 +224,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_pro": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -217,6 +234,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_internal": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -226,6 +244,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_admin": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -297,6 +316,67 @@ def runtime_setting_security_relevant(key: str) -> bool:
 _SENTINEL = object()
 
 
+_PARSERS: dict[str, TypeAdapter[Any]] = {
+    "bool": TypeAdapter(bool),
+    "int": TypeAdapter(int),
+    "float": TypeAdapter(FiniteFloat),
+}
+
+_TYPES: dict[str, tuple[Any, str]] = {
+    "bool": (bool, "a boolean"),
+    "int": (int, "an integer"),
+    "float": ((int, float), "a numeric"),
+    "str": (str, "a string"),
+}
+
+
+def decode_setting(raw: str, value_type: str) -> Any:
+    """Read a setting's text: a ``site_settings`` row, a backup's or the environment's.
+
+    Parsed as ``Settings`` parses the variable, but NaN and infinity do not read.
+    ``ValueError`` when it is not a *value_type*.
+    """
+    parser = _PARSERS.get(value_type)
+    return raw if parser is None else parser.validate_python(raw.strip())
+
+
+def check_setting(key: str, value: Any) -> None:
+    """Raise ``ValueError`` unless *value* has setting *key*'s type and is within its bounds."""
+    entry = RUNTIME_SETTINGS_REGISTRY[key]
+    allowed, words = _TYPES[entry["type"]]
+    # ``bool`` is a subclass of ``int``: a JSON ``true`` would be stored as
+    # ``"True"``, which then fails to read back as a number.
+    if not isinstance(value, allowed) or (isinstance(value, bool) and allowed is not bool):
+        raise ValueError(f"Setting '{key}' expects {words} value")
+    choices = entry.get("choices")
+    if choices is not None and value not in choices:
+        raise ValueError(f"Setting '{key}' expects one of: {', '.join(choices)}")
+    if entry["type"] not in ("int", "float"):
+        return
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:  # an integer no float holds
+        finite = False
+    # Before the bounds: NaN compares false to both of them.
+    if not finite:
+        raise ValueError(f"Setting '{key}' expects a finite numeric value")
+    low, high = entry.get("min"), entry.get("max")
+    if low is not None and value < low:
+        raise ValueError(f"Setting '{key}' value {value} is below min ({low})")
+    if high is not None and value > high:
+        raise ValueError(f"Setting '{key}' value {value} is above max ({high})")
+
+
+def read_setting(key: str, raw: str) -> Any:
+    """Decode *raw* as setting *key* and check it. ``ValueError`` names the setting."""
+    try:
+        value = decode_setting(raw, RUNTIME_SETTINGS_REGISTRY[key]["type"])
+    except ValidationError:
+        value = None  # Of no setting's type, so refused below in the words a save uses.
+    check_setting(key, value)
+    return value
+
+
 class RuntimeSettings:
     """Cached reader for runtime settings backed by the operational store."""
 
@@ -305,28 +385,23 @@ class RuntimeSettings:
         self._ttl = ttl
         self._cache: dict[str, tuple[float, Any]] = {}
         # Bumped whenever this process writes or drops a cached value, so a
-        # refresh whose query was already in flight cannot put back the value
-        # an administrator just replaced.
+        # read or refresh whose query was already in flight cannot put back the
+        # value an administrator just replaced.
         self._versions: dict[str, int] = {}
         self._refresh_task: asyncio.Task[None] | None = None
+        #: ``time.monotonic()`` of the last successful :meth:`refresh` (or
+        #: :meth:`start_refresh` before the first loop tick).
+        self._last_refresh_at: float | None = None
 
     def _coerce(self, raw: str | None, value_type: str) -> Any:
         if raw is None:
             return None
-        if value_type == "bool":
-            # Parsed as Settings parses the variable, so every spelling a write
-            # accepts reads as it means: a configuration restore stored the
-            # backup's word as it was, and ``on`` read as false here turned
-            # user_auth_enabled off. A word no write accepts still reads false.
-            try:
-                return _PARSERS["bool"].validate_python(raw.strip())
-            except ValidationError:
+        try:
+            return decode_setting(raw, value_type)
+        except ValidationError:
+            if value_type == "bool":  # A word no write accepts reads false.
                 return False
-        if value_type == "int":
-            return int(raw)
-        if value_type == "float":
-            return float(raw)
-        return raw
+            raise
 
     async def _read_from_db(self, key: str) -> Any:
         entry = RUNTIME_SETTINGS_REGISTRY.get(key)
@@ -336,6 +411,20 @@ class RuntimeSettings:
         if row is not None:
             return self._coerce(row.get("value"), row.get("value_type", entry["type"]))
         return None
+
+    async def stored_value(self, key: str) -> Any:
+        """What *key* holds now, uncached: its row (as text if unreadable), else the fallback."""
+        return self._row_value(key, await self._store.get_setting(key))
+
+    def _row_value(self, key: str, row: dict[str, Any] | None) -> Any:
+        """What *row* holds for *key*: its text if unreadable, the fallback without one."""
+        entry = RUNTIME_SETTINGS_REGISTRY[key]
+        if row is None or row.get("value") is None:
+            return self._fallback(key, entry)
+        try:
+            return self._coerce(row["value"], entry["type"])
+        except ValueError:
+            return row["value"]
 
     async def get_bool(self, key: str) -> bool:
         """Return the setting value as a bool."""
@@ -352,6 +441,15 @@ class RuntimeSettings:
         val = await self._get(key)
         return float(val) if val is not None else 0.0
 
+    async def get_choice(self, key: str) -> str:
+        """Return the setting value, or its default when the stored one is no choice of it."""
+        entry = RUNTIME_SETTINGS_REGISTRY[key]
+        try:
+            val = await self._get(key)
+        except ValueError:  # A row stored under another type, which only a hand edit makes.
+            return entry["default"]
+        return val if val in entry["choices"] else entry["default"]
+
     async def _get(self, key: str) -> Any:
         entry = RUNTIME_SETTINGS_REGISTRY.get(key)
         if entry is None:
@@ -362,14 +460,28 @@ class RuntimeSettings:
         if cached is not None and (now - cached[0]) < self._ttl:
             return cached[1]
 
-        db_val = await self._read_from_db(key)
-        if db_val is not None:
-            self._cache[key] = (now, db_val)
-            return db_val
-
-        fallback = self._fallback(key, entry)
-        self._cache[key] = (now, fallback)
-        return fallback
+        version = self._versions.get(key)
+        try:
+            value = await self._read_from_db(key)
+        except ValueError:  # The store answered, with a row that does not parse.
+            raise
+        except Exception:
+            # Looked up again: the value may have been replaced or dropped meanwhile.
+            cached = self._cache.get(key)
+            if cached is None or entry.get("fail_closed"):
+                raise
+            retry_in = min(FAILED_READ_RETRY_SECONDS, self._ttl)
+            self._cache[key] = (time.monotonic() - self._ttl + retry_in, cached[1])
+            return cached[1]
+        if value is None:
+            value = self._fallback(key, entry)
+        if self._versions.get(key) != version:
+            # Written while the query ran; that write is newer. A dropped
+            # value leaves nothing newer to serve, and this one uncached.
+            found, written = self.get_cached(key)
+            return written if found else value
+        self._cache[key] = (now, value)
+        return value
 
     @staticmethod
     def _fallback(key: str, entry: dict[str, Any]) -> Any:
@@ -379,12 +491,19 @@ class RuntimeSettings:
         attr_val = getattr(get_settings(), key, _SENTINEL)
         return attr_val if attr_val is not _SENTINEL else entry["default"]
 
+    def seconds_since_refresh(self) -> float | None:
+        """Seconds since the last successful :meth:`refresh`, or ``None`` if refresh has not run."""
+        if self._last_refresh_at is None:
+            return None
+        return time.monotonic() - self._last_refresh_at
+
     async def refresh(self) -> None:
         """Reload every registered setting with one query.
 
         A row that does not parse keeps the setting's previous cached value, and
         is logged rather than raised so it cannot stall the other settings.
         """
+        read_started = time.monotonic()
         versions = dict(self._versions)
         rows = await self._store.list_settings()
         by_key = {row.get("key"): row for row in rows}
@@ -404,6 +523,7 @@ class RuntimeSettings:
                 )
                 continue
             self._cache[key] = (now, value)
+        self._last_refresh_at = read_started
 
     async def _refresh_loop(self, interval_seconds: float) -> None:
         while True:
@@ -417,6 +537,8 @@ class RuntimeSettings:
         """Reload every setting every *interval_seconds* until :meth:`stop_refresh`."""
         if self._refresh_task is not None and not self._refresh_task.done():
             return
+        if self._last_refresh_at is None:
+            self._last_refresh_at = time.monotonic()
         self._refresh_task = asyncio.create_task(self._refresh_loop(interval_seconds))
 
     async def stop_refresh(self) -> None:
@@ -463,19 +585,19 @@ class RuntimeSettings:
 
     async def list_all(self) -> list[dict[str, Any]]:
         """Return metadata for every registered setting."""
+        rows = {row.get("key"): row for row in await self._store.list_settings()}
         results: list[dict[str, Any]] = []
         for key, entry in RUNTIME_SETTINGS_REGISTRY.items():
-            db_val = await self._read_from_db(key)
-            value = db_val if db_val is not None else self._fallback(key, entry)
             results.append(
                 {
                     "key": key,
-                    "value": value,
+                    "value": self._row_value(key, rows.get(key)),
                     "value_type": entry["type"],
                     "default_value": entry["default"],
                     "description": entry["description"],
                     "min": entry.get("min"),
                     "max": entry.get("max"),
+                    "choices": entry.get("choices"),
                     "security_relevant": bool(entry.get("security_relevant")),
                 }
             )
@@ -491,12 +613,6 @@ FROM unnest($1::text[], $2::text[], $3::text[]) AS imported(key, value, value_ty
 ON CONFLICT (key) DO NOTHING
 RETURNING key
 """
-
-_PARSERS: dict[str, TypeAdapter[Any]] = {
-    "bool": TypeAdapter(bool),
-    "int": TypeAdapter(int),
-    "float": TypeAdapter(float),
-}
 
 
 def _environment_raw(key: str) -> str:
@@ -533,26 +649,11 @@ def _environment_value(key: str, entry: dict[str, Any]) -> str | None:
     raw = _environment_raw(key)
     if not raw.strip():
         return None
-    parser = _PARSERS.get(entry["type"])
-    if parser is None:
-        return raw
     try:
-        value = parser.validate_python(raw.strip())
-    except ValidationError:
-        logger.warning(
-            f"Not importing {key.upper()}: {raw.strip()!r} is not a valid {entry['type']}"
-        )
+        return str(read_setting(key, raw))
+    except ValueError as exc:
+        logger.warning(f"Not importing {key.upper()}: {exc}")
         return None
-    low, high = entry.get("min"), entry.get("max")
-    # NaN compares false with both bounds, so a non-finite number is refused on its own.
-    if (
-        (isinstance(value, float) and not math.isfinite(value))
-        or (low is not None and value < low)
-        or (high is not None and value > high)
-    ):
-        logger.warning(f"Not importing {key.upper()}: {value} is outside the allowed range")
-        return None
-    return str(value)
 
 
 async def import_environment_values(pool: Any) -> list[str]:
@@ -605,7 +706,7 @@ def get_runtime_settings_instance() -> RuntimeSettings:
     return _runtime_settings
 
 
-def get_runtime_settings(request: Request) -> RuntimeSettings | None:
+async def get_runtime_settings(request: Request) -> RuntimeSettings | None:
     """Return the RuntimeSettings from app state (FastAPI dependency).
 
     May be ``None`` early in startup before bootstrap initializes services.

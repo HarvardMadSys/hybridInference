@@ -29,6 +29,7 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.json_codec import dumps_json_str, format_sse_event_bytes
 from serving.storage.bounded_log import LOGGED_FIELDS_MAX_CHARS, json_size_within
 from serving.stream import StreamText
 from serving.utils.messages import flatten_text_content, merge_leading_system_messages
@@ -36,6 +37,8 @@ from serving.utils.token_utils import BILLING_USAGE_FIELDS, normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from serving.stream import StreamChunk
 
 __all__ = [
     "ResponsesStreamTranslator",
@@ -352,9 +355,6 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
 
     if body.get("max_output_tokens") is not None:
         params["max_tokens"] = body["max_output_tokens"]
-    # ``parallel_tool_calls`` is intentionally NOT forwarded: the chat-completions
-    # request schema does not model it, so it would be silently dropped before
-    # reaching any provider. It is still echoed in the Responses object.
     for key in (
         "temperature",
         "top_p",
@@ -362,6 +362,7 @@ def responses_request_to_chat_params(body: dict[str, Any]) -> tuple[dict[str, An
         "seed",
         "frequency_penalty",
         "presence_penalty",
+        "parallel_tool_calls",
         "stream",
     ):
         if body.get(key) is not None:
@@ -706,8 +707,7 @@ _TRUNCATION_MODES = ("auto", "disabled")
 #: The fields of a function tool in the Responses shape; the request forwards them.
 _FUNCTION_TOOL_FIELDS = ("type", "name", "description", "parameters", "strict")
 
-#: The fields of ``text``, ``text.format`` and ``reasoning`` the Responses API defines.
-_TEXT_FIELDS = ("format", "verbosity")
+#: The fields of ``text.format`` and ``reasoning`` the Responses API defines.
 _FORMAT_FIELDS = ("type", "name", "schema", "description", "strict")
 _REASONING_FIELDS = ("effort", "summary", "generate_summary")
 
@@ -910,7 +910,12 @@ def chat_response_to_responses(
 
 def _sse(event_type: str, payload: dict[str, Any]) -> str:
     """Serialize one Responses SSE event."""
-    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+    return f"event: {event_type}\ndata: {dumps_json_str(payload)}\n\n"
+
+
+def _sse_bytes(event_type: str, payload: dict[str, Any]) -> bytes:
+    """Serialize one Responses SSE event directly to UTF-8 wire bytes."""
+    return format_sse_event_bytes(event_type, payload)
 
 
 class ResponsesStreamTranslator:
@@ -1038,32 +1043,30 @@ class ResponsesStreamTranslator:
         payload.update(extra)
         return _sse(event_type, payload)
 
+    def _emit_bytes(self, event_type: str, extra: dict[str, Any]) -> bytes:
+        payload = {"type": event_type, "sequence_number": self._next_seq()}
+        payload.update(extra)
+        return _sse_bytes(event_type, payload)
+
     # -- feed / finalize -----------------------------------------------------
 
-    def feed(self, chunk: str) -> Iterator[str]:
-        """Process one upstream SSE chunk; yield Responses SSE events."""
-        for line in chunk.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(":"):
-                # Forward the delegate's keepalive comments so idle Responses
-                # streams aren't dropped by proxies/clients, matching the chat
-                # surface's behavior.
-                yield ": keepalive\n\n"
-                continue
-            if not line.startswith("data:"):
-                continue
-            data = line[len("data:") :].strip()
-            if not data or data == "[DONE]":
-                continue
-            try:
-                obj = json.loads(data)
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                continue
-            yield from self._process_obj(obj)
+    def feed(self, chunk: StreamChunk) -> Iterator[str]:
+        """Process one chat stream chunk; yield Responses SSE events."""
+        for raw in self.iter_feed_bytes(chunk):
+            yield raw.decode("utf-8")
 
-    def _process_obj(self, obj: dict[str, Any]) -> Iterator[str]:
+    def iter_feed_bytes(self, chunk: StreamChunk) -> Iterator[bytes]:
+        """Process one chat stream chunk; yield each Responses SSE event as UTF-8 bytes."""
+        if isinstance(chunk, dict):
+            yield from self._process_obj(chunk)
+            return
+        if isinstance(chunk, str) and chunk.lstrip().startswith(":"):
+            # Forward the delegate's keepalive comments so idle Responses
+            # streams aren't dropped by proxies/clients, matching the chat
+            # surface's behavior.
+            yield b": keepalive\n\n"
+
+    def _process_obj(self, obj: dict[str, Any]) -> Iterator[bytes]:
         if not isinstance(obj, dict):
             return
 
@@ -1078,8 +1081,10 @@ class ResponsesStreamTranslator:
 
         if not self._created_emitted:
             self._created_emitted = True
-            yield self._emit("response.created", {"response": self._skeleton("in_progress")})
-            yield self._emit("response.in_progress", {"response": self._skeleton("in_progress")})
+            yield self._emit_bytes("response.created", {"response": self._skeleton("in_progress")})
+            yield self._emit_bytes(
+                "response.in_progress", {"response": self._skeleton("in_progress")}
+            )
 
         if obj.get("usage"):
             self._usage = obj["usage"]
@@ -1106,7 +1111,7 @@ class ResponsesStreamTranslator:
         if tool_calls:
             yield from self._feed_tool_calls(tool_calls)
 
-    def _feed_text(self, content: str) -> Iterator[str]:
+    def _feed_text(self, content: str) -> Iterator[bytes]:
         if self._cur_text_id is None:
             self._cur_text_id = _msg_item_id()
             self._cur_text_index = self._next_output_index
@@ -1119,11 +1124,11 @@ class ResponsesStreamTranslator:
                 "role": "assistant",
                 "content": [],
             }
-            yield self._emit(
+            yield self._emit_bytes(
                 "response.output_item.added",
                 {"output_index": self._cur_text_index, "item": item},
             )
-            yield self._emit(
+            yield self._emit_bytes(
                 "response.content_part.added",
                 {
                     "item_id": self._cur_text_id,
@@ -1133,7 +1138,7 @@ class ResponsesStreamTranslator:
                 },
             )
         self._cur_text.append(content)
-        yield self._emit(
+        yield self._emit_bytes(
             "response.output_text.delta",
             {
                 "item_id": self._cur_text_id,
@@ -1143,7 +1148,7 @@ class ResponsesStreamTranslator:
             },
         )
 
-    def _feed_tool_calls(self, tool_calls: list[dict[str, Any]]) -> Iterator[str]:
+    def _feed_tool_calls(self, tool_calls: list[dict[str, Any]]) -> Iterator[bytes]:
         # Close an open text block before any tool call opens.
         if self._cur_text_id is not None:
             yield from self._close_text_block()
@@ -1172,7 +1177,7 @@ class ResponsesStreamTranslator:
             if fn.get("name"):
                 state["name"] += fn["name"]
             if is_new:
-                yield self._emit(
+                yield self._emit_bytes(
                     "response.output_item.added",
                     {
                         "output_index": state["output_index"],
@@ -1192,7 +1197,7 @@ class ResponsesStreamTranslator:
                     # What appending it to the arguments raised, here, as before.
                     raise TypeError(f"arguments delta is {type(arg_delta).__name__}, not str")
                 state["arguments"].append(arg_delta)
-                yield self._emit(
+                yield self._emit_bytes(
                     "response.function_call_arguments.delta",
                     {
                         "item_id": state["item_id"],
@@ -1201,7 +1206,7 @@ class ResponsesStreamTranslator:
                     },
                 )
 
-    def _close_text_block(self) -> Iterator[str]:
+    def _close_text_block(self) -> Iterator[bytes]:
         item_id = self._cur_text_id
         if item_id is None:
             return
@@ -1211,7 +1216,7 @@ class ResponsesStreamTranslator:
         self._cur_text_id = None
         self._cur_text_index = None
         self._cur_text = StreamText()
-        yield self._emit(
+        yield self._emit_bytes(
             "response.output_text.done",
             {
                 "item_id": item_id,
@@ -1221,7 +1226,7 @@ class ResponsesStreamTranslator:
             },
         )
         part = {"type": "output_text", "text": text, "annotations": []}
-        yield self._emit(
+        yield self._emit_bytes(
             "response.content_part.done",
             {
                 "item_id": item_id,
@@ -1230,7 +1235,7 @@ class ResponsesStreamTranslator:
                 "part": part,
             },
         )
-        yield self._emit(
+        yield self._emit_bytes(
             "response.output_item.done",
             {
                 "output_index": text_oi,
@@ -1245,12 +1250,23 @@ class ResponsesStreamTranslator:
         )
         self._text_segments.append({"item_id": item_id, "output_index": text_oi, "text": text})
 
-    def finalize(self) -> Iterator[str]:
-        """Emit the closing events and the terminal ``response.completed``.
+    def _cut_off(self, arguments: str) -> bool:
+        """Whether a call holding *arguments* was still being written when the stream stopped."""
+        if self._finish_reason is not None:
+            return False
+        try:
+            json.loads(arguments)
+        except ValueError:
+            return True
+        return False
 
-        On a prior upstream error, emits ``response.failed`` + ``error``
-        instead. Populates :attr:`final_response` / :attr:`assistant_message`.
-        """
+    def finalize(self, *, interrupted: bool = False) -> Iterator[str]:
+        """Emit the closing events and the terminal ``response.completed``."""
+        for raw in self.iter_finalize_bytes(interrupted=interrupted):
+            yield raw.decode("utf-8")
+
+    def iter_finalize_bytes(self, *, interrupted: bool = False) -> Iterator[bytes]:
+        """Emit each closing event and terminal ``response.completed`` as UTF-8 bytes."""
         # Close a still-open text block (no tool call followed it).
         if self._cur_text_id is not None:
             yield from self._close_text_block()
@@ -1260,8 +1276,8 @@ class ResponsesStreamTranslator:
             failed = self._skeleton("failed")
             failed["error"] = err
             self._final_response = failed
-            yield self._emit("response.failed", {"response": failed})
-            yield self._emit("error", dict(err))
+            yield self._emit_bytes("response.failed", {"response": failed})
+            yield self._emit_bytes("error", dict(err))
             return
 
         # Finalize items. Collect each with its streamed ``output_index`` so the
@@ -1290,6 +1306,8 @@ class ResponsesStreamTranslator:
         for idx in self._tool_order:
             st = self._tool_calls[idx]
             st["arguments"] = st["arguments"].text
+            if interrupted and self._cut_off(st["arguments"]):
+                continue
             item = {
                 "type": "function_call",
                 "id": st["item_id"],
@@ -1298,7 +1316,7 @@ class ResponsesStreamTranslator:
                 "arguments": st["arguments"],
                 "status": "completed",
             }
-            yield self._emit(
+            yield self._emit_bytes(
                 "response.function_call_arguments.done",
                 {
                     "item_id": st["item_id"],
@@ -1306,7 +1324,7 @@ class ResponsesStreamTranslator:
                     "arguments": st["arguments"],
                 },
             )
-            yield self._emit(
+            yield self._emit_bytes(
                 "response.output_item.done",
                 {"output_index": st["output_index"], "item": item},
             )
@@ -1347,7 +1365,7 @@ class ResponsesStreamTranslator:
         # ``response.incomplete``, not ``response.completed`` — clients dispatch
         # on the terminal event type.
         terminal = "response.incomplete" if status == "incomplete" else "response.completed"
-        yield self._emit(terminal, {"response": final})
+        yield self._emit_bytes(terminal, {"response": final})
 
 
 def now_ts() -> int:

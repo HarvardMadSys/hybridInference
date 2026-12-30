@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -7,6 +6,7 @@ type StreamOptions = {
   onToken: (delta: string) => void;
   onSources: (sources: unknown[]) => void;
   signal: AbortSignal;
+  visitor?: boolean;
 };
 
 const stream = vi.hoisted(() => ({
@@ -15,12 +15,18 @@ const stream = vi.hoisted(() => ({
 }));
 const drawn = vi.hoisted(() => ({ texts: [] as string[] }));
 
+const session = vi.hoisted(() => ({ loading: false, isAuthenticated: true }));
+const features = vi.hoisted(() => ({ rag: true, ragPublic: false }));
+
+vi.mock('@/components/providers', () => ({ useAuth: () => ({ state: session }) }));
+// The page behind sign-in, as the real one shows it: nothing to a visitor.
 vi.mock('@/components/features/auth/ProtectedRoute', () => ({
-  ProtectedRoute: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  ProtectedRoute: ({ children }: { children: React.ReactNode }) =>
+    session.isAuthenticated ? <>{children}</> : <div>sign-in</div>,
 }));
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ appName: 'Console', docsUrl: '' }),
-  useSiteConfig: () => ({ features: { rag: true } }),
+  useSiteConfig: () => ({ features }),
 }));
 vi.mock('@/lib/api/chat', () => ({
   MAX_TURN_CHARS: 32_000,
@@ -57,6 +63,8 @@ async function ask(question: string) {
 }
 
 beforeEach(() => {
+  Object.assign(session, { loading: false, isAuthenticated: true });
+  Object.assign(features, { rag: true, ragPublic: false });
   frames = [];
   drawn.texts = [];
   stream.options = null;
@@ -73,6 +81,33 @@ afterEach(() => {
 });
 
 describe('the docs assistant', () => {
+  it('asks as a visitor when signed out, where the deployment lets visitors ask', async () => {
+    session.isAuthenticated = false;
+    features.ragPublic = true;
+    await ask('How do I get a key?');
+    expect(stream.options?.visitor).toBe(true);
+    expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
+  });
+
+  it('asks as the account when signed in, though visitors may ask too', async () => {
+    features.ragPublic = true;
+    await ask('How do I get a key?');
+    expect(stream.options?.visitor).toBe(false);
+    expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['visitors may not ask', { rag: true, ragPublic: false }, false],
+    ['the assistant is off', { rag: false, ragPublic: true }, false],
+    ['the session is still loading', { rag: true, ragPublic: true }, true],
+  ])('leaves a signed-out page to the sign-in guard while %s', (_when, flags, loading) => {
+    Object.assign(session, { isAuthenticated: false, loading });
+    Object.assign(features, flags);
+    render(<ChatPage />);
+    expect(screen.getByText('sign-in')).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+  });
+
   // Drawing on every token parsed the whole reply again for each one.
   it('draws the streaming reply once per frame, with every token that arrived in it', async () => {
     await ask('How do I get a key?');
@@ -180,13 +215,5 @@ describe('the docs assistant', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     });
     expect(scrollTo).toHaveBeenCalled();
-  });
-
-  // A longer question was sent, refused by the server and reported as a
-  // generic failure.
-  it('takes no longer a question than the server accepts', () => {
-    render(<ChatPage />);
-
-    expect(screen.getByRole('textbox')).toHaveAttribute('maxlength', '32000');
   });
 });

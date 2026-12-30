@@ -8,6 +8,8 @@ import os
 import re
 from typing import TYPE_CHECKING, Any
 
+import msgspec
+
 from . import context as req_ctx
 
 if TYPE_CHECKING:
@@ -128,9 +130,9 @@ _STRUCTURED_LOG_KEYS = (
     "affected_callers",
     # Whose request a breaker-exempt failure was (``client_error_skip_breaker``,
     # ``caller_repeat_skip_breaker``, ``lone_caller_hold_breaker``):
-    # ``endpoint_health._caller_key``, a short hash of the affinity key with no
-    # way back to the credential. A skipped repeat or a held trip is only
-    # actionable when it says which caller kept failing.
+    # ``endpoint_health._caller_key``, a short hash of the account (of the address
+    # bucket for an anonymous client) that names neither. A skipped repeat or a
+    # held trip is only actionable when it says which caller kept failing.
     "caller",
     # Upstream rejection of the gateway's own credential
     # (routing/endpoint_health.py ``upstream_auth_misconfig``).
@@ -212,17 +214,18 @@ _STRUCTURED_LOG_KEYS = (
     # was set aside, dropped as a duplicate or left unaccounted the line is the
     # only record of how much: ``increments`` and ``reservations`` are those
     # lists (a settlement batch's, so at most a few hundred short items),
-    # ``amount_usd`` the sum, ``batch_id`` / ``reservation_id`` / ``sqlstate``
+    # ``amount`` (in the ledger's ``currency``) or ``amount_usd`` the sum, ``batch_id`` / ``reservation_id`` / ``sqlstate``
     # what to look them up by, ``entry_count`` and ``unavailable`` how a write
     # ended. ``held`` is what a process still held when it shut down;
     # ``failing_for_seconds``, ``oldest_age_seconds`` and ``instances`` are
     # what a stalled settlement and stranded reservations are reported with.
-    # None of these names is used by any other log line: the per-process
-    # ledger's own fields (``entries``, ``cost_usd``, ...) are not among them
-    # and are written as before.
+    # The per-process ledger's own fields (``entries``, ``cost_usd``, ...) are
+    # not among them.
     "increments",
     "reservations",
     "amount_usd",
+    "amount",
+    "currency",
     "batch_id",
     "reservation_id",
     "sqlstate",
@@ -261,6 +264,68 @@ _STRUCTURED_LOG_KEYS = (
     "remote_ttft_per_token_ms",
     "estimated_prompt_tokens",
     "problems",
+    # Fields that say what their line is about; without them it is an event
+    # name. A key a log call passes and this tuple lacks is dropped silently, so
+    # list a new one here unless it holds personal data or a secret. Left out on
+    # purpose: ``added``, the accounts a tag's rule matched (the message counts
+    # them), and ``remaining_leases``, which the message spells out.
+    #
+    # Refused credentials, requests and settings: which setting or application.
+    "setting",
+    "application",
+    "made",
+    "entry",
+    "action",
+    "grant_id",
+    "client_error_kind",
+    "limit_bytes",
+    "declared_bytes",
+    "received_bytes",
+    # Which routes a request tried or skipped, and why its walk ended.
+    "endpoint_ids",
+    "fault_endpoint_id",
+    "after_endpoint_id",
+    "wait_seconds",
+    "retry_after",
+    "attempt",
+    "context_length",
+    "refused_context_length",
+    "requested_model",
+    "canonical",
+    # What a stream or a hedge race held when it was cut.
+    "held_bytes",
+    "buffer_bytes",
+    "leg",
+    "deadline_sec",
+    "primary_provider",
+    "backup_provider",
+    "primary_buffer_bytes",
+    "backup_buffer_bytes",
+    "idle_seconds",
+    "frames",
+    "processor",
+    "chars",
+    # Engine queues, key pools and the breaker's held-back alerts.
+    "engine",
+    "pending",
+    "hold_sec",
+    "count",
+    "muted",
+    "hook",
+    "target",
+    "gate",
+    "window",
+    "alert_muted_until",
+    # Background work: the webhook event, experiment, collection or bundle.
+    "event_id",
+    "experiment_id",
+    "kind",
+    "collection",
+    "stamp",
+    "lifecycle",
+    "mode",
+    "accounts",
+    "key_quotas_reconciled",
 )
 
 
@@ -279,8 +344,26 @@ def _bounded_field(value: Any) -> Any:
     return value
 
 
+_STRUCTURED_LOG_KEYS_SET = frozenset(_STRUCTURED_LOG_KEYS)
+_STRUCTURED_KEY_ORDER = {key: idx for idx, key in enumerate(_STRUCTURED_LOG_KEYS)}
+_JSON_LOG_KEYS = (*_STRUCTURED_LOG_KEYS, "headers")
+_JSON_LOG_KEYS_SET = frozenset(_JSON_LOG_KEYS)
+_JSON_KEY_ORDER = {key: idx for idx, key in enumerate(_JSON_LOG_KEYS)}
+
+
 def _format_extra_value(value: Any) -> str:
     """Format a structured extra value for plain logs."""
+    t = type(value)
+    if t is str:
+        if len(value) > MAX_LOGGED_FIELD_CHARS:
+            value = value[:MAX_LOGGED_FIELD_CHARS] + "…"
+        if value.isascii() and value.isprintable() and '"' not in value and "\\" not in value:
+            return f'"{value}"'
+        return json.dumps(value)
+    if t is int:
+        return str(value)
+    if t is bool:
+        return "true" if value else "false"
     value = _bounded_field(value)
     if isinstance(value, str):
         return json.dumps(value)
@@ -293,10 +376,14 @@ class PlainFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Append structured fields to the normal log line."""
         base = super().format(record)
+        rec_dict = record.__dict__
+        matched = _STRUCTURED_LOG_KEYS_SET.intersection(rec_dict)
+        if not matched:
+            return base
         extras = [
-            f"{key}={_format_extra_value(record.__dict__[key])}"
-            for key in _STRUCTURED_LOG_KEYS
-            if key in record.__dict__ and record.__dict__[key] is not None
+            f"{key}={_format_extra_value(val)}"
+            for key in sorted(matched, key=_STRUCTURED_KEY_ORDER.__getitem__)
+            if (val := rec_dict[key]) is not None
         ]
         if not extras:
             return base
@@ -334,13 +421,19 @@ class JsonFormatter(logging.Formatter):
         # Note: logging attaches items from ``extra`` into ``record.__dict__``.
         # Keys with hyphens (e.g., "x-session-id") are not valid attributes,
         # so ``hasattr`` will not work. We therefore read from ``__dict__``.
-        for key in (*_STRUCTURED_LOG_KEYS, "headers"):
-            if key in record.__dict__:
-                payload[key] = _bounded_field(record.__dict__[key])
+        rec_dict = record.__dict__
+        matched = _JSON_LOG_KEYS_SET.intersection(rec_dict)
+        if matched:
+            for key in sorted(matched, key=_JSON_KEY_ORDER.__getitem__):
+                payload[key] = _bounded_field(rec_dict[key])
 
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
-        return json.dumps(payload, ensure_ascii=False, default=str)
+        try:
+            return msgspec.json.encode(payload).decode("utf-8")
+        except (TypeError, ValueError):
+            # ValueError includes UnicodeEncodeError (e.g. lone UTF-16 surrogates).
+            return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 _QUIET_PATHS = frozenset({"/health", "/health/deep", "/health/ready", "/metrics"})

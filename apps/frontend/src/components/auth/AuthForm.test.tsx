@@ -1,10 +1,9 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AuthFieldLayout } from '@/site-ui/contract';
-import { AuthField, AuthLoading, AuthNotice } from './AuthForm';
+import { AuthField, AuthNotice } from './AuthForm';
 
 /**
  * The stable selectors a module's stylesheet is allowed to depend on.
@@ -79,14 +78,6 @@ describe('the account forms\u2019 stable selectors', () => {
     expect(notice).toHaveTextContent('That did not work');
     expect(notice).toHaveAttribute('data-auth-tone', 'error');
     expect(notice).toHaveAttribute('role', 'alert');
-  });
-
-  it('marks the resolving-session region', () => {
-    const { container } = render(<AuthLoading />);
-
-    const region = container.querySelector('[data-auth="loading"]');
-    expect(region).toHaveAttribute('role', 'status');
-    expect(region).toHaveAttribute('aria-live', 'polite');
   });
 });
 

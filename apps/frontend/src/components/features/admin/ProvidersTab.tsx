@@ -50,7 +50,6 @@ function formatPercent(value: number): string {
 function formatNum(v: number | null): string {
   if (v == null) return '—';
   if (Math.abs(v) < 0.01 && v !== 0) return v.toFixed(4);
-  if (Math.abs(v) < 1 && v !== 0) return v.toFixed(1);
   if (Number.isInteger(v)) return v.toLocaleString();
   return v.toFixed(2);
 }
@@ -363,7 +362,7 @@ export function ProviderQuotasSection({
             Quotas
           </h2>
           <p className="mt-1 text-[12px] text-gray-500">
-            What each key&apos;s plan has used of its limits, where a quota extension reports it.
+            What each key&apos;s plan has used of its limits, where the gateway can read it.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -386,7 +385,10 @@ export function ProviderQuotasSection({
         </div>
       ) : shown.length === 0 ? (
         <AdminEmptyState title="No quota data to display.">
-          <p>Quota reporting requires a configured backend extension and data source.</p>
+          <p>
+            The gateway reads OpenCode Go&apos;s usage itself. Other providers need a backend
+            extension.
+          </p>
           <a
             href={quotaDocsUrl}
             target="_blank"
@@ -419,7 +421,7 @@ export function ProviderQuotasSection({
  * with the switch that takes it out of routing for every model. The registry
  * shows it beside each provider; a switch on a quota card is reported here.
  */
-export function useProviderRouting(): ProviderRouting & {
+function useProviderRouting(): ProviderRouting & {
   /** Each provider's switch, by provider name, for the quota cards. */
   routedOff: ReadonlyMap<string, boolean>;
   /** A provider switched elsewhere on the page. */
@@ -483,7 +485,7 @@ function revealSection(id: string) {
 }
 
 /** The provider registry. "Manage keys" shows that provider's keys, further down the page. */
-export function ProviderOverviewSection({
+function ProviderOverviewSection({
   routing,
   refreshKey,
   onRegistryChange,
@@ -507,7 +509,7 @@ export function ProviderOverviewSection({
 }
 
 /** Keys: a provider's keys, and the upstream concurrency of every key the gateway calls. */
-export function ProviderKeysSection({
+function ProviderKeysSection({
   refreshKey,
   onKeysChange,
 }: {

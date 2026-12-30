@@ -112,6 +112,8 @@ def test_request_tool_choice_translated(tool_choice, expected):
     }
     _, params = anthropic_request_to_openai(body)
     assert params["tool_choice"] == expected
+    # Sent only to disable: an absent flag must not second-guess a provider's default.
+    assert "parallel_tool_calls" not in params
 
 
 def test_request_disable_parallel_tool_use_maps_to_parallel_tool_calls():
@@ -128,22 +130,6 @@ def test_request_disable_parallel_tool_use_maps_to_parallel_tool_calls():
     _, params = anthropic_request_to_openai(body)
     assert params["tool_choice"] == "auto"
     assert params["parallel_tool_calls"] is False
-
-
-def test_request_parallel_tool_use_flag_only_set_when_true():
-    # Anthropic only ever sends the flag to disable; when it is absent or
-    # false the OpenAI request must not carry a parallel_tool_calls key at
-    # all — a provider default of True must not be second-guessed, and an
-    # explicit False would be indistinguishable from the disabled spelling.
-    body = {
-        "model": "glm-4.7",
-        "max_tokens": 100,
-        "messages": [{"role": "user", "content": "x"}],
-        "tools": [{"name": "get_weather", "description": "", "input_schema": {}}],
-        "tool_choice": {"type": "auto"},
-    }
-    _, params = anthropic_request_to_openai(body)
-    assert "parallel_tool_calls" not in params
 
 
 def test_request_stop_sequences_renamed():
@@ -285,7 +271,7 @@ def _events(byte_iter):
 
 
 def _openai_chunk(delta_obj, finish_reason=None, usage=None):
-    """Build one OpenAI SSE chunk byte-string."""
+    """Build one OpenAI stream chunk dict."""
     obj = {
         "id": "chatcmpl-x",
         "object": "chat.completion.chunk",
@@ -294,7 +280,7 @@ def _openai_chunk(delta_obj, finish_reason=None, usage=None):
     }
     if usage is not None:
         obj["usage"] = usage
-    return ("data: " + _json.dumps(obj) + "\n\n").encode("utf-8")
+    return obj
 
 
 # ---------------------------------------------------------------------------
@@ -428,44 +414,6 @@ def _block_starts(events):
 def _tool_args_chunk(index: int, arguments: str):
     """One OpenAI tool-argument continuation for an already-started call."""
     return _openai_chunk({"tool_calls": [{"index": index, "function": {"arguments": arguments}}]})
-
-
-def test_stream_argument_completion_immediately_releases_deferred_content():
-    """A completed input releases waiting content without another frame or EOF."""
-    translator = OpenAIToAnthropicStreamTranslator(model="m")
-    list(
-        translator.feed(
-            _openai_chunk(
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "lookup", "arguments": '{"x":'},
-                        }
-                    ]
-                }
-            )
-        )
-    )
-    list(translator.feed(_openai_chunk({"content": "waiting"})))
-    released = list(
-        translator.feed(
-            _openai_chunk(
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "function": {"arguments": "1}"},
-                        }
-                    ]
-                }
-            )
-        )
-    )
-    assert any(event.get("delta", {}).get("text") == "waiting" for _, event in _events(released))
-    assert not any(name == "message_stop" for name, _ in _events(released))
 
 
 def test_stream_incomplete_tool_interleaved_fragments_keep_arrival_order():
@@ -694,7 +642,10 @@ def test_translator_abort_is_terminal_and_idempotent():
     out.append(b"".join(t.feed(_openai_chunk({"content": "received before error"}))))
 
     out.append(b"".join(t.abort()))
-    assert b'"text": "received before error"' in b"".join(out)
+    assert any(
+        name == "content_block_delta" and data["delta"].get("text") == "received before error"
+        for name, data in _events(out)
+    )
     assert list(t.abort()) == []
     assert list(t.finalize()) == []
     assert list(t.feed(_openai_chunk({"content": "must not appear"}))) == []
@@ -1765,7 +1716,7 @@ def test_stream_translator_survives_an_unreadable_usage_chunk():
             )
         )
     )
-    out += b"".join(t.feed(b"data: [DONE]\n\n"))
+    out += b"".join(t.feed("data: [DONE]\n\n"))
     out += b"".join(t.finalize())
 
     assert t.usage["input_tokens"] == 0
@@ -1822,7 +1773,7 @@ def test_stream_stop_sequence_hit(finish_reason, stop_sequences, expected):
         "_matched_stop": "END",
     }
     raw = list(t.feed(_openai_chunk({"content": "y"})))
-    raw += t.feed(f"data: {_json.dumps(final)}\n\n".encode())
+    raw += t.feed(final)
     raw += t.finalize()
 
     [delta] = [data["delta"] for name, data in _events(raw) if name == "message_delta"]

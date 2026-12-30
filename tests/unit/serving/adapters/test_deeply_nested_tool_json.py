@@ -98,9 +98,9 @@ def test_a_translated_reply_with_such_arguments_can_be_sent(depth):
 
 
 def test_a_translated_stream_with_such_arguments_finishes():
-    def frame(delta: dict, finish: str | None = None) -> bytes:
+    def frame(delta: dict, finish: str | None = None) -> dict:
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
-        return f"data: {json.dumps({'choices': [choice]})}\n\n".encode()
+        return {"choices": [choice]}
 
     def call(index: int, arguments: str) -> dict:
         function = {"name": f"f{index}", "arguments": arguments}
@@ -119,44 +119,40 @@ def test_a_translated_stream_with_such_arguments_finishes():
     ) + b"".join(translator.finalize())
 
     assert b"answer" in out
-    assert b'"name": "f1"' in out
+    parsed_events = [
+        json.loads(line[6:])
+        for line in out.decode("utf-8").splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(ev.get("content_block", {}).get("name") == "f1" for ev in parsed_events)
     assert b"message_stop" in out
 
 
-@pytest.mark.parametrize("feed", ["messages", "responses"])
-def test_a_stream_frame_nested_too_deeply_is_skipped(feed):
-    bad = f'data: {{"x": {_nested(200_000)}}}\n\n'
-    good = 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}\n\n'
-    if feed == "messages":
-        translator = OpenAIToAnthropicStreamTranslator(model="m")
-        out = b"".join(translator.feed((bad + good).encode())).decode()
-    else:
-        out = "".join(
-            ResponsesStreamTranslator(
-                response_id="r", model="m", created_at=0, request_body={}
-            ).feed(bad + good)
-        )
-    assert "answer" in out
-
-
 @pytest.mark.asyncio
-async def test_an_upstream_frame_nested_too_deeply_does_not_end_the_stream():
-    """Some engines stream ``arguments`` as a decoded object, as deep as the model wrote it."""
+@pytest.mark.parametrize("feed", ["messages", "responses"])
+async def test_a_stream_frame_nested_too_deeply_is_skipped(feed):
     adapter = OpenAICompatAdapter(
         ModelConfig(id="m", name="m", provider="mock", base_url="https://mock.example", api_key="k")
     )
 
     async def frames(*_args, **_kwargs):
-        call = f'{{"index": 0, "function": {{"name": "f", "arguments": {_nested(200_000)}}}}}'
-        yield 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}'
-        yield f'data: {{"choices": [{{"index": 0, "delta": {{"tool_calls": [{call}]}}}}]}}'
-        yield 'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}'
-        yield "data: [DONE]"
+        yield f'data: {{"x": {_nested(200_000)}}}\n\n'
+        yield 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}\n\n'
+        yield 'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
 
     adapter.http = MagicMock(stream_post=frames)
-    out = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
-    assert any("answer" in chunk for chunk in out)
-    assert out[-1].strip() == "data: [DONE]"
+    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
+
+    if feed == "messages":
+        translator = OpenAIToAnthropicStreamTranslator(model="m")
+        out = b"".join(event for chunk in chunks for event in translator.feed(chunk)).decode()
+    else:
+        translator = ResponsesStreamTranslator(
+            response_id="r", model="m", created_at=0, request_body={}
+        )
+        out = "".join(event for chunk in chunks for event in translator.feed(chunk))
+    assert "answer" in out
 
 
 @pytest.mark.parametrize("depth", DEPTHS)

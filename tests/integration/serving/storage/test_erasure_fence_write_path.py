@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from typing import Any
 
 import pytest
@@ -79,6 +80,7 @@ _KINDS = (
     ("SELECT pg_advisory_xact_lock_shared", "locks"),
     ("SELECT 1 FROM erasure_fence", "fence check"),
     ("WITH fence AS", "fence check and insert"),
+    ("WITH batch AS", "fence check and insert"),
     ("INSERT INTO api_logs", "insert"),
 )
 
@@ -273,3 +275,143 @@ async def test_the_locking_statement_takes_the_keys_in_the_order_given(pool):
         fence_account_advisory_key(first): True,
         fence_account_advisory_key(second): False,
     }
+
+
+def _row_payload(
+    request_id: str,
+    metadata: dict[str, Any],
+    **overrides: Any,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "request_id": request_id,
+        "model_id": "m",
+        "provider": "p",
+        "prompt": [{"role": "user", "content": "hello"}],
+        "response": {"id": f"resp-{request_id}", "choices": [{"message": {"content": "hi"}}]},
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        "latency_ms": 12,
+        "status_code": 200,
+        "metadata": metadata,
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_a_batch_write_is_begin_locks_insert_commit_and_preserves_columns(pool):
+    async with pool.acquire() as conn:
+        log = PostgresLogStore(_OneConnection(conn), fence_secret=_SECRET, store_full_prompts=True)
+        # Warm prepared statements first.
+        await log.log_requests(
+            [
+                _row_payload("req-fwp-bwarm-1", {"user_id": _OTHER}),
+                _row_payload("req-fwp-bwarm-2", {"user_id": _OTHER}),
+            ]
+        )
+
+        rich_row = _row_payload(
+            "req-fwp-batch-1",
+            {
+                "user_id": _OTHER,
+                "credential_owner_id": "u-fwp-owner",
+                "api_key_id": 42,
+                "project_id": "proj-fwp",
+            },
+            params={
+                "temperature": 0,
+                "top_p": 1,
+                "max_tokens": 64,
+                "seed": 7,
+                "stream": False,
+                "tools": [{"type": "function", "function": {"name": "ping"}}],
+            },
+            pricing={"prompt": "1.0", "completion": "2.0"},
+            upstream_cost_usd=0.0005,
+            request_payload={"model": "m", "messages": [{"role": "user", "content": "hello"}]},
+            ttft_ms=3,
+        )
+        minimal_row = _row_payload("req-fwp-batch-2", {"user_id": _OTHER})
+        duplicate_row = _row_payload("req-fwp-batch-1", {"user_id": "u-fwp-duplicate"})
+
+        sent = await _statements_of(conn, log.log_requests([rich_row, minimal_row, duplicate_row]))
+
+    assert sent == ["BEGIN", "locks", "fence check and insert", "COMMIT"]
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT request_id, user_id, temperature, top_p, max_tokens, seed, stream, ttft_ms, "
+            "cost_usd, upstream_cost_usd, key_id, project_id, metadata, tools, request_payload "
+            "FROM api_logs WHERE request_id IN ('req-fwp-batch-1', 'req-fwp-batch-2') "
+            "ORDER BY request_id"
+        )
+    assert [r["request_id"] for r in rows] == ["req-fwp-batch-1", "req-fwp-batch-2"]
+    first = rows[0]
+    assert first["user_id"] == _OTHER
+    assert first["temperature"] == 0.0
+    assert first["top_p"] == 1.0
+    assert first["max_tokens"] == 64
+    assert first["seed"] == 7
+    assert first["stream"] is False
+    assert first["ttft_ms"] == 3
+    assert float(first["cost_usd"]) == pytest.approx(0.00002)
+    assert float(first["upstream_cost_usd"]) == pytest.approx(0.0005)
+    assert first["key_id"] == 42
+    assert first["project_id"] == "proj-fwp"
+    assert json.loads(first["metadata"])["project_id"] == "proj-fwp"
+    assert json.loads(first["tools"])[0]["function"]["name"] == "ping"
+    assert first["request_payload"] is not None
+
+
+async def test_a_batch_write_with_no_accounts_is_one_insert(pool):
+    async with pool.acquire() as conn:
+        log = PostgresLogStore(_OneConnection(conn), fence_secret=_SECRET)
+        await log.log_requests(
+            [
+                _row_payload("req-fwp-banon-warm-1", {"route": "/v1/chat/completions"}),
+                _row_payload("req-fwp-banon-warm-2", {"route": "/v1/chat/completions"}),
+            ]
+        )
+        sent = await _statements_of(
+            conn,
+            log.log_requests(
+                [
+                    _row_payload("req-fwp-banon-1", {"route": "/v1/chat/completions"}),
+                    _row_payload("req-fwp-banon-2", {"route": "/v1/chat/completions"}),
+                ]
+            ),
+        )
+
+    assert sent == ["insert"]
+    assert await _logged(pool, "req-fwp-banon-1")
+    assert await _logged(pool, "req-fwp-banon-2")
+
+
+async def test_a_batch_write_suppresses_erased_account_and_keeps_other_rows(pool):
+    """A mixed batch waits for a concurrent hard delete, suppresses its rows, and keeps others."""
+    log = PostgresLogStore(pool, fence_secret=_SECRET)
+    rows = [
+        _row_payload("req-fwp-bmix-del-user", {"user_id": _DELETED}),
+        _row_payload("req-fwp-bmix-keep", {"user_id": _OTHER}),
+        _row_payload(
+            "req-fwp-bmix-del-owner",
+            {"user_id": _OTHER, "credential_owner_id": _DELETED},
+        ),
+    ]
+    async with _hard_delete_in_progress(pool, _DELETED) as commit:
+        write = asyncio.ensure_future(log.log_requests(rows))
+        await _until_waiting(pool, fence_account_digest(_DELETED, _SECRET))
+        await commit()
+    await asyncio.wait_for(write, 10)
+
+    assert not await _logged(pool, "req-fwp-bmix-del-user")
+    assert not await _logged(pool, "req-fwp-bmix-del-owner")
+    assert await _logged(pool, "req-fwp-bmix-keep")
+
+    # A subsequent batch against the now-committed tombstone also suppresses
+    # only the erased account's rows.
+    await log.log_requests(
+        [
+            _row_payload("req-fwp-bafter-del", {"user_id": _DELETED}),
+            _row_payload("req-fwp-bafter-keep", {"user_id": _OTHER}),
+        ]
+    )
+    assert not await _logged(pool, "req-fwp-bafter-del")
+    assert await _logged(pool, "req-fwp-bafter-keep")

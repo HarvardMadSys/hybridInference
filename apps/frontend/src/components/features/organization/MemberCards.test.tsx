@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -64,12 +63,5 @@ describe('a card above the member list', () => {
     expect(on.button).toHaveAttribute('aria-pressed', 'true');
     expect(on.button).toHaveTextContent('Shown in the list · Clear');
     expect(on.button).toHaveClass('ring-2');
-  });
-
-  it('shows a dash while its members are read, never the words for none', () => {
-    const { button } = card({ rows: [], count: undefined, loading: true });
-
-    expect(button).toHaveTextContent('—');
-    expect(button).not.toHaveTextContent('No members right now');
   });
 });

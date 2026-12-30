@@ -10,6 +10,7 @@ runs. Parsed from the files, so no Docker or network is needed.
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -115,14 +116,34 @@ def test_manager_runs_the_official_image_outside_the_backend() -> None:
     assert "--extra" not in (DOCKER / "Dockerfile.backend").read_text()
 
 
-def test_ci_audits_with_an_exact_pip_audit_release() -> None:
-    workflow = yaml.safe_load(CI.read_text())
+def test_ci_stops_when_the_lock_does_not_match_pyproject() -> None:
+    """The image installs uv.lock as it is, so CI must not resolve anything newer."""
+    assert " uv sync --frozen " in (DOCKER / "Dockerfile.backend").read_text()
+    assert yaml.safe_load(CI.read_text())["env"]["UV_LOCKED"] == 1
+
+
+def _audits(workflow: dict) -> list[str]:
+    """The scripts of ci.yml that call pip-audit."""
     scripts = [
         str(step.get("run", ""))
         for job in workflow["jobs"].values()
         for step in job.get("steps") or []
     ]
-    audits = [script for script in scripts if "pip-audit" in script]
+    return [script for script in scripts if "pip-audit" in script]
+
+
+def test_ci_audits_the_packages_of_every_extra() -> None:
+    project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    (audit,) = _audits(yaml.safe_load(CI.read_text()))
+
+    assert project["optional-dependencies"]
+    for extra in project["optional-dependencies"]:
+        assert f" --extra {extra}\n" in audit
+
+
+def test_ci_audits_with_an_exact_pip_audit_release() -> None:
+    workflow = yaml.safe_load(CI.read_text())
+    audits = _audits(workflow)
 
     assert re.fullmatch(r"\d+\.\d+\.\d+", workflow["env"]["PIP_AUDIT_VERSION"])
     assert audits

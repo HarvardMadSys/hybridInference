@@ -33,7 +33,9 @@ shows the row.
 A stored hour records the :data:`DEFINITION` its counts were made under. An hour
 stored under any other -- before the batch counts were added, or by a release
 that counts differently -- is not stored as far as reads and fills are
-concerned: it is counted again.
+concerned: it is counted again. Unless it began before the oldest row left in
+``api_logs``: a deployment may delete old rows, and such an hour could only be
+counted in part, or as empty. It keeps the counts it has.
 
 Hours reach the table three ways, all through :func:`fill_hours`: the hourly job,
 a backfill at startup, and the endpoint itself when an hour it needs is missing
@@ -148,6 +150,13 @@ COUNT_COLUMNS = (
 DEFINITION = hashlib.sha256(_COUNTS_SQL.encode()).hexdigest()[:16]
 _CURRENT = f"'{DEFINITION}'"
 
+# Whether a stored hour is read rather than counted again: it was counted under the
+# current fingerprint, or began before the oldest row left in api_logs.
+_COVERED = (
+    f"(definition = {_CURRENT} OR hour_bucket < "
+    "COALESCE((SELECT MIN(timestamp) FROM api_logs), 'infinity'::timestamptz))"
+)
+
 # Counts per half-open range [range_start, range_end), one row per range even when
 # it holds no rows. One aggregate per range, each an index range scan -- not one
 # GROUP BY over a computed bucket, which the planner cannot size and which it
@@ -189,18 +198,17 @@ ON CONFLICT (hour_bucket) DO UPDATE SET
     completed_at = EXCLUDED.completed_at
 """
 
-# Only hours stored under the current fingerprint are stored as far as reads and
-# fills are concerned.
+# Only these hours are stored as far as reads and fills are concerned.
 _STORED_SQL = f"""
 SELECT hour_bucket,
     {_COLUMN_LIST}
 FROM request_volume_hourly
-WHERE hour_bucket >= $1 AND hour_bucket < $2 AND definition = {_CURRENT}
+WHERE hour_bucket >= $1 AND hour_bucket < $2 AND {_COVERED}
 """
 
 _STORED_OF_SQL = f"""
 SELECT hour_bucket FROM request_volume_hourly
-WHERE hour_bucket = ANY($1::timestamptz[]) AND definition = {_CURRENT}
+WHERE hour_bucket = ANY($1::timestamptz[]) AND {_COVERED}
 """
 
 _PURGE_SQL = """
@@ -446,9 +454,9 @@ async def backfill_missing(pool: asyncpg.Pool, *, days: int = RETENTION_DAYS) ->
     """Store every completed hour of the last *days* days the table lacks.
 
     An hour stored under an older :data:`DEFINITION` counts as lacking, so the
-    first start after the counts change counts the month again. Newest first, so
-    the hours the cards show most are ready first. Returns how many hours it
-    wrote.
+    first start after the counts change counts the month again, but for the
+    hours the log no longer holds. Newest first, so the hours the cards show
+    most are ready first. Returns how many hours it wrote.
     """
     async with pool.acquire() as conn:
         end_time = await conn.fetchval("SELECT date_trunc('minute', NOW())")

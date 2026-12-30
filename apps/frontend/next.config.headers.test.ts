@@ -51,7 +51,7 @@ describe('security headers', () => {
   // the page requests meanwhile may carry it on in a Referer, to this origin
   // (whose gateway logs Referers) or any other.
   it('send no more than the origin as the Referer from the reset and verification pages', async () => {
-    for (const path of ['/reset-password', '/verify-email']) {
+    for (const path of ['/reset-password', '/verify-email', '/open-account']) {
       expect(await headersFor(path), path).toEqual({
         'x-content-type-options': 'nosniff',
         'x-frame-options': 'DENY',

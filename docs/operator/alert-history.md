@@ -68,7 +68,7 @@ Don't treat the API as a change feed. `recorded_at` is the insert time, not comm
 
 Timelines also return a `summary` of the whole timeline in your scope (`records`, `generation_count`, `trigger_recorded`, `end_recorded`) and up to 100 `generations` (`generations_truncated` beyond). `end_recorded: false` only means no end record was committed yet.
 
-If the database can't be read, list endpoints return `503 history_unavailable` and status says `database: unavailable`, never an empty history. Request evidence waits for any erasure of the request's owner and finds nothing afterwards; request logs have their own retention, so evidence can expire before the alert record.
+If the database can't be read, list endpoints return `503 history_unavailable` and status says `database: unavailable`, never an empty history. Once an erasure of the request's owner has begun, request evidence answers `unavailable_reason: erased`; request logs have their own retention, so evidence can expire before the alert record.
 
 ### Status
 
@@ -120,7 +120,9 @@ A writer credential fixes the identity of everything its token submits:
 - Ids and hashes are unique across both lists, and credentials for one `(source, source_namespace)` must share a deployment.
 - Reader tokens work only on the read endpoints and writer tokens only on ingestion; no other route accepts either.
 
-Credentials fail closed. If a list doesn't parse, or a worker's settings snapshot (re-read every 10 seconds) was last confirmed more than 30 seconds ago, no history token is accepted; admins still get in with their own credentials. So a revoked credential stops working everywhere within about 30 seconds.
+Saving a list that doesn't parse, or that shares an id or hash with the other list, is refused. A gateway doesn't start with a list in its environment that doesn't parse, unless a valid one is stored.
+
+Credentials fail closed. If a stored list doesn't parse, or a worker's settings snapshot (re-read every 10 seconds) was last confirmed more than 30 seconds ago, no history token is accepted; admins still get in with their own credentials. So a revoked credential stops working everywhere within about 30 seconds.
 
 To rotate, add the new credential beside the old (same `source` and `source_namespace` for a writer), switch the consumer, confirm in status, then remove the old entry. Removing an entry revokes it.
 
@@ -245,7 +247,7 @@ After the producers stop, shutdown waits up to 5 seconds for tasks still in or e
 
 ## Erasure
 
-Hard-deleting an account deletes every history row whose `subject_digests` include it, in the transaction that sets its erasure fence. Every history write checks the fence in its own transaction, so no record about an erased account is written afterwards, and writes during an erasure wait for it. Backups and restores treat history like any other table.
+Hard-deleting an account sets its erasure fence and then deletes every history row whose `subject_digests` include it. Every history write checks the fence in its own transaction, so no record about the account is written once the fence is set. Backups and restores treat history like any other table.
 
 ## Limitations
 

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -11,15 +10,10 @@ vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   getUserProjects: vi.fn(() => new Promise(() => {})),
-  getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
-  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
-  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
-  writeUserPortraitMonth: vi.fn(),
   getUserFilterProviders: vi.fn(async () => ({ providers: [] })),
   listModelVisibility: vi.fn(async () => ({ models: [] })),
   listAdminOrganizations: vi.fn(),
   listUsers: vi.fn(),
-  updateUser: vi.fn(),
 }));
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 

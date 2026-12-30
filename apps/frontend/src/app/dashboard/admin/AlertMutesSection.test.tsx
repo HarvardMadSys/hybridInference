@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,13 +25,11 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
   }),
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
-  ADMIN_REAUTH_PURPOSE: 'admin_action',
   useAdminSsoReauth: () => null,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
       write(),
-  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
 }));
 
 function alertType(overrides: Partial<AlertTypeMute> = {}): AlertTypeMute {

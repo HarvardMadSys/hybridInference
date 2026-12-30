@@ -18,7 +18,8 @@ from serving import organizations
 from serving.audit import AuditActor
 from serving.auth.browser_sessions import email_verification_required, identity_unverified
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
-from serving.config.settings import get_settings
+from serving.config.runtime_settings import get_runtime_settings
+from serving.config.settings import get_settings, has_role
 from serving.config.site_identity import get_site_identity
 from serving.routing_runtime.refresh import (
     model_router_transition_lock as _runtime_model_router_transition_lock,
@@ -92,6 +93,9 @@ if TYPE_CHECKING:
     from serving.experiments.runner import ExperimentRunner
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
+    from serving.routing_runtime.bundle import LiveRoutingTable
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.routing_runtime.reconciler import RoutingReconciler
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
     from serving.servers.routers.completions_logging import CompletionsLogger
     from serving.storage.base import LogStore, OperationalStore
@@ -161,19 +165,60 @@ class AppServices:
     # Batch input/output files and webhooks, over the batch store's pool.
     batch_file_store: BatchFileStore | None = None
     batch_webhook_store: BatchWebhookStore | None = None
-    weight_override_refresh_task: Any | None = None
-    routewise_settings_refresh_task: Any | None = None
-    disabled_provider_refresh_task: Any | None = None
-    route_state_refresh_task: Any | None = None
-    offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
     lab_machine_refresh_task: Any | None = None
     batch_route_refresh_task: Any | None = None
     nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
+    live_routing_table: LiveRoutingTable = field(default=None)  # type: ignore[assignment]
+    routing_reconciler: RoutingReconciler = field(default=None)  # type: ignore[assignment]
     # Models whose stored routes start could not build for a fault that can pass;
     # the routing refresh (``routing_sync``) takes them and tries them again.
     routing_retry_models: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        from routing.routers import FixedRouter
+        from serving.routing_runtime.bundle import LiveRoutingTable
+        from serving.routing_runtime.fence import RoutingSecurityGate
+        from serving.routing_runtime.reconciler import RoutingReconciler
+
+        if self.live_routing_table is None:
+            existing_gate = (
+                self.router.dispatch_gate if isinstance(self.router, FixedRouter) else None
+            )
+            gate = (
+                existing_gate
+                if isinstance(existing_gate, RoutingSecurityGate)
+                else RoutingSecurityGate()
+            )
+            self.live_routing_table = LiveRoutingTable(security_gate=gate)
+        if self.routing_reconciler is None:
+            self.routing_reconciler = RoutingReconciler(
+                self,
+                live_table=self.live_routing_table,
+                seed=False,
+            )
+        if isinstance(self.router, FixedRouter):
+            self.router.dispatch_gate = self.live_routing_table.security_gate
+        if self.routewise_settings_resolver is not None and hasattr(
+            self.routewise_settings_resolver, "attach_live_table"
+        ):
+            existing_table = getattr(self.routewise_settings_resolver, "_live_table", None)
+            if existing_table is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    self.live_routing_table,
+                    app_services=self,
+                )
+            elif getattr(self.routewise_settings_resolver, "_app_services", None) is None:
+                self.routewise_settings_resolver.attach_live_table(
+                    existing_table,
+                    app_services=self,
+                )
+
+    @property
+    def security_gate(self) -> RoutingSecurityGate:
+        """Return the process-wide outbound security gate owned by ``live_routing_table``."""
+        return self.live_routing_table.security_gate
 
 
 def model_router_transition_lock(
@@ -198,6 +243,10 @@ async def get_embedding_adapters(
     services: AppServices = Depends(get_services),
 ) -> dict[str, Any]:
     """Dependency to obtain the embedding adapters dict."""
+    from serving.routing_runtime.view import resolve_active_live_routing_table
+
+    if resolve_active_live_routing_table(services, getattr(services, "router", None)) is not None:
+        return {}
     return services.embedding_adapters or {}
 
 
@@ -323,7 +372,7 @@ async def get_pricing_lookup(
         return services.pricing_lookup
     from serving.servers.routers.completions_cost import PricingLookup as _PL
 
-    return _PL(router=services.router)
+    return _PL(router=services.router, live_table=getattr(services, "live_routing_table", None))
 
 
 async def get_cost_tracker(
@@ -343,7 +392,9 @@ async def get_cost_tracker(
         PricingLookup as _PL,
     )
 
-    pricing = services.pricing_lookup or _PL(router=services.router)
+    pricing = services.pricing_lookup or _PL(
+        router=services.router, live_table=getattr(services, "live_routing_table", None)
+    )
     return _CT(op_store=services.operational_store, pricing=pricing)
 
 
@@ -429,6 +480,21 @@ async def get_current_user(
             (:func:`refuse_suspended_organization`).
     """
     return await _session_account(authorization, op_store, check_organization=True)
+
+
+async def get_current_user_if_signed_in(
+    authorization: str | None = Header(None),
+    op_store=Depends(get_operational_store),
+) -> dict[str, Any] | None:
+    """The signed-in account, or None for a request with no ``Authorization`` header.
+
+    For a route that also serves callers without an account. A header that is
+    sent must still pass :func:`get_current_user`: an expired token is a 401 the
+    console answers by refreshing it, never a silent drop to the anonymous case.
+    """
+    if authorization is None:
+        return None
+    return await get_current_user(authorization, op_store)
 
 
 async def get_current_user_to_sign_out(
@@ -548,13 +614,31 @@ def require_role(min_role: str):
     async def _check(
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        from serving.config.settings import has_role
-
         if not has_role(current_user.get("role", "free"), min_role):
             raise HTTPException(status_code=403, detail=f"Requires role '{min_role}' or higher.")
         return current_user
 
     return _check
+
+
+async def playground_min_role(runtime_settings: Any = Depends(get_runtime_settings)) -> str:
+    """The lowest role that may use the Playground: the ``playground_min_role`` setting.
+
+    ``internal``, its default, where the process has no runtime settings.
+    """
+    if runtime_settings is None:
+        return "internal"
+    return await runtime_settings.get_choice("playground_min_role")
+
+
+async def require_playground_access(
+    current_user: dict[str, Any] = Depends(get_current_user),
+    min_role: str = Depends(playground_min_role),
+) -> dict[str, Any]:
+    """The session's caller, when its role may use the Playground."""
+    if not has_role(current_user.get("role", "free"), min_role):
+        raise HTTPException(status_code=403, detail=f"Requires role '{min_role}' or higher.")
+    return current_user
 
 
 #: Methods that change nothing, which is all ADMIN_TOKEN may use while the

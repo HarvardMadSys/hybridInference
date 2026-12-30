@@ -32,7 +32,8 @@ the environment. The response must be 2xx, of the part's media type
 known image format), not content-encoded, and at most
 :data:`MAX_MEDIA_BYTES`. A request's media together may be at most
 :data:`MAX_TOTAL_MEDIA_BYTES` from at most :data:`MAX_REMOTE_MEDIA` URLs, all
-fetched within :data:`FETCH_TIMEOUT_S`.
+fetched within :data:`FETCH_TIMEOUT_S`. The same total bounds what is
+sent, where a file counts each time the request names it (:func:`_check_sent_size`).
 
 Anything else is refused with :class:`RemoteMediaRefused`, a 400 raised before
 anything is sent upstream: the caller's input, never a fault of the endpoint.
@@ -85,7 +86,7 @@ from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_address
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 
 logger = get_logger(__name__)
 
@@ -106,7 +107,8 @@ __all__ = [
 #: The largest single media file fetched (the size OpenAI accepts per image).
 MAX_MEDIA_BYTES = 20 * 1024 * 1024
 #: All of one request's fetched media together: what the gateway's request body
-#: limit lets a caller send inline itself.
+#: limit lets a caller send inline itself. It holds for what is fetched and for
+#: what is then sent, where a file counts each time the request names it.
 MAX_TOTAL_MEDIA_BYTES = 32 * 1024 * 1024
 #: Remote media URLs one request may name. A conversation repeats its images
 #: every turn, so this is generous; it bounds how much fetching one small
@@ -171,6 +173,8 @@ _DNS_TIMEOUT_S = 5.0
 #: admin configured: apart from the media fetches', so callers' lookups never
 #: delay a verdict.
 _ROUTE_HOST_DNS_THREADS = 4
+#: Threads for the host names callers give other features (:data:`CALLER_HOST_RESOLVER`).
+_CALLER_HOST_DNS_THREADS = 8
 
 #: Bytes of media base64-encoded between two turns of the event loop: a
 #: multiple of 3, so the pieces' encodings join into the whole one's.
@@ -333,7 +337,7 @@ class _MediaResolver(AbstractResolver):
         except TimeoutError:
             # Not a bare TimeoutError: aiohttp lets that through unwrapped. An
             # OSError is wrapped as the DNS failure it is.
-            raise OSError(errno.ETIMEDOUT, "media host lookup timed out") from None
+            raise OSError(errno.ETIMEDOUT, "host lookup timed out") from None
         hosts: list[ResolveResult] = []
         for info_family, _, proto, _, address in infos:
             if info_family == socket.AF_INET6:
@@ -352,7 +356,7 @@ class _MediaResolver(AbstractResolver):
                 )
             )
         if not hosts:
-            raise OSError(errno.EACCES, f"{host} has no address a media fetch may use")
+            raise OSError(errno.EACCES, f"{host} has no address a fetch may use")
         return hosts
 
     async def _admit(self, caller: str | None) -> Callable[[], None]:
@@ -399,6 +403,10 @@ _RESOLVER = _MediaResolver(_DNS_THREADS, "media-dns")
 #: The route hosts' resolver: their names are an admin's, and their verdicts
 #: everyone's, so no caller's lookups are counted, or can hold its threads.
 _ROUTE_HOST_RESOLVER = _MediaResolver(_ROUTE_HOST_DNS_THREADS, "route-host-dns", per_caller=False)
+#: The resolver of the names callers give other features: a batch webhook's
+#: host, an MCP server's. Apart from the default executor, which looks up the
+#: model providers.
+CALLER_HOST_RESOLVER = _MediaResolver(_CALLER_HOST_DNS_THREADS, "caller-host-dns", per_caller=False)
 
 
 class _FetchSlots:
@@ -692,6 +700,7 @@ async def inline_remote_media(
     for m_idx, p_idx, field, url in found:
         first_seen.setdefault((field, url), _where(m_idx, p_idx, field))
     inlined = await _inline_urls(first_seen, before_fetch)
+    _check_sent_size(inlined[(field, url)] for _m, _p, field, url in found)
 
     out = list(messages)
     for m_idx, p_idx, field, url in found:
@@ -711,6 +720,28 @@ async def inline_remote_media(
             field: _with_url(part[field], inlined[(field, url)]),
         }
     return out
+
+
+def _check_sent_size(data_urls: Iterable[str]) -> None:
+    """Refuse a request whose media, written out wherever it names them, are too large.
+
+    A file is fetched once however often the request names it, but the body for
+    the engine carries a copy for each, so a request of a few kilobytes that
+    repeats one URL could otherwise make a body of gigabytes.
+
+    Raises:
+        RemoteMediaRefused: They come to more than :data:`MAX_TOTAL_MEDIA_BYTES`.
+    """
+    total = 0
+    for data_url in data_urls:
+        encoded = len(data_url) - data_url.find(",") - 1
+        total += encoded // 4 * 3 - data_url.count("=", -2)
+        if total > MAX_TOTAL_MEDIA_BYTES:
+            raise RemoteMediaRefused(
+                "The request's remote media are too large together: at most "
+                f"{_mib(MAX_TOTAL_MEDIA_BYTES)} are sent for this model, "
+                "counting a file each time the request names it."
+            )
 
 
 async def _inline_urls(
@@ -836,6 +867,7 @@ async def inline_remote_anthropic_media(
     for where, url in found:
         first_seen.setdefault(("image_url", url), where)
     inlined = await _inline_urls(first_seen, before_fetch)
+    _check_sent_size(inlined[("image_url", url)] for _where, url in found)
     sources = {url: _base64_source(data_url) for (_f, url), data_url in inlined.items()}
 
     def rebuild(blocks: Any) -> Any:

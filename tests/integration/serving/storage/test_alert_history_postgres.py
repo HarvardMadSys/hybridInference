@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import uuid
 
 import pytest
@@ -279,6 +280,79 @@ async def test_an_overlapping_transaction_can_be_passed_by_a_cursor(pool):
     # A rescan of the window, deduplicated by record_id, has both.
     assert sorted(seen.values()) == ["o:tx-a-inserted-first", "o:tx-b-inserted-second"]
     assert b.record_id in seen and a.record_id in seen
+
+
+def _looked_at(plan) -> int:
+    """Table rows that a plan's scans returned or filtered out.
+
+    Not blocks: how many hold the same rows depends on the room that earlier
+    tests left in the table.
+    """
+    rows = 0
+    if "Relation Name" in plan:
+        rows = plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)
+    return rows + sum(_looked_at(child) for child in plan.get("Plans", ()))
+
+
+class _CountingRows:
+    """A connection that notes how many rows each query it runs looks at."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+        self.transaction = conn.transaction
+        self.execute = conn.execute
+        self.rows: list[int] = []
+
+    async def fetch(self, sql, *args):
+        explained = await self.conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", *args)
+        self.rows.append(_looked_at(json.loads(explained)[0]["Plan"]))
+        return await self.conn.fetch(sql, *args)
+
+
+async def test_a_window_is_read_without_the_history_before_it(pool):
+    now = dt.datetime.now(dt.UTC)
+    async with pool.acquire() as conn:
+        # An event every 15 minutes, for more than 100 days.
+        await conn.execute(
+            "INSERT INTO alert_history_events (record_id, source, source_namespace, "
+            "origin_record_id, payload_digest, schema_version, deployment_id, target_environment, "
+            "occurred_at, recorded_at, kind, origin) "
+            "SELECT gen_random_uuid(), 'backend', $1, g, md5(g::text), 1, 'ahtest-dep', 'test', "
+            "at, at, 'condition_triggered', 'live' FROM (SELECT g, "
+            "$2::timestamptz - g * interval '15 minutes' AS at FROM generate_series(1, 10000) g) x",
+            NS,
+            now,
+        )
+        await conn.execute("ANALYZE alert_history_events")
+    await write(pool, [rec("gap", kind="history_gap", occurred_at=now)])
+
+    window = {"since": now - dt.timedelta(days=3), "until": now + dt.timedelta(days=1)}
+    async with pool.acquire() as conn:
+        counting = _CountingRows(conn)
+        events = await store.list_events(
+            counting, scope=store.Scope(), filters={}, after=None, limit=3, **window
+        )
+        gaps = await store.known_gaps(counting, scope=store.Scope(), **window)
+    assert [r["origin_record_id"] for r in events] == ["288", "287", "286", "285"]
+    assert [r["origin_record_id"] for r in gaps] == ["gap"]
+    # The four days that are read are 400 of the 10,000 rows.
+    assert max(counting.rows) <= 400
+
+
+async def test_a_window_holds_events_recorded_before_they_occurred(pool):
+    """The clock of an event's source may run ahead, by as much as the ingest accepts."""
+    ahead = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)
+    await write(pool, [rec("o:event", occurred_at=ahead)])
+    await write(pool, [rec("o:gap", kind="history_gap", occurred_at=ahead)])
+
+    window = {"since": ahead, "until": ahead + dt.timedelta(minutes=1)}
+    async with pool.acquire() as conn:
+        events = await store.list_events(
+            conn, scope=store.Scope(), filters={}, after=None, limit=3, **window
+        )
+        gaps = await store.known_gaps(conn, scope=store.Scope(), **window)
+    assert [r["origin_record_id"] for r in events] == ["o:event", "o:gap"]
+    assert [r["origin_record_id"] for r in gaps] == ["o:gap"]
 
 
 async def test_scope_isolation(pool):

@@ -19,6 +19,7 @@ import sys
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import aiohttp
 import zmq
@@ -102,12 +103,11 @@ async def gateway(url, cloud):
 async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES, cloud_only=False):
     output, routing = [], {}
     options = RoutingRequestOptions(pin_provider="local") if pin else None
-    async for frame in router.stream_chat_completion(
+    async for chunk in router.stream_chat_completion(
         MODEL, messages, max_tokens=tokens, routing_options=options
     ):
-        if frame.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        chunk = json.loads(frame.removeprefix("data: "))
         routing.update(chunk.get("_routing") or {})
         output.extend(choice["delta"].get("content", "") for choice in chunk.get("choices", []))
     assert "".join(output) == ("C" if offload or cloud_only else "L") * tokens, (output, routing)
@@ -167,14 +167,39 @@ async def rolling(client, doc, pub, cloud):
     print(f"PASS rolling upgrade: PID {pid}, cache retained, 3 completed streams", flush=True)
 
 
+class SettingsOnlyDatabase:
+    """Both stores and their connection, for a routing snapshot of nothing but settings."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.get_model_visibility_override = AsyncMock(return_value=None)
+
+    @asynccontextmanager
+    async def connection(self, **_options):
+        yield self
+
+    transaction = connection
+
+    def on_connection(self, _conn):
+        return self
+
+    async def fetchrow(self, _sql, _source):
+        return {"epoch": "stability", "revision": 1, "contracts": {}}
+
+    async def fetch(self, sql, _keys):
+        return self.settings if "site_settings" in sql else []
+
+    def __getattr__(self, name):
+        if not name.startswith("list_"):
+            raise AttributeError(name)
+        return AsyncMock(return_value=[])
+
+
 async def inline_switch(client, url, cloud):
     """Exercise the actual model reconciler against a warm SGLang lease server."""
     from routing.model_router_registry import ModelRouterRegistry
-    from serving.servers.deps import AppServices, model_router_transition_lock
-    from serving.servers.routers.admin.provider_routes import (
-        StoredModelRoutes,
-        reconcile_model_from_store,
-    )
+    from serving.config import nimbus_routes
+    from serving.servers.deps import AppServices
 
     pid = (await state(client, "running"))["pid"]
     fixed = FixedRouter()
@@ -203,9 +228,15 @@ async def inline_switch(client, url, cloud):
                 "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
                 "cloud_max_input_tokens": 128,
             }
-            rows = StoredModelRoutes([], {}, [], strategy="fixed", nimbus=model)
-            async with model_router_transition_lock(services, MODEL):
-                await reconcile_model_from_store(services, None, MODEL, rows)
+            store = SettingsOnlyDatabase(
+                [
+                    {"key": f"model_router_strategy:{MODEL}", "value": "fixed"},
+                    {"key": nimbus_routes.SETTING_KEY, "value": json.dumps({MODEL: model})},
+                ]
+            )
+            await services.routing_reconciler.reconcile_model(
+                MODEL, config_store=store, op_store=store
+            )
             await stream(registry.get_router(MODEL), cloud_only=not active)
             assert (await state(client, "running"))["pid"] == pid
             if not active:

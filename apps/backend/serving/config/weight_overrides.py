@@ -2,42 +2,18 @@
 
 from __future__ import annotations
 
-import time
 from threading import RLock
 from typing import Any
 
 
 class WeightOverrideResolver:
-    """Resolve sparse endpoint weight overrides with a short in-process TTL."""
+    """Hold every model's sparse endpoint weight overrides for routing to read."""
 
-    def __init__(self, store: Any, ttl: float = 10.0) -> None:
+    def __init__(self, store: Any) -> None:
         self._store = store
-        self._ttl = ttl
-        self._cache: dict[str, tuple[float, dict[str, float]]] = {}
         self._snapshots: dict[str, dict[str, float]] = {}
         self._versions: dict[str, int] = {}
         self._lock = RLock()
-
-    async def get_for_model(self, model_id: str) -> dict[str, float]:
-        """Return endpoint_id -> override weight for one model."""
-        now = time.monotonic()
-        with self._lock:
-            cached = self._cache.get(model_id)
-            if cached is not None and (now - cached[0]) < self._ttl:
-                return dict(cached[1])
-            # Register the in-flight model so a concurrent full refresh bumps
-            # its generation even when the authoritative snapshot has no row
-            # for this model.
-            version = self._versions.setdefault(model_id, 0)
-
-        rows = await self._store.list_weight_overrides_for_model(model_id)
-        overrides = {str(row["endpoint_id"]): float(row["weight"]) for row in rows}
-        refreshed_at = time.monotonic()
-        with self._lock:
-            if self._versions.get(model_id, 0) == version:
-                self._cache[model_id] = (refreshed_at, dict(overrides))
-                self._snapshots[model_id] = dict(overrides)
-        return dict(overrides)
 
     async def load_all(self) -> bool:
         """Warm the sync snapshot and return whether its contents changed."""
@@ -67,10 +43,6 @@ class WeightOverrideResolver:
 
             changed = resolved_snapshots != self._snapshots
             self._snapshots = resolved_snapshots
-            # Preserve the generation fence even when the authoritative data
-            # is unchanged: an older in-flight per-model fetch must not write
-            # through after this full refresh completes.
-            self._cache.clear()
             for model_id in set(self._versions) | set(resolved_snapshots):
                 self._versions[model_id] = self._versions.get(model_id, 0) + 1
             return changed
@@ -86,7 +58,6 @@ class WeightOverrideResolver:
             model_snapshot = dict(self._snapshots.get(model_id, {}))
             model_snapshot[endpoint_id] = float(weight)
             self._snapshots[model_id] = model_snapshot
-            self._cache.pop(model_id, None)
             self._versions[model_id] = self._versions.get(model_id, 0) + 1
 
     def clear_override(self, model_id: str, endpoint_id: str) -> None:
@@ -98,12 +69,10 @@ class WeightOverrideResolver:
                 self._snapshots[model_id] = model_snapshot
             else:
                 self._snapshots.pop(model_id, None)
-            self._cache.pop(model_id, None)
             self._versions[model_id] = self._versions.get(model_id, 0) + 1
 
     def clear_model(self, model_id: str) -> None:
-        """Remove every cached and synchronous override for one model."""
+        """Remove every override for one model."""
         with self._lock:
-            self._cache.pop(model_id, None)
             self._snapshots.pop(model_id, None)
             self._versions[model_id] = self._versions.get(model_id, 0) + 1

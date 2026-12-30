@@ -21,6 +21,7 @@ import pytest
 from serving.adapters.anthropic_translator import normalize_inline_system
 from serving.servers.routers import anthropic_messages
 from tests.fixtures.anthropic_upstream import (
+    claude_code_requests_with_thinking_off,
     claude_code_session_requests,
     record_upstream,
 )
@@ -42,9 +43,11 @@ def upstream(monkeypatch):
 @pytest.fixture
 def rejections(monkeypatch):
     """The rejection rows the route asks for."""
+    from serving.surfaces.messages import execution as messages_execution
+
     rows: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
+        messages_execution, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
     )
     return rows
 
@@ -76,7 +79,6 @@ def _body(**extra: Any) -> dict[str, Any]:
     }
 
 
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "beta", "named"),
     [
@@ -102,11 +104,11 @@ def _body(**extra: Any) -> dict[str, Any]:
     ],
 )
 async def test_unbilled_work_is_refused_with_a_400_before_dispatch(
-    anthropic_test_client, upstream, rejections, stream, extra, beta, named
+    anthropic_test_client, upstream, rejections, extra, beta, named
 ):
     headers = {"anthropic-beta": f"claude-code-20250219,{beta}"} if beta else {}
 
-    status, raw = await _post(anthropic_test_client, stream, _body(**extra), headers)
+    status, raw = await _post(anthropic_test_client, True, _body(**extra), headers)
 
     assert status == 400, raw[:300]
     error = json.loads(raw)["error"]
@@ -179,16 +181,15 @@ async def test_each_request_of_a_claude_code_session_is_answered_as_it_was(
     assert rejections == []
 
 
-@STREAMS
 async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
-    anthropic_test_client, upstream, rejections, caplog, stream
+    anthropic_test_client, upstream, rejections, caplog
 ):
     """A field name of the caller's own cannot write lines or terminal controls into the log."""
     forged = "x\n2026-12-10 ERROR forged line\x1b[2J\u202e"
     body = _body(**{forged: 1})
 
     with caplog.at_level(logging.WARNING, logger=anthropic_messages.__name__):
-        status, raw = await _post(anthropic_test_client, stream, body, {})
+        status, raw = await _post(anthropic_test_client, True, body, {})
 
     assert status == 400
     message = json.loads(raw)["error"]["message"]
@@ -202,3 +203,51 @@ async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
     assert logged.endswith(message)
     assert logged.isprintable()
     assert upstream == []
+
+
+@STREAMS
+@pytest.mark.parametrize("native", [True, False], ids=["output-effort", "gateway-alias"])
+async def test_disabled_thinking_with_effort_is_only_native_for_output_config(
+    anthropic_test_client, upstream, stream, native
+):
+    extra = {"output_config": {"effort": "high"}} if native else {"reasoning_effort": "high"}
+    body = _body(thinking={"type": "disabled"}, **extra)
+    status, raw = await _post(anthropic_test_client, stream, body, {})
+    if not native:
+        assert status == 400
+        assert "invalid_reasoning" in json.loads(raw)["error"]["message"]
+        assert not upstream
+        return
+    assert status == 200, raw[:300]
+    (sent,) = upstream
+    assert sent["json"]["thinking"] == body["thinking"]
+    assert sent["json"]["output_config"] == body["output_config"]
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.0], ids=["serving", "switched-off"])
+@pytest.mark.parametrize(
+    "recorded",
+    [pytest.param(r, id=name) for name, r in claude_code_requests_with_thinking_off()],
+)
+async def test_thinking_off_reaches_anthropic_beside_a_translated_endpoint(
+    anthropic_test_client, anthropic_compat_router, upstream, rejections, recorded, weight
+):
+    """The endpoint that serves gets both fields, whatever other endpoints the model has."""
+    [(native, _)] = anthropic_compat_router.eligible_adapters(NATIVE_MODEL)
+    [(translated, _)] = anthropic_compat_router.eligible_adapters("glm-4.7")
+    anthropic_compat_router.register_route(NATIVE_MODEL, [(native, 1.0), (translated, weight)])
+    body = {**recorded["body"], "model": NATIVE_MODEL}
+
+    status, raw = await _post(
+        anthropic_test_client,
+        True,
+        body,
+        {"anthropic-beta": recorded["anthropic-beta"]},
+        recorded["path"],
+    )
+
+    assert status == 200, raw[:300]
+    (sent,) = upstream
+    assert sent["json"]["thinking"] == {"type": "disabled"}
+    assert sent["json"]["output_config"] == body["output_config"]
+    assert rejections == []

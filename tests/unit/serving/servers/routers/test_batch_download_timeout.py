@@ -11,13 +11,14 @@ of one before the first byte, which a 0.25 s timeout answered with a 504.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
 from fastapi import FastAPI, Header
 from httpx import ASGITransport, AsyncClient
 
-from serving.batch import config as batch_config_module
+from serving.batch import config as batch_config_module, delivery as batch_delivery
 from serving.servers.auth import verify_batch_management_identity
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.middleware.timeout import TimeoutMiddleware
@@ -38,6 +39,8 @@ PAGE_DELAY = 0.25
 def app(monkeypatch) -> TimeoutMiddleware:
     monkeypatch.setattr(batch_config_module, "config_value", lambda key, default=None: default)
     monkeypatch.setattr(batch_downloads, "PAGE_DELAY", PAGE_DELAY)
+    # Allow all five download paths to stream concurrently under the single test owner.
+    monkeypatch.setattr(batch_delivery, "MAX_DOWNLOADS_PER_OWNER", len(DOWNLOAD_PATHS))
     application = FastAPI()
     application.state.services = AppServices(
         router=None, batch_store=SlowBatchStore(), batch_file_store=SlowFileStore()
@@ -53,20 +56,25 @@ def app(monkeypatch) -> TimeoutMiddleware:
     return TimeoutMiddleware(application, timeout_s=REQUEST_TIMEOUT, stream_timeout_s=30)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "lines"),
-    [
-        ("/v1/batches/batch_1/output.jsonl", PAGES),
-        ("/v1/files/file-1/content", PAGES),
-        ("/user/batches/batch_1/results", PAGES),
-        ("/user/batches/batch_1/requests", PAGES),
-        ("/user/batch-files/file-1/content", PAGES),
-    ],
+DOWNLOAD_PATHS = (
+    ("/v1/batches/batch_1/output.jsonl", PAGES),
+    ("/v1/files/file-1/content", PAGES),
+    ("/user/batches/batch_1/results", PAGES),
+    ("/user/batches/batch_1/requests", PAGES),
+    ("/user/batch-files/file-1/content", PAGES),
 )
-async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, path, lines):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get(path, headers={"Authorization": "Bearer k"})
 
-    assert response.status_code == 200
-    assert response.content.count(b"\n") == lines
+
+@pytest.mark.asyncio
+async def test_a_download_slower_than_the_request_timeout_is_served_whole(app):
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        responses = await asyncio.gather(
+            *(
+                client.get(path, headers={"Authorization": "Bearer k"})
+                for path, _lines in DOWNLOAD_PATHS
+            )
+        )
+
+    for (path, lines), response in zip(DOWNLOAD_PATHS, responses, strict=True):
+        assert response.status_code == 200, path
+        assert response.content.count(b"\n") == lines, path

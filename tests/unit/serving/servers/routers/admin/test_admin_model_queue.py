@@ -123,7 +123,9 @@ class _Host:
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -288,9 +290,49 @@ async def test_an_unreachable_host_is_reported(settings):
     assert "could not be reached" in result["error"]
 
 
-@pytest.mark.parametrize("url", ["not a url", "file:///etc/passwd"])
+@pytest.mark.parametrize("url", ["not a url", "file:///etc/passwd", "http://[bad/status"])
 async def test_only_an_http_address_is_fetched(settings, url):
     settings["MODEL_QUEUE_STATUS_URL"] = url
     result = await _get(_app())
 
     assert result["error"] == "MODEL_QUEUE_STATUS_URL is not an http or https address."
+
+
+def test_origin_matching_normalizes_trailing_dot_and_ignores_invalid_status_url():
+    routes = {
+        "m1": _route("m1", "http://cluster.local:8000/v1", "served/m1"),
+        "bad": _route("bad", "http://[bad/v1", "served/bad"),
+    }
+    services = AppServices(router=SimpleNamespace(routes=routes))
+
+    matched = model_queue.gateway_models_by_served_name(
+        services, "http://cluster.local.:8000/status"
+    )
+    assert matched == {"served/m1": ({"m1"}, {"m1"})}
+    assert model_queue.gateway_models_by_served_name(services, "http://[bad/status") == {}
+
+
+def test_the_published_models_are_matched_by_every_name_they_are_queued_under():
+    """A running gateway's shared router holds no routes: its models are published."""
+
+    def bundle(model_id: str, model_type: str = "chat") -> SimpleNamespace:
+        route = _route(model_id, "http://cluster.local:8000/v1", "served/m1")
+        return SimpleNamespace(
+            model_id=model_id, model_type=model_type, aliases=("alias",), route=route
+        )
+
+    bundles = {
+        "m1": bundle("m1"),
+        "retired": bundle("retired"),
+        "embedder": bundle("embedder", "embedding"),
+    }
+    services = AppServices(router=SimpleNamespace(routes={}))
+    services.live_routing_table = SimpleNamespace(
+        initial_seed_completed=True,
+        all_bundles=lambda: bundles,
+        is_model_retired=lambda model_id: model_id == "retired",
+    )
+
+    matched = model_queue.gateway_models_by_served_name(services, "http://cluster.local:8000/x")
+
+    assert matched == {"served/m1": ({"m1"}, {"m1", "alias"})}

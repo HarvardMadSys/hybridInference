@@ -110,6 +110,7 @@ import {
 } from '@/lib/api/config';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { navigateTo } from '@/lib/utils/navigation';
+import { saveFile } from '@/lib/utils/saveFile';
 
 function downloadBackupJson(payload: ConfigBackupPayload): void {
   const datePart = (payload.exported_at ?? new Date().toISOString()).slice(0, 10);
@@ -118,17 +119,7 @@ function downloadBackupJson(payload: ConfigBackupPayload): void {
   const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], {
     type: 'application/json',
   });
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  if (typeof URL.revokeObjectURL === 'function') {
-    URL.revokeObjectURL(url);
-  }
+  saveFile(filename, blob);
 }
 
 /** One `domain:name` label from the backup API, as a dialog lists it. */
@@ -252,6 +243,7 @@ export function useConfigurationEditor({
   excludeCategories,
   sections = NO_SPLITS,
   labelOf,
+  onRestored,
 }: {
   initialMissingOnly?: boolean;
   /**
@@ -271,6 +263,8 @@ export function useConfigurationEditor({
    * shown by its variable's name.
    */
   labelOf?: (entry: ConfigEntry) => string | undefined;
+  /** After a backup was restored: it also replaces what the page holds beside the configuration. */
+  onRestored?: () => void;
 } = {}) {
   const toast = useAccountToast();
   const router = useRouter();
@@ -1025,6 +1019,7 @@ export function useConfigurationEditor({
         setAlertTestResult(null);
         setEmailTestResult(null);
         router.refresh();
+        onRestored?.();
         if (res.immutable_keys_preserved.length > 0) {
           toast.success(
             `Restored configuration (preserved existing ${res.immutable_keys_preserved.join(', ')}).`,
@@ -1152,7 +1147,7 @@ export function ConfigurationNotices({
           <h2 className="text-[13px] font-semibold text-amber-900">Restart pending</h2>
           <p className="mt-1 text-[12px] text-amber-800">
             {config.pending_restart.length === 1 ? 'This setting was' : 'These settings were'} saved
-            but apply only after the backend restarts: <KeyList keys={config.pending_restart} />.
+            but apply only after the gateway restarts: <KeyList keys={config.pending_restart} />.
           </p>
           <div className="mt-3">
             {config.restart_supported ? (

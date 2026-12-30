@@ -50,9 +50,9 @@ from serving.servers.deps import (
 from serving.servers.routers.admin import request_volume
 from serving.servers.routers.admin._common import (
     REQUEST_OUTCOME_FILTERS,
-    _build_histogram,
-    _escape_ilike_substring_term,
     _round_or_none,
+    accounts_named,
+    planned_reads,
     request_source_is_batch,
     require_audited_pool,
     require_db_pool,
@@ -62,7 +62,7 @@ from serving.servers.routers.admin._common import (
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
 from serving.storage import account_rows, admin_view_results, perf_metrics_index
 from serving.storage.pools import DatabaseBusyError
-from serving.storage.utils import coerce_json_object
+from serving.storage.utils import coerce_json_object, like_escape
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -82,15 +82,6 @@ REQUEST_METRIC_WINDOWS: tuple[tuple[str, str, int, int], ...] = (
 )
 
 
-# Inner edges for histogram buckets, passed to width_bucket(x, ARRAY[...]).
-# With N = len(edges), width_bucket returns bucket 0 for x < edges[0]
-# (underflow; ignored here because these metrics are never negative),
-# buckets 1..N-1 for bounded ranges [edges[k-1], edges[k]), and bucket N
-# for the final open-ended overflow bucket [edges[-1], +inf).
-_TOKEN_HISTOGRAM_EDGES: tuple[float, ...] = (0, 32, 128, 512, 2048, 8192, 32768, 131072)
-_LATENCY_HISTOGRAM_EDGES: tuple[float, ...] = (0, 50, 100, 250, 500, 1000, 2500, 5000, 10000)
-_THROUGHPUT_HISTOGRAM_EDGES: tuple[float, ...] = (0, 5, 10, 25, 50, 100, 250, 500, 1000)
-
 # Exact percentiles over a month of logs, and the newest scatter points of each
 # series over 90 days, take seconds to minutes on a production-sized api_logs
 # and need not be fresher than a few minutes; each view shows when its numbers
@@ -107,13 +98,8 @@ _PERFORMANCE_FIRST_WAIT_SECONDS = 20.0
 _PERFORMANCE_RETRY_SECONDS = 120.0
 
 
-def _distribution_from_row(
-    row: Any,
-    prefix: str,
-    edges: tuple[float, ...],
-    bucket_counts: dict[int, int],
-) -> AdminMetricDistribution:
-    """Build a distribution from a stats row + histogram counts dict."""
+def _distribution_from_row(row: Any, prefix: str) -> AdminMetricDistribution:
+    """Build a distribution from a stats row."""
     percentiles = row[f"{prefix}_percentiles"] or ()
     p50, p90, p95, p99 = (*percentiles, None, None, None, None)[:4]
     return AdminMetricDistribution(
@@ -125,13 +111,10 @@ def _distribution_from_row(
         p90=_round_or_none(p90),
         p95=_round_or_none(p95),
         p99=_round_or_none(p99),
-        histogram=_build_histogram(edges, bucket_counts),
     )
 
 
-# Shared CTE prefix used by both the stats query and the histogram query for
-# each window. Defining it once keeps the row filter / throughput derivation in sync
-# so the "histogram sums to count" invariant cannot drift.
+# The rows and derived columns the stats query of each window reads.
 _PERF_METRICS_CTE = f"""
 WITH base AS (
     SELECT
@@ -475,8 +458,7 @@ async def admin_get_request_metrics(
 async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetricsResponse:
     """Return prompt/response length and latency distributions per lookback window.
 
-    For each window, computes percentiles (p50/p90/p95/p99), mean/min/max, count,
-    and a small histogram for:
+    For each window, computes percentiles (p50/p90/p95/p99), mean/min/max and count for:
 
     - prompt_tokens (over rows where prompt_tokens > 0)
     - completion_tokens (over rows where completion_tokens > 0)
@@ -487,130 +469,67 @@ async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetri
 
     Only successful requests (status_code 200-399) are included.
     """
-    token_edges = list(_TOKEN_HISTOGRAM_EDGES)
-    latency_edges = list(_LATENCY_HISTOGRAM_EDGES)
-    throughput_edges = list(_THROUGHPUT_HISTOGRAM_EDGES)
-
     windows: list[AdminPerformanceMetricsWindow] = []
     async with pool.acquire() as conn:
         for key, label, window_minutes, _bucket_minutes in REQUEST_METRIC_WINDOWS:
-            # The count and the histogram read one snapshot, and one NOW(): read
-            # in two, a row committed between them lands in a bucket but not in
-            # the count, and the histogram no longer sums to it.
-            async with conn.transaction(isolation="repeatable_read", readonly=True):
-                # Aggregate stats — one row, one query per window.
-                stats_row = await conn.fetchrow(
-                    _PERF_METRICS_CTE
-                    + """
-                    SELECT
-                        COUNT(*) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_count,
-                        AVG(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_mean,
-                        MIN(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_min,
-                        MAX(prompt_tokens) FILTER (
-                            WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                        ) AS pt_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY prompt_tokens)
-                            FILTER (WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0)
-                            AS pt_percentiles,
+            # Aggregate stats — one row, one query per window.
+            stats_row = await conn.fetchrow(
+                _PERF_METRICS_CTE
+                + """
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_count,
+                    AVG(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_mean,
+                    MIN(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_min,
+                    MAX(prompt_tokens) FILTER (
+                        WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
+                    ) AS pt_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY prompt_tokens)
+                        FILTER (WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0)
+                        AS pt_percentiles,
 
-                        COUNT(*) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_count,
-                        AVG(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_mean,
-                        MIN(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_min,
-                        MAX(completion_tokens) FILTER (
-                            WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                        ) AS ct_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY completion_tokens)
-                            FILTER (WHERE completion_tokens IS NOT NULL AND completion_tokens > 0)
-                            AS ct_percentiles,
+                    COUNT(*) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_count,
+                    AVG(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_mean,
+                    MIN(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_min,
+                    MAX(completion_tokens) FILTER (
+                        WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
+                    ) AS ct_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY completion_tokens)
+                        FILTER (WHERE completion_tokens IS NOT NULL AND completion_tokens > 0)
+                        AS ct_percentiles,
 
-                        COUNT(*) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_count,
-                        AVG(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_mean,
-                        MIN(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_min,
-                        MAX(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY ttft_ms)
-                            FILTER (WHERE ttft_ms IS NOT NULL) AS tt_percentiles,
+                    COUNT(*) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_count,
+                    AVG(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_mean,
+                    MIN(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_min,
+                    MAX(ttft_ms) FILTER (WHERE ttft_ms IS NOT NULL) AS tt_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY ttft_ms)
+                        FILTER (WHERE ttft_ms IS NOT NULL) AS tt_percentiles,
 
-                        COUNT(*) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_count,
-                        AVG(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_mean,
-                        MIN(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_min,
-                        MAX(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_max,
-                        percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
-                            WITHIN GROUP (ORDER BY throughput_tps)
-                            FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles
-                    FROM derived
-                    """,
-                    window_minutes,
-                )
-
-                # Histogram counts — one row per (metric, bucket).
-                hist_rows = await conn.fetch(
-                    _PERF_METRICS_CTE
-                    + """
-                    SELECT 'prompt_tokens' AS metric,
-                           width_bucket(prompt_tokens::float, $2::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE prompt_tokens IS NOT NULL AND prompt_tokens > 0
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'completion_tokens' AS metric,
-                           width_bucket(completion_tokens::float, $2::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE completion_tokens IS NOT NULL AND completion_tokens > 0
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'ttft_ms' AS metric,
-                           width_bucket(ttft_ms, $3::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE ttft_ms IS NOT NULL
-                    GROUP BY bucket
-                    UNION ALL
-                    SELECT 'throughput_tps' AS metric,
-                           width_bucket(throughput_tps, $4::float[]) AS bucket,
-                           COUNT(*) AS cnt
-                    FROM derived
-                    WHERE throughput_tps IS NOT NULL
-                    GROUP BY bucket
-                    """,
-                    window_minutes,
-                    token_edges,
-                    latency_edges,
-                    throughput_edges,
-                )
-
-            histograms: dict[str, dict[int, int]] = {
-                "prompt_tokens": {},
-                "completion_tokens": {},
-                "ttft_ms": {},
-                "throughput_tps": {},
-            }
-            for row in hist_rows:
-                metric = row["metric"]
-                bucket = int(row["bucket"] or 0)
-                cnt = int(row["cnt"] or 0)
-                # width_bucket can return 0 for negative values; for token
-                # metrics this can't happen (filtered to > 0), but for throughput_tps
-                # we already clamped. Fold any underflow into bucket 1 just
-                # in case so that sum(histogram) == count holds.
-                target = bucket if bucket >= 1 else 1
-                histograms[metric][target] = histograms[metric].get(target, 0) + cnt
+                    COUNT(*) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_count,
+                    AVG(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_mean,
+                    MIN(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_min,
+                    MAX(throughput_tps) FILTER (WHERE throughput_tps IS NOT NULL) AS tp_max,
+                    percentile_cont(ARRAY[0.5, 0.9, 0.95, 0.99]::float8[])
+                        WITHIN GROUP (ORDER BY throughput_tps)
+                        FILTER (WHERE throughput_tps IS NOT NULL) AS tp_percentiles
+                FROM derived
+                """,
+                window_minutes,
+            )
 
             # `stats_row` is always non-None: an aggregate SELECT without
             # GROUP BY returns exactly one row even when `derived` is empty.
@@ -618,18 +537,10 @@ async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetri
                 key=key,
                 label=label,
                 window_minutes=window_minutes,
-                prompt_tokens=_distribution_from_row(
-                    stats_row, "pt", _TOKEN_HISTOGRAM_EDGES, histograms["prompt_tokens"]
-                ),
-                completion_tokens=_distribution_from_row(
-                    stats_row, "ct", _TOKEN_HISTOGRAM_EDGES, histograms["completion_tokens"]
-                ),
-                ttft_ms=_distribution_from_row(
-                    stats_row, "tt", _LATENCY_HISTOGRAM_EDGES, histograms["ttft_ms"]
-                ),
-                throughput_tps=_distribution_from_row(
-                    stats_row, "tp", _THROUGHPUT_HISTOGRAM_EDGES, histograms["throughput_tps"]
-                ),
+                prompt_tokens=_distribution_from_row(stats_row, "pt"),
+                completion_tokens=_distribution_from_row(stats_row, "ct"),
+                ttft_ms=_distribution_from_row(stats_row, "tt"),
+                throughput_tps=_distribution_from_row(stats_row, "tp"),
             )
             windows.append(window)
 
@@ -657,10 +568,9 @@ async def _get_cached_performance_metrics(
 async def warm_performance_caches(pool: asyncpg.Pool) -> None:
     """Prepare Routing → Performance's cached views before the first admin asks.
 
-    First the admin views' background indexes on api_logs -- the performance
-    distributions' covering index and the request lists' source index -- each
-    built concurrently if missing: minutes on a large api_logs, during which
-    the stored results are served. Then each view, one after the other, so a
+    First build any missing admin indexes on api_logs concurrently. This can
+    take minutes on a large table, during which the stored results are served.
+    Then refresh each view, one after the other, so a
     starting gateway adds one heavy scan at a time. A failure is logged and
     left to the next start; the views work without the indexes, only slower.
     """
@@ -741,6 +651,7 @@ async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
                     ttft_ms,
                     cache_read_tokens,
                     timestamp,
+                    id,
                     ROW_NUMBER() OVER (
                         PARTITION BY
                             model_id, provider,
@@ -759,30 +670,27 @@ async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
                   AND status_code BETWEEN 200 AND 399
                   AND stream = TRUE
             )
-            SELECT model_id, provider, prompt_tokens, ttft_ms,
-                   cache_read_tokens, timestamp
+            SELECT model_id, provider,
+                   array_agg(prompt_tokens ORDER BY timestamp DESC, id DESC) AS prompt_tokens,
+                   array_agg(ttft_ms ORDER BY timestamp DESC, id DESC) AS ttft_ms,
+                   array_agg(cache_read_tokens > 0 ORDER BY timestamp DESC, id DESC) AS cache_hit,
+                   array_agg(timestamp ORDER BY timestamp DESC, id DESC) AS timestamp
             FROM ranked
             WHERE rn <= 1000
-            ORDER BY model_id, provider, timestamp DESC
+            GROUP BY model_id, provider
+            ORDER BY model_id, provider
             """
         )
 
-    by_pair: dict[tuple[str, str], list[AdminTtftScatterPoint]] = {}
+    models = []
     for row in rows:
-        key = (row["model_id"], row["provider"])
-        cache_read = row["cache_read_tokens"]
-        point = AdminTtftScatterPoint(
-            prompt_tokens=int(row["prompt_tokens"]),
-            ttft_ms=int(row["ttft_ms"]),
-            cache_hit=None if cache_read is None else cache_read > 0,
-            timestamp=row["timestamp"],
+        columns = (row["prompt_tokens"], row["ttft_ms"], row["cache_hit"], row["timestamp"])
+        points = list(map(AdminTtftScatterPoint, *columns))
+        models.append(
+            AdminTtftScatterModel(model_id=row["model_id"], provider=row["provider"], points=points)
         )
-        by_pair.setdefault(key, []).append(point)
-
-    models = [
-        AdminTtftScatterModel(model_id=model_id, provider=provider, points=points)
-        for (model_id, provider), points in by_pair.items()
-    ]
+        # A series is thousands of points: let requests in between two of them.
+        await asyncio.sleep(0)
     models.sort(key=lambda m: len(m.points), reverse=True)
 
     return AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=models)
@@ -811,9 +719,10 @@ def _definition(*parts: Any) -> str:
 class _StoredView(Generic[_ResponseT]):
     """A view's result in ``admin_view_results``; keyed by the database pool."""
 
-    def __init__(self, name: str, model: type[_ResponseT], definition: str) -> None:
+    def __init__(self, name: str, model: type[_ResponseT], items: str, definition: str) -> None:
         self.name = name
         self.model = model
+        self.items = items  # the response's list field
         self.definition = definition
 
     async def generation(self, pool: asyncpg.Pool) -> int:
@@ -836,11 +745,21 @@ class _StoredView(Generic[_ResponseT]):
     async def write(
         self, pool: asyncpg.Pool, value: _ResponseT, computed_at: datetime, generation: int
     ) -> bool:
-        # The served state (refreshing, refresh_error) is the request's, not the result's.
-        payload = value.model_dump(mode="json", exclude={"refreshing", "refresh_error"})
+        payload = await asyncio.to_thread(self._encode, value)
         return await admin_view_results.write(
             pool, self.name, self.definition, payload, computed_at, generation
         )
+
+    def _encode(self, value: _ResponseT) -> str:
+        """The result as JSON, for a worker thread: the scatter is megabytes.
+
+        One item at a time, as pydantic holds the interpreter lock, and so the
+        event loop, for as long as one call takes.
+        """
+        # The served state (refreshing, refresh_error) is the request's, not the result's.
+        rest = value.model_dump_json(exclude={"refreshing", "refresh_error", self.items})
+        items = ",".join([item.model_dump_json() for item in getattr(value, self.items)])
+        return f'{rest[:-1]},"{self.items}":[{items}]}}'
 
 
 PERFORMANCE_METRICS: RefreshingResult[AdminPerformanceMetricsResponse] = RefreshingResult(
@@ -851,13 +770,11 @@ PERFORMANCE_METRICS: RefreshingResult[AdminPerformanceMetricsResponse] = Refresh
     store=_StoredView(
         "performance_metrics",
         AdminPerformanceMetricsResponse,
+        "windows",
         _definition(
             _load_performance_metrics,
             _PERF_METRICS_CTE,
             REQUEST_METRIC_WINDOWS,
-            _TOKEN_HISTOGRAM_EDGES,
-            _LATENCY_HISTOGRAM_EDGES,
-            _THROUGHPUT_HISTOGRAM_EDGES,
             AdminPerformanceMetricsResponse,
         ),
     ),
@@ -870,6 +787,7 @@ TTFT_SCATTER: RefreshingResult[AdminTtftScatterResponse] = RefreshingResult(
     store=_StoredView(
         "ttft_scatter",
         AdminTtftScatterResponse,
+        "models",
         _definition(_load_ttft_scatter, AdminTtftScatterResponse),
     ),
 )
@@ -878,7 +796,7 @@ TTFT_SCATTER: RefreshingResult[AdminTtftScatterResponse] = RefreshingResult(
 def _build_recent_requests_filters(
     *,
     days: int,
-    user_id: str | None = None,
+    user_ids: tuple[str, ...] | None = None,
     account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
@@ -890,14 +808,14 @@ def _build_recent_requests_filters(
     batch_id: str | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
-) -> tuple[list[str], list[Any], bool]:
+) -> tuple[list[str], list[Any]]:
     """Build the WHERE clauses + bind params shared by the Recent Requests views.
 
-    Returns ``(clauses, params, needs_user_join)``. Placeholders are numbered
-    from ``$1`` in the returned param order, so a caller can append its own
-    params (LIMIT/OFFSET, a group cap) after these. ``needs_user_join`` is True
-    when a clause references the joined ``users`` row — api_logs is high-volume,
-    so callers skip that join whenever no predicate needs it.
+    Returns ``(clauses, params)``. Placeholders are numbered from ``$1`` in the
+    returned param order, so a caller can append its own params (LIMIT/OFFSET, a
+    group cap) after these. *user_ids* is a typed user search, resolved by
+    :func:`accounts_named`: every clause is on ``api_logs`` alone, so no caller
+    joins ``users`` to filter this high-volume table.
 
     The list view and the per-route performance summary run over the same rows,
     so both build their filters here: a predicate added for one can't silently
@@ -908,7 +826,6 @@ def _build_recent_requests_filters(
     clauses: list[str] = []
     params: list[Any] = [days]
     clauses.append(f"l.timestamp >= NOW() - make_interval(days => ${len(params)}::int)")
-    needs_user_join = False
 
     # A stretch inside the lookback, half-open like a volume card's bar: the bar
     # an admin clicks lists the requests it counted.
@@ -919,28 +836,14 @@ def _build_recent_requests_filters(
         params.append(end_time)
         clauses.append(f"l.timestamp < ${len(params)}")
 
-    if user_id:
-        # Substring match across the user id and the joined user's name, email
-        # and login name (the first-run administrator has no email) so admins
-        # can search by any of the identifiers shown in the table, not just an
-        # exact user id. Matching runs server-side across the full lookback
-        # window, so it isn't limited to the current page of results.
-        params.append(_escape_ilike_substring_term(user_id))
-        idx = len(params)
-        login_name = "u.login_name"
-        clauses.append(
-            f"(l.user_id ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.user_name ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.email ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR {login_name} ILIKE '%' || ${idx} || '%' ESCAPE '\\')"
-        )
-        needs_user_join = True
+    if user_ids is not None:
+        params.append(user_ids)
+        clauses.append(f"l.user_id = ANY(${len(params)}::text[])")
 
     if account_id:
-        # Exact, unlike the substring search above: one account's requests, as
-        # Admin → Users lists them for the account it shows. A range of
-        # ``idx_api_logs_user_cost``, where the search can use no index and
-        # reads every account's rows of the lookback until it has a page.
+        # One account's requests, as Admin → Users lists them for the account it
+        # shows, not every account the typed search above names. A range of
+        # ``idx_api_logs_user_cost``.
         params.append(account_id)
         clauses.append(f"l.user_id = ${len(params)}")
 
@@ -949,8 +852,8 @@ def _build_recent_requests_filters(
         # a session id is an identifier a caller either has or does not, and the
         # column carries the ``(session_id, timestamp DESC)`` index that makes
         # "the rest of this conversation" a cheap lookup rather than a scan of
-        # the whole lookback window. Substring matching it, as the user filter
-        # does, would forfeit both.
+        # the whole lookback window. Substring matching it, as the model filter
+        # below does, would forfeit both.
         params.append(session_id)
         clauses.append(f"l.session_id = ${len(params)}")
 
@@ -960,7 +863,7 @@ def _build_recent_requests_filters(
         params.append(model_id)
         clauses.append(f"l.model_id = ${len(params)}")
     elif model_id:
-        params.append(_escape_ilike_substring_term(model_id))
+        params.append(like_escape(model_id))
         clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     if status_code is not None:
@@ -999,7 +902,7 @@ def _build_recent_requests_filters(
         params.append(batch_id)
         clauses.append(f"l.batch_job_id = ${len(params)}")
 
-    return clauses, params, needs_user_join
+    return clauses, params
 
 
 def _lookback_reaching(days: int, start_time: datetime | None, end_time: datetime | None) -> int:
@@ -1025,18 +928,15 @@ def _lookback_reaching(days: int, start_time: datetime | None, end_time: datetim
 async def _count_recent_requests(pool: Any, count_sql: str, params: list[Any]) -> int | None:
     """Count the rows *count_sql* matches, or None once the budget runs out.
 
-    In a transaction only so ``SET LOCAL`` limits the timeout to this statement
-    and the connection returns to the pool without it.
+    ``SET LOCAL`` limits the timeout to the transaction of :func:`planned_reads`,
+    so the connection returns to the pool without it.
     """
-    async with pool.acquire() as conn:
-        try:
-            async with conn.transaction():
-                await conn.execute(
-                    f"SET LOCAL statement_timeout = {_RECENT_REQUESTS_COUNT_BUDGET_MS}"
-                )
-                row = await conn.fetchrow(count_sql, *params)
-        except asyncpg.QueryCanceledError:
-            return None
+    try:
+        async with planned_reads(pool) as conn:
+            await conn.execute(f"SET LOCAL statement_timeout = {_RECENT_REQUESTS_COUNT_BUDGET_MS}")
+            row = await conn.fetchrow(count_sql, *params)
+    except asyncpg.QueryCanceledError:
+        return None
     return int(row["total"] or 0) if row else 0
 
 
@@ -1112,9 +1012,9 @@ async def admin_list_recent_requests(
     offset = max(0, offset)
     days = _lookback_reaching(max(1, min(days, 90)), start_time, end_time)
 
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         account_id=account_id,
         session_id=session_id,
         model_id=model_id,
@@ -1138,17 +1038,13 @@ async def admin_list_recent_requests(
     # the order forced, a filter few of a busy account's rows match would read
     # all of its rows of the lookback to find them, and an exact session or
     # batch has a narrower index of its own.
-    account_range, _, _ = _build_recent_requests_filters(
+    account_range, _ = _build_recent_requests_filters(
         days=days, account_id=account_id, start_time=start_time, end_time=end_time
     )
     by_account = bool(account_id) and where_clauses == account_range
     order_sql = account_rows.newest_first("l") if by_account else "l.timestamp DESC"
 
-    # Only join users when a filter needs it — u.user_name/u.email are only
-    # referenced by the user predicate, and api_logs is high-volume so the join
-    # is worth avoiding otherwise.
-    count_join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
-    count_sql = f"SELECT COUNT(*) as total FROM api_logs l {count_join_sql}{where_sql}"
+    count_sql = f"SELECT COUNT(*) as total FROM api_logs l {where_sql}"
     count_key: _RecentRequestsCountKey = (id(pool), count_sql, tuple(params))
     cached = (
         None
@@ -1207,9 +1103,10 @@ async def admin_list_recent_requests(
             """
 
     async def _fetch_page() -> list[Any]:
-        async with pool.acquire() as conn:
-            if not by_account:
+        if not by_account:
+            async with planned_reads(pool) as conn:
                 return await conn.fetch(page_sql, *params, limit + 1, offset)
+        async with pool.acquire() as conn:
             try:
                 async with conn.transaction(readonly=True):
                     await conn.execute(_ACCOUNT_PAGE_READ_SETTINGS)
@@ -1329,9 +1226,9 @@ async def _load_request_perf_breakdown(
     were measured on: a route whose TTFT is high because its prompts are long
     shows both.
     """
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1342,7 +1239,6 @@ async def _load_request_perf_breakdown(
     where_clauses.append("l.status_code BETWEEN 200 AND 399")
     where_clauses.append("l.stream = TRUE")
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     # Fetch one extra group so a capped result can be reported as truncated
     # rather than silently passing for the whole picture. Postgres placeholders
     # are 1-based, so the cap binds as $(len(params) + 1) — appended after the
@@ -1350,7 +1246,7 @@ async def _load_request_perf_breakdown(
     group_limit_idx = len(params) + 1
     params.append(_PERF_BREAKDOWN_MAX_GROUPS + 1)
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1379,7 +1275,7 @@ async def _load_request_perf_breakdown(
                         THEN l.completion_tokens::float
                     END AS output_tokens
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             )
             SELECT
                 served_model,
@@ -1607,9 +1503,9 @@ async def _load_request_offloads(
     those, leaving client disconnects and "model queued" answers out as the
     table's outcome filter does.
     """
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1617,10 +1513,9 @@ async def _load_request_offloads(
         batch_id=batch_id,
     )
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     failed_sql = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1634,7 +1529,7 @@ async def _load_request_offloads(
                     NULLIF(l.metadata->>'offload', '') AS reason,
                     {failed_sql} AS failed
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             ),
             grouped AS (
                 SELECT
@@ -1861,9 +1756,9 @@ async def _load_request_perf_trend(
     # One clock for the WHERE bound and the grid, so the grid's first slot is the
     # bucket the window's oldest row floors into.
     now = datetime.now(UTC)
-    where_clauses, params, needs_user_join = _build_recent_requests_filters(
+    where_clauses, params = _build_recent_requests_filters(
         days=days,
-        user_id=user_id,
+        user_ids=await accounts_named(pool, user_id),
         session_id=session_id,
         model_id=model_id,
         request_type=request_type,
@@ -1886,7 +1781,6 @@ async def _load_request_perf_trend(
             f"COALESCE(NULLIF(l.served_endpoint_id, ''), l.provider) = ${len(params)}"
         )
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     bucket_idx = len(params) + 1
     params.append(bucket_minutes * 60)
     series_idx = len(params) + 1
@@ -1894,7 +1788,7 @@ async def _load_request_perf_trend(
     # the whole picture.
     params.append(_PERF_TREND_MAX_SERIES + 1)
 
-    async with pool.acquire() as conn:
+    async with planned_reads(pool) as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1911,7 +1805,7 @@ async def _load_request_perf_trend(
                     END AS ttft_ms,
                     {_DECODE_THROUGHPUT_SQL} AS throughput_tps
                 FROM api_logs l
-                {join_sql}{where_sql}
+                {where_sql}
             ),
             totals AS (
                 SELECT served_model, served_endpoint, COUNT(*) AS total

@@ -50,7 +50,7 @@ from serving.storage.batch_webhook_store import BatchWebhookStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
-pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
+pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio(loop_scope="module")]
 
 _PRICING = {
     "prompt": "1",
@@ -151,7 +151,7 @@ class _Embed(BaseAdapter):
         }
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def pool():
     pool = await postgres.create_pool(min_size=2, max_size=16)
     try:
@@ -182,7 +182,7 @@ async def _make_user(
     return {"user_id": user_id, "key_hash": key_hash, "role": role}
 
 
-@pytest_asyncio.fixture
+@pytest_asyncio.fixture(loop_scope="module")
 async def users(pool):
     op_store = PostgresOperationalStore(pool)
     made = {
@@ -215,8 +215,9 @@ def settings(monkeypatch) -> dict[str, str]:
     return values
 
 
-@pytest_asyncio.fixture
-async def gateway(pool, users, settings):
+@pytest_asyncio.fixture(loop_scope="module")
+async def console_gateway(pool, users, settings):
+    """The console HTTP surface on Postgres without background BatchScheduler workers."""
     suffix = uuid.uuid4().hex[:6]
     chat = _Chat(f"bcc-chat-{suffix}", max_output=2048)
     other = _Chat(f"bcc-other-{suffix}")
@@ -281,44 +282,52 @@ async def gateway(pool, users, settings):
     for module in (batches, files, batch_console, batch_console_create):
         app.include_router(module.router)
 
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://gw.test") as client:
+        yield type(
+            "Gateway",
+            (),
+            {
+                "app": app,
+                "services": services,
+                "client": client,
+                "chat": chat,
+                "other": other,
+                "bare": bare,
+                "top_p_only": top_p_only,
+                "embed": embed,
+                "alias": f"bcc-alias-{suffix}",
+                "store": store,
+                "files": services.batch_file_store,
+                "pool": pool,
+                "users": users,
+                "settings": settings,
+            },
+        )
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def gateway(console_gateway):
+    """The console HTTP surface plus two live BatchScheduler workers."""
     workers: list[BatchScheduler] = []
     for name in ("one", "two"):
         worker = BatchScheduler(
-            app=app,
-            services=services,
-            store=store,
-            limits=services.batch_model_limits,
-            file_store=services.batch_file_store,
-            webhook_store=services.batch_webhook_store,
+            app=console_gateway.app,
+            services=console_gateway.services,
+            store=console_gateway.store,
+            limits=console_gateway.services.batch_model_limits,
+            file_store=console_gateway.files,
+            webhook_store=console_gateway.services.batch_webhook_store,
             decrypt_secret=decrypt_api_key,
             worker_id=f"{name}-{uuid.uuid4().hex[:6]}",
             timings=_TIMINGS,
         )
         worker.start()
         workers.append(worker)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://gw.test") as client:
-        try:
-            yield type(
-                "Gateway",
-                (),
-                {
-                    "client": client,
-                    "chat": chat,
-                    "other": other,
-                    "bare": bare,
-                    "top_p_only": top_p_only,
-                    "embed": embed,
-                    "alias": f"bcc-alias-{suffix}",
-                    "store": store,
-                    "files": services.batch_file_store,
-                    "pool": pool,
-                    "users": users,
-                    "settings": settings,
-                },
-            )
-        finally:
-            for worker in workers:
-                await worker.stop()
+    try:
+        yield console_gateway
+    finally:
+        for worker in workers:
+            await worker.stop()
 
 
 def session(user: dict[str, Any]) -> dict[str, str]:
@@ -573,8 +582,8 @@ async def test_with_no_window_a_console_batch_never_expires_and_still_runs(gatew
         del gw.settings["BATCH_COMPLETION_WINDOW_HOURS"]
 
 
-async def test_a_file_without_urls_is_identified_from_its_shape(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_file_without_urls_is_identified_from_its_shape(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(
         gw, alice, jsonl([embed_row(f"d-{i}", gw.embed.config.id, url=False) for i in range(3)])
     )
@@ -681,8 +690,8 @@ async def test_embeddings_keep_their_dimensions_and_take_no_text_parameters(gate
 # -- A6, A9: strict checks, with useful errors and no prompt echoed ----------------------
 
 
-async def test_every_problem_is_reported_by_line_and_nothing_is_created(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_every_problem_is_reported_by_line_and_nothing_is_created(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     model = gw.chat.config.id
     good = json.dumps(chat_row("ok-1", model))
     rows = [
@@ -769,8 +778,8 @@ async def test_every_problem_is_reported_by_line_and_nothing_is_created(gateway)
 # -- A7, A25: one type per file; a choice only fills in what is missing ------------------
 
 
-async def test_types_are_never_mixed_and_a_choice_never_overrides_the_file(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_types_are_never_mixed_and_a_choice_never_overrides_the_file(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     chat, embed = gw.chat.config.id, gw.embed.config.id
 
     mixed = await upload(
@@ -828,8 +837,8 @@ async def test_types_are_never_mixed_and_a_choice_never_overrides_the_file(gatew
 # -- A8, A10, A11 and the account's own model access -------------------------------------
 
 
-async def test_an_unavailable_or_mixed_model_needs_one_explicit_model(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_an_unavailable_or_mixed_model_needs_one_explicit_model(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     rows = [
         chat_row("m-1", "retired-model"),
         chat_row("m-2", gw.chat.config.id),
@@ -848,8 +857,8 @@ async def test_an_unavailable_or_mixed_model_needs_one_explicit_model(gateway):
     assert fixed["valid"] is True, fixed["errors"]
 
 
-async def test_aliases_are_pinned_and_a_changed_resolution_is_refused(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_aliases_are_pinned_and_a_changed_resolution_is_refused(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(
         gw, alice, jsonl([chat_row("a-1", gw.alias), chat_row("a-2", gw.chat.config.id)])
     )
@@ -885,8 +894,8 @@ async def test_aliases_are_pinned_and_a_changed_resolution_is_refused(gateway):
     )
 
 
-async def test_a_disabled_or_hidden_model_is_refused_like_an_unknown_one(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_disabled_or_hidden_model_is_refused_like_an_unknown_one(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     disabled = gw.other.config.id
     await gw.users["op_store"].set_user_preference(alice["user_id"], "disabled_models", [disabled])
     from_file = await upload(gw, alice, jsonl([chat_row("d-1", disabled)]))
@@ -917,11 +926,11 @@ async def test_a_disabled_or_hidden_model_is_refused_like_an_unknown_one(gateway
     assert (await preflight(gw, bob, bob_file["id"])).json()["valid"] is True
 
 
-async def test_the_check_reads_model_access_as_the_run_key_does(gateway):
+async def test_the_check_reads_model_access_as_the_run_key_does(console_gateway):
     # The key a batch runs under may narrow the account's models (its own
     # allowlist, its project's). The check and the model list read the
     # account's alone, so they passed a model the submission then refused.
-    gw, alice = gateway, gateway.users["alice"]
+    gw, alice = console_gateway, console_gateway.users["alice"]
     async with gw.pool.acquire() as conn:
         await conn.execute(
             "UPDATE api_keys SET allowed_models = $2 WHERE key_hash = $1",
@@ -944,8 +953,8 @@ async def test_the_check_reads_model_access_as_the_run_key_does(gateway):
             )
 
 
-async def test_access_lost_after_the_preflight_refuses_the_submission(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_access_lost_after_the_preflight_refuses_the_submission(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(gw, alice, jsonl([chat_row("r-1", gw.other.config.id)]))
     report = (await preflight(gw, alice, source["id"])).json()
     assert report["valid"] is True
@@ -957,8 +966,8 @@ async def test_access_lost_after_the_preflight_refuses_the_submission(gateway):
     assert await jobs_of(gw, alice) == []
 
 
-async def test_max_tokens_and_temperature_overrides_follow_the_model_limits(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_max_tokens_and_temperature_overrides_follow_the_model_limits(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(gw, alice, jsonl([chat_row("l-1", gw.chat.config.id)]))
     over = (await preflight(gw, alice, source["id"], overrides={"max_tokens": 4096})).json()
     assert [(e["field"]) for e in over["errors"]] == ["overrides.max_tokens"]
@@ -973,8 +982,12 @@ async def test_max_tokens_and_temperature_overrides_follow_the_model_limits(gate
 # -- A12, A13: the run credential, quota and role ----------------------------------------
 
 
-async def test_the_run_credential_is_the_confirmed_active_key(gateway):
-    gw, alice, nokey = gateway, gateway.users["alice"], gateway.users["nokey"]
+async def test_the_run_credential_is_the_confirmed_active_key(console_gateway):
+    gw, alice, nokey = (
+        console_gateway,
+        console_gateway.users["alice"],
+        console_gateway.users["nokey"],
+    )
 
     # No key: upload and preflight work; submitting is refused, and no key is created.
     source = await upload(gw, nokey, jsonl([chat_row("k-1", gw.chat.config.id)]))
@@ -1048,8 +1061,8 @@ async def test_a_revoked_key_fails_an_unfinished_batch(gateway):
     assert done["request_counts"]["completed"] >= 1
 
 
-async def test_zero_quota_still_uploads_and_checks_but_does_not_submit(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_zero_quota_still_uploads_and_checks_but_does_not_submit(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     await gw.users["op_store"].update_key(alice["user_id"], quota_daily_cost_usd=Decimal("0"))
     source = await upload(gw, alice, jsonl([chat_row("z-1", gw.chat.config.id)]))
     report = (await preflight(gw, alice, source["id"])).json()
@@ -1059,8 +1072,8 @@ async def test_zero_quota_still_uploads_and_checks_but_does_not_submit(gateway):
     assert await jobs_of(gw, alice) == []
 
 
-async def test_a_spent_monthly_quota_is_named_in_the_refusal(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_spent_monthly_quota_is_named_in_the_refusal(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     await gw.users["op_store"].update_key(alice["user_id"], quota_monthly_cost_usd=Decimal("0"))
     source = await upload(gw, alice, jsonl([chat_row("mq-1", gw.chat.config.id)]))
     report = (await preflight(gw, alice, source["id"])).json()
@@ -1135,8 +1148,8 @@ def _create_args(user, source, derived, *, key: str | None = None) -> dict[str, 
     }
 
 
-async def test_a_source_deleted_first_refuses_the_create_and_leaves_nothing_usable(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_source_deleted_first_refuses_the_create_and_leaves_nothing_usable(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     payload = jsonl([chat_row("s-1", gw.chat.config.id)])
     source = await upload(gw, alice, payload)
     derived = await _derived_for(gw, alice, source["id"], payload)
@@ -1168,7 +1181,7 @@ async def test_a_source_deleted_first_refuses_the_create_and_leaves_nothing_usab
     assert all(row["status"] != "ready" for row in await derived_of(gw, report_source["id"]))
 
 
-async def test_the_create_lock_holds_off_a_deletion_that_key_share_would_not(gateway):
+async def test_the_create_lock_holds_off_a_deletion_that_key_share_would_not(console_gateway):
     """The console's source lock serializes with a deletion; the public pin does not.
 
     Decided by PostgreSQL, not by timing: with the pin a public create takes
@@ -1177,7 +1190,7 @@ async def test_the_create_lock_holds_off_a_deletion_that_key_share_would_not(gat
     the deletion's backend as blocked by the holder (``pg_blocking_pids``),
     and the deletion finishes once the lock is released.
     """
-    gw, alice = gateway, gateway.users["alice"]
+    gw, alice = console_gateway, console_gateway.users["alice"]
 
     async def blocked_by(holder_pid: int) -> bool:
         async with gw.pool.acquire() as probe:
@@ -1359,8 +1372,8 @@ async def test_provisional_and_orphaned_copies_are_collected(pool, users):
     assert left == 0
 
 
-async def test_the_public_api_refuses_a_derived_copy_as_input(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_the_public_api_refuses_a_derived_copy_as_input(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(gw, alice, jsonl([chat_row("u-1", gw.chat.config.id, url=False)]))
     report = (await preflight(gw, alice, source["id"])).json()
     batch = (await submit(gw, alice, await submission(gw, alice, source, report))).json()
@@ -1384,8 +1397,8 @@ async def test_the_public_api_refuses_a_derived_copy_as_input(gateway):
 # -- A15, A16, findings 1 and 2: one submission, one batch --------------------------------
 
 
-async def test_a_submission_key_creates_one_batch_however_often_it_is_sent(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_submission_key_creates_one_batch_however_often_it_is_sent(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(
         gw, alice, jsonl([chat_row(f"i-{i}", gw.chat.config.id) for i in range(3)])
     )
@@ -1426,8 +1439,8 @@ async def test_a_submission_key_creates_one_batch_however_often_it_is_sent(gatew
     assert len(await jobs_of(gw, alice)) == 2
 
 
-async def test_a_replay_is_answered_even_when_the_active_cap_is_full(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_replay_is_answered_even_when_the_active_cap_is_full(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     gw.settings["BATCH_MAX_ACTIVE_PER_USER"] = "1"
     gw.chat.gate = asyncio.Event()  # keeps the first batch active
     try:
@@ -1602,8 +1615,8 @@ async def test_another_user_or_an_administrator_finds_nothing_of_alices(gateway)
 # -- A3, A23: what can be copied ---------------------------------------------------------
 
 
-async def test_api_batches_are_copied_by_input_method_and_type(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_api_batches_are_copied_by_input_method_and_type(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     api = {"Authorization": f"Bearer api-{alice['user_id']}"}
     body, content_type = multipart(jsonl([chat_row("api-1", gw.chat.config.id)]))
     uploaded = await gw.client.post(
@@ -1644,8 +1657,8 @@ async def test_api_batches_are_copied_by_input_method_and_type(gateway):
 # -- A21, A22: the switch, and the public API as it was ----------------------------------
 
 
-async def test_batch_enabled_off_hides_every_console_create_route(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_batch_enabled_off_hides_every_console_create_route(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     source = await upload(gw, alice, jsonl([chat_row("off-1", gw.chat.config.id)]))
     gw.settings["BATCH_ENABLED"] = "0"
     try:
@@ -1711,8 +1724,8 @@ async def test_the_public_api_still_accepts_what_the_console_refuses(gateway):
 # -- review round 2: limits, numbers, capabilities, copy eligibility, expiry under a lock ---
 
 
-async def test_a_huge_integer_is_a_row_error_not_a_server_error(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_huge_integer_is_a_row_error_not_a_server_error(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     row = json.dumps(chat_row("big-1", gw.chat.config.id)).replace(
         '"messages"', '"max_tokens": ' + "9" * 5000 + ', "messages"', 1
     )
@@ -1740,8 +1753,8 @@ async def test_a_huge_integer_is_a_row_error_not_a_server_error(gateway):
     assert await jobs_of(gw, alice) == []
 
 
-async def test_a_model_declaring_no_sampling_parameter_takes_no_override(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_model_declaring_no_sampling_parameter_takes_no_override(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     catalog = {m["id"]: m for m in (await context(gw, alice))["models"]["chat"]}
     assert catalog[gw.bare.config.id]["supported_sampling_parameters"] == []
     source = await upload(gw, alice, jsonl([chat_row("s-1", gw.chat.config.id)]))
@@ -1766,8 +1779,8 @@ async def test_a_model_declaring_no_sampling_parameter_takes_no_override(gateway
     assert report["valid"] is True, report["errors"]
 
 
-async def test_the_stored_file_is_held_to_the_file_size_limit_after_it_grows(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_the_stored_file_is_held_to_the_file_size_limit_after_it_grows(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     gw.settings["BATCH_MAX_BODY_MB"] = "1"
     try:
         # Below 1 MiB as uploaded; every line gains a url and method when stored.
@@ -1808,8 +1821,8 @@ async def test_the_stored_file_is_held_to_the_file_size_limit_after_it_grows(gat
         del gw.settings["BATCH_MAX_BODY_MB"]
 
 
-async def test_a_copy_must_name_a_batch_the_console_can_copy(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_copy_must_name_a_batch_the_console_can_copy(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     api = {"Authorization": f"Bearer api-{alice['user_id']}"}
     inline = await gw.client.post(
         "/v1/batches", headers=api, json={"requests": [chat_row("api-1", gw.chat.config.id)]}
@@ -1922,8 +1935,8 @@ async def test_a_source_still_live_after_the_wait_is_adopted(pool, users):
     assert isinstance(outcome, dict) and outcome["input_file_id"] == derived["file_id"]
 
 
-async def test_a_full_storage_on_the_buffered_copy_is_a_413_and_leaves_nothing(gateway):
-    gw, alice = gateway, gateway.users["alice"]
+async def test_a_full_storage_on_the_buffered_copy_is_a_413_and_leaves_nothing(console_gateway):
+    gw, alice = console_gateway, console_gateway.users["alice"]
     gw.settings["BATCH_FILES_MAX_TOTAL_MB_PER_USER"] = "1"
     cap = 1024 * 1024
     try:

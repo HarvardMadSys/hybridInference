@@ -12,6 +12,7 @@ from serving.admin.provider_quotas import gather_all
 from serving.audit import AuditActor, AuditTarget
 from serving.config.provider_labels import built_in_display_name_overrides, provider_display_names
 from serving.exceptions import not_model_queued_log_sql
+from serving.routing_runtime.view import ReadOnlyRoutingSnapshot, resolve_readonly_routing_snapshot
 from serving.schemas_admin import (
     AdminProviderQuotasResponse,
     ListRoutableProvidersResponse,
@@ -40,11 +41,11 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin._common import _require_aware_utc, _truncate_hour
-from serving.servers.routewise_rebuild import rebuild_routewise_routers
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/admin")
+logger = get_logger(__name__)
 
 _PROVIDER_STATS_MAX_DAYS = 90
 _PROVIDER_STATS_DEFAULT_DAYS = 7
@@ -110,23 +111,31 @@ async def _disabled_provider_set(op_store) -> set[str]:
 
 def _enumerate_routable_providers(
     router_obj,
+    *,
+    snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> dict[str, tuple[set[str], set[str]]]:
-    """Map each provider label to its (canonical model ids, endpoint ids).
-
-    Iterates the live routing table. Alias model ids share a RouteConfig with
-    their canonical model, so counting by ``canonical_model_id`` avoids double
-    counting aliases.
-    """
+    """Count canonical models and distinct endpoints, including disabled providers."""
     by_provider: dict[str, tuple[set[str], set[str]]] = {}
+
+    def record(provider: str, canonical: str, endpoint_id: str) -> None:
+        if _is_reportable_performance_provider(provider):
+            models, endpoints = by_provider.setdefault(provider, (set(), set()))
+            models.add(canonical)
+            endpoints.add(endpoint_id)
+
+    if snapshot is not None:
+        for model in snapshot.models.values():
+            if model.model_type == "embedding":
+                continue
+            for endpoint in model.active_endpoints:
+                record(endpoint.provider, model.model_id, endpoint.endpoint_id)
+        return by_provider
+
+    # A standalone router can be injected without a published runtime.
     for model_id, route in getattr(router_obj, "routes", {}).items():
         canonical = getattr(route, "canonical_model_id", None) or model_id
         for adapter, _weight in route.adapters:
-            provider = adapter.config.provider
-            if not _is_reportable_performance_provider(provider):
-                continue
-            models, endpoints = by_provider.setdefault(provider, (set(), set()))
-            models.add(canonical)
-            endpoints.add(endpoint_id_for_adapter(adapter))
+            record(adapter.config.provider, canonical, endpoint_id_for_adapter(adapter))
     return by_provider
 
 
@@ -178,13 +187,14 @@ async def admin_list_routable_providers(
 ) -> ListRoutableProvidersResponse:
     """List every provider in the live routing table with its disabled state."""
     disabled = await _disabled_provider_set(op_store)
-    by_provider = _enumerate_routable_providers(services.router)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    by_provider = _enumerate_routable_providers(services.router, snapshot=snapshot)
     # Include disabled providers even if they've since been removed from the
     # routing table, so an admin can always find and re-enable them.
     for provider in disabled:
         by_provider.setdefault(provider, (set(), set()))
 
-    display_names = await provider_display_names(services)
+    display_names = await provider_display_names(services, snapshot=snapshot)
     providers = [
         RoutableProvider(
             provider=provider,
@@ -214,7 +224,8 @@ async def admin_set_provider_disabled(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    by_provider = _enumerate_routable_providers(services.router)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    by_provider = _enumerate_routable_providers(services.router, snapshot=snapshot)
     disabled = await _disabled_provider_set(op_store)
     # Guard against typos: only accept a provider that is routable now or is
     # already recorded as disabled (so it can be re-enabled).
@@ -224,16 +235,35 @@ async def admin_set_provider_disabled(
     affected_models = by_provider.get(provider, (set(), set()))[0]
 
     resolver = getattr(services, "disabled_provider_resolver", None)
+    reconciler = services.routing_reconciler
     if payload.disabled:
         await op_store.set_provider_disabled(provider, admin_id)
+        reconciler.security_gate.observe_disabled_providers(
+            frozenset({provider}),
+            local_fence=True,
+        )
         if resolver is not None:
             resolver.set_disabled(provider)
     else:
         await op_store.clear_provider_disabled(provider)
-        if resolver is not None:
-            resolver.clear_disabled(provider)
+        try:
+            await reconciler.refresh_disabled_providers(op_store)
+        except Exception:
+            logger.warning(
+                "Failed to reload disabled provider set after re-enabling %s; keeping existing fences until reconciliation",
+                provider,
+                exc_info=True,
+            )
+            if resolver is not None:
+                resolver.clear_disabled(provider)
 
-    rebuild_routewise_routers(services)
+    targets = (
+        sorted(affected_models)
+        if payload.disabled
+        else sorted(set(reconciler.live_table.all_bundles()) | set(affected_models))
+    )
+    for mid in targets:
+        await reconciler.reconcile_after_committed_write(mid, op_store=op_store)
 
     # The provider is the target; it is not a user, so target_user_id stays NULL.
     await log_admin_action(
@@ -624,9 +654,9 @@ async def admin_provider_token_usage(
         range: one of "1h", "24h", "7d", "30d". Defaults to "24h".
 
     The window is hour-truncated; `from = floor(now, hour) - <range>`,
-    `to = floor(now, hour)`. Rows are sorted by total token sum
-    (input + output + cached + reasoning) descending. Totals are
-    summed in Python from the same rows to avoid a second DB hit.
+    `to = floor(now, hour)`. Rows are sorted by tokens descending:
+    input (which holds the cached tokens) plus the larger of output and
+    reasoning. Totals are summed in Python from the same rows to avoid a second DB hit.
     """
     del request
     if pool is None:

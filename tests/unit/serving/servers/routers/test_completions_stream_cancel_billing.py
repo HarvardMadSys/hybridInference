@@ -40,10 +40,14 @@ from serving.storage.utils import calculate_cost
 from serving.utils import context as req_ctx
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from serving.storage.base import CostIncrement
 
 PRICING = {"prompt": "2", "completion": "8"}
 MESSAGES = [
@@ -53,7 +57,7 @@ MESSAGES = [
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
 
 
-def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
+def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> dict[str, Any]:
     routing = {
         "provider": provider,
         "base_url": f"https://api.{provider}.example/v1",
@@ -62,27 +66,31 @@ def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
     }
     if fallback:
         routing["fallback"] = True
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+    return {"choices": [], "_routing": routing}
 
 
-def _delta_chunk(delta: dict[str, Any]) -> str:
-    payload = {
+def _delta_chunk(delta: dict[str, Any]) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "m",
         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
-def _usage_chunk(usage: dict[str, int]) -> str:
-    payload = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1}
-    payload.update({"model": "m", "choices": [], "usage": usage})
-    return f"data: {json.dumps(payload)}\n\n"
+def _usage_chunk(usage: dict[str, int]) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "choices": [],
+        "usage": usage,
+    }
 
 
-async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
+async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[Any]:
     """Yield *chunks*, reporting the request sent after the router's routing chunk.
 
     As the adapter does through the outbound limiter, which reports each request
@@ -95,7 +103,7 @@ async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
             chunk()
             continue
         yield chunk
-        if '"_routing"' in chunk:
+        if isinstance(chunk, dict) and "_routing" in chunk:
             report_sent()
 
 
@@ -123,7 +131,7 @@ class _Harness:
         routes: dict[str, Any] | None = None,
     ) -> None:
         self.op_store = MagicMock()
-        self.op_store.increment_user_cost = AsyncMock()
+        self.op_store.increment_user_costs = AsyncMock()
         self.tracker = CostTracker(
             op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes=routes or {}))
         )
@@ -157,7 +165,7 @@ class _Harness:
         """Feed *chunks*, then cancel the response task while the stream waits for more."""
         arrived = asyncio.Event()
 
-        async def _upstream() -> AsyncIterator[str]:
+        async def _upstream() -> AsyncIterator[Any]:
             async for chunk in _sent_after_routing(chunks):
                 yield chunk
             arrived.set()
@@ -176,30 +184,45 @@ class _Harness:
         with pytest.raises(asyncio.CancelledError):
             await response_task
 
-    async def run_then_close(self, chunks: list[str], last_text: str) -> None:
+    async def run_then_close(self, chunks: list[Any], last_text: str) -> None:
         """Feed *chunks*, then close the stream once *last_text* reached the client."""
 
-        async def _upstream() -> AsyncIterator[str]:
+        async def _upstream() -> AsyncIterator[Any]:
             async for chunk in _sent_after_routing(chunks):
                 yield chunk
             await asyncio.sleep(30)
 
         gen = self.session.stream(_upstream())
-        while last_text not in await gen.__anext__():
-            pass
+        while True:
+            frame = await gen.__anext__()
+            rendered = json.dumps(frame) if isinstance(frame, dict) else frame
+            if last_text in rendered:
+                break
         await gen.aclose()
 
-    async def charged(self) -> list[tuple[str, float, dict[str, Any]]]:
+    async def charged(self) -> list[CostIncrement]:
         for task in list(self.tracker._background_tasks):
             await task
-        return [
-            (c.args[0], c.args[1], c.kwargs)
-            for c in self.op_store.increment_user_cost.call_args_list
-        ]
+        return written_costs(self.op_store)
 
     def row(self) -> dict[str, Any]:
         self.logger.schedule_log.assert_called_once()
         return self.logger.schedule_log.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_stream_pays_for_its_tool_definitions_as_written():
+    """Not for the escapes of a description outside ASCII, which no upstream reads."""
+    function = {"name": "weather", "description": "查询一个城市的天气预报。" * 100}
+    tools = [{"type": "function", "function": function}]
+    harness = _Harness()
+    harness.session._params["tools"] = tools
+
+    await harness.run_then_cancel([_routing_chunk(), _delta_chunk({"content": "The"})])
+
+    assert harness.row()["usage"]["prompt_tokens"] == estimate_prompt_tokens_bounded(
+        MESSAGES, extra_texts=(json.dumps(tools, ensure_ascii=False),)
+    )
 
 
 @pytest.mark.asyncio
@@ -215,8 +238,10 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
 
     expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, PRICING)
     charged = await harness.charged()
-    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
-    assert charged[0][2]["api_key_id"] == 41
+    assert [(cost.user_id, cost.cost_usd) for cost in charged] == [
+        ("user-1", pytest.approx(expected))
+    ]
+    assert charged[0].api_key_id == 41
     row = harness.row()
     assert row["status_code"] == 499
     assert "usage_estimated" not in row["metadata"]
@@ -246,7 +271,7 @@ async def test_a_stream_only_the_context_names_is_billed_as_its_row_says():
     assert row["provider"] == "deepseek"
     cost = calculate_cost(row["usage"], row["pricing"])
     assert cost
-    assert [charge[1] for charge in await harness.charged()] == [pytest.approx(cost)]
+    assert [charge.cost_usd for charge in await harness.charged()] == [pytest.approx(cost)]
 
 
 @pytest.mark.asyncio
@@ -314,6 +339,28 @@ async def test_generator_close_is_billed_like_a_cancellation():
 
 
 @pytest.mark.asyncio
+async def test_a_closed_stream_is_billed_for_tool_calls_and_reasoning():
+    """They are input as the messages' text is, and most of a coding agent's prompt."""
+    text = "The parser reads one token at a time. " * 200
+    call = {"id": "c1", "type": "function", "function": {"name": "edit", "arguments": text}}
+    harness = _Harness()
+    harness.session._messages = [
+        *MESSAGES,
+        {"role": "assistant", "content": None, "reasoning_content": text, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    await harness.run_then_close(
+        [_routing_chunk(), _delta_chunk({"content": "partial answer"})], "partial answer"
+    )
+
+    usage = harness.row()["usage"]
+    assert usage["prompt_tokens"] >= 2 * estimate_text_tokens(text)
+    assert [charge.cost_usd for charge in await harness.charged()] == [
+        pytest.approx(calculate_cost(usage, PRICING))
+    ]
+
+
+@pytest.mark.asyncio
 async def test_probe_disconnect_is_billed_without_a_row():
     """The probe marker suppresses the log row, never the charge."""
     harness = _Harness(probe=True)
@@ -357,7 +404,7 @@ async def _take_slot():
     return await acquire_upstream_slot(ZAI["provider"], ZAI["api_key"], base_url=ZAI["base_url"])
 
 
-async def _leave_once(harness: _Harness, upstream: AsyncIterator[str], cue: asyncio.Event) -> None:
+async def _leave_once(harness: _Harness, upstream: AsyncIterator[Any], cue: asyncio.Event) -> None:
     """Stream *upstream* until *cue*, then cancel the response task, as a client leaving."""
 
     async def _respond() -> None:
@@ -379,7 +426,7 @@ async def test_a_client_that_leaves_while_the_request_waits_for_a_slot_is_not_bi
     busy = await _take_slot()  # another request holds the provider's one slot
     queued = asyncio.Event()
 
-    async def _router() -> AsyncIterator[str]:
+    async def _router() -> AsyncIterator[Any]:
         yield _routing_chunk()
         queued.set()
         slot = await _take_slot()  # waits behind the other request
@@ -403,7 +450,7 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
     harness = _Harness()
     sent = asyncio.Event()
 
-    async def _router() -> AsyncIterator[str]:
+    async def _router() -> AsyncIterator[Any]:
         yield _routing_chunk()
         slot = await _take_slot()  # free: the request goes at once
         sent.set()
@@ -418,7 +465,7 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
     prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
     charged = await harness.charged()
     assert len(charged) == 1
-    assert charged[0][1] == pytest.approx(
+    assert charged[0].cost_usd == pytest.approx(
         calculate_cost({"prompt_tokens": prompt, "completion_tokens": 0}, PRICING)
     )
     assert harness.row()["metadata"]["usage_estimated"] is True

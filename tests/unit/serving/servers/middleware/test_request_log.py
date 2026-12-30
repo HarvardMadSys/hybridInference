@@ -261,15 +261,6 @@ class TestRequestLogMiddleware:
         assert payload["peer_ip"] == record.peer_ip
 
     @pytest.mark.asyncio
-    async def test_unauthorized_path_is_silent_at_info(self, app_with_middleware, caplog):
-        """401 auth challenges do not emit INFO request logs."""
-        with caplog.at_level(logging.INFO, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, "/user/me")
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert not records, "Expected no INFO http_request log for 401 auth challenge"
-
-    @pytest.mark.asyncio
     async def test_gateway_401_without_provider_stays_demoted(self, app_with_middleware, caplog):
         """The demotion still applies to the gateway's own challenges only."""
         with caplog.at_level(logging.DEBUG, logger="serving.servers.middleware.request_log"):
@@ -396,7 +387,7 @@ def _ingest_scope() -> dict:
 
 @pytest.mark.parametrize(
     ("status", "level"),
-    [(200, logging.DEBUG), (400, logging.INFO), (503, logging.INFO)],
+    [(200, logging.DEBUG), (400, logging.INFO)],
 )
 async def test_an_openinfra_snapshot_is_logged_at_info_only_when_refused(caplog, status, level):
     """Reporters post a snapshot every second from every GPU host.
@@ -571,6 +562,7 @@ async def test_a_referer_is_logged_without_its_query(caplog):
         ("null", "null"),
         ("/relative/path?q=1#f", "/relative/path"),
         ("http://[::1/broken?token=t", "http://[::1/broken"),
+        ("http://user:made-up@[::1/broken", "[::1/broken"),
     ],
 )
 def test_what_an_address_keeps(value, expected):

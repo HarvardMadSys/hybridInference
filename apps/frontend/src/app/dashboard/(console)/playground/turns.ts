@@ -27,8 +27,8 @@ export interface ToolCall {
   arguments: string;
   /** False until the turn ends without a stop or error. */
   complete?: boolean;
+  /** The MCP server whose tool this is; how to reach it is the session's to say. */
   serverUrl?: string;
-  serverHeaders?: Record<string, string>;
   status?: 'running' | 'done' | 'error';
   result?: string;
   error?: string;
@@ -39,6 +39,13 @@ export interface HistoryMessage {
   role: 'user' | 'assistant';
   content: string;
   toolCalls?: ToolCall[];
+}
+
+/** The charge in the gateway's usage block, in the shape `useMoney` reads. */
+export interface UsageCost {
+  cost?: number | string;
+  cost_usd?: number | string;
+  currency?: string;
 }
 
 export interface Message {
@@ -52,11 +59,19 @@ export interface Message {
   ttftMs?: number;
   /** Time spent streaming reasoning before the first answer token. */
   reasoningMs?: number;
+  /** Tokens the provider counted in the request; Anthropic Messages turns leave it out. */
+  promptTokens?: number;
   completionTokens?: number;
+  /** Those of `completionTokens` spent reasoning, streamed or not, when the provider says. */
+  reasoningTokens?: number;
+  /** What the gateway charged; absent when it did not say. */
+  cost?: UsageCost;
   finishReason?: string;
   /** Why the turn did not complete; any partial content is kept alongside. */
   status?: 'error' | 'aborted';
   error?: string;
+  /** Refused by the account's concurrency cap, and sent again when a slot frees up. */
+  waiting?: boolean;
   /** The model asked for this reply; the picker may have moved on since. */
   modelId?: string;
   modelName?: string;
@@ -130,11 +145,17 @@ export function lastRequestHistory(messages: Message[]): HistoryMessage[] {
 /** Below this, the reply arrived in one burst (a buffering proxy) and has no measurable rate. */
 const MIN_DECODE_MS = 20;
 
-/** Generation speed after the first token, so queueing and TTFT don't dilute it. */
+/**
+ * Generation speed after the first token, so queueing and TTFT don't dilute it.
+ * Reasoning that was never streamed was over by then, so its tokens don't count.
+ */
 export function decodeRate(message: Message): number | null {
   if (message.completionTokens == null || message.durationMs == null) return null;
+  const hidden =
+    message.ttftMs != null && !message.reasoningContent ? (message.reasoningTokens ?? 0) : 0;
+  const tokens = message.completionTokens - hidden;
   const decodeMs = message.durationMs - (message.ttftMs ?? 0);
-  return decodeMs >= MIN_DECODE_MS ? (message.completionTokens / decodeMs) * 1000 : null;
+  return tokens > 0 && decodeMs >= MIN_DECODE_MS ? (tokens / decodeMs) * 1000 : null;
 }
 
 export function finishNote(message: Message): string | null {

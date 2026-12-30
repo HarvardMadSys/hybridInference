@@ -70,15 +70,19 @@ import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
 
 /**
- * The id prefix of the experiments the research platform (openEval) proposes.
+ * The id prefix of the experiments the research platform proposes.
  * An administrator starts them here, and every save keeps the research policy.
  */
-export const RESEARCH_ID_PREFIX = 'oe-';
+const RESEARCH_ID_PREFIX = 'oe-';
 
-const RESEARCH_NOTE =
-  'Proposed by the research platform (openEval). It takes only the requests of users who ' +
-  "consented to research use, keeps no text and shares no capacity with users' requests; " +
-  'every save keeps those rules.';
+function researchNote(source?: string | null): string {
+  const platform = source ? `the research platform (${source})` : 'the research platform';
+  return (
+    `Proposed by ${platform}. It takes only the requests of users who ` +
+    "consented to research use, keeps no text and shares no capacity with users' requests. " +
+    'Every save keeps those rules.'
+  );
+}
 
 /** The longest stretch of an added text the table shows; the whole text is its title. */
 const CHANGE_PREVIEW_CHARS = 80;
@@ -117,7 +121,7 @@ function PromptChangeList({ changes, research }: { changes: PromptChange[]; rese
 }
 
 /** The gateway's own sentence: the shared mapping reads any 409 as a sign-up conflict. */
-export function experimentErrorMessage(err: unknown): string {
+function experimentErrorMessage(err: unknown): string {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
@@ -585,6 +589,7 @@ export function ExperimentsTab() {
               ) : null}
               <ExperimentsTable
                 experiments={experiments}
+                researchSource={data?.research_source}
                 busy={confirmation.busy}
                 savingKey={confirmation.savingKey}
                 onEdit={(experiment) => setEditing({ experiment })}
@@ -602,6 +607,7 @@ export function ExperimentsTab() {
           initial={editing.experiment}
           startRunning={editing.startRunning ?? false}
           limits={data.limits}
+          globalMaxInFlight={data.settings.max_in_flight}
           routes={routes}
           routesError={routesError}
           visibility={visibility}
@@ -838,6 +844,7 @@ function TodayCell({ experiment }: { experiment: Experiment }) {
 
 function ExperimentsTable({
   experiments,
+  researchSource,
   busy,
   savingKey,
   onEdit,
@@ -846,6 +853,7 @@ function ExperimentsTable({
   onDelete,
 }: {
   experiments: Experiment[];
+  researchSource?: string | null;
   busy: boolean;
   savingKey: string | null;
   onEdit: (experiment: Experiment) => void;
@@ -890,9 +898,9 @@ function ExperimentsTable({
                   {id.startsWith(RESEARCH_ID_PREFIX) ? (
                     <span
                       className={`${PILL} ml-1.5 bg-teal-50 text-teal-700`}
-                      title={RESEARCH_NOTE}
+                      title={researchNote(researchSource)}
                     >
-                      Research (openEval)
+                      {researchSource ? `Research (${researchSource})` : 'Research'}
                     </span>
                   ) : null}
                   {experiment.notes ? (

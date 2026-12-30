@@ -59,7 +59,6 @@ def op_store():
     store.update_project = AsyncMock(return_value=dict(_ROW))
     store.get_project_spend = AsyncMock(return_value=(1.5, 1.5))
     store.get_project_spend_amount = AsyncMock(return_value=(Decimal("10.077"), Decimal("10.077")))
-    store.count_project_keys = AsyncMock(return_value=1)
     # The USD ceilings must not be consulted on a CNY ledger.
     store.get_account_budgets = AsyncMock(side_effect=AssertionError("USD ceiling read"))
     store.get_account_budget_amounts = AsyncMock(return_value=(Decimal("67.18"), None))

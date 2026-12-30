@@ -22,9 +22,8 @@ says the figures could not be read (None) rather than hold a connection.
 Only a request's time is read: no model, key, prompt or response.
 
 An *active hour* is a clock hour of the window in which the account made at
-least one request, the measure of the user portraits (``active_hours`` in
-:mod:`serving.admin.user_portraits`) and of the automatic user tags. Where
-summer time ends, the repeated local hour counts once.
+least one request. Automatic user tags and optional portrait reports use
+the same measure. Where summer time ends, the repeated local hour counts once.
 """
 
 from __future__ import annotations

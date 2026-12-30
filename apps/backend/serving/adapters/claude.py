@@ -17,8 +17,6 @@ direct ``AnthropicAdapter`` via the ``claude_format`` module.
 from __future__ import annotations
 
 import json
-import time
-import uuid
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -27,27 +25,24 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.http import mask_sent_keys, stream_post_validated
+from serving.servers.middleware.request_log import loggable_url
+from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
-from .base import BaseAdapter
+from .base import BaseAdapter, estimate_request_prompt_tokens
 from .claude_format import (
-    ToolCallAccumulator,
-    build_final_usage,
+    ClaudeChatStreamState,
+    chat_fields,
     convert_messages,
-    convert_stop,
-    convert_tool_choice,
-    convert_tools,
-    extract_system,
-    handle_stream_event,
-    is_output_event,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
+    report_usage_so_far,
 )
-from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s, idle_bounded
+from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
 from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
@@ -86,55 +81,12 @@ class ClaudeAdapter(BaseAdapter):
         """
         validated_params = self.validate_params(params)
 
-        # Build Claude-specific payload
-        # Note: API uses Vertex AI style - model is in URL, not payload
+        # The model is in the URL, Vertex style, not in the payload.
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            # Claude Vertex expects message blocks; stream flag left to endpoint semantics
+            **chat_fields(self.config, messages, params, validated_params),
         }
-
-        # Extract system prompt if present; otherwise derive from messages
-        if params.get("system"):
-            payload["system"] = params["system"]
-        else:
-            sys_text = extract_system(messages)
-            if sys_text:
-                payload["system"] = sys_text
-
-        # Add validated parameters
-        payload["max_tokens"] = validated_params.get("max_tokens", self.config.max_output_length)
-
-        if "temperature" in validated_params:
-            payload["temperature"] = validated_params["temperature"]
-
-        if "top_p" in validated_params:
-            payload["top_p"] = validated_params["top_p"]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated_params:
-            # Claude calls these "stop_sequences"
-            payload["stop_sequences"] = convert_stop(validated_params["stop"])
-
-        # Tools support
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-
-                if params.get("tool_choice") or params.get("parallel_tool_calls") is False:
-                    convert_tool_choice(params.get("tool_choice"), payload)
-                    if params.get("parallel_tool_calls") is False:
-                        choice = payload.get("tool_choice")
-                        if choice is None:
-                            choice = {"type": "auto"}
-                            payload["tool_choice"] = choice
-                        if choice.get("type") in {"auto", "any", "tool"}:
-                            choice["disable_parallel_tool_use"] = True
 
         # Build endpoint URL (non-streaming)
         endpoint = f"{self.config.base_url.rstrip('/')}/v1:rawPredict"
@@ -146,6 +98,7 @@ class ClaudeAdapter(BaseAdapter):
         }
 
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             data = await self.http.json_post(
                 endpoint,
                 json=payload,
@@ -160,7 +113,7 @@ class ClaudeAdapter(BaseAdapter):
             raise RuntimeError(f"Upstream API error: {error_msg}")
 
         content, tool_calls = parse_response_content(data.get("content", []))
-        usage = parse_usage(data.get("usage", {}))
+        usage = reply_usage(data, messages, payload.get("tools"))
         finish_reason = map_stop_reason(data.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -173,63 +126,22 @@ class ClaudeAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated_params = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
 
-        # Build Claude-specific payload
-        # Note: API uses Vertex AI style - model is in URL, not payload
-        # Also: streaming is determined by endpoint, not "stream" parameter
+        # The model is in the URL, Vertex style, not in the payload, and the
+        # endpoint, not a "stream" field, asks for a stream.
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
             "messages": convert_messages(await self._inline_remote_media(messages)),
+            **chat_fields(self.config, messages, params, validated_params),
         }
-
-        # Extract system prompt if present; otherwise derive from messages
-        if params.get("system"):
-            payload["system"] = params["system"]
-        else:
-            sys_text = extract_system(messages)
-            if sys_text:
-                payload["system"] = sys_text
-
-        # Add validated parameters
-        payload["max_tokens"] = validated_params.get("max_tokens", self.config.max_output_length)
-
-        if "temperature" in validated_params:
-            payload["temperature"] = validated_params["temperature"]
-
-        if "top_p" in validated_params:
-            payload["top_p"] = validated_params["top_p"]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated_params:
-            payload["stop_sequences"] = convert_stop(validated_params["stop"])
-
-        # Tools support
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-
-                if params.get("tool_choice") or params.get("parallel_tool_calls") is False:
-                    convert_tool_choice(params.get("tool_choice"), payload)
-                    if params.get("parallel_tool_calls") is False:
-                        choice = payload.get("tool_choice")
-                        if choice is None:
-                            choice = {"type": "auto"}
-                            payload["tool_choice"] = choice
-                        if choice.get("type") in {"auto", "any", "tool"}:
-                            choice["disable_parallel_tool_use"] = True
 
         # Build endpoint URL (streaming)
         endpoint = f"{self.config.base_url.rstrip('/')}/v1:streamRawPredict"
@@ -242,21 +154,14 @@ class ClaudeAdapter(BaseAdapter):
         }
 
         total_content = ""
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_input_tokens = 0
-        cache_creation_input_tokens = 0
-        cache_read_reported = False
-        finish_reason = "stop"
-
-        accumulator = ToolCallAccumulator()
-        saw_output = False
         # What thinking this stream leaves out may cost: the max_tokens sent.
-        output_cap = dispatched_output_cap(
-            payload, "max_tokens", route_limit=self.config.max_output_length
+        state = ClaudeChatStreamState(
+            output_cap=dispatched_output_cap(
+                payload, "max_tokens", route_limit=self.config.max_output_length
+            )
         )
 
-        logger.debug(f"Starting stream to: {endpoint}")
+        logger.debug(f"Starting stream to: {loggable_url(endpoint)}")
 
         slot = await self._acquire_upstream_slot()
         # What the concurrency limiter is told when the slot goes back. Neutral
@@ -270,11 +175,15 @@ class ClaudeAdapter(BaseAdapter):
             # off every generation still streaming at two minutes. stream_post
             # bounds opening the connection; the gateway bounds the request.
             async for line in idle_bounded(
-                self.http.stream_post(
+                stream_post_validated(
+                    self.http,
                     endpoint,
                     json=payload,
                     headers=headers,
                     mode="auto",
+                    before_attempt=lambda: req_ctx.validate_upstream_send(
+                        self, api_key=self.config.api_key
+                    ),
                 ),
                 self.config,
             ):
@@ -284,17 +193,19 @@ class ClaudeAdapter(BaseAdapter):
                 # Accept either a raw JSON line or an SSE 'data: ' prefixed one.
                 raw = line.removeprefix("data: ")
                 if raw.strip() == "[DONE]":
+                    state.mark_done()
                     break
                 try:
                     chunk_data = json.loads(raw)
                 except json.JSONDecodeError:
+                    line = mask_sent_keys(line, headers)
                     logger.warning(f"Failed to parse JSON: {line[:100]}")
                     continue
 
                 # Check for upstream API errors
                 if "Code" in chunk_data and "Error" in chunk_data:
                     error_code = chunk_data.get("Code")
-                    error_msg = chunk_data.get("Error")
+                    error_msg = mask_sent_keys(str(chunk_data.get("Error")), headers)
                     logger.error(f"[CLAUDE UPSTREAM ERROR] Code: {error_code}, Error: {error_msg}")
                     logger.error(
                         "[CLAUDE UPSTREAM ERROR] This is likely an issue with the API, not our code."
@@ -338,20 +249,26 @@ class ClaudeAdapter(BaseAdapter):
 
                     # Extract usage
                     usage_data = chunk_data.get("usage") or {}
-                    input_tokens = int(usage_data.get("input_tokens", 0) or 0)
-                    output_tokens = int(usage_data.get("output_tokens", 0) or 0)
-                    cache_read_input_tokens = int(usage_data.get("cache_read_input_tokens", 0) or 0)
-                    cache_creation_input_tokens = int(
+                    state.input_tokens = int(usage_data.get("input_tokens", 0) or 0)
+                    state.output_tokens = int(usage_data.get("output_tokens", 0) or 0)
+                    state.cache_read_input_tokens = int(
+                        usage_data.get("cache_read_input_tokens", 0) or 0
+                    )
+                    state.cache_creation_input_tokens = int(
                         usage_data.get("cache_creation_input_tokens", 0) or 0
                     )
-                    cache_read_reported = (
-                        cache_read_reported or usage_data.get("cache_read_input_tokens") is not None
+                    state.cache_read_reported = (
+                        state.cache_read_reported
+                        or usage_data.get("cache_read_input_tokens") is not None
                     )
                     thinking_tokens = int(usage_data.get("thinking_tokens", 0) or 0)
                     # Disjoint counts: a prompt read whole from the cache has 0 input.
                     prompt_tokens = (
-                        input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+                        state.input_tokens
+                        + state.cache_read_input_tokens
+                        + state.cache_creation_input_tokens
                     )
+                    report_usage_so_far(chunk_data, state.usage_so_far())
 
                     if full_text:
                         total_content = full_text
@@ -361,9 +278,15 @@ class ClaudeAdapter(BaseAdapter):
                         )
 
                     finish_reason = map_stop_reason(chunk_data.get("stop_reason", "end_turn"))
+                    tool_text = "".join(
+                        (call["function"]["name"] or "") + call["function"]["arguments"]
+                        for call in tool_calls_list
+                    )
 
                     if tool_calls_list:
-                        yield self.format_tool_chunk(tool_calls_list, self.config.id)
+                        yield self.format_tool_chunk(
+                            tool_calls_list, self.config.id, completion_id=completion_id
+                        )
                         # Ensure finish_reason reflects tool_calls for OpenAI
                         # clients -- but never mask a "length" truncation.
                         if finish_reason in (None, "", "stop"):
@@ -373,54 +296,37 @@ class ClaudeAdapter(BaseAdapter):
                     yield make_final_usage_chunk(
                         model=self.config.id,
                         messages=messages,
-                        total_content=total_content,
-                        prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
-                        completion_tokens_override=output_tokens if output_tokens > 0 else None,
+                        total_content=total_content + tool_text,
+                        prompt_tokens_override=(
+                            prompt_tokens
+                            or estimate_request_prompt_tokens(messages, payload.get("tools"))
+                        ),
+                        completion_tokens_override=(
+                            state.output_tokens if state.output_tokens > 0 else None
+                        ),
                         finish_reason=finish_reason,
                         provider=self.config.provider,
                         base_url=self.config.base_url,
-                        cache_read_tokens=cache_read_input_tokens,
-                        cache_write_tokens=cache_creation_input_tokens,
-                        cache_read_reported=cache_read_reported,
+                        cache_read_tokens=state.cache_read_input_tokens,
+                        cache_write_tokens=state.cache_creation_input_tokens,
+                        cache_read_reported=state.cache_read_reported,
                         reasoning_tokens=thinking_tokens,
+                        completion_id=completion_id,
                     )
                     upstream_outcome = 200
                     yield done_sentinel()
                     return
 
-                # Before the handler keeps a tool call's JSON back: a router
-                # waiting on a first token must hear it now.
-                if not saw_output and is_output_event(chunk_data):
-                    saw_output = True
-                    report_first_token(slot)
-
-                # Normal streaming events — delegate to shared handler
-                result = handle_stream_event(chunk_data, accumulator)
-
-                if result.hidden_reasoning:
-                    report_hidden_reasoning(output_cap)
-                if result.input_tokens:
-                    input_tokens = result.input_tokens
-                if result.output_tokens:
-                    output_tokens = result.output_tokens
-                if result.cache_read_tokens:
-                    cache_read_input_tokens = result.cache_read_tokens
-                if result.cache_read_reported:
-                    cache_read_reported = True
-                if result.cache_write_tokens:
-                    cache_creation_input_tokens = result.cache_write_tokens
-
+                # Normal streaming events — delegate to shared stream state
+                result = state.handle_event(chunk_data, slot=slot, headers=headers)
                 if result.text_delta:
                     total_content += result.text_delta
                     yield self.format_stream_chunk(
                         result.text_delta, self.config.id, completion_id=completion_id
                     )
-
-                if result.finish_reason:
-                    finish_reason = result.finish_reason
-
                 if result.is_done:
                     break
+            state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
             # Loop ran to completion or broke on ``is_done``: the upstream
             # answered, so the concurrency level it was asked to hold was fine.
             upstream_outcome = 200
@@ -446,40 +352,16 @@ class ClaudeAdapter(BaseAdapter):
             # disconnect that closes this generator mid-stream.
             slot.release(status_code=upstream_outcome)
 
-        # Always emit collected tool calls, the final usage chunk, and [DONE]
-        # after the upstream closes -- even if message_stop was never received
-        # (truncated upstream). Otherwise the client sees a stream that ends
-        # with no finish_reason/usage and the DB logs zero usage (mirrors
-        # anthropic.py).
-        completed_tools = accumulator.get_completed(finish_reason)
-        if completed_tools:
-            yield self.format_tool_chunk(completed_tools, self.config.id)
-            # Do NOT override a "length" finish: a tool call truncated at
-            # max_tokens must stay "length" so the client sees max_tokens
-            # rather than a spuriously complete tool call.
-            if finish_reason in (None, "", "stop"):
-                finish_reason = "tool_calls"
-
-        # Build and emit final usage chunk with _routing metadata
-        usage_obj = build_final_usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_reported=cache_read_reported,
-        )
-        final_chunk = {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": usage_obj,
-            "_routing": {
-                "provider": self.config.provider,
-                "base_url": self.config.base_url,
-                "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
-            },
+        routing = {
+            "provider": self.config.provider,
+            "base_url": self.config.base_url,
+            "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
-        yield done_sentinel()
+        for chunk in state.final_chunks(
+            self,
+            completion_id=completion_id,
+            messages=messages,
+            tools=payload.get("tools"),
+            routing=routing,
+        ):
+            yield chunk

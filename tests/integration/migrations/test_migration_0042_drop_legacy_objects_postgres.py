@@ -41,7 +41,7 @@ DROPPED_COLUMNS = (
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
@@ -144,7 +144,6 @@ async def _rows(conn) -> dict:
 
 
 async def test_the_revision_drops_the_legacy_objects_and_raises_the_floor(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _account(conn, "u-a")
         await _account(conn, "u-b")
@@ -182,7 +181,6 @@ async def test_the_revision_drops_the_legacy_objects_and_raises_the_floor(scratc
 
 async def test_a_project_without_an_account_stops_the_revision(scratch):
     """A ``team`` project of ``0015`` has no owner: refused by id, and nothing changes."""
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _account(conn, "u-a")
         await conn.execute(
@@ -201,14 +199,13 @@ async def test_a_project_without_an_account_stops_the_revision(scratch):
     assert before[2].revision == PREVIOUS
 
 
-async def test_only_code_from_0030_on_starts_on_the_result(scratch):
-    await mig.upgrade(scratch, REVISION)
+async def test_only_code_from_0030_on_starts_on_the_result():
     chain = code_chain()
 
     def through(revision: str) -> tuple[str, ...]:
         return chain[: chain.index(revision) + 1]
 
-    async with mig.connected(scratch) as conn:
+    async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
         with pytest.raises(SchemaNotReady, match=f"no longer supports code older than {FLOOR}"):
             await require_schema(conn, chain=through("0029_orgs"))
         for revision in (FLOOR, PREVIOUS):

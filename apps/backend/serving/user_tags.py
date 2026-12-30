@@ -219,7 +219,15 @@ def tighten_identity(row: dict[str, Any] | None) -> dict[str, Any] | None:
     """
     if row is None or _RAW_COLUMN not in row:
         return row
-    limits = combine_tag_limits(decode_tag_policies(row.pop(_RAW_COLUMN)))
+    raw = row.pop(_RAW_COLUMN)
+    if raw is None or raw == "[]" or raw == []:
+        row[USER_TAGS_KEY] = []
+        row[TAG_MAX_CONCURRENT_KEY] = None
+        row[TAG_ALLOWED_MODELS_KEY] = None
+        row[TAG_QUOTA_DAILY_KEY] = None
+        row[TAG_QUOTA_MONTHLY_KEY] = None
+        return row
+    limits = combine_tag_limits(decode_tag_policies(raw))
     row[USER_TAGS_KEY] = list(limits.names)
     row[TAG_MAX_CONCURRENT_KEY] = limits.max_concurrent_requests
     row[TAG_ALLOWED_MODELS_KEY] = (

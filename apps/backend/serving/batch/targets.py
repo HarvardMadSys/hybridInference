@@ -1,8 +1,9 @@
-"""The four batch targets: what each accepts, and the model it runs on.
+"""The five batch targets: what each accepts, and the model it runs on.
 
 A target is the inference surface a batch item runs through: ``chat``
-(``/v1/chat/completions``), ``embeddings`` (``/v1/embeddings``), ``messages``
-(the Anthropic Messages API) and ``responses`` (``/v1/responses``). This module
+(``/v1/chat/completions``), ``completions`` (``/v1/completions``),
+``embeddings`` (``/v1/embeddings``), ``messages`` (the Anthropic Messages API)
+and ``responses`` (``/v1/responses``). This module
 decides, before anything is stored, whether an item's body is one the target
 can run *as written*, and pins the canonical model it runs on (an alias is
 resolved now, so a later remapping cannot make the item run something else).
@@ -12,6 +13,9 @@ The rule throughout: a parameter is either honoured or refused. Nothing is
 dropped on the way to a provider without the caller knowing:
 
 - ``chat`` and ``embeddings`` accept what the interactive endpoints accept.
+- ``completions`` accepts what ``/v1/completions`` accepts: one prompt, sent
+  to the engine untemplated, on a model with a batch route that serves text
+  completions (a vLLM or SGLang engine); a model with none is refused.
 - ``messages`` accepts a fixed set of parameters, content blocks and tool kinds
   (:data:`_NATIVE_TOP_LEVEL`, :data:`_NATIVE_BLOCKS`): server tools, Files API
   sources, containers, MCP servers, betas and a cache marker other than an
@@ -39,6 +43,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from routing.endpoints import endpoint_id_for_adapter
 from routing.model_selection import AUTO_MODEL_ID, AUTO_MODEL_PREFIX, is_auto_model_id
 from serving.adapters.anthropic import (
     cache_marker_refusal,
@@ -49,6 +54,7 @@ from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.base import LOGPROB_TOKEN_IDS, logprob_token_ids_refusal
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
+from serving.batch.delivery import Pacer
 from serving.batch.profiles import AnthropicProfile, profile_violation
 from serving.config.batch_routes import (
     BATCH_ROUTE_UNAVAILABLE,
@@ -60,7 +66,12 @@ from serving.config.batch_routes import (
     route_batch_paused,
     routes_paused,
 )
-from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.model_access import (
+    model_access_denial,
+    model_view_access_denial,
+    route_canonical_model_id,
+)
+from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import (
     chat_limit_problem,
     messages_limit_problem,
@@ -72,10 +83,30 @@ from serving.protocols.responses_translator import (
     responses_input_to_messages,
     responses_request_to_chat_params,
 )
-from serving.schemas import ChatCompletionRequest, EmbeddingRequest
+from serving.protocols.text_completions import (
+    TextCompletionRequestError,
+    chat_refusal,
+    chat_request,
+    completion_model,
+    serves_text_completions,
+    text_completion_refusal,
+)
+from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for
+from serving.routing_runtime.view import (
+    PublishedModelView,
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
+from serving.schemas import (
+    ChatCompletionRequest,
+    EmbeddingRequest,
+    message_modalities,
+    required_modalities,
+)
 from serving.servers.model_availability import model_not_found_detail
 from serving.storage.batch_store import (
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
@@ -86,6 +117,8 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from serving.protocols.reasoning import ReasoningIntent
+
 logger = get_logger(__name__)
 
 #: The ``url`` (inline) or ``endpoint`` (file) that names each target of
@@ -93,6 +126,7 @@ logger = get_logger(__name__)
 #: batch shape; a Messages batch also names its ``anthropic-version`` header.
 TARGET_URLS: dict[str, str] = {
     "/v1/chat/completions": TARGET_CHAT,
+    "/v1/completions": TARGET_COMPLETIONS,
     "/v1/embeddings": TARGET_EMBEDDINGS,
     "/v1/messages": TARGET_MESSAGES,
     "/v1/responses": TARGET_RESPONSES,
@@ -100,6 +134,7 @@ TARGET_URLS: dict[str, str] = {
 #: The endpoint each target is logged and described under.
 TARGET_PATHS: dict[str, str] = {
     TARGET_CHAT: "/v1/chat/completions",
+    TARGET_COMPLETIONS: "/v1/completions",
     TARGET_EMBEDDINGS: "/v1/embeddings",
     TARGET_RESPONSES: "/v1/responses",
     TARGET_MESSAGES: "/v1/messages",
@@ -236,7 +271,45 @@ class AdmissionContext:
     #: paused for a lab machine; without a resolver every route follows its
     #: locality and lab routes are off.
     batch_routes: Any = None
+    #: Active ``LiveRoutingTable`` when serving from published bundles.
+    live_table: Any = None
     _models: dict[tuple[str, str], str] = field(default_factory=dict)
+    _views: dict[str, PublishedModelView | None] = field(default_factory=dict)
+
+    @classmethod
+    def from_services(
+        cls,
+        user_ctx: dict[str, Any],
+        *,
+        services: Any,
+        router_exec: Any,
+        visibility_resolver: Any,
+        profile: AnthropicProfile | None = None,
+    ) -> AdmissionContext:
+        """Build an admission context backed by ``LiveRoutingTable`` when active."""
+        active_table = resolve_active_live_routing_table(services, router_exec)
+        if active_table is not None:
+            return cls(
+                user_ctx=user_ctx,
+                routes={},
+                services=services,
+                visibility_resolver=visibility_resolver,
+                embedding_adapters=None,
+                embedding_routes=None,
+                batch_routes=getattr(router_exec, "batch_route_resolver", None),
+                profile=profile,
+                live_table=active_table,
+            )
+        return cls(
+            user_ctx=user_ctx,
+            routes=getattr(router_exec, "routes", {}) if router_exec is not None else {},
+            services=services,
+            visibility_resolver=visibility_resolver,
+            embedding_adapters=getattr(services, "embedding_adapters", None),
+            embedding_routes=getattr(router_exec, "embedding_routes", None),
+            batch_routes=getattr(router_exec, "batch_route_resolver", None),
+            profile=profile,
+        )
 
 
 def _tools_problem(tools: Any, *, translated: bool) -> str | None:
@@ -365,10 +438,17 @@ def native_messages_problem(body: dict[str, Any]) -> str | None:
 def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str | None:
     """Why an OpenAI-compatible adapter could not carry *body* faithfully, or None.
 
-    ``adapter``, when given, decides ``output_config.effort``: the effort must
-    be one the adapter's model declares.
+    A translated route must support the requested level. With thinking
+    disabled it needs only the Off switch, regardless of output effort.
     """
     unknown = sorted(set(body) - _TRANSLATED_TOP_LEVEL)
+    off = body.get("thinking") == {"type": "disabled"}
+    if (
+        unknown == ["thinking"]
+        and off
+        and "none" in declared_public_levels(getattr(adapter, "config", None))
+    ):
+        unknown = []
     if unknown:
         return f"{_keys(unknown)}: needs a native Anthropic route"
     problem = _tools_problem(body.get("tools"), translated=True)
@@ -400,7 +480,7 @@ def openai_translation_problem(body: dict[str, Any], adapter: Any = None) -> str
         if not isinstance(output_config, dict) or set(output_config) - {"effort"}:
             return "output_config: only effort is translated; format needs a native route"
         effort = output_config.get("effort")
-        if adapter is not None and effort is not None:
+        if adapter is not None and effort is not None and not off:
             declared = declared_public_levels(getattr(adapter, "config", None))
             if effort not in declared:
                 return f"output_config.effort {effort!r} is not supported by this model"
@@ -430,7 +510,7 @@ class AdapterRequirement:
 
     Handed to the Messages execution in its ``MessagesConstraints``, which
     narrows a route's candidates through it; see
-    ``serving.servers.routers.anthropic_messages._pick_dispatch_adapter``.
+    ``serving.surfaces.messages.preparation._pick_dispatch_adapter``.
     """
 
     body: dict[str, Any]
@@ -440,12 +520,33 @@ class AdapterRequirement:
         return adapter_problem(adapter, self.body)
 
 
+def _ctx_has_view_source(ctx: AdmissionContext) -> bool:
+    return getattr(ctx, "live_table", None) is not None
+
+
+def _ctx_resolve_view(ctx: AdmissionContext, name: str) -> PublishedModelView | None:
+    live_table = getattr(ctx, "live_table", None)
+    if live_table is None:
+        return None
+    views = getattr(ctx, "_views", None)
+    if isinstance(views, dict) and name in views:
+        return views[name]
+    view = resolve_readonly_model_view(ctx.services, name, live_table=live_table)
+    if isinstance(views, dict):
+        views[name] = view
+    return view
+
+
 def _route_adapters(route: Any) -> list[Any]:
+    if isinstance(route, PublishedModelView):
+        return list(route.active_endpoints)
     return [entry[0] for entry in getattr(route, "adapters", None) or []]
 
 
-def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
+def _lab_routes(ctx: AdmissionContext, canonical: str, route: Any = None) -> bool:
     """Whether *canonical*'s lab routes may take its batch work (``batch_lab_routes``)."""
+    if isinstance(route, PublishedModelView):
+        return route.strategy == "fixed" and not route.uses_hybrid_composition
     services = ctx.services
     return batch_lab_routes(
         getattr(services, "router", None),
@@ -454,14 +555,20 @@ def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
     )
 
 
-def _batch_adapters(ctx: AdmissionContext, canonical: str, route: Any) -> list[Any]:
+def _batch_adapters(
+    ctx: AdmissionContext, canonical: str, route: Any, *, text: bool = False
+) -> list[Any]:
     """The routes of *canonical* that may serve its batch work.
 
     Those batch work may use now, or while the model is paused, the lab routes
-    it waits for.
+    it waits for. With *text*, of the routes that serve a text completion only:
+    narrowed first, so a switched-off lab route that serves one still counts
+    beside an allowed route that does not.
     """
-    lab_routes = _lab_routes(ctx, canonical)
+    lab_routes = _lab_routes(ctx, canonical, route)
     adapters = _route_adapters(route)
+    if text:
+        adapters = [adapter for adapter in adapters if serves_text_completions(adapter)]
     return [
         adapter
         for adapter in adapters
@@ -482,38 +589,68 @@ async def _admit_route_model(
     """Return ``(canonical id, route)`` of a chat-route model the caller may batch."""
     if not isinstance(model, str) or not model:
         raise ItemRejected("invalid_request", "model: a model name is required", param="model")
-    if is_auto_model_id(model) and (
-        model not in ctx.routes or await auto_mode_for(model, ctx.services) is not None
-    ):
-        raise ItemRejected(
-            "invalid_request",
-            f"auto models ({AUTO_MODEL_ID!r}, '{AUTO_MODEL_PREFIX}<tier>') cannot be used in a "
-            "batch; name a specific model",
-            param="model",
-        )
-    lookup = alias_resolver(model) if alias_resolver is not None else model
-    route = ctx.routes.get(lookup)
-    if (
-        route is None
-        or not _route_adapters(route)
-        or (
-            await model_access_denial(
-                route, lookup, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+    use_view = _ctx_has_view_source(ctx)
+    if is_auto_model_id(model):
+        registered_as_chat = (
+            (
+                (auto_view := _ctx_resolve_view(ctx, model)) is not None
+                and auto_view.model_type != "embedding"
             )
-            is not None
+            if use_view
+            else (model in ctx.routes)
         )
-    ):
-        # Every reason the caller may not use a model reads as an unknown model,
-        # as on the interactive surfaces.
-        raise ItemRejected(
-            "model_not_found",
-            model_not_found_detail(model, user_ctx=ctx.user_ctx),
-            status=404,
-            param="model",
-        )
-    canonical = route_canonical_model_id(route, lookup)
+        if not registered_as_chat or await auto_mode_for(model, ctx.services) is not None:
+            raise ItemRejected(
+                "invalid_request",
+                f"auto models ({AUTO_MODEL_ID!r}, '{AUTO_MODEL_PREFIX}<tier>') cannot be used in a "
+                "batch; name a specific model",
+                param="model",
+            )
+    lookup = alias_resolver(model) if alias_resolver is not None else model
+    if use_view:
+        view = _ctx_resolve_view(ctx, lookup)
+        if (
+            view is None
+            or view.model_type == "embedding"
+            or not view.active_endpoints
+            or (
+                await model_view_access_denial(
+                    view, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx),
+                status=404,
+                param="model",
+            )
+        canonical = view.model_id
+        route: Any = view
+    else:
+        route = ctx.routes.get(lookup)
+        if (
+            route is None
+            or not _route_adapters(route)
+            or (
+                await model_access_denial(
+                    route, lookup, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            # Every reason the caller may not use a model reads as an unknown model,
+            # as on the interactive surfaces.
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx),
+                status=404,
+                param="model",
+            )
+        canonical = route_canonical_model_id(route, lookup)
     adapters = _route_adapters(route)
-    lab_routes = _lab_routes(ctx, canonical)
+    lab_routes = _lab_routes(ctx, canonical, route)
     if not any_batch_route(
         ctx.batch_routes, canonical, adapters, lab_routes=lab_routes
     ) and not routes_paused(ctx.batch_routes, canonical, adapters, lab_routes=lab_routes):
@@ -525,6 +662,17 @@ async def _admit_route_model(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(model), status=400, param="model"
         )
     return canonical, route
+
+
+def check_pacer() -> Pacer:
+    """Return the pacer of a loop that checks a batch's requests, one step for each.
+
+    A check costs what its request holds, so the event loop gets a turn by the
+    bytes checked, not by the number of requests: 128 KiB take 3 to 30 ms, the
+    longer the more messages are in them. A request counts 1 KiB more than it
+    holds, for the part of a check that is the same for every request.
+    """
+    return Pacer(128 * 1024, each=1024)
 
 
 @dataclass(frozen=True)
@@ -573,16 +721,21 @@ async def _admit_body(target: str, body: Any, ctx: AdmissionContext) -> str:
         TARGET_MESSAGES: messages_limit_problem,
         TARGET_RESPONSES: responses_limit_problem,
     }.get(target)
-    if check_limits is not None and (problem := check_limits(body)) is not None:
-        raise ItemRejected("invalid_request", problem)
-    if target == TARGET_CHAT:
-        return await _admit_chat(body, ctx)
+    if check_limits is not None:
+        if (problem := check_limits(body)) is not None:
+            raise ItemRejected("invalid_request", problem)
+        # Each of these endpoints asks this too, before it picks a route. It names
+        # its surfaces as the targets are named.
+        intent = _batch_intent(body, target)
+        if target == TARGET_CHAT:
+            return await _admit_chat(body, ctx, intent)
+        if target == TARGET_MESSAGES:
+            return await _admit_messages(body, ctx, intent)
+        return await _admit_responses(body, ctx, intent)
+    if target == TARGET_COMPLETIONS:
+        return await _admit_completions(body, ctx)
     if target == TARGET_EMBEDDINGS:
         return await _admit_embeddings(body, ctx)
-    if target == TARGET_MESSAGES:
-        return await _admit_messages(body, ctx)
-    if target == TARGET_RESPONSES:
-        return await _admit_responses(body, ctx)
     raise ItemRejected("invalid_request", f"unsupported batch target {target!r}")
 
 
@@ -592,14 +745,52 @@ async def _cached_route_model(
     key = (target, model if isinstance(model, str) else repr(model))
     canonical = ctx._models.get(key)
     if canonical is not None:
-        route = ctx.routes.get(resolver(model) if resolver else model)
+        lookup = resolver(model) if resolver else model
+        route = (
+            _ctx_resolve_view(ctx, lookup) if _ctx_has_view_source(ctx) else ctx.routes.get(lookup)
+        )
         return canonical, route
     canonical, route = await _admit_route_model(model, ctx, alias_resolver=resolver)
+    if target != TARGET_COMPLETIONS and completion_model(route):
+        # No chat template: every item would reach an engine that can only
+        # answer 400. Refused as the online surface refuses it, naming the
+        # target's endpoint as OpenAI does (no leading slash).
+        raise ItemRejected(
+            "invalid_request", chat_refusal(TARGET_PATHS[target].lstrip("/")), param="model"
+        )
     ctx._models[key] = canonical
     return canonical, route
 
 
-async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
+def _batch_intent(body: dict[str, Any], target: str) -> ReasoningIntent:
+    try:
+        return parse_reasoning(body, target)
+    except InvalidReasoning as exc:
+        raise ItemRejected("invalid_request", str(exc)) from None
+
+
+def _reasoning_adapters(route, allowed, intent: ReasoningIntent, modalities):
+    """Check each item, including a cache hit, against the intersection at enqueue time."""
+    policy = policy_for(route)
+    if policy is None:
+        return allowed
+    try:
+        resolved = policy.resolve(intent)
+        if resolved is None:
+            return allowed
+        scope = policy.scope(
+            resolved,
+            route,
+            modalities=modalities,
+            existing=frozenset(endpoint_id_for_adapter(a) for a in allowed),
+            batch=True,
+        )
+    except ReasoningRefusal as exc:
+        raise ItemRejected(exc.code, str(exc), status=exc.status) from exc
+    return [a for a in allowed if endpoint_id_for_adapter(a) in scope]
+
+
+async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent) -> str:
     try:
         chat = ChatCompletionRequest.model_validate(body)
     except ValidationError as exc:
@@ -610,10 +801,57 @@ async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
     if chat.stream:
         raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
     canonical, route = await _cached_route_model(chat.model, ctx, TARGET_CHAT)
+    allowed = _reasoning_adapters(
+        route,
+        _batch_adapters(ctx, canonical, route),
+        intent,
+        required_modalities(body["messages"]),
+    )
     if chat.logprob_token_ids:
         # Refused now, as the item would be when it runs (execute_chat), rather
         # than once its batch has started.
-        refusal = logprob_token_ids_refusal(chat.model, _batch_adapters(ctx, canonical, route))
+        refusal = logprob_token_ids_refusal(chat.model, allowed)
+        if refusal is not None:
+            raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
+    return canonical
+
+
+async def _admit_completions(body: dict[str, Any], ctx: AdmissionContext) -> str:
+    """Admit a text completion: as ``/v1/completions`` serves it, on a route that serves one.
+
+    The body is read as the online route reads it (``chat_request``), and the
+    chat body it maps to validated as the execution will validate it, so a bad
+    value refuses the whole batch before any of its requests runs.
+    """
+    try:
+        chat_body, _text = chat_request(body)
+    except TextCompletionRequestError as exc:
+        raise ItemRejected("invalid_request", exc.message) from None
+    if chat_body.get("stream"):
+        raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
+    if problem := chat_limit_problem(chat_body):
+        raise ItemRejected("invalid_request", problem)
+    try:
+        chat = ChatCompletionRequest.model_validate(chat_body)
+    except ValidationError as exc:
+        raise ItemRejected(
+            "invalid_request",
+            "body is not a valid text completion request: "
+            f"{summarize_validation_error(exc, chat_body)}",
+        ) from None
+    canonical, route = await _cached_route_model(chat.model, ctx, TARGET_COMPLETIONS)
+    serving = _batch_adapters(ctx, canonical, route, text=True)
+    if not serving:
+        # Refused now, as the item would be when it runs (execute_chat): no
+        # route batch work may use sends a prompt to an engine untemplated.
+        raise ItemRejected(
+            BATCH_ROUTE_UNAVAILABLE,
+            text_completion_refusal(chat.model, chat=not completion_model(route)),
+            status=400,
+            param="model",
+        )
+    if chat.logprob_token_ids:
+        refusal = logprob_token_ids_refusal(chat.model, serving)
         if refusal is not None:
             raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
     return canonical
@@ -632,6 +870,31 @@ async def _admit_embeddings(body: dict[str, Any], ctx: AdmissionContext) -> str:
 
 async def _admit_embedding_model(model: str, ctx: AdmissionContext) -> str:
     """The canonical id of an embedding model the caller may batch."""
+    if _ctx_has_view_source(ctx):
+        view = _ctx_resolve_view(ctx, model)
+        if (
+            view is None
+            or view.model_type != "embedding"
+            or not view.has_embedding_adapter
+            or (
+                await model_view_access_denial(
+                    view, ctx.user_ctx, visibility_resolver=ctx.visibility_resolver
+                )
+                is not None
+            )
+        ):
+            raise ItemRejected(
+                "model_not_found",
+                model_not_found_detail(model, user_ctx=ctx.user_ctx, noun="Embedding model"),
+                status=404,
+                param="model",
+            )
+        if not any_batch_route(ctx.batch_routes, view.model_id, view.active_endpoints):
+            raise ItemRejected(
+                BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(model), status=400, param="model"
+            )
+        primary_cfg = view.primary_embedding_config
+        return getattr(primary_cfg, "id", None) or view.model_id
     adapters = ctx.embedding_adapters or {}
     adapter = adapters.get(model)
     gate = (ctx.embedding_routes or {}).get(model)
@@ -683,7 +946,9 @@ async def resolve_model(target: str, model: Any, ctx: AdmissionContext) -> str:
     raise ItemRejected("invalid_request", f"unsupported batch target {target!r}")
 
 
-async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
+async def _admit_messages(
+    body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent
+) -> str:
     for required in ("model", "messages", "max_tokens"):
         if required not in body:
             raise ItemRejected("invalid_request", f"{required}: Field required", param=required)
@@ -705,6 +970,7 @@ async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
         raise ItemRejected(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(body["model"]), status=400, param="model"
         )
+    allowed = _reasoning_adapters(route, allowed, intent, message_modalities(body))
     problems = [adapter_problem(adapter, body) for adapter in allowed]
     if all(problems):
         raise ItemRejected(
@@ -792,7 +1058,9 @@ def _responses_input_problem(value: Any) -> str | None:
     return None
 
 
-async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
+async def _admit_responses(
+    body: dict[str, Any], ctx: AdmissionContext, intent: ReasoningIntent | None = None
+) -> str:
     for refused in ("previous_response_id", "conversation"):
         if body.get(refused) is not None:
             raise ItemRejected(
@@ -884,5 +1152,11 @@ async def _admit_responses(body: dict[str, Any], ctx: AdmissionContext) -> str:
             "invalid_request",
             f"body is not a valid Responses request: {summarize_validation_error(exc, chat_body)}",
         ) from None
-    canonical, _route = await _cached_route_model(body.get("model"), ctx, TARGET_RESPONSES)
+    canonical, route = await _cached_route_model(body.get("model"), ctx, TARGET_RESPONSES)
+    _reasoning_adapters(
+        route,
+        _batch_adapters(ctx, canonical, route),
+        intent or _batch_intent(body, TARGET_RESPONSES),
+        required_modalities(chat_body["messages"]),
+    )
     return canonical

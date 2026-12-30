@@ -3,6 +3,7 @@ from .base import BaseAdapter, ModelConfig, UsageInfo
 from .claude import ClaudeAdapter
 from .gemini import GeminiAdapter
 from .openai_compat import OpenAICompatAdapter
+from .opencode_go import OpenCodeGoAdapter
 from .openrouter import OpenRouterAdapter
 
 __all__ = [
@@ -12,6 +13,7 @@ __all__ = [
     "GeminiAdapter",
     "ModelConfig",
     "OpenAICompatAdapter",
+    "OpenCodeGoAdapter",
     "OpenRouterAdapter",
     "UsageInfo",
 ]

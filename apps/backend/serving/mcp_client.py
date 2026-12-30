@@ -20,6 +20,7 @@ import json
 import re
 import socket
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -27,17 +28,21 @@ from uuid import uuid4
 
 import httpx
 
+from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.config.settings import get_settings
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.metadata_addresses import METADATA_HOSTNAMES, is_metadata_address
+from serving.utils.secret_urls import posting_to
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 _PROTOCOL_VERSION = "2025-06-18"
 _TIMEOUT_S = 20.0
-_DNS_TIMEOUT_S = 5.0
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+# All the answers to one playground request together: the handshake and a tool call, each at
+# its largest, or every page of a tool listing.
+_MAX_TOTAL_BYTES = 2 * _MAX_BODY_BYTES
 _MAX_TOOL_PAGES = 100
 _MAX_TOOLS = 5000
 _SESSION_TTL_S = 600.0
@@ -49,11 +54,15 @@ _FORBIDDEN_HEADERS = frozenset(
         "content-length",
         "content-type",
         "accept",
+        "accept-encoding",
         "mcp-session-id",
         "mcp-protocol-version",
         "connection",
     }
 )
+# RFC 9110: a token, and a value without line breaks or spaces around it.
+_HEADER_NAME = re.compile(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+")
+_HEADER_VALUE = re.compile(r"(?:[^\0\s]+(?:[ \t]+[^\0\s]+)*)?", re.ASCII)
 
 
 class McpError(Exception):
@@ -104,17 +113,14 @@ async def _resolve_target(url: str) -> _Target:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
         try:
-            resolved = await asyncio.wait_for(
-                asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM),
-                timeout=_DNS_TIMEOUT_S,
-            )
-        except (TimeoutError, socket.gaierror, UnicodeError) as exc:
+            resolved = await CALLER_HOST_RESOLVER.resolve(host, 0, socket.AF_UNSPEC)
+        except (OSError, UnicodeError) as exc:
             # UnicodeError: a label the name encoding refuses, empty or too long.
             raise McpError("The MCP server host could not be resolved.") from exc
         addresses = []
         for result in resolved:
             try:
-                addresses.append(ipaddress.ip_address(result[4][0]))
+                addresses.append(ipaddress.ip_address(result["host"]))
             except ValueError as exc:
                 raise McpError("The MCP server resolved to an invalid address.") from exc
 
@@ -153,10 +159,17 @@ def _clean_headers(headers: dict[str, str] | None) -> dict[str, str]:
     }
     if not all(name.isascii() and value.isascii() for name, value in clean.items()):
         raise McpError("The MCP server headers must contain ASCII characters only.")
+    # The HTTP client refuses these too, but its error quotes the header, and with
+    # it a key, into the log.
+    if not all(
+        _HEADER_NAME.fullmatch(name) and _HEADER_VALUE.fullmatch(value)
+        for name, value in clean.items()
+    ):
+        raise McpError("The MCP server headers hold a name or a value that HTTP does not allow.")
     return clean
 
 
-async def _read_body(response: httpx.Response) -> str:
+async def _read_body(response: httpx.Response) -> bytes:
     chunks: list[bytes] = []
     total = 0
     async for chunk in response.aiter_bytes():
@@ -164,7 +177,7 @@ async def _read_body(response: httpx.Response) -> str:
         if total > _MAX_BODY_BYTES:
             raise McpError("The MCP server response was too large.")
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    return b"".join(chunks)
 
 
 def _parse_frames(body: str, content_type: str) -> list[dict[str, Any]]:
@@ -234,6 +247,7 @@ class _Session:
         self._headers = headers
         self._session_id = session_id
         self._protocol_version = protocol_version
+        self._bytes_read = 0
 
     @property
     def session_id(self) -> str | None:
@@ -246,6 +260,7 @@ class _Session:
     def _request_headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/json, text/event-stream",
+            "Accept-Encoding": "identity",
             "Mcp-Protocol-Version": self._protocol_version,
             "Host": self._target.host_header,
             **self._headers,
@@ -258,33 +273,30 @@ class _Session:
     def _extensions(self) -> dict[str, str]:
         return {"sni_hostname": self._target.sni_hostname} if self._target.sni_hostname else {}
 
+    @asynccontextmanager
+    async def _stream(self, method: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+        """Send one request; the log names only the host, as the address may hold a key."""
+        with posting_to(self._target.url):
+            async with self._client.stream(
+                method, self._target.url, extensions=self._extensions, **kwargs
+            ) as response:
+                yield response
+
     async def close(self) -> None:
         """End this session on the server, best effort."""
         if self._session_id is None:
             return
         try:
             async with asyncio.timeout(_CLOSE_TIMEOUT_S):
-                async with self._client.stream(
-                    "DELETE",
-                    self._target.url,
-                    headers=self._request_headers(),
-                    extensions=self._extensions,
-                ):
+                async with self._stream("DELETE", headers=self._request_headers()):
                     pass
         except (httpx.HTTPError, TimeoutError):
             pass
 
     async def _post(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         headers = {"Content-Type": "application/json", **self._request_headers()}
-        extensions = self._extensions
         try:
-            async with self._client.stream(
-                "POST",
-                self._target.url,
-                json=payload,
-                headers=headers,
-                extensions=extensions,
-            ) as response:
+            async with self._stream("POST", json=payload, headers=headers) as response:
                 if response.status_code >= 400:
                     raise McpError(
                         f"The MCP server refused the request ({response.status_code}).",
@@ -295,8 +307,18 @@ class _Session:
                     self._session_id = session_id
                 if "id" not in payload:
                     return []
+                encoding = response.headers.get("content-encoding", "").strip().lower()
+                if encoding not in {"", "identity"}:
+                    # httpx would decompress it before its size could be counted.
+                    raise McpError(
+                        "The MCP server compressed its answer, although it was asked not to."
+                    )
                 body = await _read_body(response)
-                return _parse_frames(body, response.headers.get("content-type", ""))
+                self._bytes_read += len(body)
+                if self._bytes_read > _MAX_TOTAL_BYTES:
+                    raise McpError("The MCP server's answers were too large in total.")
+                text = body.decode("utf-8", errors="replace")
+                return _parse_frames(text, response.headers.get("content-type", ""))
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise McpError(f"Could not reach the MCP server: {exc}") from exc
 

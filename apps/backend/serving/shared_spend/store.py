@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -57,7 +58,7 @@ from serving.storage.erasure_fence import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 #: Advisory lock classes of the scopes an admission checks (two-key space).
 LOCK_CLASS_ACCOUNT = 0x53500001
@@ -135,6 +136,7 @@ class AdmissionRequest:
     operation: str
     check_key: bool = False
     check_project: bool = False
+    replacing_digest: str | None = None
 
     @property
     def month(self) -> str:
@@ -181,6 +183,10 @@ class SpendSnapshot:
     reserved_key_month: Decimal
     reserved_project_day: Decimal
     reserved_project_month: Decimal
+
+
+def _snapshot(read: Mapping[str, Any]) -> SpendSnapshot:
+    return SpendSnapshot(**{name: Decimal(read[name]) for name in SpendSnapshot.__slots__})
 
 
 #: ``admitted`` (row inserted), ``existing`` (an earlier attempt of this same
@@ -276,6 +282,18 @@ INSERT INTO spend_reservations
     (reservation_id, instance_id, user_id, api_key_id, project_id, amount,
      check_day, operation, digest)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+"""
+
+_UPDATE_AMOUNT_SQL = """
+UPDATE spend_reservations
+SET amount = $2, digest = $3, updated_at = NOW()
+WHERE reservation_id = $1
+  AND instance_id = $4
+  AND state = 'active'
+  AND user_id = $5
+  AND api_key_id IS NOT DISTINCT FROM $6
+  AND project_id IS NOT DISTINCT FROM $7
+RETURNING TRUE
 """
 
 
@@ -495,6 +513,60 @@ class SharedSpendStore:
             )
             if pause is not None:
                 await pause("read")
+            if request.replacing_digest is not None:
+                if read["erased"]:
+                    return await finish(AdmissionOutcome("erased"))
+                if read["retired_by"] is not None:
+                    return await finish(AdmissionOutcome("retired"))
+                if read["existing_digest"] is None:
+                    return await finish(AdmissionOutcome("conflict"))
+                if read["existing_state"] != "active":
+                    return await finish(AdmissionOutcome("retired"))
+                if read["existing_digest"] == request.digest():
+                    return await finish(
+                        AdmissionOutcome("existing", reserved_amount=read["existing_amount"])
+                    )
+                if read["existing_digest"] != request.replacing_digest:
+                    return await finish(AdmissionOutcome("conflict"))
+                prior_held = max(Decimal(read["existing_amount"]), Decimal(0))
+                # What this reservation holds is not in the way of its own revision.
+                held_in = ["reserved_account_day", "reserved_account_month"]
+                if request.check_key:
+                    held_in += ["reserved_key_day", "reserved_key_month"]
+                if request.check_project:
+                    held_in += ["reserved_project_day", "reserved_project_month"]
+                snapshot = _snapshot(read)
+                snapshot = dataclasses.replace(
+                    snapshot,
+                    **{
+                        name: max(Decimal(0), getattr(snapshot, name) - prior_held)
+                        for name in held_in
+                    },
+                )
+                amount = decide(snapshot)
+                if amount is None:
+                    return await finish(AdmissionOutcome("refused", snapshot=snapshot))
+                updated = await conn.fetchval(
+                    _UPDATE_AMOUNT_SQL,
+                    request.reservation_id,
+                    amount,
+                    request.digest(),
+                    request.instance_id,
+                    request.user_id,
+                    request.api_key_id,
+                    request.project_id,
+                )
+                if not updated:
+                    return await finish(AdmissionOutcome("conflict"))
+                if pause is not None:
+                    await pause("inserted")
+                outcome = await finish(
+                    AdmissionOutcome("admitted", reserved_amount=amount, snapshot=snapshot)
+                )
+                if pause is not None:
+                    await pause("committed")
+                return outcome
+
             if read["existing_digest"] is not None:
                 if read["existing_digest"] != request.digest():
                     return await finish(AdmissionOutcome("conflict"))
@@ -507,9 +579,7 @@ class SharedSpendStore:
                 return await finish(AdmissionOutcome("retired"))
             if read["erased"]:
                 return await finish(AdmissionOutcome("erased"))
-            snapshot = SpendSnapshot(
-                **{name: Decimal(read[name]) for name in SpendSnapshot.__slots__}
-            )
+            snapshot = _snapshot(read)
             amount = decide(snapshot)
             if amount is None:
                 return await finish(AdmissionOutcome("refused", snapshot=snapshot))

@@ -22,9 +22,9 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     // admin descendant (including portals) English without changing the user's
     // saved language or the surrounding console.
     <LocaleProvider locale="en" catalog={undefined} moduleLocale="">
-      {/* Not behind the research consent question: an administrator who has
+      {/* An administrator who has
           not agreed must still reach the setting that asks it. */}
-      <ProtectedRoute askResearchConsent={false}>
+      <ProtectedRoute askAccountConsent={false}>
         {!state.user?.is_admin ? (
           <div
             lang="en"

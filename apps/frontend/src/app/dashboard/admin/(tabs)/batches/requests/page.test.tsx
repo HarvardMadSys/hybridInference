@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -36,16 +35,6 @@ describe('Batches → Request log', () => {
       initialWindowStart: '',
       initialWindowEnd: '',
     });
-  });
-
-  it('opens on the errors of one batch the address names', () => {
-    expect(openedAt(`${batchRequestLogHref('batch_a b')}&outcome=errors`)).toEqual(
-      expect.objectContaining({
-        initialBatchId: 'batch_a b',
-        initialModel: '',
-        initialOutcome: 'errors',
-      }),
-    );
   });
 
   it('opens on every attempt of a batch from its details', () => {

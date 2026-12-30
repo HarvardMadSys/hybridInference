@@ -1,5 +1,6 @@
 import { fetchWithAuth, jsonOrThrow, uploadWithAuth, type UploadProgress } from './client';
 import { config } from '@/config/env';
+import { saveFile } from '@/lib/utils/saveFile';
 
 const API_BASE = config.apiBase;
 
@@ -26,7 +27,7 @@ export type BatchCategory = 'processing' | 'completed' | 'issues' | 'cancelled';
 export const BATCH_CATEGORIES: BatchCategory[] = ['processing', 'completed', 'issues', 'cancelled'];
 
 /** What a batch runs: the endpoint each of its requests targets. */
-export type BatchTarget = 'chat' | 'embeddings' | 'messages' | 'responses';
+export type BatchTarget = 'chat' | 'completions' | 'embeddings' | 'messages' | 'responses';
 
 /** How a batch's requests arrived: directly in the create call, or as a JSONL file. */
 export type BatchInput = 'inline' | 'file';
@@ -263,16 +264,7 @@ async function saveDownload(path: string, filename: string): Promise<void> {
     await jsonOrThrow<never>(resp);
     return;
   }
-  const blob = await resp.blob();
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  saveFile(filename, await resp.blob());
 }
 
 /** Download a finished batch's results as a JSONL file the browser saves. */
@@ -367,8 +359,12 @@ export interface BatchSourceFileList {
   files_max_total_bytes: number;
 }
 
-export async function listSourceFiles(): Promise<BatchSourceFileList> {
-  const resp = await fetchWithAuth(API_BASE, '/user/batch-files');
+/** How many source files one listing can hold; the gateway refuses a larger `limit`. */
+export const MAX_LISTED_SOURCE_FILES = 1000;
+
+/** The user's newest `limit` source files. */
+export async function listSourceFiles(limit: number): Promise<BatchSourceFileList> {
+  const resp = await fetchWithAuth(API_BASE, `/user/batch-files?limit=${limit}`);
   return jsonOrThrow<BatchSourceFileList>(resp);
 }
 
@@ -716,8 +712,6 @@ export interface BatchHealthModel {
   held: number;
   /** Queued after a failed attempt. */
   retrying: number;
-  /** The owners of the ready requests: each runs only their role's batch quota at a time per worker. */
-  ready_owners: number;
   oldest_ready_at: number | null;
   next_retry_at: number | null;
   /** Interactive requests in flight on the model, which batch work yields to. */
@@ -812,13 +806,9 @@ export interface BatchHealth {
   interactive_reserve: number;
   /** Each owner's batch quota by role: their requests one worker runs at a time (0: no cap). */
   role_concurrency: Record<string, number>;
-  /** How far back `recent` counts. */
-  recent_seconds: number;
   models: BatchHealthModel[];
   workers: BatchHealthWorker[];
   paused: BatchHealthPause[];
-  /** The attempts of unfinished batches that ended within `recent_seconds`. */
-  recent: BatchHealthOutcome[];
   this_worker: BatchWorkerSnapshot | null;
 }
 

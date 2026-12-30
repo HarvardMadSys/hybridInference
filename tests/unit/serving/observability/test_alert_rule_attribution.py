@@ -162,7 +162,12 @@ def test_the_event_names_its_caller_opaquely(caplog):
         caplog.at_level(logging.INFO, logger="routing.routers"),
         req_ctx.push(affinity_key="key-hash-of-the-caller"),
     ):
-        registry.record_failure("m:zai-api", reason="error", exc=_BadRequest("HTTP 400"))
+        registry.record_failure(
+            "m:zai-api",
+            reason="error",
+            exc=_BadRequest("HTTP 400"),
+            caller_id=req_ctx.caller(),
+        )
     registry.record_failure("m:zai-api", reason="error", exc=_BadRequest("HTTP 400"))
 
     first, second = [r for r in caplog.records if r.getMessage() == "client_error_skip_breaker"]

@@ -37,6 +37,7 @@ from aiohttp.client_reqrep import ConnectionKey
 
 from routing import endpoint_health
 from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
+from routing.protocols import RoutingRequestOptions
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.observability.alerts import reset_dedupe_state, reset_transition_state
@@ -94,29 +95,42 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake
 
 
-def _as(caller: str | None):
-    """Run as ``caller``: the identity every inference surface publishes."""
+def _as(caller: str | None, key: int = 1):
+    """Run as ``caller``, by its API key number ``key``: what every inference surface publishes."""
     if caller is None:
         return req_ctx.push(affinity_key=None, user_id=None, user_name=None)
-    return req_ctx.push(affinity_key=f"hash-of-{caller}-key", user_id=caller, user_name=caller)
+    return req_ctx.push(
+        affinity_key=f"hash-of-{caller}-key-{key}", user_id=caller, user_name=caller
+    )
+
+
+def _caller_id(caller: str | None) -> str | None:
+    return f"account:{caller}" if caller is not None else None
+
+
+def _caller_label(caller: str | None) -> str | None:
+    return f"{caller} ({caller})" if caller is not None else None
 
 
 def _key(caller: str) -> str:
     """The opaque identity the breaker files ``caller``'s failures under."""
-    with _as(caller):
-        key = endpoint_health._caller_key()
+    key = endpoint_health._caller_key(_caller_id(caller))
     assert key is not None
     return key
 
 
 def _fail(registry: EndpointHealthRegistry, caller: str | None, status: int = 500) -> None:
-    with _as(caller):
-        registry.record_failure(_LOCAL, reason="chat_exception", exc=_StatusError(status))
+    registry.record_failure(
+        _LOCAL,
+        reason="chat_exception",
+        exc=_StatusError(status),
+        caller_id=_caller_id(caller),
+        caller_label=_caller_label(caller),
+    )
 
 
 def _serve(registry: EndpointHealthRegistry, caller: str | None) -> None:
-    with _as(caller):
-        registry.record_success(_LOCAL)
+    registry.record_success(_LOCAL, caller_id=_caller_id(caller))
 
 
 def _state(registry: EndpointHealthRegistry) -> str:
@@ -172,9 +186,17 @@ def _deepseek_router() -> FixedRouter:
     return router
 
 
-async def _chat(router: FixedRouter, caller: str) -> dict:
-    with _as(caller):
-        return await router.chat_completion(_MODEL, _MESSAGES)
+async def _chat(router: FixedRouter, caller: str, key: int = 1) -> dict:
+    with _as(caller, key):
+        return await router.chat_completion(
+            _MODEL,
+            _MESSAGES,
+            routing_options=RoutingRequestOptions(
+                affinity_key=f"hash-of-{caller}-key-{key}",
+                caller_id=req_ctx.caller(),
+                caller_label=req_ctx.caller_label(),
+            ),
+        )
 
 
 async def test_with_the_window_off_one_caller_mutes_the_model_as_reported(
@@ -285,26 +307,6 @@ def _refused() -> aiohttp.ClientConnectorError:
     return aiohttp.ClientConnectorError(key, ConnectionRefusedError(111, "Connection refused"))
 
 
-async def test_a_lone_callers_retries_cannot_take_a_quiet_model_from_everyone(
-    clock: _Clock,
-) -> None:
-    """The reported shape with nobody else being served while it happens.
-
-    No success came between mallory's retries, so each one counted, and the
-    third used to open the circuit: whoever came next met ``AllCircuitsOpenError``.
-    """
-    router = _deepseek_router()
-
-    for _ in range(10):
-        # The engine's own failure every time, never a refusal at the router.
-        with pytest.raises(_StatusError):
-            await _chat(router, "mallory")
-        clock.now += 5
-
-    assert _state(router.endpoint_health_registry) == _CircuitState.CLOSED
-    assert (await _chat(router, "alice"))["choices"][0]["message"]["content"] == "ok"
-
-
 def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Clock) -> None:
     """An endpoint that fails everyone who tries is down, however few try."""
     registry = EndpointHealthRegistry()
@@ -344,8 +346,13 @@ def test_a_failure_no_request_could_cause_opens_the_circuit_for_a_lone_caller(
 
     for _ in range(3):
         clock.now += 1
-        with _as("mallory"):
-            registry.record_failure(_LOCAL, reason="chat_exception", exc=error())
+        registry.record_failure(
+            _LOCAL,
+            reason="chat_exception",
+            exc=error(),
+            caller_id=_caller_id("mallory"),
+            caller_label=_caller_label("mallory"),
+        )
 
     assert _state(registry) == _CircuitState.OPEN
 
@@ -362,14 +369,19 @@ def _elapse_cooldown(registry: EndpointHealthRegistry, clock: _Clock) -> None:
 
 
 def _probe(registry: EndpointHealthRegistry, caller: str, *, fails: bool) -> None:
-    with _as(caller):
-        claim = registry.begin_dispatch(_LOCAL)
-        assert claim is not None
-        if fails:
-            registry.record_failure(_LOCAL, reason="chat_exception", exc=_StatusError(500))
-        else:
-            registry.record_success(_LOCAL)
-        registry.end_dispatch(claim)
+    claim = registry.begin_dispatch(_LOCAL)
+    assert claim is not None
+    if fails:
+        registry.record_failure(
+            _LOCAL,
+            reason="chat_exception",
+            exc=_StatusError(500),
+            caller_id=_caller_id(caller),
+            caller_label=_caller_label(caller),
+        )
+    else:
+        registry.record_success(_LOCAL, caller_id=_caller_id(caller))
+    registry.end_dispatch(claim)
 
 
 def test_the_same_callers_retry_cannot_hold_the_circuit_open(clock: _Clock) -> None:
@@ -425,6 +437,58 @@ def test_a_lone_callers_failed_probe_leaves_the_circuit_half_open(clock: _Clock)
 
     _probe(registry, "alice", fails=False)
     assert _state(registry) == _CircuitState.CLOSED
+
+
+# ---------------------------------------------------------------------------
+# Who is one caller
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("others_served", [True, False], ids=["busy", "quiet"])
+async def test_an_account_is_one_caller_whichever_of_its_keys_it_uses(
+    clock: _Clock, others_served: bool
+) -> None:
+    router = _deepseek_router()
+
+    for key in range(10):
+        with pytest.raises(_StatusError):
+            await _chat(router, "mallory", key=key)
+        clock.now += 1
+        if others_served:
+            await _chat(router, "alice")
+            clock.now += 1
+
+    assert _state(router.endpoint_health_registry) == _CircuitState.CLOSED
+    assert (await _chat(router, "bob"))["choices"][0]["message"]["content"] == "ok"
+
+
+def test_two_accounts_are_two_callers_even_behind_one_key(clock: _Clock) -> None:
+    """The docs assistant sends every user's request with a key of its own."""
+    registry = EndpointHealthRegistry()
+
+    for account in ("alice", "bob", "alice"):
+        with req_ctx.push(affinity_key="hash-of-the-assistants-key", user_id=account):
+            registry.record_failure(
+                _LOCAL,
+                reason="chat_exception",
+                exc=_StatusError(500),
+                caller_id=req_ctx.caller(),
+                caller_label=req_ctx.caller_label(),
+            )
+
+    assert _state(registry) == _CircuitState.OPEN
+
+
+@pytest.mark.parametrize("user_id", [None, "anonymous"])
+def test_callers_without_an_account_are_told_apart_by_address(user_id: str | None) -> None:
+    def key(affinity_key: str | None) -> str | None:
+        with req_ctx.push(affinity_key=affinity_key, user_id=user_id):
+            return endpoint_health._caller_key(req_ctx.caller())
+
+    assert key("ip:192.0.2.1") == key("ip:192.0.2.1")
+    assert key("ip:192.0.2.1") != key("ip:192.0.2.2")
+    # An address that cannot be told is nobody's in particular.
+    assert key(None) is None
 
 
 # ---------------------------------------------------------------------------

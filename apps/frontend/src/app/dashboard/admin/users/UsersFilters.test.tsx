@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -26,6 +25,7 @@ vi.mock('./SummaryCards', () => ({
   ),
 }));
 vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
+vi.mock('./JoinCodesPanel', () => ({ JoinCodesPanel: () => null }));
 vi.mock('./filters/ProviderFilter', () => ({ ProviderFilter: () => null }));
 vi.mock('./hooks/useUserLabels', () => ({ useBulkUserLabels: () => ({ data: {} }) }));
 vi.mock('./hooks/useUserTurnAverages', () => ({ useBulkTurnAverages: () => ({ data: {} }) }));

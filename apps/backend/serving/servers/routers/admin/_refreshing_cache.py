@@ -23,7 +23,7 @@ takes to open must not depend on how long the computation takes:
   poll. With no result to keep, the failure reaches the caller instead.
 
 Results are computed over rows a user's hard delete removes. The store keeps a
-*generation* the delete advances in its own transaction. A computation reads it
+*generation* the delete advances in its last transaction. A computation reads it
 before it starts and publishes only if it is unchanged -- checked atomically
 with the store's write -- so a computation that read rows before a delete never
 stores them, and computes again.

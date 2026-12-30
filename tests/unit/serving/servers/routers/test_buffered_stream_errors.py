@@ -9,16 +9,14 @@ on-demand model's "queued, retry later" must not turn into a generic error.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from fastapi import HTTPException
 
 from serving.servers.routers.completions import _streaming_response_with_keepalive
 
 
-def _error_frame(**error: object) -> str:
-    return f"data: {json.dumps({'error': {'type': 'server_error', **error}})}\n\n"
+def _error_frame(**error: object) -> dict[str, object]:
+    return {"error": {"type": "server_error", **error}}
 
 
 async def _drain(chunks) -> bytes:

@@ -55,7 +55,7 @@ QUOTA_LOOKUP = (
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(PREVIOUS) as name:
         yield name
 
 
@@ -146,7 +146,6 @@ async def _owners(conn) -> dict:
 async def test_the_revision_raises_the_floor_and_hands_projects_to_their_accounts(
     scratch, ledger_floor
 ):
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-a")
         await _project(conn, "proj_a_eval", "u-a", "Eval")
@@ -211,7 +210,6 @@ async def test_the_revision_raises_the_floor_and_hands_projects_to_their_account
 )
 async def test_projects_an_account_cannot_tell_apart_stop_the_revision(scratch, duplicate, ids):
     """The indexes on the organization allowed them: they belong to two organizations."""
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-a")
         await _project(conn, "proj_a_eval", "u-a", "Secret Eval")
@@ -242,7 +240,6 @@ async def test_projects_an_account_cannot_tell_apart_stop_the_revision(scratch, 
 
 async def _serving(scratch, monkeypatch) -> None:
     """A database at the previous revision with an account, its quota and a key in use."""
-    await mig.upgrade(scratch, PREVIOUS)
     async with mig.connected(scratch) as conn:
         await _personal_account(conn, "u-a")
         await conn.execute(

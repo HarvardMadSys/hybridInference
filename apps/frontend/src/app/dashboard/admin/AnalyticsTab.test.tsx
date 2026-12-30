@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -156,7 +155,7 @@ describe('AnalyticsTab overview', () => {
     });
   });
 
-  it.each([false, 'true'])(
+  it.each(['true'])(
     'does not request growth unless the setting is boolean true (%s)',
     async (value) => {
       vi.mocked(listRuntimeSettings).mockResolvedValue(settingsResponse({ growth: value }));

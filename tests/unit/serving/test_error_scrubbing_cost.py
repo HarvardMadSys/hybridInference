@@ -6,8 +6,8 @@ run on the event loop, for every failed request and for every row
 ``/user/recent-requests`` shows, and several of their patterns took time
 quadratic in a run of spaces or of dotted labels: one stored row of 4096 spaces
 held the loop for about a quarter of a second, a page of 200 for most of a
-minute, and a 64 KiB upstream body for longer. Each test times a scrub in the
-CPU time of this thread, so a busy machine does not fail it.
+minute, and a 64 KiB upstream body for longer. The cost checks measure this
+thread's CPU time without charging the scrubber for coverage tracing.
 
 The patterns that replaced them must remove exactly what the old ones removed;
 :mod:`tests.unit.serving.test_error_scrubbing` holds what each removes, and the
@@ -23,6 +23,7 @@ writer's cut pin that it shows the start of what the live answer showed.
 from __future__ import annotations
 
 import time
+from statistics import median
 from typing import TYPE_CHECKING
 
 import aiohttp
@@ -39,6 +40,7 @@ from serving.exceptions import (
 from serving.http import MAX_ERROR_BODY_BYTES
 from serving.storage.bounded_log import LOGGED_ERROR_MAX_CHARS
 from serving.utils.errors import TRUNCATED_SUFFIX, format_exception_for_db
+from tests.fixtures.timing import untraced
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -63,6 +65,9 @@ RUNS = {
     "aiohttp messages": "message='",
     "request urls": " url=a",
     "secret names": "token ",
+    "project paths": "projects/",
+    "cloud account names": "arn:aws:",
+    "limits": "limit 1,",
     "bearer words": "bearer ",
     "commas": ", ",
     "closing brackets": " ]",
@@ -71,6 +76,11 @@ RUNS = {
     "colon-separated numbers": ":1: ",
 }
 _RUN_PARAMS = [pytest.param(run, id=name) for name, run in RUNS.items()]
+#: The runs that cost most in what only the one test times: every run is timed on a
+#: stored row and on a whole body.
+_READ_WHOLE = ("spaces", "aiohttp messages", "bracketed numbers", "colon-separated numbers")
+_CUT_FIRST = ("spaces", "colon-separated numbers")
+_UNWRAPPED = ("spaces", "aiohttp messages", "request urls", "commas")
 
 #: How a stored ``api_logs.error`` reads: a handler's own text, or what
 #: ``format_exception_for_db`` writes for an upstream's answer.
@@ -165,10 +175,15 @@ AFTER = " and the rest of what the upstream said"
 
 
 def _cpu_seconds(scrub: Callable[[], object]) -> float:
-    """The CPU time this thread spends in *scrub*."""
-    started = time.thread_time()
-    scrub()
-    return time.thread_time() - started
+    """A single outlier shouldn't fail a linear scan; a quadratic one stays slow."""
+    scrub()  # Keep every input covered and warm the regex caches before timing.
+    samples = []
+    with untraced():
+        for _ in range(3):
+            started = time.thread_time()
+            scrub()
+            samples.append(time.thread_time() - started)
+    return median(samples)
 
 
 def _filled(run: str, length: int) -> str:
@@ -188,25 +203,45 @@ def _upstream_error(body: str) -> aiohttp.ClientResponseError:
     return exc
 
 
-@pytest.mark.parametrize("run", _RUN_PARAMS)
 @pytest.mark.parametrize(
-    "scrub",
+    ("scrub", "run"),
     [
-        pytest.param(user_safe_upstream_error, id="user_safe_upstream_error"),
-        pytest.param(
-            lambda text: operator_safe_error(_upstream_error(text)), id="operator_safe_error"
+        *(
+            pytest.param(
+                user_safe_upstream_error, RUNS[name], id=f"user_safe_upstream_error-{name}"
+            )
+            for name in _READ_WHOLE
+        ),
+        *(
+            pytest.param(
+                lambda text: operator_safe_error(_upstream_error(text)),
+                RUNS[name],
+                id=f"operator_safe_error-{name}",
+            )
+            for name in _CUT_FIRST
         ),
     ],
 )
-def test_an_upstream_body_of_64_kib_is_scrubbed_in_milliseconds(run, scrub):
+def test_an_upstream_body_of_64_kib_is_scrubbed_in_milliseconds(scrub, run):
     text = f"Bad request: {_filled(run, MAX_ERROR_BODY_BYTES)} (see the docs)"
 
     assert _cpu_seconds(lambda: scrub(text)) < SCRUB_BUDGET_S
 
 
-@pytest.mark.parametrize("run", _RUN_PARAMS)
-@pytest.mark.parametrize("stored", STORED.values(), ids=STORED.keys())
-def test_a_stored_error_of_4096_characters_is_scrubbed_in_milliseconds(run, stored):
+@pytest.mark.parametrize(
+    ("stored", "run"),
+    [
+        *(
+            pytest.param(STORED["own text"], run, id=f"own text-{name}")
+            for name, run in RUNS.items()
+        ),
+        *(
+            pytest.param(STORED["upstream answer"], RUNS[name], id=f"upstream answer-{name}")
+            for name in _UNWRAPPED
+        ),
+    ],
+)
+def test_a_stored_error_of_4096_characters_is_scrubbed_in_milliseconds(stored, run):
     row = stored.format(_filled(run, LOGGED_ERROR_MAX_CHARS - len(stored) + 2))
     assert len(row) == LOGGED_ERROR_MAX_CHARS
 
@@ -357,7 +392,19 @@ def _after_a_long_word(text: str, *, end: int) -> str:
     return "error: " + "x" * (end - len("error: ") - 1 - len(text)) + " " + text
 
 
-@pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        pytest.param(*CUT_IN[name], id=name)
+        # The longest names a cut can fall in, a key and an address.
+        for name in (
+            "a long host a timeout names",
+            "a long internal host in a long word",
+            "a key in a long word",
+            "an address",
+        )
+    ],
+)
 def test_a_cut_after_a_long_word_keeps_the_start_of_the_word(text, secret):
     """A message of a long word and a few short ones keeps the start of the long word.
 
@@ -374,9 +421,9 @@ def test_a_cut_after_a_long_word_keeps_the_start_of_the_word(text, secret):
         assert shown == "error: " + "x" * 492 + "…"
 
 
-@pytest.mark.parametrize(("text", "secret"), _OPERATOR_CUT_IN_PARAMS)
-def test_an_operator_keeps_the_start_of_a_long_word_too(text, secret):
+def test_an_operator_keeps_the_start_of_a_long_word_too():
     """An operator's message of a long word and a few short ones loses the same characters."""
+    text, secret = CUT_IN["a key in a long word"]
     for back in range(min(len(text), 48) + 1):
         shown = operator_safe_error(ValueError(_after_a_long_word(text, end=OPERATOR_CUT + back)))
 

@@ -33,6 +33,7 @@ from serving.auto_mode import (
     strip_foreign_thinking,
 )
 from serving.exceptions import conceal_served_model
+from serving.protocols.reasoning import parse_reasoning
 from serving.utils import context as req_ctx
 
 
@@ -138,7 +139,9 @@ def test_with_neither_there_is_no_session():
 def test_an_anthropic_body_gets_the_effort_where_claude_code_puts_its_own():
     body = {"model": "auto-balance", "output_config": {"format": {"type": "json"}}}
 
-    apply_to_anthropic_body(_selection(Candidate("m", "high")), body)
+    apply_to_anthropic_body(
+        _selection(Candidate("m", "high")), body, parse_reasoning(body, "messages")
+    )
 
     assert body == {"model": "m", "output_config": {"format": {"type": "json"}, "effort": "high"}}
 
@@ -205,6 +208,19 @@ def test_a_section_loads_and_an_unregistered_candidate_is_only_a_warning(caplog)
     assert "missing: model is not registered" in caplog.text
 
 
+def test_a_completion_candidate_is_only_a_warning(caplog):
+    base = SimpleNamespace(
+        config=_cfg(context_length=8_000, max_output_length=1_000, model_type="completion")
+    )
+    routes = {**_routes("known"), "missing": SimpleNamespace(adapters=[(base, 1.0)])}
+
+    with caplog.at_level(logging.WARNING):
+        auto_mode = auto_mode_from_document(yaml.safe_load(_SECTION), routes)
+
+    assert auto_mode is not None
+    assert "missing: a completion model takes no chat request; skipped" in caplog.text
+
+
 def test_an_invalid_section_turns_auto_off_and_says_why(caplog):
     document = {"auto": {"default_profile": "cheap", "profiles": {}}}
 
@@ -231,9 +247,9 @@ _START = _sse("message_start", {"type": "message_start", "message": {"id": "m1",
 _DELTA = _sse("content_block_delta", {"type": "content_block_delta", "delta": {"text": "mid-b"}})
 
 
-def _renamed(*chunks: bytes) -> bytes:
+def _renamed(*events: bytes) -> bytes:
     renamer = AnthropicStreamModelRenamer("auto-balance")
-    return b"".join(renamer.feed(chunk) for chunk in chunks) + renamer.flush()
+    return b"".join(renamer.feed(event) for event in events)
 
 
 def test_events_before_message_start_and_crlf_framing_pass_through():
@@ -247,12 +263,13 @@ def test_events_before_message_start_and_crlf_framing_pass_through():
     assert b'"model": "mid-b"' not in out
 
 
-def test_a_stream_without_message_start_is_not_held_forever():
-    renamer = AnthropicStreamModelRenamer("auto-balance")
-    partial = b"data: " + b"x" * 70_000
+def test_message_start_is_renamed_after_whatever_else_came_first():
+    other = b"data: " + b"x" * 70_000 + b"\n\n" + _DELTA
 
-    assert renamer.feed(partial) == partial
-    assert renamer.feed(_START) == _START, "past the limit everything passes as it came"
+    out = _renamed(other, _START)
+
+    assert out.startswith(other)
+    assert b'"model": "auto-balance"' in out
 
 
 def test_a_model_the_request_moves_on_to_is_hidden_too():
@@ -267,3 +284,146 @@ def test_a_model_the_request_moves_on_to_is_hidden_too():
         "auto-balance, then auto-balance, then auto-balance"
     )
     req_ctx.reset_request_scope()
+
+
+def test_renamer_handles_multiline_cr_event_only_and_long_frames():
+    """AnthropicStreamModelRenamer handles multiline data:, pure-CR, event-only error, and >64 KiB."""
+    from serving.servers.sse import SSEParser
+
+    # Multiline data: lines in both message_start and error
+    renamer_ml = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    ml_stream = (
+        b"event: message_start\n"
+        b'data: {"type": "message_start",\n'
+        b'data: "message": {"id": "m1", "model": "glm-5.3-flash"}}\n\n'
+        b"event: error\n"
+        b'data: {"type": "error",\n'
+        b'data: "error": {"type": "api_error", "message": "glm-5.3-flash unavailable"}}\n\n'
+    )
+    out_ml = renamer_ml.feed(ml_stream)
+    parsed_ml = [json.loads(m.data) for m in SSEParser().feed(out_ml) if m.data]
+    assert parsed_ml[0]["message"]["model"] == "auto-intelligence"
+    assert "glm-5.3-flash" not in parsed_ml[1]["error"]["message"]
+    assert "auto-intelligence" in parsed_ml[1]["error"]["message"]
+
+    # Pure-CR (\r / \r\r) framing
+    renamer_cr = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    cr_stream = (
+        b'event: message_start\rdata: {"type":"message_start","message":{"id":"m2","model":"glm-5.3-flash"}}\r\r'
+        b'event: error\rdata: {"type":"error","error":{"type":"api_error","message":"glm-5.3-flash failed"}}\r\r'
+    )
+    out_cr = renamer_cr.feed(cr_stream)
+    parser_cr = SSEParser()
+    parsed_cr = [json.loads(m.data) for m in (parser_cr.feed(out_cr) + parser_cr.flush()) if m.data]
+    assert parsed_cr[0]["message"]["model"] == "auto-intelligence"
+    assert "glm-5.3-flash" not in parsed_cr[1]["error"]["message"]
+
+    # event: error omitting JSON "type": "error"
+    renamer_eo = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    eo_event = (
+        b"event: error\n"
+        b'data: {"error": {"type": "api_error", "message": "upstream glm-5.3-flash error"}}\n\n'
+    )
+    out_eo = renamer_eo.feed(eo_event)
+    parsed_eo = [json.loads(m.data) for m in SSEParser().feed(out_eo) if m.data]
+    assert "glm-5.3-flash" not in parsed_eo[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_eo[0]["error"]["message"]
+
+    # >64 KiB message_start frame plus untouched content_block_delta
+    renamer_long = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    long_start = _sse(
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {"id": "m3", "model": "glm-5.3-flash", "pad": "x" * 70_000},
+        },
+    )
+    out_long = renamer_long.feed(long_start)
+    parsed_long = [json.loads(m.data) for m in SSEParser().feed(out_long) if m.data]
+    assert parsed_long[0]["message"]["model"] == "auto-intelligence"
+    delta = _sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "delta": {"text": "glm-5.3-flash"}},
+    )
+    assert renamer_long.feed(delta) == delta
+
+
+def test_renamer_handles_json_escaped_types_and_preserves_escaped_deltas():
+    """JSON unicode escapes in type/error are renamed while escaped content deltas stay untouched."""
+    from serving.servers.sse import SSEParser
+
+    renamer = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    escaped_start = (
+        b'data: {"type":"message\\u005fstart","message":{"id":"m_esc","model":"glm-5.3-flash"}}\n\n'
+    )
+    out_start = renamer.feed(escaped_start)
+    parsed_start = [json.loads(m.data) for m in SSEParser().feed(out_start) if m.data]
+    assert parsed_start[0]["message"]["model"] == "auto-intelligence"
+
+    # content_block_delta carrying both "error" and \uXXXX escapes stays byte-for-byte identical.
+    escaped_delta = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"input_json_delta","partial_json":"{\\"error\\":\\"glm\\u002d5.3-flash\\"}"}}\n\n'
+    )
+    assert renamer.feed(escaped_delta) == escaped_delta
+
+    # Escaped error type and escaped served model name in error.message are concealed.
+    escaped_err = (
+        b'data: {"type":"\\u0065rror","error":{"type":"api_error",'
+        b'"message":"Model glm\\u002d5.3-flash failed"}}\n\n'
+    )
+    out_err = renamer.feed(escaped_err)
+    parsed_err = [json.loads(m.data) for m in SSEParser().feed(out_err) if m.data]
+    assert "glm-5.3-flash" not in parsed_err[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_err[0]["error"]["message"]
+
+    # Fully escaped "\u0065rror" for BOTH "type" and "error" keys (zero literal b"error" bytes).
+    fully_escaped_err = (
+        b'data: {"type":"\\u0065rror","\\u0065rror":{"type":"api_\\u0065rror",'
+        b'"message":"Model glm\\u002d5.3-flash failed"}}\n\n'
+    )
+    assert b"error" not in fully_escaped_err
+    out_full_esc = renamer.feed(fully_escaped_err)
+    parsed_full_esc = [json.loads(m.data) for m in SSEParser().feed(out_full_esc) if m.data]
+    assert "glm-5.3-flash" not in parsed_full_esc[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_full_esc[0]["error"]["message"]
+
+    # Escaped "e\u0072ror" disguised under event: ping after message_start is still concealed.
+    ping_escaped_err = (
+        b"event: ping\n"
+        b'data: {"type":"e\\u0072ror","e\\u0072ror":{"type":"api_e\\u0072ror",'
+        b'"message":"Model glm-5.3-flash unavailable"}}\n\n'
+    )
+    out_ping_err = renamer.feed(ping_escaped_err)
+    parsed_ping_err = [json.loads(m.data) for m in SSEParser().feed(out_ping_err) if m.data]
+    assert "glm-5.3-flash" not in parsed_ping_err[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_ping_err[0]["error"]["message"]
+    # Ordinary content_block_delta carrying \uXXXX remains byte-for-byte unchanged.
+    unicode_delta = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"glm-5.3-flash \\u4e2d"}}\n\n'
+    )
+    assert renamer.feed(unicode_delta) == unicode_delta
+
+    # 10,000-deep event: ping carrying \u4e2d after message_start passes through untouched.
+    deep_ping = (
+        b'event: ping\ndata: {"type":"ping","padding":'
+        + b"[" * 10_000
+        + b'"\\u4e2d"'
+        + b"]" * 10_000
+        + b"}\n\n"
+    )
+    assert renamer.feed(deep_ping) == deep_ping
+
+    # 10,000-deep message_start fails closed (RecursionError propagates rather than leaking model).
+    fresh_renamer = AnthropicStreamModelRenamer(
+        "auto-intelligence", served_names=("glm-5.3-flash",)
+    )
+    deep_start = (
+        b'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.3-flash",'
+        b'"padding":' + b"[" * 10_000 + b"1" + b"]" * 10_000 + b"}}\n\n"
+    )
+    with pytest.raises(RecursionError):
+        fresh_renamer.feed(deep_start)

@@ -30,6 +30,7 @@ from serving.observability.alerts import (
     reset_dedupe_state,
     reset_transition_state,
 )
+from serving.observability.routing_sink import ServingHealthAlertSink
 
 ENDPOINT = "glm-4.6:zai-api"
 KEY = f"circuit_open:{ENDPOINT}"
@@ -117,7 +118,7 @@ async def test_a_held_back_reopen_before_the_close_is_reported_cannot_start_a_se
     still queued; the report's fence is what refuses it, so the circuit is not
     announced as recovered while it is open.
     """
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     with _slack() as mock_post:
         await _trip(registry)
         _set_policy(monkeypatch, enabled=False)
@@ -152,7 +153,7 @@ async def test_a_reopen_while_the_page_is_still_sending_settles_the_next_close_a
             await release_page.wait()
         return True
 
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     with patch(
         "serving.observability.alerts._post_to_slack", new=AsyncMock(side_effect=post)
     ) as mock_post:
@@ -189,7 +190,7 @@ async def test_a_reopen_while_the_page_is_still_sending_settles_the_next_close_a
 
 
 async def test_a_shutdown_flush_does_not_announce_a_circuit_open_again(monkeypatch):
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     with _slack() as mock_post:
         await _trip(registry)
         registry.record_success(ENDPOINT)
@@ -204,7 +205,7 @@ async def test_a_shutdown_flush_does_not_announce_a_circuit_open_again(monkeypat
 
 async def test_the_settle_timer_itself_announces_the_close(monkeypatch):
     _set_policy(monkeypatch, settle_sec=0.05)
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     with _slack() as mock_post:
         await _trip(registry)
         registry.record_success(ENDPOINT)
@@ -242,7 +243,7 @@ async def test_a_dry_account_is_held_for_the_daily_report_and_closes_silently(mo
         '{"error":{"code":"1113","message":"Insufficient balance or no resource package. '
         'Please recharge."}}'
     )
-    registry = EndpointHealthRegistry()
+    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
     try:
         with _slack() as mock_post:
             for _ in range(3):

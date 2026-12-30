@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import weakref
 from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock
@@ -125,6 +126,24 @@ def test_a_record_is_sent_once_the_limiter_gives_the_request_its_slot():
 
     assert record.sent
     assert record.provider == "zai"
+
+
+async def test_a_record_does_not_keep_the_task_it_tells_an_attempt_by():
+    """The task's context holds the record: the two would keep each other, and the request."""
+    record = DispatchRecord()
+
+    async def request() -> None:
+        report_sent()
+
+    with _recorded(record):
+        task = asyncio.create_task(request())
+    await task
+    finished = weakref.ref(task)
+    del task
+    await asyncio.sleep(0)
+
+    assert record.sent
+    assert finished() is None
 
 
 async def test_a_hedged_leg_waiting_for_its_slot_leaves_the_other_on_the_wire():
@@ -629,13 +648,12 @@ _TOOL_CALL_EVENTS: list[dict[str, Any]] = [
 _FIRST_OUTPUT_EVENT = 3
 
 
-def _tool_calls(chunks: list[str]) -> list[dict[str, Any]]:
+def _tool_calls(chunks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     for chunk in chunks:
-        text = chunk if isinstance(chunk, str) else chunk.decode()
-        if not text.startswith("data: ") or text.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        for choice in json.loads(text[len("data: ") :]).get("choices") or []:
+        for choice in chunk.get("choices") or []:
             calls.extend((choice.get("delta") or {}).get("tool_calls") or [])
     return calls
 
@@ -815,22 +833,17 @@ def _messages_request(**fields: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "block",
-    [THINKING, {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}],
-    ids=["thinking", "redacted"],
-)
-@pytest.mark.parametrize(
     ("fields", "cap"),
     [({"max_tokens": 64_000}, 64_000), ({}, 4096)],
     ids=["beyond-the-route-limit", "none-sent"],
 )
-async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, block, fields, cap):
+async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, fields, cap):
     """Forwarded unclamped, so the upstream may think up to the client's own max_tokens.
 
     Reported at the block's start, before the client can have that frame.
     """
     sent: list[dict[str, Any]] = []
-    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(block), sent)
+    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(THINKING), sent)
     record = DispatchRecord()
     cap_at_thinking = None
 

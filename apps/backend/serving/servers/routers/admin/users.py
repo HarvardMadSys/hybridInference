@@ -9,13 +9,11 @@ import secrets
 from decimal import Decimal
 from typing import Any, Literal
 
-import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
 from serving import organizations
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import native_quota_updates, primary_amounts
-from serving.analytics import duplicate_accounts
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import sso_accounts
 from serving.auth.two_factor import admin_two_factor_required, has_authenticator
@@ -33,17 +31,16 @@ from serving.model_access import (
     get_disabled_models_from_preferences,
     normalize_disabled_models,
 )
+from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.schemas_admin import (
     ApproveUserRequest,
     ApproveUserResponse,
     AuditLogEntry,
-    AutomationSignal,
     BatchApprovedUser,
     BatchApproveSkippedUser,
     BatchApproveUsersRequest,
     BatchApproveUsersResponse,
     BulkUserAskQuestionFractionsResponse,
-    BulkUserAutomationScoresResponse,
     BulkUserCostHistoryResponse,
     BulkUserTurnAveragesResponse,
     BulkUserUsageTotalsResponse,
@@ -51,7 +48,6 @@ from serving.schemas_admin import (
     CreateServiceAccountResponse,
     DeleteUserRequest,
     DeleteUserResponse,
-    DuplicateAccountScanResponse,
     HardDeleteUserRequest,
     HardDeleteUserResponse,
     ListAuditActionsResponse,
@@ -77,9 +73,7 @@ from serving.schemas_admin import (
     UpdateUserRequest,
     UpdateUserResponse,
     UserAskQuestionFraction,
-    UserAutomationScore,
     UserCostHistoryPoint,
-    UserCostHistoryResponse,
     UserDetailResponse,
     UserFilterProvider,
     UserListItem,
@@ -150,7 +144,9 @@ async def _confirm_against_administrator(
     :func:`_confirm_restoring`'s.
     """
     if _is_administrator(user_row):
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 def _role_given_back(user_row: dict, role: str | None = None) -> str:
@@ -255,7 +251,9 @@ async def _confirm_restoring(
     """
     action = _restoring(verb, user_row)
     if action is not None:
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 async def _refuse_restoring_without_authenticator(op_store: Any, user_row: dict) -> None:
@@ -507,8 +505,9 @@ async def list_user_filter_providers(
     if not op_store:
         raise HTTPException(500, "Database not configured")
     logged = set(await op_store.list_user_activity_providers(days=30))
-    routable = set(_enumerate_routable_providers(services.router))
-    display_names = await provider_display_names(services)
+    snapshot = resolve_readonly_routing_snapshot(services, services.router)
+    routable = set(_enumerate_routable_providers(services.router, snapshot=snapshot))
+    display_names = await provider_display_names(services, snapshot=snapshot)
     return ListUserFilterProvidersResponse(
         providers=[
             UserFilterProvider(
@@ -661,99 +660,6 @@ async def admin_get_bulk_user_ask_question_fractions(
     return BulkUserAskQuestionFractionsResponse(fractions=fractions)
 
 
-def _automation_score_item(rec: dict) -> UserAutomationScore:
-    """Map a stored automation-score record to its response schema."""
-    return UserAutomationScore(
-        user_id=rec["user_id"],
-        days=rec["days"],
-        score=rec["score"],
-        confidence=rec["confidence"],
-        band=rec["band"],
-        insufficient_data=rec["insufficient_data"],
-        n_req=rec["n_req"],
-        agent_share=rec["agent_share"],
-        signals={name: AutomationSignal(**sig) for name, sig in rec["signals"].items()},
-        detail=dict(rec["detail"]),
-    )
-
-
-@router.get("/users/automation-scores", response_model=BulkUserAutomationScoresResponse)
-async def admin_get_bulk_user_automation_scores(
-    user_ids: str = "",  # comma-separated
-    days: int = 30,
-    admin_id: str = Depends(verify_admin_access),
-    log_store=Depends(get_log_store),
-) -> BulkUserAutomationScoresResponse:
-    """Bulk human-vs-script automation scores for many users (one round-trip).
-
-    Computing the score per user is comparatively expensive (per-user hour
-    histograms, inter-arrival gaps, and user-agent breakdowns), so the admin UI
-    triggers this on demand from a button rather than auto-loading it.
-
-    Query params:
-    - ``user_ids``: comma-separated user IDs (max 200)
-    - ``days``: 1..90 inclusive (default 30)
-    """
-    if not log_store:
-        raise HTTPException(500, "Log store not configured")
-    if days < 1 or days > 90:
-        raise HTTPException(422, "days must be between 1 and 90")
-
-    ids = [s.strip() for s in user_ids.split(",") if s.strip()]
-    if not ids:
-        return BulkUserAutomationScoresResponse(days=days, scores={})
-    if len(ids) > 200:
-        raise HTTPException(422, "Maximum 200 user_ids per request")
-
-    raw = await log_store.get_bulk_user_automation_scores(ids, days=days)
-    return BulkUserAutomationScoresResponse(
-        days=days,
-        scores={uid: _automation_score_item(rec) for uid, rec in raw.items()},
-    )
-
-
-@router.get("/users/duplicate-accounts", response_model=DuplicateAccountScanResponse)
-async def admin_scan_duplicate_accounts(
-    days: int = duplicate_accounts.DEFAULT_DAYS,
-    min_score: int = duplicate_accounts.MERGE_THRESHOLD,
-    limit: int = duplicate_accounts.DEFAULT_LIMIT,
-    admin_id: str = Depends(verify_admin_access),
-    log_store=Depends(get_log_store),
-) -> DuplicateAccountScanResponse:
-    """Groups of accounts that may belong to one person, with the evidence for each.
-
-    A read-only sweep of the last ``days`` days of registrations, sign-ins and
-    requests, plus the console's multi-account browsers and email aliases
-    (:mod:`serving.analytics.duplicate_accounts`). It reads the whole window's
-    request log, so the admin UI runs it on demand from a button.
-
-    Query params:
-    - ``days``: 1..90 inclusive (default 14)
-    - ``min_score``: leave out groups scoring below it (default 5, the merge
-      threshold; 1..100)
-    - ``limit``: list at most this many groups, highest score first (1..500,
-      default 100); ``total_groups`` says how many there were
-    """
-    if not log_store:
-        raise HTTPException(500, "Log store not configured")
-    if days < 1 or days > duplicate_accounts.MAX_DAYS:
-        raise HTTPException(422, f"days must be between 1 and {duplicate_accounts.MAX_DAYS}")
-    if min_score < 1 or min_score > 100:
-        raise HTTPException(422, "min_score must be between 1 and 100")
-    if limit < 1 or limit > duplicate_accounts.MAX_LIMIT:
-        raise HTTPException(422, f"limit must be between 1 and {duplicate_accounts.MAX_LIMIT}")
-
-    try:
-        report = await log_store.scan_duplicate_accounts(
-            days=days, min_score=min_score, limit=limit
-        )
-    except (TimeoutError, asyncpg.QueryCanceledError) as exc:
-        # A statement ran past the pool's timeout: the window holds too many
-        # requests to sweep in one go.
-        raise HTTPException(504, "The scan did not finish in time. Try a shorter window.") from exc
-    return DuplicateAccountScanResponse.model_validate(report)
-
-
 @router.get("/users/summary", response_model=UsersSummaryResponse)
 async def admin_get_users_summary(
     admin_id: str = Depends(verify_admin_access),
@@ -791,35 +697,6 @@ async def admin_get_users_summary(
         top_spenders_today=_card(raw["top_spenders_today"]),
         anomalies=_card(raw["anomalies"]),
         near_quota=_card(raw["near_quota"]),
-    )
-
-
-@router.get("/users/{user_id}/cost-history", response_model=UserCostHistoryResponse)
-async def admin_get_user_cost_history(
-    user_id: str,
-    days: int = 7,
-    admin_id: str = Depends(verify_admin_access),
-    op_store=Depends(get_operational_store),
-) -> UserCostHistoryResponse:
-    """Daily cost history for a single user (1..90 days, default 7)."""
-    if not op_store:
-        raise HTTPException(500, "Database not configured")
-    if days < 1 or days > 90:
-        raise HTTPException(422, "days must be between 1 and 90")
-
-    raw = await op_store.get_user_cost_history(user_id, days=days)
-    return UserCostHistoryResponse(
-        user_id=user_id,
-        days=days,
-        points=[
-            UserCostHistoryPoint(
-                day=p["day"],
-                cost_usd=Decimal(str(p["cost_usd"])),
-                requests=p["requests"],
-                **primary_amounts(p),
-            )
-            for p in raw
-        ],
     )
 
 
@@ -995,6 +872,7 @@ async def rotate_service_account_key(
         op_store,
         payload.password,
         action=f"Rotating the API key of service account {label}",
+        target=AuditTarget.user(user_id),
     )
 
     plaintext_key = generate_api_key()
@@ -1039,6 +917,11 @@ async def rotate_service_account_key(
 
 #: Another decision landed between this one's check and its write.
 DECIDED_MEANWHILE = "User is no longer pending approval"
+#: The same for a suspension or a reactivation.
+STATUS_CHANGED_MEANWHILE = (
+    "The account's status changed while this request ran, and nothing was written. "
+    "Reload the account and try again."
+)
 
 
 @router.post("/users/{user_id}/approve", response_model=ApproveUserResponse)
@@ -1275,43 +1158,6 @@ async def reject_user(
     )
 
 
-@router.get("/users/{user_id}/automation-score", response_model=UserAutomationScore)
-async def admin_get_user_automation_score(
-    user_id: str,
-    days: int = 30,
-    admin_id: str = Depends(verify_admin_access),
-    log_store=Depends(get_log_store),
-) -> UserAutomationScore:
-    """Human-vs-script automation score for a single user (1..90 days, default 30).
-
-    HIGH (→1) means the user's traffic looks script/batch/cron-driven, LOW (→0)
-    interactive-human. A user with no requests in the window returns a neutral,
-    ``insufficient_data`` score rather than a 404.
-    """
-    if not log_store:
-        raise HTTPException(500, "Log store not configured")
-    if days < 1 or days > 90:
-        raise HTTPException(422, "days must be between 1 and 90")
-
-    rec = await log_store.get_user_automation_score(user_id, days=days)
-    if rec is None:
-        # No traffic in the window — report a neutral, low-confidence verdict so
-        # the dashboard renders "insufficient data" instead of erroring.
-        return UserAutomationScore(
-            user_id=user_id,
-            days=days,
-            score=0.5,
-            confidence=0.0,
-            band="mixed_or_uncertain",
-            insufficient_data=True,
-            n_req=0,
-            agent_share=0.0,
-            signals={},
-            detail={},
-        )
-    return _automation_score_item(rec)
-
-
 @router.get("/users/{user_id}/active-hours", response_model=ActiveHoursResponse)
 async def admin_get_user_active_hours(
     user_id: str,
@@ -1500,6 +1346,7 @@ async def unlink_user_sso_identity(
         op_store,
         payload.password if payload else None,
         action=f"Unlinking single sign-on from {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unlink_user_identity(
         identity_id=identity_id, user_id=user_id, keep_last_sign_in=False
@@ -1704,9 +1551,16 @@ async def update_user(
             op_store,
             payload.password,
             action=f"Giving {label} the {new_role} role",
+            target=AuditTarget.user(user_id),
         )
     elif confirming is not None:
-        await ask_then_confirm_administrator(request, op_store, payload.password, action=confirming)
+        await ask_then_confirm_administrator(
+            request,
+            op_store,
+            payload.password,
+            action=confirming,
+            target=AuditTarget.user(user_id),
+        )
 
     # Collect all users-table fields for a single round-trip
     user_table_updates: dict[str, object] = {}
@@ -1745,9 +1599,14 @@ async def update_user(
         # could not be retried (suspended -> suspended is refused) and its
         # sessions would come back on resume. Resuming does not restore them.
         fields = {k: v for k, v in user_table_updates.items() if k != "status"}
-        await op_store.suspend_user(user_id, **fields)
+        if not await op_store.suspend_user(user_id, from_status=current_status, **fields):
+            raise HTTPException(409, STATUS_CHANGED_MEANWHILE)
     elif user_table_updates:
-        await op_store.update_user_fields(user_id, **user_table_updates)
+        # A status change is written only over the status it was checked
+        # against: the account may have been deleted since.
+        guard = {} if new_status is None else {"from_status": current_status}
+        if not await op_store.update_user_fields(user_id, **guard, **user_table_updates) and guard:
+            raise HTTPException(409, STATUS_CHANGED_MEANWHILE)
         if new_status == "active" or user_table_updates.get("suspension_message"):
             # Made active here, by the platform: if an organization had
             # removed this member, that removal is over, and the account's
@@ -1766,17 +1625,23 @@ async def update_user(
         updated.extend(key_fields)
 
     if "disabled_models" in payload_dict:
-        # Embedding models are gated by the same denylist (the embeddings
-        # surface reads it through model_access_denial) and listed by the
-        # model visibility catalog the admin UI picks from, so their
-        # canonical ids are as known as the chat routes'.
-        known_model_ids = {
-            adapter.config.id
-            for routes in (router_exec.routes, getattr(router_exec, "embedding_routes", {}))
-            for route in routes.values()
-            for adapter, _weight in route.adapters
-            if getattr(adapter, "config", None) is not None
-        }
+        app_services = getattr(getattr(request, "app", None), "state", None)
+        app_services = getattr(app_services, "services", None) if app_services is not None else None
+        snapshot = resolve_readonly_routing_snapshot(app_services, router_exec)
+        if snapshot is not None:
+            known_model_ids = set(snapshot.models)
+        else:
+            # Embedding models are gated by the same denylist (the embeddings
+            # surface reads it through model_access_denial) and listed by the
+            # model visibility catalog the admin UI picks from, so their
+            # canonical ids are as known as the chat routes'.
+            known_model_ids = {
+                adapter.config.id
+                for routes in (router_exec.routes, getattr(router_exec, "embedding_routes", {}))
+                for route in routes.values()
+                for adapter, _weight in route.adapters
+                if getattr(adapter, "config", None) is not None
+            }
         # The console sends the whole stored list back. A denied model missing
         # just now (a catalog entry not loaded) must still be denied when it
         # returns.
@@ -1785,8 +1650,8 @@ async def update_user(
         disabled_models = [
             model_id for model_id in normalized_disabled_models if model_id in known_model_ids
         ]
-        # One key, written in the database: the user's own preferences (their
-        # language, their prober layout) may change while this request runs.
+        # One key, written in the database: the user's own preference (their
+        # language) may change while this request runs.
         await op_store.set_user_preference(user_id, DISABLED_MODELS_PREFERENCE_KEY, disabled_models)
         payload_dict["disabled_models"] = disabled_models
         updated.append("disabled_models")
@@ -1861,6 +1726,7 @@ async def reset_user_two_factor(
         op_store,
         payload.password if payload else None,
         action=f"Removing the authenticator of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     removed = await op_store.delete_two_factor(user_id)
     await log_admin_action(
@@ -1911,6 +1777,7 @@ async def remove_user_phone(
         op_store,
         payload.password if payload else None,
         action=f"Removing the phone number of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unbind_user_phone(user_id, phone, keep_last_sign_in=False)
     if outcome != phone_store.PHONE_UNBOUND:
@@ -2192,14 +2059,15 @@ async def hard_delete_user(
     erased.
 
     Failure modes:
-    - LogStore wipe fails: operational state and audit log are untouched;
-      the pre-fence claim is released when this request still owns it, the
-      user remains soft-deleted (``status='deleted'``), and the admin can
-      retry the hard-delete. The fence is NOT established (the whole
-      LogStore transaction is rolled back), so a retry can re-attempt both
-      the fence and the purge. A retry takes ownership with a fresh token,
-      so an older in-flight attempt cannot release or complete the newer
-      claim.
+    - LogStore wipe fails before its fence is committed: nothing is deleted
+      and operational state and audit log are untouched; the claim is
+      released when this request still owns it, the user remains soft-deleted
+      (``status='deleted'``), and the admin can retry or resume the account.
+    - LogStore wipe fails after that: the fence and what was deleted stay, so
+      the account can no longer be resumed; the claim is kept and the admin
+      retries, which goes on where the failed attempt stopped. A retry takes
+      ownership with a fresh token, so an older in-flight attempt cannot
+      release or complete the newer claim.
     - LogStore wipe succeeds but op_store wipe fails: log rows are gone and
       the fence is established, but the user row + prior audit entries
       remain — the user is still soft-deleted, so the admin can retry
@@ -2293,9 +2161,9 @@ async def hard_delete_user(
         )
     except Exception:
         if claim_token and not fence_established:
-            # A LogStore transaction normally rolls back its fence before
-            # raising. Check explicitly so an ambiguous post-commit failure
-            # cannot clear a claim that protects an already-erased account.
+            # The LogStore commits its fence before it deletes anything, so
+            # what failed may be either side of it. Check explicitly: a claim
+            # that protects a fenced account must not be cleared.
             if log_store is not None:
                 try:
                     fence_established = await log_store.account_has_erasure_fence(user_id)

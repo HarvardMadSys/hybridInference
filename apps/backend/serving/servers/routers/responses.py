@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse
 from serving.experiments.edge import capture_for
 from serving.experiments.filters import requested_stream
 from serving.observability import detached_tasks
+from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import responses_limit_problem
 from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
@@ -65,6 +66,7 @@ from serving.servers.routers.completions import (
     execute_chat,
     release_unstarted_chat_streams,
 )
+from serving.servers.routers.routing_refusal import RoutingRefusal
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.surface_http import (
     ClientDisconnectedError,
@@ -74,6 +76,7 @@ from serving.servers.surface_http import (
 )
 from serving.storage.responses_store import decode_conversation
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -171,11 +174,13 @@ async def _load_prior_messages(
     unavailable, the prior response is unknown, or it belongs to another user;
     400 for an oversized conversation (:func:`_refuse_an_oversized_stored_conversation`).
     """
+    # Quoted as a literal: the id may hold what a JSON answer cannot encode.
+    missing = f"Previous response {echoed_value(previous_response_id)} not found"
     if response_store is None or user_id is None:
-        raise HTTPException(404, f"Previous response '{previous_response_id}' not found")
+        raise HTTPException(404, missing)
     found = await response_store.get_conversation(previous_response_id, user_id=user_id)
     if found is None:
-        raise HTTPException(404, f"Previous response '{previous_response_id}' not found")
+        raise HTTPException(404, missing)
     stored, size = found
     if store:
         _refuse_an_oversized_stored_conversation(previous_response_id, size)
@@ -281,7 +286,12 @@ async def render_responses_http(
         if result.chat_stream is not None:
             # Registered before priming so an uncommitted HTTPException still
             # releases any started stream at the end of the request.
-            streams.append(result.chat_stream)
+            try:
+                streams.append(result.chat_stream)
+            except BaseException:
+                await close_body(result.events, quiet=True)
+                await result.chat_stream.aclose()
+                raise
             try:
                 await await_while_connected(request, result.chat_stream.prime())
             except ClientDisconnectedError:
@@ -300,7 +310,7 @@ async def execute_responses(
     """Serve one Responses request, online or as a batch item.
 
     Validates and translates it, then delegates once to the chat execution with
-    ``ChatOptions.delegated()`` -- answered as requested, never force-streamed
+    ``ChatOptions.delegated(intent)`` -- answered as requested, never force-streamed
     -- under this request's own context: its admission (so the chat retarget
     moves this request's count, and no second slot is taken), and its origin
     without ``X-Reasoning-Passthrough``. Routing, billing, logging and the
@@ -326,10 +336,19 @@ async def execute_responses(
     if echo_refusal is not None:
         raise HTTPException(400, echo_refusal)
 
+    try:
+        intent = parse_reasoning(body, "responses")
+    except InvalidReasoning as exc:
+        raise RoutingRefusal(
+            400, str(exc), "invalid_request_error", "invalid_reasoning"
+        ).http_exception() from exc
+
     # Normalise the owner key so anonymous/auth-disabled callers share a stable,
     # non-None identity — never let a None user_id bypass ownership scoping.
     user_id = ctx.user_ctx.get("user_id") or "anonymous"
     previous_response_id = body.get("previous_response_id")
+    if not isinstance(previous_response_id, str | None):
+        raise HTTPException(400, "Invalid 'previous_response_id': expected a string")
     # store defaults to true; only an explicit ``false`` disables persistence
     # (missing or null → true). Persistence also requires a write-enabled store
     # (privacy mode disables writes), so the echoed value reflects whether the
@@ -401,7 +420,7 @@ async def execute_responses(
     # conversation a stored turn keeps and the chat request it became, which
     # chat lets go of once it has built what it serves the request from
     # (execute_chat).
-    chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
+    chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated(intent))
     del body, chat_body, turn, instructions, prior_messages, input_messages, params, dropped_tools
     outcome = await chatting
 
@@ -410,26 +429,31 @@ async def execute_responses(
         # role gate, unsupported modality) propagate as ``HTTPException`` here;
         # ``render_responses_http`` primes ``chat_stream`` before any byte is
         # sent so an upstream refusal before the first byte does the same.
-        frames = None
-        chat_stream = None
-        if isinstance(outcome, ChatStream):
-            frames = outcome.frames()
-            chat_stream = outcome
-        return ResponsesStream(
-            _response_events(
-                frames,
-                response_store=response_store,
-                body=echo,
-                model=model,
-                response_id=response_id,
-                created_at=created_at,
-                previous_response_id=previous_response_id,
-                store=store,
-                convo_messages=conversation,
-                user_id=user_id,
-            ),
-            chat_stream=chat_stream,
-        )
+        try:
+            frames = None
+            chat_stream = None
+            if isinstance(outcome, ChatStream):
+                frames = outcome.chunks()
+                chat_stream = outcome
+            return ResponsesStream(
+                _response_events(
+                    frames,
+                    response_store=response_store,
+                    body=echo,
+                    model=model,
+                    response_id=response_id,
+                    created_at=created_at,
+                    previous_response_id=previous_response_id,
+                    store=store,
+                    convo_messages=conversation,
+                    user_id=user_id,
+                ),
+                chat_stream=chat_stream,
+            )
+        except BaseException:
+            if isinstance(outcome, ChatStream):
+                await outcome.aclose()
+            raise
 
     # Non-streaming: translate the chat completion to a Response.
     chat_result = outcome.body if isinstance(outcome, ChatResponse) else outcome
@@ -498,14 +522,12 @@ async def _response_events(
     try:
         if frames is not None:
             async for chunk in frames:
-                if isinstance(chunk, bytes):
-                    chunk = chunk.decode("utf-8", errors="replace")
-                for event in translator.feed(chunk):
-                    yield event.encode()
+                for raw in translator.iter_feed_bytes(chunk):
+                    yield raw
         # Build the terminal events, then persist *before* emitting them so a
         # client that issues GET / previous_response_id immediately after
         # ``response.completed`` cannot race the store write and 404.
-        closing = list(translator.finalize())
+        closing = list(translator.iter_finalize_bytes())
         finished = True
         if (
             store
@@ -523,8 +545,8 @@ async def _response_events(
                 model=model,
             )
         persisted = True
-        for event in closing:
-            yield event.encode()
+        for raw in closing:
+            yield raw
     finally:
         # These events own *frames*. Leaving the loop above -- the client gone,
         # the request cancelled, an error -- does not close it, and its close
@@ -543,7 +565,7 @@ async def _response_events(
         # was being stored is saved again as it ended.
         if not persisted and store and response_store is not None and not translator.failed:
             if translator.final_response is None:
-                for _ in translator.finalize():
+                for _ in translator.finalize(interrupted=True):
                     pass
             if translator.final_response is not None:
                 final = translator.final_response

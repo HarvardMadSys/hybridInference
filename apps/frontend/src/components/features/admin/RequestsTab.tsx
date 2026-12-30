@@ -1,17 +1,7 @@
 'use client';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import {
-  Fragment,
-  type MouseEvent,
-  type PointerEvent,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -30,8 +20,10 @@ import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { relTime } from '@/lib/utils/formatTime';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
+import { parseJumpTarget } from '@/components/ui/PageJump';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
+import { DragScrollArea } from '@/components/ui/DragScrollArea';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
@@ -54,7 +46,6 @@ const REQ_PAGE_SIZE = 50;
 // handlers log whatever status the upstream exception carried, so a provider
 // that answers 499 lands here as an ordinary failure.
 const CLIENT_DISCONNECT_TERMINAL_STATE = 'client_disconnect';
-const REQUEST_TABLE_DRAG_THRESHOLD_PX = 4;
 
 // The batch worker never streams and is its own client, so no caller hangs up
 // on a batch attempt: the client-disconnect outcomes describe nothing there.
@@ -77,19 +68,6 @@ const BATCH_DISCONNECT_TITLE =
   'The batch worker stopped this attempt before an answer came, for example while its gateway process shut down.';
 // The batch list's columns; Time first, since a log is read by when.
 const BATCH_COLUMNS = ['Time', 'Batch', 'Model', 'Status', 'Latency', 'Tokens', 'Cost'];
-
-type RequestTableScrollMetrics = {
-  clientWidth: number;
-  scrollWidth: number;
-};
-
-type RequestTableDragState = {
-  active: boolean;
-  moved: boolean;
-  pointerId: number | null;
-  startScrollLeft: number;
-  startX: number;
-};
 
 export function parseClientTool(ua: string | null | undefined): string | null {
   if (!ua) return null;
@@ -183,210 +161,14 @@ function applyOffsetJump(
   setOffset: (offset: number) => void,
   clearInput: () => void,
 ): void {
-  const totalPages = Math.ceil(total / pageSize);
-  const n = Number.parseInt(rawPage.trim(), 10);
-  if (!Number.isFinite(n)) return;
-  const p = Math.min(Math.max(1, n), totalPages);
-  setOffset((p - 1) * pageSize);
+  const page = parseJumpTarget(rawPage, Math.ceil(total / pageSize));
+  if (page === null) return;
+  setOffset(page * pageSize);
   clearInput();
 }
 
 function formatTokens(n: number): string {
   return Math.round(n).toLocaleString();
-}
-
-function isInteractiveTarget(target: EventTarget | null): boolean {
-  return (
-    target instanceof Element &&
-    target.closest('a, button, input, select, textarea, summary, [role="button"]') !== null
-  );
-}
-
-function RequestTableScrollArea({ children }: { children: ReactNode }) {
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const topScrollRef = useRef<HTMLDivElement | null>(null);
-  const clearMovedTimerRef = useRef<number | null>(null);
-  const dragRef = useRef<RequestTableDragState>({
-    active: false,
-    moved: false,
-    pointerId: null,
-    startScrollLeft: 0,
-    startX: 0,
-  });
-  const [scrollMetrics, setScrollMetrics] = useState<RequestTableScrollMetrics>({
-    clientWidth: 0,
-    scrollWidth: 0,
-  });
-  const hasOverflow = scrollMetrics.scrollWidth > scrollMetrics.clientWidth + 1;
-
-  const updateScrollMetrics = useCallback(() => {
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer) return;
-
-    const table = scrollContainer.querySelector('table');
-    const scrollWidth = Math.max(scrollContainer.scrollWidth, table?.scrollWidth ?? 0);
-    const clientWidth = scrollContainer.clientWidth;
-    setScrollMetrics((prev) =>
-      prev.scrollWidth === scrollWidth && prev.clientWidth === clientWidth
-        ? prev
-        : { clientWidth, scrollWidth },
-    );
-  }, []);
-
-  const syncScroll = useCallback((source: HTMLDivElement) => {
-    const tableScroll = scrollRef.current;
-    const topScroll = topScrollRef.current;
-    const target = source === tableScroll ? topScroll : tableScroll;
-    if (!target) return;
-    if (Math.abs(target.scrollLeft - source.scrollLeft) > 1) {
-      target.scrollLeft = source.scrollLeft;
-    }
-  }, []);
-
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    // Mouse only. Touch/pen scroll natively now (the explicit touch-action:
-    // pan-y class was removed from the container) so they keep inertial/momentum
-    // scrolling — driving scrollLeft from pointer events would pin the table 1:1
-    // to the finger with no fling, which felt like "each swipe only moves a bit".
-    // The click-drag affordance and synced top scrollbar are still useful for
-    // mouse users.
-    if (event.pointerType !== 'mouse' || event.button !== 0 || isInteractiveTarget(event.target))
-      return;
-
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer || scrollContainer.scrollWidth <= scrollContainer.clientWidth) return;
-
-    if (clearMovedTimerRef.current !== null) {
-      window.clearTimeout(clearMovedTimerRef.current);
-      clearMovedTimerRef.current = null;
-    }
-    // Record the drag origin but do NOT capture the pointer yet. Capturing on
-    // pointerdown retargets the follow-up `click` to this container, so the
-    // row's onClick never fires and clicking a request stops expanding its
-    // details. Capture is deferred to handlePointerMove, once the gesture
-    // passes the slop threshold and is unambiguously a drag.
-    dragRef.current = {
-      active: true,
-      moved: false,
-      pointerId: event.pointerId,
-      startScrollLeft: scrollContainer.scrollLeft,
-      startX: event.clientX,
-    };
-  }, []);
-
-  const handlePointerMove = useCallback(
-    (event: PointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag.active || drag.pointerId !== event.pointerId) return;
-
-      const scrollContainer = scrollRef.current;
-      if (!scrollContainer) return;
-
-      const deltaX = event.clientX - drag.startX;
-      if (Math.abs(deltaX) <= REQUEST_TABLE_DRAG_THRESHOLD_PX) return;
-
-      if (!drag.moved) {
-        // First movement past the threshold: now that this is a real drag,
-        // capture the pointer so panning keeps tracking even if it leaves the
-        // scroll area. Plain clicks never reach here, so their `click` event is
-        // left untouched and row expansion keeps working.
-        drag.moved = true;
-        try {
-          scrollContainer.setPointerCapture(event.pointerId);
-        } catch {
-          // setPointerCapture throws if the pointer is no longer active (e.g.
-          // released between this move being queued and handled). Panning still
-          // works without capture, so there's nothing to recover from.
-        }
-      }
-      scrollContainer.scrollLeft = drag.startScrollLeft - deltaX;
-      syncScroll(scrollContainer);
-      event.preventDefault();
-    },
-    [syncScroll],
-  );
-
-  const endDrag = useCallback((event: PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag.active || drag.pointerId !== event.pointerId) return;
-
-    drag.active = false;
-    drag.pointerId = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    if (drag.moved) {
-      clearMovedTimerRef.current = window.setTimeout(() => {
-        dragRef.current.moved = false;
-        clearMovedTimerRef.current = null;
-      }, 300);
-    }
-  }, []);
-
-  const handleClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    if (!dragRef.current.moved) return;
-    if (clearMovedTimerRef.current !== null) {
-      window.clearTimeout(clearMovedTimerRef.current);
-      clearMovedTimerRef.current = null;
-    }
-    dragRef.current.moved = false;
-    event.preventDefault();
-    event.stopPropagation();
-  }, []);
-
-  useEffect(() => {
-    updateScrollMetrics();
-
-    const scrollContainer = scrollRef.current;
-    if (!scrollContainer) return undefined;
-
-    const table = scrollContainer.querySelector('table');
-    const resizeObserver =
-      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollMetrics) : null;
-    resizeObserver?.observe(scrollContainer);
-    if (table) resizeObserver?.observe(table);
-
-    window.addEventListener('resize', updateScrollMetrics);
-    return () => {
-      resizeObserver?.disconnect();
-      window.removeEventListener('resize', updateScrollMetrics);
-      if (clearMovedTimerRef.current !== null) {
-        window.clearTimeout(clearMovedTimerRef.current);
-        clearMovedTimerRef.current = null;
-      }
-    };
-  }, [updateScrollMetrics]);
-
-  return (
-    <>
-      {hasOverflow && (
-        <div className="sticky top-0 z-20 border-b border-gray-100 bg-white/95 backdrop-blur">
-          <div
-            ref={topScrollRef}
-            className="h-4 overflow-x-auto [scrollbar-width:thin]"
-            onScroll={(event) => syncScroll(event.currentTarget)}
-            tabIndex={0}
-            aria-label="Scroll request columns horizontally"
-          >
-            <div aria-hidden="true" className="h-px" style={{ width: scrollMetrics.scrollWidth }} />
-          </div>
-        </div>
-      )}
-      <div
-        ref={scrollRef}
-        className={`overflow-x-auto overscroll-x-contain ${hasOverflow ? 'cursor-grab active:cursor-grabbing' : ''}`}
-        onScroll={(event) => syncScroll(event.currentTarget)}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        onClickCapture={handleClickCapture}
-        aria-label="Recent requests table"
-      >
-        {children}
-      </div>
-    </>
-  );
 }
 
 function SearchInput({
@@ -506,15 +288,22 @@ function barWindow(bucket: AdminRequestMetricsBucket, bucketMinutes: number): Re
   };
 }
 
+const REQUEST_WINDOW_DAY_FORMAT = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+});
+const REQUEST_WINDOW_TIME_FORMAT = new Intl.DateTimeFormat('en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /** A stretch in the browser's time zone: "Nov 7, 16:00 – 16:05", or across days in full. */
 export function formatRequestWindow(window: RequestWindow): string {
   const start = new Date(window.start);
   const end = new Date(window.end);
-  const day = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const time = (d: Date) =>
-    d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const sameDay = start.toDateString() === end.toDateString();
-  return `${day(start)}, ${time(start)} – ${sameDay ? '' : `${day(end)}, `}${time(end)}`;
+  return `${REQUEST_WINDOW_DAY_FORMAT.format(start)}, ${REQUEST_WINDOW_TIME_FORMAT.format(start)} – ${sameDay ? '' : `${REQUEST_WINDOW_DAY_FORMAT.format(end)}, `}${REQUEST_WINDOW_TIME_FORMAT.format(end)}`;
 }
 
 /**
@@ -628,6 +417,27 @@ function RequestMetricsCard({
   );
 }
 
+type RequestWindowSelection = RequestWindow & { batchCount?: number };
+
+type CommittedRequestQuery = {
+  offset: number;
+  userFilter: string;
+  modelFilter: string;
+  outcome: RequestOutcome;
+  requestType: 'all' | 'chat' | 'embedding';
+  days: number;
+  sessionFilter: string;
+  batchFilter: string;
+  window: RequestWindowSelection | null;
+  // Bumped on explicit Refresh so only that fetch sends refresh=true.
+  refreshTrigger: number;
+  // Bumped on explicit non-refresh reloads (Retry, Clear errors) so identical
+  // filters still trigger a fetch.
+  reloadTrigger: number;
+};
+
+type DraftCommitMode = 'commit' | 'reload' | 'refresh';
+
 /**
  * The request log, newest first, with its filters, export and summaries.
  *
@@ -687,40 +497,42 @@ export function RequestsTab({
   // Why the last read failed, and the query the rows on screen answer.
   const [reqError, setReqError] = useState<string | null>(null);
   const shownQueryRef = useRef<string | null>(null);
-  const [reqOffset, setReqOffset] = useState(0);
+  // Visible text-filter drafts stay synchronous for inputs, Export and the
+  // Clear-errors warning. Typing never resets offset on its own; debounce
+  // expiry, Enter and Refresh commit the drafts into `committedQuery`.
   const [reqUserFilter, setReqUserFilter] = useState('');
   const [reqModelFilter, setReqModelFilter] = useState(addressModel);
-  // Set by clicking a session on a row rather than typed, so it needs no
-  // debounce: one click, one fetch. Empty means "every session".
-  const [reqSessionFilter, setReqSessionFilter] = useState('');
-  // One batch, exact, on the batch list: from the address (the Request log
-  // link in a batch's details) or a click on a row's batch. Empty: every batch.
-  const [reqBatchFilter, setReqBatchFilter] = useState(initialBatchId);
-  // Debounced copies of the text filters drive the fetch, so typing doesn't fire
-  // a request per keystroke. The raw values above stay synchronous for the
-  // inputs and for actions (Refresh/Export) that must read the current filters.
-  const [debouncedUserFilter, setDebouncedUserFilter] = useState('');
-  const [debouncedModelFilter, setDebouncedModelFilter] = useState(addressModel);
-  // Outcome class shown in the table. Client disconnects (status 499 — the
-  // caller hung up mid-stream) are logged with an `error` string but are not a
-  // service fault, so "Errors" alone can be dominated by them; the other two
-  // options read them on their own or keep them out while triaging failures.
-  const [reqOutcome, setReqOutcome] = useState<RequestOutcome>(() =>
-    isBatch ? batchOutcomeFrom(initialOutcome) : 'all',
-  );
-  // Request-type and lookback-window filters. The admin view is a global,
-  // time-ordered stream dominated by chat traffic, so sparse embedding requests
-  // (tagged request_type="embedding") are easily buried below the first page —
-  // this is why they appear "missing" here while still visible in a user's own
-  // low-volume Recent Requests. The type filter surfaces them; the lookback
-  // exposes the backend's existing `days` window (default 7, max 90).
-  const [reqType, setReqType] = useState<'all' | 'chat' | 'embedding'>('all');
-  const [reqDays, setReqDays] = useState(7);
-  // One stretch of time instead of the lookback: a clicked volume bar, or the
-  // address. `batchCount` is the bar's batch requests, for the link to them.
-  const [reqWindow, setReqWindow] = useState<(RequestWindow & { batchCount?: number }) | null>(() =>
-    windowFrom(initialWindowStart, initialWindowEnd),
-  );
+  // Single committed query driving the list fetch and summary panels:
+  // - sessionFilter: set by clicking a session chip (exact, no debounce)
+  // - batchFilter: one batch on the batch list (from the address or a chip)
+  // - outcome: outcome class shown in the table (client disconnects are 499s
+  //   logged with an error string, so callers can isolate or exclude them)
+  // - requestType / days: surfaces sparse embedding traffic and lookback window
+  // - window: one clicked volume bar or address stretch replacing `days`
+  const [committedQuery, setCommittedQuery] = useState<CommittedRequestQuery>(() => ({
+    offset: 0,
+    userFilter: '',
+    modelFilter: addressModel,
+    outcome: isBatch ? batchOutcomeFrom(initialOutcome) : 'all',
+    requestType: 'all',
+    days: 7,
+    sessionFilter: '',
+    batchFilter: initialBatchId,
+    window: windowFrom(initialWindowStart, initialWindowEnd),
+    refreshTrigger: 0,
+    reloadTrigger: 0,
+  }));
+  const {
+    offset: reqOffset,
+    userFilter: committedUserFilter,
+    modelFilter: committedModelFilter,
+    outcome: reqOutcome,
+    requestType: reqType,
+    days: reqDays,
+    sessionFilter: reqSessionFilter,
+    batchFilter: reqBatchFilter,
+    window: reqWindow,
+  } = committedQuery;
   const { expandedId, toggle: toggleRow, contentOf } = useRequestContent();
   const [reqJumpPage, setReqJumpPage] = useState('');
   const [reqMetrics, setReqMetrics] = useState<AdminRequestMetricsWindow[]>([]);
@@ -737,7 +549,7 @@ export function RequestsTab({
   const [exportIncludeContent, setExportIncludeContent] = useState(false);
   // Offered while the deployment asks for research consent: the export then
   // takes only what accounts sent after consenting.
-  const { features } = useSiteConfig();
+  const { reportPanels } = useSiteConfig();
   const [exportResearchOnly, setExportResearchOnly] = useState(false);
   const [exportLoading, setExportLoading] = useState(false);
   const clearConfirmation = useConfirmAction();
@@ -746,74 +558,130 @@ export function RequestsTab({
 
   // Follow the address when it names another batch (back/forward, a new link).
   useEffect(() => {
-    setReqBatchFilter(initialBatchId);
-    setReqOffset(0);
+    setCommittedQuery((prev) =>
+      prev.batchFilter === initialBatchId && prev.offset === 0
+        ? prev
+        : { ...prev, batchFilter: initialBatchId, offset: 0 },
+    );
   }, [initialBatchId]);
 
   // And another stretch.
   useEffect(() => {
-    setReqWindow(windowFrom(initialWindowStart, initialWindowEnd));
-    setReqOffset(0);
+    const nextWindow = windowFrom(initialWindowStart, initialWindowEnd);
+    setCommittedQuery((prev) => {
+      const sameWindow =
+        prev.window?.start === nextWindow?.start && prev.window?.end === nextWindow?.end;
+      if (sameWindow && prev.offset === 0) return prev;
+      return { ...prev, window: nextWindow, offset: 0 };
+    });
   }, [initialWindowStart, initialWindowEnd]);
 
   // And, on the batch list, another model or outcome (a "See the errors"
   // link): the model at once, without the typing debounce.
   useEffect(() => {
     setReqModelFilter(addressModel);
-    setDebouncedModelFilter(addressModel);
-    setReqOffset(0);
+    setCommittedQuery((prev) =>
+      prev.modelFilter === addressModel && prev.offset === 0
+        ? prev
+        : { ...prev, modelFilter: addressModel, offset: 0 },
+    );
   }, [addressModel]);
   useEffect(() => {
     if (!isBatch) return;
-    setReqOutcome(batchOutcomeFrom(initialOutcome));
-    setReqOffset(0);
+    const nextOutcome = batchOutcomeFrom(initialOutcome);
+    setCommittedQuery((prev) =>
+      prev.outcome === nextOutcome && prev.offset === 0
+        ? prev
+        : { ...prev, outcome: nextOutcome, offset: 0 },
+    );
   }, [isBatch, initialOutcome]);
 
   // Monotonic id for list fetches so an out-of-order response (e.g. a slow
   // request issued under an older filter) can't overwrite a newer one.
   const reqSeqRef = useRef(0);
+  const lastRefreshTriggerRef = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Callers pass the filters to fetch with: the debounce effect passes the
-  // debounced values, while manual actions (Refresh, Clear errors) pass the
-  // raw visible filters so they always reflect what the admin sees. Refresh
-  // also asks for a fresh total rather than the one the backend cached.
+  const clearPendingFilterDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  const commitDraftQuery = useCallback(
+    (userFilter: string, modelFilter: string, mode: DraftCommitMode = 'commit') => {
+      clearPendingFilterDebounce();
+      setCommittedQuery((prev) => {
+        const filtersChanged = prev.userFilter !== userFilter || prev.modelFilter !== modelFilter;
+        if (mode === 'commit' && !filtersChanged) {
+          return prev;
+        }
+        return {
+          ...prev,
+          userFilter,
+          modelFilter,
+          offset: filtersChanged ? 0 : prev.offset,
+          refreshTrigger: mode === 'refresh' ? prev.refreshTrigger + 1 : prev.refreshTrigger,
+          reloadTrigger: mode === 'reload' ? prev.reloadTrigger + 1 : prev.reloadTrigger,
+        };
+      });
+    },
+    [clearPendingFilterDebounce],
+  );
+
+  const commitOffset = useCallback((nextOffset: number) => {
+    setCommittedQuery((prev) =>
+      prev.offset === nextOffset ? prev : { ...prev, offset: nextOffset },
+    );
+  }, []);
+
+  // Executes the committed list query. Explicit Refresh passes refresh=true to
+  // ask for a fresh total rather than the one the backend cached.
   const loadRequests = useCallback(
-    async (userFilter: string, modelFilter: string, refresh = false) => {
+    async (query: CommittedRequestQuery, refresh: boolean) => {
       const seq = ++reqSeqRef.current;
-      const query = JSON.stringify([
-        reqOffset,
-        userFilter,
-        modelFilter,
-        reqOutcome,
-        reqType,
-        reqDays,
-        reqSessionFilter,
+      const queryKey = JSON.stringify([
+        query.offset,
+        query.userFilter,
+        query.modelFilter,
+        query.outcome,
+        query.requestType,
+        query.days,
+        query.sessionFilter,
         source,
-        reqBatchFilter,
-        reqWindow && [reqWindow.start, reqWindow.end],
+        query.batchFilter,
+        query.window && [query.window.start, query.window.end],
       ]);
       setReqLoading(true);
       setReqError(null);
       try {
         const d = await listRecentRequests(
           REQ_PAGE_SIZE,
-          reqOffset,
-          userFilter || undefined,
-          modelFilter || undefined,
-          reqOutcome,
-          reqType === 'all' ? undefined : reqType,
-          reqDays,
-          reqSessionFilter || undefined,
+          query.offset,
+          query.userFilter || undefined,
+          query.modelFilter || undefined,
+          query.outcome,
+          query.requestType === 'all' ? undefined : query.requestType,
+          query.days,
+          query.sessionFilter || undefined,
           refresh,
           {
             source,
-            batchId: (isBatch && reqBatchFilter) || undefined,
-            modelExact: isAddressModel(modelFilter) || undefined,
+            batchId: (isBatch && query.batchFilter) || undefined,
+            modelExact: isAddressModel(query.modelFilter) || undefined,
           },
-          reqWindow && { start: reqWindow.start, end: reqWindow.end },
+          query.window && { start: query.window.start, end: query.window.end },
         );
         if (seq !== reqSeqRef.current) return;
-        shownQueryRef.current = query;
+        if (d.requests.length === 0 && query.offset > 0) {
+          // The list ends before this page now (errors cleared, rows aged out):
+          // show its last page, or the one before when the total trails too.
+          const lastPage = (Math.ceil(d.total / REQ_PAGE_SIZE) - 1) * REQ_PAGE_SIZE;
+          commitOffset(Math.max(0, Math.min(lastPage, query.offset - REQ_PAGE_SIZE)));
+          return;
+        }
+        shownQueryRef.current = queryKey;
         setReqEntries(d.requests);
         setReqTotal(d.total);
         setReqTotalExact(d.total_exact);
@@ -824,7 +692,7 @@ export function RequestsTab({
         setReqError(message);
         toast.error(message);
         // The rows of another query are not this one's; a failed Refresh keeps its own.
-        if (shownQueryRef.current !== query) {
+        if (shownQueryRef.current !== queryKey) {
           shownQueryRef.current = null;
           setReqEntries([]);
           setReqTotal(0);
@@ -835,37 +703,35 @@ export function RequestsTab({
         if (seq === reqSeqRef.current) setReqLoading(false);
       }
     },
-    [
-      reqOffset,
-      reqOutcome,
-      reqType,
-      reqDays,
-      reqSessionFilter,
-      source,
-      isBatch,
-      reqBatchFilter,
-      reqWindow,
-      isAddressModel,
-      toast,
-    ],
+    [source, isBatch, isAddressModel, commitOffset, toast],
   );
 
-  // Debounce text-filter changes into the values that drive the fetch. Offset
-  // and "errors only" changes are applied immediately (they don't go through
-  // here), so pagination stays snappy.
+  // Debounce text-filter drafts into `committedQuery` alongside resetting
+  // offset to 0, so typing on page 2 never triggers an intermediate page-1
+  // fetch under the previous filter before 300ms elapses.
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedUserFilter(reqUserFilter);
-      setDebouncedModelFilter(reqModelFilter);
+    clearPendingFilterDebounce();
+    if (reqUserFilter === committedUserFilter && reqModelFilter === committedModelFilter) {
+      return;
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      commitDraftQuery(reqUserFilter, reqModelFilter, 'commit');
     }, 300);
-    return () => clearTimeout(timer);
-  }, [reqUserFilter, reqModelFilter]);
+    return clearPendingFilterDebounce;
+  }, [
+    reqUserFilter,
+    reqModelFilter,
+    committedUserFilter,
+    committedModelFilter,
+    clearPendingFilterDebounce,
+    commitDraftQuery,
+  ]);
 
   // Flush the debounce so pressing Enter searches immediately.
   const flushFilterSearch = useCallback(() => {
-    setDebouncedUserFilter(reqUserFilter);
-    setDebouncedModelFilter(reqModelFilter);
-  }, [reqUserFilter, reqModelFilter]);
+    commitDraftQuery(reqUserFilter, reqModelFilter, 'commit');
+  }, [commitDraftQuery, reqUserFilter, reqModelFilter]);
 
   const loadRequestMetrics = useCallback(async () => {
     setReqMetricsLoading(true);
@@ -908,7 +774,7 @@ export function RequestsTab({
       run: async () => {
         const result = await clearErrorRequests(span.hours, source);
         toast.success(result.message);
-        loadRequests(reqUserFilter, reqModelFilter);
+        commitDraftQuery(reqUserFilter, reqModelFilter, 'reload');
         loadRequestMetrics();
         setPerfRefreshKey((key) => key + 1);
       },
@@ -917,7 +783,7 @@ export function RequestsTab({
     requestClearConfirmation,
     listFiltered,
     toast,
-    loadRequests,
+    commitDraftQuery,
     reqUserFilter,
     reqModelFilter,
     loadRequestMetrics,
@@ -925,8 +791,10 @@ export function RequestsTab({
   ]);
 
   useEffect(() => {
-    loadRequests(debouncedUserFilter, debouncedModelFilter);
-  }, [loadRequests, debouncedUserFilter, debouncedModelFilter]);
+    const isRefresh = committedQuery.refreshTrigger !== lastRefreshTriggerRef.current;
+    lastRefreshTriggerRef.current = committedQuery.refreshTrigger;
+    loadRequests(committedQuery, isRefresh);
+  }, [loadRequests, committedQuery]);
 
   useEffect(() => {
     // The volume cards count every request; the batch list shows none of them.
@@ -937,25 +805,23 @@ export function RequestsTab({
   // list is below the cards, so it is brought into view.
   const handleSelectWindow = useCallback(
     (window: RequestWindow, bucket: AdminRequestMetricsBucket) => {
-      setReqWindow((current) =>
-        current?.start === window.start && current.end === window.end
-          ? null
-          : { ...window, batchCount: bucket.batch_request_count ?? 0 },
-      );
-      setReqOffset(0);
+      setCommittedQuery((prev) => {
+        const nextWindow =
+          prev.window?.start === window.start && prev.window.end === window.end
+            ? null
+            : { ...window, batchCount: bucket.batch_request_count ?? 0 };
+        return { ...prev, window: nextWindow, offset: 0 };
+      });
       filtersRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     },
     [],
   );
 
-  const handleRefresh = () => {
+  const handleRefresh = useCallback(() => {
     if (!isBatch) loadRequestMetrics();
-    loadRequests(reqUserFilter, reqModelFilter, true);
-    // Flush the debounce first so the performance panel refetches with
-    // whatever the filter inputs currently show, like the list.
-    flushFilterSearch();
+    commitDraftQuery(reqUserFilter, reqModelFilter, 'refresh');
     if (!isBatch) setPerfRefreshKey((key) => key + 1);
-  };
+  }, [isBatch, loadRequestMetrics, commitDraftQuery, reqUserFilter, reqModelFilter]);
 
   const refreshButton = (
     <div className="flex items-center gap-2">
@@ -1044,19 +910,13 @@ export function RequestsTab({
       >
         <SearchInput
           value={reqUserFilter}
-          onChange={(value) => {
-            setReqUserFilter(value);
-            setReqOffset(0);
-          }}
+          onChange={setReqUserFilter}
           onSubmit={flushFilterSearch}
           placeholder="Search user ID, name, or email…"
         />
         <SearchInput
           value={reqModelFilter}
-          onChange={(value) => {
-            setReqModelFilter(value);
-            setReqOffset(0);
-          }}
+          onChange={setReqModelFilter}
           onSubmit={flushFilterSearch}
           placeholder="Filter by model…"
         />
@@ -1067,10 +927,13 @@ export function RequestsTab({
               {shortSessionId(reqSessionFilter)}
             </span>
             <button
-              onClick={() => {
-                setReqSessionFilter('');
-                setReqOffset(0);
-              }}
+              onClick={() =>
+                setCommittedQuery((prev) =>
+                  prev.sessionFilter === '' && prev.offset === 0
+                    ? prev
+                    : { ...prev, sessionFilter: '', offset: 0 },
+                )
+              }
               aria-label="Clear session filter"
               className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
@@ -1085,10 +948,13 @@ export function RequestsTab({
               {shortBatchId(reqBatchFilter)}
             </span>
             <button
-              onClick={() => {
-                setReqBatchFilter('');
-                setReqOffset(0);
-              }}
+              onClick={() =>
+                setCommittedQuery((prev) =>
+                  prev.batchFilter === '' && prev.offset === 0
+                    ? prev
+                    : { ...prev, batchFilter: '', offset: 0 },
+                )
+              }
               aria-label="Clear batch filter"
               className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
@@ -1100,10 +966,13 @@ export function RequestsTab({
           Outcome
           <Select<RequestOutcome>
             value={reqOutcome}
-            onValueChange={(next) => {
-              setReqOutcome(next);
-              setReqOffset(0);
-            }}
+            onValueChange={(next) =>
+              setCommittedQuery((prev) =>
+                prev.outcome === next && prev.offset === 0
+                  ? prev
+                  : { ...prev, outcome: next, offset: 0 },
+              )
+            }
             options={
               isBatch
                 ? BATCH_OUTCOME_OPTIONS
@@ -1128,10 +997,13 @@ export function RequestsTab({
           Type
           <Select<'all' | 'chat' | 'embedding'>
             value={reqType}
-            onValueChange={(next) => {
-              setReqType(next);
-              setReqOffset(0);
-            }}
+            onValueChange={(next) =>
+              setCommittedQuery((prev) =>
+                prev.requestType === next && prev.offset === 0
+                  ? prev
+                  : { ...prev, requestType: next, offset: 0 },
+              )
+            }
             options={[
               { value: 'all', label: 'All' },
               { value: 'chat', label: 'Chat' },
@@ -1147,10 +1019,13 @@ export function RequestsTab({
             <span className="text-gray-500">Window</span>
             <span className="tabular-nums text-gray-800">{formatRequestWindow(reqWindow)}</span>
             <button
-              onClick={() => {
-                setReqWindow(null);
-                setReqOffset(0);
-              }}
+              onClick={() =>
+                setCommittedQuery((prev) =>
+                  prev.window === null && prev.offset === 0
+                    ? prev
+                    : { ...prev, window: null, offset: 0 },
+                )
+              }
               aria-label="Clear window filter"
               className="rounded px-1 text-gray-500 transition hover:bg-gray-200 hover:text-gray-700"
             >
@@ -1163,8 +1038,12 @@ export function RequestsTab({
             <Select
               value={String(reqDays)}
               onValueChange={(next) => {
-                setReqDays(Number(next));
-                setReqOffset(0);
+                const nextDays = Number(next);
+                setCommittedQuery((prev) =>
+                  prev.days === nextDays && prev.offset === 0
+                    ? prev
+                    : { ...prev, days: nextDays, offset: 0 },
+                );
               }}
               options={[
                 { value: '1', label: '24h' },
@@ -1240,7 +1119,7 @@ export function RequestsTab({
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-4">
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">Start date</span>
+              <span className="text-[12px] text-gray-500">Start date (UTC)</span>
               <input
                 type="date"
                 value={exportStartDate}
@@ -1249,7 +1128,7 @@ export function RequestsTab({
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">End date</span>
+              <span className="text-[12px] text-gray-500">End date (UTC)</span>
               <input
                 type="date"
                 value={exportEndDate}
@@ -1257,16 +1136,18 @@ export function RequestsTab({
                 className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
               />
             </label>
-            <label className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={exportIncludeContent}
-                onChange={(e) => setExportIncludeContent(e.target.checked)}
-                className="rounded border-gray-300"
-              />
-              Include prompt &amp; response
-            </label>
-            {features.researchConsent && (
+            {reportPanels?.content_export && (
+              <label className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportIncludeContent}
+                  onChange={(e) => setExportIncludeContent(e.target.checked)}
+                  className="rounded border-gray-300"
+                />
+                {reportPanels.content_export}
+              </label>
+            )}
+            {reportPanels?.research_export && (
               <label
                 className="flex items-center gap-1.5 pb-2 text-[13px] text-gray-600 cursor-pointer select-none"
                 title="Only requests sent after their account consented to research use, with accounts named by id alone (no name or email). Accounts that never consented are left out."
@@ -1277,7 +1158,7 @@ export function RequestsTab({
                   onChange={(e) => setExportResearchOnly(e.target.checked)}
                   className="rounded border-gray-300"
                 />
-                Research consent only
+                {reportPanels.research_export}
               </label>
             )}
             <div className="ml-auto flex items-center gap-2 pb-2">
@@ -1318,9 +1199,10 @@ export function RequestsTab({
                       requestType: reqType === 'all' ? undefined : reqType,
                       source,
                       batchId: (isBatch && reqBatchFilter) || undefined,
-                      includeContent: exportIncludeContent || undefined,
+                      includeContent:
+                        (reportPanels?.content_export && exportIncludeContent) || undefined,
                       researchConsent:
-                        (features.researchConsent && exportResearchOnly) || undefined,
+                        (reportPanels?.research_export && exportResearchOnly) || undefined,
                     });
                     setShowExportPanel(false);
                     // The browser takes the download from here, and the console
@@ -1349,9 +1231,9 @@ export function RequestsTab({
           to 7d), since TTFT and decode throughput average away over a week. */}
       {isBatch ? null : (
         <RequestPerformancePanel
-          userFilter={debouncedUserFilter}
+          userFilter={committedUserFilter}
           sessionFilter={reqSessionFilter}
-          modelFilter={debouncedModelFilter}
+          modelFilter={committedModelFilter}
           requestType={reqType}
           outcome={reqOutcome}
           refreshKey={perfRefreshKey}
@@ -1363,9 +1245,9 @@ export function RequestsTab({
           the same filters as the performance summary above. */}
       {isBatch ? null : (
         <OffloadedRequestsPanel
-          userFilter={debouncedUserFilter}
+          userFilter={committedUserFilter}
           sessionFilter={reqSessionFilter}
-          modelFilter={debouncedModelFilter}
+          modelFilter={committedModelFilter}
           requestType={reqType}
           outcome={reqOutcome}
           refreshKey={perfRefreshKey}
@@ -1380,7 +1262,7 @@ export function RequestsTab({
             action={
               <button
                 type="button"
-                onClick={() => loadRequests(reqUserFilter, reqModelFilter)}
+                onClick={() => commitDraftQuery(reqUserFilter, reqModelFilter, 'reload')}
                 className={NOTICE_ACTION}
               >
                 Retry
@@ -1430,7 +1312,11 @@ export function RequestsTab({
             </p>
           </div>
         ) : (
-          <RequestTableScrollArea>
+          <DragScrollArea
+            drag="mouse"
+            ariaLabel="Recent requests table"
+            topScrollbarLabel="Scroll request columns horizontally"
+          >
             <table className="min-w-full">
               <thead className="bg-gray-50/80">
                 {isBatch ? (
@@ -1504,8 +1390,11 @@ export function RequestsTab({
                         // The row itself expands on click; this is a
                         // filter, so it must not also toggle the row.
                         e.stopPropagation();
-                        setReqSessionFilter(req.session_id!);
-                        setReqOffset(0);
+                        setCommittedQuery((prev) =>
+                          prev.sessionFilter === req.session_id && prev.offset === 0
+                            ? prev
+                            : { ...prev, sessionFilter: req.session_id!, offset: 0 },
+                        );
                       }}
                       className="mt-0.5 block max-w-[220px] truncate font-mono text-[10px] text-gray-500 transition hover:text-gray-700 hover:underline"
                       title={`session ${req.session_id}${
@@ -1539,8 +1428,11 @@ export function RequestsTab({
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setReqBatchFilter(batchId);
-                                  setReqOffset(0);
+                                  setCommittedQuery((prev) =>
+                                    prev.batchFilter === batchId && prev.offset === 0
+                                      ? prev
+                                      : { ...prev, batchFilter: batchId, offset: 0 },
+                                  );
                                 }}
                                 className="inline-flex max-w-[220px] truncate rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 ring-1 ring-inset ring-indigo-600/20 transition hover:bg-indigo-100"
                                 title={`batch ${batchId} — click to show only this batch`}
@@ -1954,7 +1846,7 @@ export function RequestsTab({
                 })}
               </tbody>
             </table>
-          </RequestTableScrollArea>
+          </DragScrollArea>
         )}
 
         {/* Pagination. Driven by has_more rather than the total, which is
@@ -1972,14 +1864,21 @@ export function RequestsTab({
             <div className="flex flex-wrap items-center justify-center gap-3 sm:justify-end">
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setReqOffset(Math.max(0, reqOffset - REQ_PAGE_SIZE))}
+                  onClick={() =>
+                    setCommittedQuery((prev) => {
+                      const nextOffset = Math.max(0, prev.offset - REQ_PAGE_SIZE);
+                      return prev.offset === nextOffset ? prev : { ...prev, offset: nextOffset };
+                    })
+                  }
                   disabled={reqOffset === 0}
                   className="rounded-md px-3 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 transition disabled:opacity-30"
                 >
                   Prev
                 </button>
                 <button
-                  onClick={() => setReqOffset(reqOffset + REQ_PAGE_SIZE)}
+                  onClick={() =>
+                    setCommittedQuery((prev) => ({ ...prev, offset: prev.offset + REQ_PAGE_SIZE }))
+                  }
                   disabled={!reqHasMore}
                   className="rounded-md px-3 py-1 text-[12px] font-medium text-gray-500 hover:bg-gray-100 transition disabled:opacity-30"
                 >
@@ -2005,7 +1904,7 @@ export function RequestsTab({
                     onChange={(e) => setReqJumpPage(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
-                        applyOffsetJump(reqJumpPage, reqTotal, REQ_PAGE_SIZE, setReqOffset, () =>
+                        applyOffsetJump(reqJumpPage, reqTotal, REQ_PAGE_SIZE, commitOffset, () =>
                           setReqJumpPage(''),
                         );
                       }
@@ -2016,7 +1915,7 @@ export function RequestsTab({
                   <button
                     type="button"
                     onClick={() =>
-                      applyOffsetJump(reqJumpPage, reqTotal, REQ_PAGE_SIZE, setReqOffset, () =>
+                      applyOffsetJump(reqJumpPage, reqTotal, REQ_PAGE_SIZE, commitOffset, () =>
                         setReqJumpPage(''),
                       )
                     }

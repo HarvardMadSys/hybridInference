@@ -1,8 +1,11 @@
 """Regression tests for CI filtering and CD trigger safety."""
 
+import functools
 import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,11 +14,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
+TUTORIAL_BAKE = "./.github/actions/tutorial-bake"
 
 #: The one ``runs-on`` that may name a self-hosted runner, ci.yml's verbatim: a
 #: ``pull_request`` from a fork or from Dependabot runs on a fresh GitHub-hosted
 #: machine, any other event (a pull request from one of this repository's own
-#: branches included) on the self-hosted ``hybridInference`` runners (X64 ones,
+#: branches included) on the self-hosted ``chameleon`` runners (X64 ones,
 #: so the amd64 builds stay native).
 SELF_HOSTED_X64 = (
     "${{ (github.event_name == 'pull_request' && "
@@ -30,15 +34,16 @@ SELF_HOSTED_X64 = (
 SELF_HOSTED_TRIGGERS = frozenset({"pull_request", "push", "schedule", "workflow_dispatch"})
 #: ci.yml's release pipeline: per image, two native halves and the stitch.
 PUBLISH_JOBS = (
-    "publish-backend-arm64",
-    "publish-backend-amd64",
-    "publish-backend",
+    "publish-gateway-arm64",
+    "publish-gateway-amd64",
+    "publish-gateway",
     "publish-console-arm64",
     "publish-console-amd64",
     "publish-console",
 )
 
 
+@functools.cache
 def _workflow(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
@@ -51,10 +56,13 @@ def _triggers(workflow: dict) -> dict:
 def test_manual_candidate_cannot_be_mistaken_for_lock_input() -> None:
     steps = _workflow("build-candidates.yml")["jobs"]["build"]["steps"]
     tags = next(
-        step["with"]["tags"] for step in steps if step.get("name") == "Build and push backend"
+        step["with"]["tags"] for step in steps if step.get("name") == "Build and push gateway"
     )
     summary = next(step["run"] for step in steps if step.get("name") == "Candidate summary")
 
+    names = next(step["run"] for step in steps if step.get("id") == "names")
+    assert "gateway=ghcr.io/${owner}/hybridinference-gateway" in names
+    assert "steps.names.outputs.gateway" in tags
     assert "manual-${{ github.sha }}" in tags
     assert "dev-" not in tags
     assert "sha-" not in tags
@@ -117,7 +125,7 @@ def test_images_are_published_only_for_releases(job_name: str) -> None:
     assert "pull_request" not in condition
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_publish_stitch_requires_both_native_halves(image: str) -> None:
     """The sha-<sha> tag is the completeness signal; only the stitch mints it.
 
@@ -155,25 +163,29 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 
     assert "--sort=-v:refname" in drill
     assert "creatordate" not in drill
-    assert "for prefix in sha dev" in drill
+    assert "hybridinference-gateway:sha-${sha}" in drill
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     """Release images carry sha-<sha>.
 
-    The dev-<sha> name belonged to per-dev-push candidates and survives only
-    on images published before releases became the sole trigger.
+    The dev-<sha> name belonged to per-dev-push candidates, before releases
+    became the sole trigger.
     """
     jobs = _workflow("ci.yml")["jobs"]
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
 
+    for arch in ("arm64", "amd64"):
+        steps = jobs[f"publish-{image}-{arch}"]["steps"]
+        build = next(step["with"] for step in steps if step.get("id") == "push")
+        assert f"name=ghcr.io/harvardmadsys/hybridinference-{image}," in build["outputs"]
     assert ':sha-${GITHUB_SHA}"' in stitch["run"]
     assert ':sha-${short}"' in stitch["run"]
     assert "dev-" not in stitch["run"]
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_a_release_run_never_adopts_an_image_already_under_its_tag(image: str) -> None:
     """Every release run builds both halves from source and tags its own build.
 
@@ -259,7 +271,7 @@ STITCHED_INDEX = (
 )
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     """A tag already there is moved to this run's build, with a warning.
 
@@ -280,7 +292,7 @@ def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     assert output == f"digest={STITCHED_INDEX}\n"
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     tmp_path: Path, image: str
 ) -> None:
@@ -298,7 +310,7 @@ def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     )
 
 
-@pytest.mark.parametrize("image", ["backend", "console"])
+@pytest.mark.parametrize("image", ["gateway", "console"])
 def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> None:
     """A revision label is whatever its builder wrote; a signature says who built it.
 
@@ -311,16 +323,17 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
     workflow = _workflow("ci.yml")
     job = workflow["jobs"][f"publish-{image}"]
     steps = job["steps"]
-    (sign,) = [
+    signatures = [
         step for step in steps if "actions/attest-build-provenance@" in str(step.get("uses"))
     ]
     stitch = next(step for step in steps if step.get("id") == "stitch")
 
-    assert sign["with"] == {
+    (signature,) = signatures
+    assert signature["with"] == {
         "subject-name": f"ghcr.io/harvardmadsys/hybridinference-{image}",
         "subject-digest": "${{ steps.stitch.outputs.digest }}",
     }
-    assert steps.index(sign) > steps.index(stitch)
+    assert steps.index(signature) > steps.index(stitch)
     assert job["permissions"]["id-token"] == "write"
     assert job["permissions"]["attestations"] == "write"
     signers = sorted(
@@ -328,7 +341,7 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
         for name, other in workflow["jobs"].items()
         if {"id-token", "attestations"} & set(other.get("permissions") or {})
     )
-    assert signers == ["publish-backend", "publish-console"]
+    assert signers == ["publish-console", "publish-gateway"]
 
 
 def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
@@ -482,7 +495,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
             platforms = str((step.get("with") or {}).get("platforms", ""))
             assert "," not in platforms, f"{workflow}:{name}: emulated multi-platform build"
     jobs = _workflow("ci.yml")["jobs"]
-    for image in ("backend", "console"):
+    for image in ("gateway", "console"):
         assert jobs[f"publish-{image}-arm64"]["runs-on"] == "ubuntu-24.04-arm"
         assert jobs[f"publish-{image}-amd64"]["runs-on"] == "ubuntu-latest"
     diagnostic = _workflow("build-candidates.yml")["jobs"]["build"]["runs-on"]
@@ -577,7 +590,7 @@ def test_compose_jobs_cannot_strand_docker_volumes() -> None:
 def test_the_test_database_leaves_no_volume_on_a_self_hosted_runner() -> None:
     """The runner removes service containers without `-v`.
 
-    postgres:15 declares its data directory a volume, so each dev push
+    The image declares its data directory a volume, so each dev push
     stranded anonymous volumes on the self-hosted runner. Mounting
     tmpfs at that path means Docker never creates one.
     """
@@ -600,23 +613,194 @@ def test_a_superseded_run_stops_its_jobs() -> None:
 def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() -> None:
     """The unit shards start no PostgreSQL, and a test there that wants one fails, not skips."""
     job = _workflow("ci.yml")["jobs"]["test"]
-    assert job["services"]["postgres"]["image"] == (
-        "${{ matrix.shard == 'db' && 'postgres:15' || '' }}"
+    assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, "db-1", "db-2"]
+    postgres = job["services"]["postgres"]
+    # The database tests run on the PostgreSQL release the Compose stack ships.
+    compose = yaml.safe_load((ROOT / "deploy/docker/docker-compose.yml").read_text())
+    shipped = compose["services"]["postgres"]["image"]
+    assert postgres["image"] == f"${{{{ startsWith(matrix.shard, 'db-') && '{shipped}' || '' }}}}"
+    helper = (ROOT / "ops/dev/test-db-local.sh").read_text()
+    assert f'IMAGE="${{TEST_DB_LOCAL_IMAGE:-{shipped}}}"' in helper
+    assert f'"{shipped}"' in (ROOT / "benchmark/common/database.py").read_text()
+    # Reachable from the runner alone, and only with the password.
+    assert postgres["ports"] == ["127.0.0.1::5432/tcp"]
+    assert "POSTGRES_HOST_AUTH_METHOD" not in postgres["env"]
+
+    prepare_db = next(
+        step for step in job["steps"] if step.get("name") == "Prepare PostgreSQL test databases"
     )
+    assert prepare_db["if"] == "startsWith(matrix.shard, 'db-')"
+    for setting in (
+        "ALTER SYSTEM SET fsync = off",
+        "ALTER SYSTEM SET synchronous_commit = off",
+        "ALTER SYSTEM SET full_page_writes = off",
+        "ALTER SYSTEM SET checkpoint_timeout = '30min'",
+        "ALTER SYSTEM SET max_wal_size = '2GB'",
+        "ALTER SYSTEM SET autovacuum = off",
+        "SELECT pg_reload_conf()",
+    ):
+        assert setting in prepare_db["run"]
 
     runs = {step["if"]: step for step in job["steps"] if "uv run pytest" in step.get("run", "")}
     assert len(runs) == 2
-    database = runs["matrix.shard == 'db'"]
-    units = runs["matrix.shard != 'db' && steps.pytest-shard.outputs.has_tests == 'true'"]
+    database = runs[
+        "startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true'"
+    ]
+    units = runs[
+        "${{ !startsWith(matrix.shard, 'db-') && steps.pytest-shard.outputs.has_tests == 'true' }}"
+    ]
     # Between them the two selections leave out only the external tier.
     assert '-m "not external and dbtest"' in database["run"]
     assert '-m "not external and not dbtest"' in units["run"]
     for step in (database, units):
         assert step["env"]["TEST_DB_REQUIRED"] == "1"
+        # CI Observability and the shard balance read these from both tiers.
+        assert "-p ops.ci.pytest_file_durations" in step["run"]
+        assert "PYTEST_FILE_DURATIONS_OUTPUT" in step["env"]
     assert units["env"]["TEST_DB_PORT"] == "1"
-    # CI Observability and the shard balance read these.
-    assert "-p ops.ci.pytest_file_durations" in units["run"]
-    assert "PYTEST_FILE_DURATIONS_OUTPUT" in units["env"]
+
+
+def test_tutorial_bakes_both_local_images_with_separate_caches() -> None:
+    """The default solve loads both run-scoped images; only tutorial scopes are written."""
+    job = _workflow("ci.yml")["jobs"]["tutorial-e2e"]
+    assert job["runs-on"] == "ubuntu-24.04-arm"
+    assert job["permissions"] == {"contents": "read", "packages": "read"}
+    assert (
+        job["env"]["COMPOSE_PROJECT_NAME"]
+        == "hi-tutorial-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+
+    build = next(step for step in job["steps"] if step.get("id") == "tutorial-build")
+    assert build["uses"] == TUTORIAL_BAKE
+    action = yaml.safe_load((ROOT / TUTORIAL_BAKE / "action.yml").read_text())
+    assert action["runs"] == {"using": "node24", "main": "index.cjs"}
+    assert action["inputs"]["mode"]["default"] == "parallel"
+    bake = json.loads((ROOT / "ops/ci/tutorial-bake.json").read_text(encoding="utf-8"))
+    assert bake["variable"] == {"COMPOSE_PROJECT_NAME": {"default": None}}
+    assert bake["group"]["default"]["targets"] == ["backend", "frontend"]
+    for image in ("backend", "frontend"):
+        target: dict = {
+            "context": ".",
+            "dockerfile": f"deploy/docker/Dockerfile.{image}",
+            "tags": [f"${{COMPOSE_PROJECT_NAME}}-{image}"],
+            "cache-from": [f"type=gha,scope={image}", f"type=gha,scope=tutorial-e2e-{image}"],
+            "cache-to": [f"type=gha,mode=min,scope=tutorial-e2e-{image}"],
+        }
+        if image == "frontend":
+            target["args"] = {
+                "NEXT_PUBLIC_API_BASE": "",
+                "BACKEND_INTERNAL_URL": "http://backend:8080",
+            }
+        assert bake["target"][image] == target
+
+
+def _run_tutorial_bake(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("requires Node for the local action")
+    return subprocess.run(
+        [node, str(ROOT / TUTORIAL_BAKE / "index.cjs")],
+        env={"PATH": str(tmp_path), **env},  # Never fall back to the host's Docker.
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "first_status", "frontend_status", "exit_code", "calls"),
+    [
+        ("parallel", "0", "0", 0, [[]]),
+        ("parallel", "17", "0", 17, [[]]),
+        ("parallel", "TERM", "0", 1, [[]]),
+        ("serial", "0", "0", 0, [["backend"], ["frontend"]]),
+        ("serial", "17", "0", 17, [["backend"]]),
+        ("serial", "TERM", "0", 1, [["backend"]]),
+        ("serial", "0", "23", 23, [["backend"], ["frontend"]]),
+        ("serial", "0", "TERM", 1, [["backend"], ["frontend"]]),
+        ("--push", "0", "0", 1, []),
+    ],
+)
+def test_tutorial_bake_runs_exact_commands_and_stops_on_failure(
+    tmp_path: Path,
+    mode: str,
+    first_status: str,
+    frontend_status: str,
+    exit_code: int,
+    calls: list[list[str]],
+) -> None:
+    """Each call records its argv. No target means Bake's parallel default group."""
+    docker = tmp_path / "docker"
+    docker.write_text(
+        r"""#!/bin/sh
+printf '%s\n' docker "$@"
+status=$FIRST_STATUS
+if [ "$6" = frontend ]; then status=$FRONTEND_STATUS; fi
+if [ "$status" = TERM ]; then kill -TERM $$; fi
+exit "$status"
+"""
+    )
+    docker.chmod(0o755)
+    result = _run_tutorial_bake(
+        tmp_path, INPUT_MODE=mode, FIRST_STATUS=first_status, FRONTEND_STATUS=frontend_status
+    )
+    command = ["docker", "buildx", "bake", "-f", "ops/ci/tutorial-bake.json", "--load"]
+    assert result.stdout.splitlines() == [arg for targets in calls for arg in command + targets]
+    assert result.returncode == exit_code, result.stderr
+
+
+def test_tutorial_bake_fails_if_docker_cannot_start(tmp_path: Path) -> None:
+    result = _run_tutorial_bake(tmp_path, INPUT_MODE="serial")
+    assert result.returncode != 0
+    assert "ENOENT" in result.stderr
+
+
+def test_tutorial_retries_the_pair_once_on_failure_before_compose() -> None:
+    """Only the first failure is tolerated. Cancellation and a failed retry stop the run."""
+    job = _workflow("ci.yml")["jobs"]["tutorial-e2e"]
+    assert job["if"].startswith("!cancelled() &&")
+    steps = job["steps"]
+    setup, fresh = [s for s in steps if "docker/setup-buildx-action@" in s.get("uses", "")]
+    build, retry = [s for s in steps if s.get("uses") == TUTORIAL_BAKE]
+    check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
+    start = next(s for s in steps if s.get("id") == "tutorial-up")
+    order = [steps.index(s) for s in (setup, build, fresh, retry, check, start)]
+    assert order == sorted(order)
+    assert any("BUILDX_CONFIG=${RUNNER_TEMP}/buildx" in s.get("run", "") for s in steps[: order[0]])
+    assert setup["uses"] == fresh["uses"]
+    assert "with" not in setup and "with" not in fresh  # Each gets a new default builder.
+    assert build["continue-on-error"] is True
+    # Neither guard admits a cancelled outcome or overrides GitHub's implicit success().
+    assert fresh["if"] == retry["if"] == f"steps.{build['id']}.outcome == 'failure'"
+    assert "with" not in build
+    assert retry["with"] == {"mode": "serial"}
+    for step in (setup, build, check, start):
+        assert "if" not in step  # GitHub's implicit success() gate.
+    for step in (setup, fresh, retry, check, start):
+        assert not step.get("continue-on-error")
+
+
+@pytest.mark.parametrize("missing", ["", "backend", "frontend"])
+def test_tutorial_rejects_a_partial_load_before_compose(missing: str) -> None:
+    """Compose would silently build a missing tag, invalidating the later ID comparisons."""
+    steps = _workflow("ci.yml")["jobs"]["tutorial-e2e"]["steps"]
+    check = next(s for s in steps if s.get("name") == "Require both loaded tutorial images")
+    recorder = r"""
+docker() {
+  [[ "$1 $2" == "image inspect" ]] || return 2
+  shift 2
+  for tag; do
+    if [[ "$tag" == "hi-tutorial-42-2-${MISSING}" ]]; then return 1; fi
+  done
+}
+"""
+    result = subprocess.run(
+        ["bash", "-ec", recorder + check["run"]],
+        env={"COMPOSE_PROJECT_NAME": "hi-tutorial-42-2", "MISSING": missing},
+        check=False,
+    )
+    assert result.returncode == (1 if missing else 0)
 
 
 def test_tutorial_e2e_is_isolated_cleans_up_and_reaches_the_gate() -> None:
@@ -679,7 +863,7 @@ def test_every_workflow_states_its_token_permissions(path: Path) -> None:
 
     That default can be read-write on every scope.
     """
-    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    workflow = _workflow(path.name)
 
     assert "permissions" in workflow, path.name
 
@@ -714,7 +898,7 @@ def test_every_action_is_pinned_to_a_commit(path: Path) -> None:
 def _jobs() -> list[tuple[str, str, dict, dict]]:
     out = []
     for path in _workflow_files():
-        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        workflow = _workflow(path.name)
         for name, job in workflow["jobs"].items():
             out.append((path.name, name, job, workflow))
     return out
@@ -752,6 +936,13 @@ def test_every_registry_login_stays_in_a_docker_config_of_its_own() -> None:
     assert logins >= 8
 
 
+def test_publish_jobs_do_not_recreate_the_retired_backend_package() -> None:
+    for workflow, name, job, defaults in _jobs():
+        permissions = job.get("permissions", defaults.get("permissions"))
+        if isinstance(permissions, dict) and permissions.get("packages") == "write":
+            assert "hybridinference-backend" not in str(job), (workflow, name)
+
+
 def test_no_checkout_leaves_a_package_token_in_the_workspace() -> None:
     """actions/checkout writes its token into .git/config unless told not to.
 
@@ -786,8 +977,11 @@ def test_every_buildx_use_sets_buildx_up_first() -> None:
         steps = job.get("steps") or []
         for index, step in enumerate(steps):
             run = str(step.get("run", ""))
-            if re.search(r"\bdocker buildx\b", run) or "docker/build-push-action@" in str(
-                step.get("uses", "")
+            uses = str(step.get("uses", ""))
+            if (
+                re.search(r"\bdocker buildx\b", run)
+                or "docker/build-push-action@" in uses
+                or uses == TUTORIAL_BAKE
             ):
                 uses_buildx += 1
                 assert any(

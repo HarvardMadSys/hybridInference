@@ -45,6 +45,8 @@ interface User {
    * it, so the console asks before its pages.
    */
   research_consent_required: boolean;
+  /** Whether the account's role may use the Playground; absent from an older gateway. */
+  playground_access?: boolean | null;
 }
 
 interface ApiKeyResponse {
@@ -614,7 +616,6 @@ export interface Project {
   max_concurrent_requests?: number | null;
   spent_today_usd: number;
   spent_month_usd: number;
-  key_count: number;
   created_at: string;
   /** The ledger currency of the native amounts below, on a non-USD ledger. */
   currency?: 'USD' | 'CNY';

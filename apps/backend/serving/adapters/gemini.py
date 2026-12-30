@@ -1,20 +1,32 @@
 """Google Gemini API adapter with cache and thinking token tracking."""
 
+import base64
 import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager
 from typing import Any
+from urllib.parse import unquote, unquote_to_bytes
 
 import aiohttp
 
-from serving.stream import new_completion_id
+from serving.http import mask_sent_keys, stream_post_validated
+from serving.protocols.request_limits import MAX_BODY_VALUES, text_values
+from serving.protocols.structured_output import requested_format, with_instruction
+from serving.stream import StreamChunk, done_sentinel, new_completion_id
+from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
-from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
+from serving.utils.tokens import estimate_text_tokens
 from serving.utils.tool_json import loads_tool_json
 
-from .base import BaseAdapter, UsageInfo, converts_client_body
+from .base import (
+    BaseAdapter,
+    UsageInfo,
+    converts_client_body,
+    estimate_request_prompt_tokens,
+)
+from .claude_format import MIME_TYPE_ALIASES
 from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
@@ -28,6 +40,8 @@ from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
     outcome_status,
+    refusal_status,
+    refusal_text,
     single_key_upstream_slot,
 )
 
@@ -52,23 +66,31 @@ class _SchemaRefs:
 
         A keyword beside the ``$ref`` or the union, such as ``description``,
         wins over the one it leads to. A ref inside itself, or past the limits,
-        keeps only its type and description.
+        keeps only its type and description, and an object becomes a string:
+        Gemini refuses a nested object without properties.
         """
+        schema = dict(schema)
         while True:
             if isinstance(ref := schema.get("$ref"), str):
+                del schema["$ref"]
                 target = self._target(ref)
-                rest = {k: v for k, v in schema.items() if k != "$ref"}
                 if not self._affords(ref, target, open_refs):
                     target = {k: target[k] for k in ("type", "description") if k in target}
-                open_refs = (*open_refs, ref)
+                    if target.get("type") == "object":
+                        target["type"] = "string"
+                if len(open_refs) < _MAX_REF_DEPTH:  # at the limit no ref is followed any more
+                    open_refs = (*open_refs, ref)
             elif "type" not in schema and (union := schema.get("anyOf") or schema.get("oneOf")):
+                schema.pop("anyOf", None)
+                schema.pop("oneOf", None)
                 target = next(
                     (b for b in union if isinstance(b, dict) and b.get("type") != "null"), {}
                 )
-                rest = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}
             else:
                 return schema, open_refs
-            schema = {**target, **rest}
+            # In place: a new dict would copy every keyword again for each nested union.
+            for keyword, value in target.items():
+                schema.setdefault(keyword, value)
 
     def _target(self, ref: str) -> dict[str, Any]:
         """Return the schema a local ``$ref`` such as ``#/$defs/Filter`` names, or an empty one."""
@@ -142,21 +164,46 @@ def _prompt_blocked(data: dict[str, Any]) -> bool:
     return isinstance(feedback, dict) and bool(feedback.get("blockReason"))
 
 
+def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
+    """An ``image_url`` block as a Gemini part; None for one without a URL or data.
+
+    Only a ``data:`` URL holds the image. For any other the model is told that
+    it is missing, rather than left to answer as if none had been sent.
+    """
+    image_url = block.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else image_url
+    if not url:
+        return None
+    header, comma, data = url.partition(",")
+    if not comma or header[:5].lower() != "data:":
+        return {"text": "[Image not attached: only a data: URL can be sent to this model]"}
+    if not data:
+        return None
+    media_type, *options = [field.strip().lower() for field in header[5:].split(";")]
+    if "base64" not in options:
+        data = base64.b64encode(unquote_to_bytes(data)).decode("ascii")
+    elif "%" in data:
+        data = unquote(data)
+    media_type = MIME_TYPE_ALIASES.get(media_type, media_type) or "image/jpeg"
+    return {"inlineData": {"mimeType": media_type, "data": data}}
+
+
 class GeminiAdapter(BaseAdapter):
     """Adapter for Google Gemini 2.0/2.5 models.
 
     This adapter translates OpenAI-style chat messages to Google
     Generative Language API payloads. It is defensive about Cursor/
-    OpenAI rich message payloads by extracting only textual content
-    for ``parts[].text`` and skipping empty/None values to avoid
-    400 Bad Request errors from the Gemini endpoints.
+    OpenAI rich message payloads: a user turn keeps its text and its
+    inline images, any other turn only its text, and empty/None values are
+    skipped to avoid 400 Bad Request errors from the Gemini endpoints.
     """
 
     @converts_client_body
     def _convert_messages_to_gemini(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """Convert OpenAI-style messages into Gemini request body.
 
-        - Flattens Cursor/OpenAI rich content into plain text.
+        - Flattens Cursor/OpenAI rich content into plain text, and sends a user
+          turn's ``data:`` images as ``inlineData``.
         - Skips empty/None parts to satisfy Gemini validation.
         - Maps roles: user -> "user", assistant -> "model".
         - Collects a systemInstruction with an explicit system role.
@@ -187,7 +234,6 @@ class GeminiAdapter(BaseAdapter):
                             t = item.get("text")
                         if isinstance(t, str) and t:
                             texts.append(t)
-                        # Ignore image_url/inputs; Gemini needs inline/file refs
                 return "\n".join([s for s in texts if s])
             if isinstance(content, dict):
                 if isinstance(content.get("text"), str):
@@ -199,6 +245,32 @@ class GeminiAdapter(BaseAdapter):
                     return str(content)
             return str(content)
 
+        def _user_parts(content: Any) -> list[dict[str, Any]]:
+            """A user turn's parts: its text, and its images where they stand in it."""
+            parts: list[dict[str, Any]] = []
+            text_items: list[Any] = []
+
+            def flush_text() -> None:
+                if text := _extract_text(text_items):
+                    parts.append({"text": text})
+                text_items.clear()
+
+            if isinstance(content, dict) and content.get("type") == "image_url":
+                content = [content]
+            if not isinstance(content, list):
+                text = _extract_text(content)
+                return [{"text": text}] if text else []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "image_url":
+                    image = _image_part(item)
+                    if image is not None:
+                        flush_text()
+                        parts.append(image)
+                else:
+                    text_items.append(item)
+            flush_text()
+            return parts
+
         # Every system message, in order: one turn's instructions must not
         # silently replace an earlier one's (the Claude conversion joins them too).
         system_parts: list[str] = []
@@ -206,6 +278,8 @@ class GeminiAdapter(BaseAdapter):
         # Map an assistant tool_call id -> function name so a later role:"tool"
         # message can name its functionResponse to match the prior functionCall.
         tool_call_names: dict[str, str] = {}
+        # What the tool results decoded so far hold (request_limits.text_values).
+        result_values = 0
 
         for msg in messages:
             role = msg.get("role")
@@ -218,14 +292,14 @@ class GeminiAdapter(BaseAdapter):
                 continue
 
             if role == "user":
-                text = _extract_text(raw_content)
-                if text:
-                    contents.append({"role": "user", "parts": [{"text": text}]})
+                parts = _user_parts(raw_content)
+                if parts:
+                    contents.append({"role": "user", "parts": parts})
                 continue
 
             if role == "assistant":
                 text = _extract_text(raw_content)
-                parts: list[dict[str, Any]] = []
+                parts = []
                 if text:
                     parts.append({"text": text})
                 # Assistant turns may carry tool_calls with content=None. Emit one
@@ -274,8 +348,16 @@ class GeminiAdapter(BaseAdapter):
                         if isinstance(part, dict) and part.get("type") == "text"
                     )
                 else:
+                    result = raw_content or "{}"
                     try:
-                        response_payload = loads_tool_json(raw_content or "{}")
+                        # Together the decoded results hold no more values than a
+                        # request body may; one that would pass that stays text.
+                        values = result_values + text_values(result)
+                        if values <= MAX_BODY_VALUES:
+                            result_values = values
+                            response_payload = loads_tool_json(result)
+                        else:
+                            response_payload = result
                     except Exception:
                         response_payload = str(raw_content) if raw_content is not None else ""
                 # FunctionResponse.response is a Struct: Gemini refuses an array
@@ -287,14 +369,9 @@ class GeminiAdapter(BaseAdapter):
                 # Gemini refuses a function-response content with fewer parts
                 # than the turn had calls, so a result following another joins
                 # its content rather than starting one of its own.
-                previous = contents[-1] if contents else None
-                if (
-                    previous is not None
-                    and previous["role"] == "user"
-                    and previous["parts"]
-                    and all("functionResponse" in p for p in previous["parts"])
-                ):
-                    previous["parts"].append(part)
+                # Only this branch writes such parts, so the last one speaks for all.
+                if contents and "functionResponse" in contents[-1]["parts"][-1]:
+                    contents[-1]["parts"].append(part)
                 else:
                     contents.append({"role": "user", "parts": [part]})
                 continue
@@ -467,6 +544,28 @@ class GeminiAdapter(BaseAdapter):
 
         return {"toolConfig": cfg} if cfg else {}
 
+    def _request_body(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Build the ``generateContent`` body of a chat request."""
+        wanted = requested_format(params)
+        if wanted is not None and wanted.kind != "json_object":
+            # The schema is not forwarded, so the prompt describes it instead.
+            messages = with_instruction(messages, wanted)
+        request_body = self._convert_messages_to_gemini(messages)
+
+        generation_config = self._apply_generation_config(params)
+        if generation_config:
+            request_body["generationConfig"] = generation_config
+
+        if params.get("tools"):
+            request_body["tools"] = self._convert_tools(params["tools"])
+        # Optional tool choice mapping
+        tool_cfg = self._apply_tool_config(params)
+        if tool_cfg:
+            request_body.update(tool_cfg)
+        return request_body
+
     def _auth_headers(self) -> dict[str, str]:
         """Return the header carrying the API key.
 
@@ -486,24 +585,14 @@ class GeminiAdapter(BaseAdapter):
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         """Execute non-streaming chat completion with thinking and cache token extraction."""
-        request_body = self._convert_messages_to_gemini(messages)
-
-        generation_config = self._apply_generation_config(params)
-        if generation_config:
-            request_body["generationConfig"] = generation_config
-
-        if params.get("tools"):
-            request_body["tools"] = self._convert_tools(params["tools"])
-        # Optional tool choice mapping
-        tool_cfg = self._apply_tool_config(params)
-        if tool_cfg:
-            request_body.update(tool_cfg)
+        request_body = self._request_body(messages, params)
 
         # Use provider_model_id if available, otherwise fall back to config.id
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
         url = f"{self.config.base_url}/models/{model_name}:generateContent"
 
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             data = await self.http.json_post(
                 url,
                 json=request_body,
@@ -522,7 +611,8 @@ class GeminiAdapter(BaseAdapter):
         # MAX_TOKENS while thinking, or the answer was filtered. The answer is
         # empty then, and its usage is billed.
         if "content" not in candidate and not candidate.get("finishReason"):
-            raise ValueError(f"No content in candidate: {json.dumps(candidate)}")
+            shown = mask_sent_keys(json.dumps(candidate), self._auth_headers())
+            raise ValueError(f"No content in candidate: {shown}")
 
         content_parts = (candidate.get("content") or {}).get("parts", [])
 
@@ -548,6 +638,11 @@ class GeminiAdapter(BaseAdapter):
                     }
                 )
 
+        # What an estimate of the output counts: the answer and its tool calls.
+        output_text = text_content + "".join(
+            call["function"]["name"] + call["function"]["arguments"] for call in tool_calls
+        )
+
         if "usageMetadata" in data:
             usage_meta = data["usageMetadata"]
             # Handle different field names in different API versions
@@ -565,19 +660,19 @@ class GeminiAdapter(BaseAdapter):
                 # Validate calculation: fallback to estimation if invalid or zero with content
                 if calculated > 0:
                     completion_tokens = calculated
-                elif calculated == 0 and text_content:
-                    # Edge case: totalTokenCount=0 but model returned text
+                elif calculated == 0 and output_text:
+                    # Edge case: totalTokenCount=0 but the model answered
                     # This means usage metadata is incomplete, estimate from response
-                    completion_tokens = estimate_text_tokens(text_content)
+                    completion_tokens = estimate_text_tokens(output_text)
                     total_tokens = prompt_tokens + int(completion_tokens) + reasoning_tokens
                 elif calculated < 0:
                     # totalTokenCount missing or incomplete, estimate from response
-                    completion_tokens = estimate_text_tokens(text_content)
+                    completion_tokens = estimate_text_tokens(output_text)
                     # Recalculate total if it was missing
                     if total_tokens == 0:
                         total_tokens = prompt_tokens + int(completion_tokens) + reasoning_tokens
                 else:
-                    # calculated == 0 and no text_content, legitimately empty
+                    # calculated == 0 and no output, legitimately empty
                     completion_tokens = 0
 
             usage = UsageInfo(
@@ -590,9 +685,8 @@ class GeminiAdapter(BaseAdapter):
                 reasoning_reported="thoughtsTokenCount" in usage_meta,
             )
         else:
-            # Bounded, on the event loop: exact up to the inline bound.
-            prompt_tokens = estimate_prompt_tokens_bounded(messages)
-            completion_tokens = estimate_text_tokens(text_content)
+            prompt_tokens = estimate_request_prompt_tokens(messages, params.get("tools"))
+            completion_tokens = estimate_text_tokens(output_text)
             usage = UsageInfo(
                 prompt_tokens=int(prompt_tokens),
                 completion_tokens=int(completion_tokens),
@@ -616,22 +710,11 @@ class GeminiAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion with thinking and cache token extraction."""
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
-        request_body = self._convert_messages_to_gemini(messages)
-
-        generation_config = self._apply_generation_config(params)
-        if generation_config:
-            request_body["generationConfig"] = generation_config
-
-        if params.get("tools"):
-            request_body["tools"] = self._convert_tools(params["tools"])
-        # Optional tool choice mapping
-        tool_cfg = self._apply_tool_config(params)
-        if tool_cfg:
-            request_body.update(tool_cfg)
+        request_body = self._request_body(messages, params)
 
         # Use provider_model_id if available, otherwise fall back to config.id
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
@@ -639,6 +722,8 @@ class GeminiAdapter(BaseAdapter):
         url = f"{self.config.base_url}/models/{model_name}:streamGenerateContent?alt=sse"
 
         total_content = ""
+        # Tool-call names and arguments, for the usage estimate alone.
+        tool_text = ""
         prompt_tokens = 0
         reasoning_tokens = 0
         reasoning_reported = False
@@ -667,7 +752,16 @@ class GeminiAdapter(BaseAdapter):
         upstream_outcome: int | None = None
         try:
             async for line in idle_bounded(
-                self.http.stream_post(url, json=request_body, headers=headers, mode="auto"),
+                stream_post_validated(
+                    self.http,
+                    url,
+                    json=request_body,
+                    headers=headers,
+                    mode="auto",
+                    before_attempt=lambda: req_ctx.validate_upstream_send(
+                        self, api_key=self.config.api_key
+                    ),
+                ),
                 self.config,
             ):
                 if not line:
@@ -685,7 +779,9 @@ class GeminiAdapter(BaseAdapter):
                     if isinstance(data, dict) and data.get("error"):
                         error = data["error"]
                         raise UpstreamStreamError(
-                            _stream_error_message(error), _stream_error_status(error)
+                            mask_sent_keys(_stream_error_message(error), headers),
+                            _stream_error_status(error),
+                            refusal_text(error),
                         )
                     if _prompt_blocked(data):
                         finish_reason_raw = "SAFETY"
@@ -798,7 +894,8 @@ class GeminiAdapter(BaseAdapter):
                                     ],
                                 }
                                 tool_call_count += 1
-                                yield f"data: {json.dumps(chunk)}\n\n"
+                                tool_text += (name or "") + args_str
+                                yield chunk
                                 emitted_any = True
 
                     # Fallbacks: some frames surface incremental text at top-level
@@ -836,7 +933,9 @@ class GeminiAdapter(BaseAdapter):
         except Exception as exc:
             # An error frame names its status; a 429 one shrinks the limit.
             upstream_outcome = (
-                exc.status if isinstance(exc, UpstreamStreamError) else outcome_status(exc)
+                refusal_status(exc.status, exc.refusal)
+                if isinstance(exc, UpstreamStreamError)
+                else outcome_status(exc)
             )
             raise
         finally:
@@ -846,12 +945,14 @@ class GeminiAdapter(BaseAdapter):
 
         # Prefer upstream precise values, fall back to estimation: bounded, as
         # this runs on the event loop and the prompt is the caller's size.
-        final_prompt_tokens = prompt_tokens or estimate_prompt_tokens_bounded(messages)
+        final_prompt_tokens = prompt_tokens or estimate_request_prompt_tokens(
+            messages, params.get("tools")
+        )
 
         if completion_tokens_upstream > 0:
             final_completion_tokens = completion_tokens_upstream
         else:
-            final_completion_tokens = estimate_text_tokens(total_content)
+            final_completion_tokens = estimate_text_tokens(total_content + tool_text)
 
         if total_tokens_upstream > 0:
             final_total_tokens = total_tokens_upstream
@@ -892,5 +993,5 @@ class GeminiAdapter(BaseAdapter):
         if cache_read_reported or cached_tokens > 0:
             usage_chunk["usage"]["cache_read_tokens"] = int(cached_tokens)
 
-        yield f"data: {json.dumps(usage_chunk)}\n\n"
-        yield "data: [DONE]\n\n"
+        yield usage_chunk
+        yield done_sentinel()

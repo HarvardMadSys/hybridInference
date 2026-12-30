@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -61,10 +60,6 @@ function member(over: Partial<OrganizationMember>): OrganizationMember {
     spent_today_usd: 3.2,
     spent_7d_usd: 24.46,
     spent_alltime_usd: 310.05,
-    spend_days: [1, 2, 3, 4, 5, 6, 3.2].map((cost_usd, index) => ({
-      day: `2026-11-${12 + index}`,
-      cost_usd,
-    })),
     monthly_limit_usd: 130,
     monthly_limit_source: 'member',
     protected: false,
@@ -116,7 +111,6 @@ const BO = member({
   spent_today_usd: 0,
   spent_7d_usd: 0,
   spent_alltime_usd: 0,
-  spend_days: [],
   monthly_limit_usd: null,
   monthly_limit_source: 'none',
 });
@@ -335,6 +329,7 @@ describe('the members of the organization', () => {
   });
 
   it('searches once the typing pauses, from the first page', async () => {
+    vi.useFakeTimers();
     answer({ total: 120, members: [LEI] });
 
     render(<MembersView />);
@@ -347,7 +342,8 @@ describe('the members of the organization', () => {
     // Not on each key.
     expect(asked()).toMatchObject({ search: undefined });
 
-    await waitFor(() => expect(asked()).toMatchObject({ search: 'wang', offset: 0 }));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
+    expect(asked()).toMatchObject({ search: 'wang', offset: 0 });
   });
 
   it('keeps the page when the text changes and the search does not', async () => {

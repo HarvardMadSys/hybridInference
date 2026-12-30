@@ -79,8 +79,6 @@ async def _account(
         await store.create_session(
             session_id=f"sess_{sid}",
             user_id=user_id,
-            refresh_token_hash=f"refresh-{sid}",
-            jti=f"jti-{sid}",
             sid=f"sid-{sid}",
             expires_at=datetime.now(UTC) + timedelta(days=1),
         )

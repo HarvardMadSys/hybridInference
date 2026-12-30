@@ -10,6 +10,7 @@ import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog
 import { parseBudget } from './keyLimits';
 import { ModelPicker } from './ModelPicker';
 import { useT } from '@/components/providers/useT';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { fill } from '@/lib/utils/interpolate';
@@ -19,6 +20,9 @@ export type ProjectDialog =
   | { mode: 'create' }
   | { mode: 'edit'; project: Project }
   | { mode: 'archive'; project: Project };
+
+/** The highest concurrency cap the gateway accepts (`MAX_CONCURRENT_REQUESTS_MAX`). */
+const MAX_CONCURRENCY = 2_147_483_647;
 
 type Translate = ReturnType<typeof useT>;
 /** Formats one of a project's money fields; `useMoney` provides the console's. */
@@ -102,6 +106,7 @@ function ProjectEditDialog({
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
+  const fmt = useFormatter();
   const money = useMoney();
   // An existing project is edited in the currency its own response was read
   // in, so a USD-only response is never relabelled and saved as CNY; a new
@@ -164,6 +169,18 @@ function ProjectEditDialog({
         t(
           'dashboard.projects.invalid_limits',
           'Enter a positive whole concurrency limit, or leave it blank.',
+        ),
+      );
+      return;
+    }
+    if (concurrency !== null && concurrency > MAX_CONCURRENCY) {
+      setFormError(
+        fill(
+          t(
+            'dashboard.projects.concurrency_too_high',
+            'Max concurrent requests can be at most {max}.',
+          ),
+          { max: fmt.number(MAX_CONCURRENCY) },
         ),
       );
       return;

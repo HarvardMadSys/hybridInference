@@ -13,7 +13,7 @@ REVISION = "0045_drop_unused_indexes"
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database(REVISION) as name:
         yield name
 
 
@@ -37,7 +37,6 @@ async def scratch():
     ids=["spend", "email", "session", "broadcast"],
 )
 async def test_the_lookups_still_probe_an_index(scratch, query, condition):
-    await mig.upgrade(scratch, REVISION)
     async with mig.connected(scratch) as conn:
         await conn.execute("SET enable_seqscan = off")
         plan = "\n".join(r[0] for r in await conn.fetch("EXPLAIN " + query))

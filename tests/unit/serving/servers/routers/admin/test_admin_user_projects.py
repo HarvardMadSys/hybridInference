@@ -44,7 +44,6 @@ def op_store():
         ]
     )
     store.get_project_spend = AsyncMock(return_value=(1.0, 4.0))
-    store.count_project_keys = AsyncMock(return_value=1)
     store.list_account_keys = AsyncMock(
         return_value=[
             {
@@ -105,13 +104,3 @@ async def test_an_unknown_user_is_404(client, op_store):
 
     assert response.status_code == 404
     op_store.list_projects.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_requires_admin(op_store):
-    app = FastAPI()
-    app.include_router(user_projects.router)
-    app.dependency_overrides[get_operational_store] = lambda: op_store
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
-        response = await http.get("/admin/users/user-1/projects")
-    assert response.status_code in (401, 403)

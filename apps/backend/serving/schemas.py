@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -28,6 +29,7 @@ from serving.protocols.request_limits import (
     MAX_STOP_CHARS,
     json_chars_over,
 )
+from serving.utils.errors import echoed_value
 from serving.utils.messages import merge_leading_system_messages
 from serving.utils.token_utils import BILLING_USAGE_FIELDS
 
@@ -58,6 +60,34 @@ def block_modality(block: Any) -> str | None:
     return CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
 
 
+def message_modalities(body: dict[str, Any]) -> frozenset[str]:
+    """Return the non-text media a Messages body carries, by the gateway's one vocabulary.
+
+    The block types ``CONTENT_BLOCK_MODALITY`` names (an ``image`` block), in a
+    message's content or in a tool result's. A route that declares none of them
+    is not sent the request.
+    """
+    found: set[str] = set()
+
+    def scan(blocks: Any) -> None:
+        if not isinstance(blocks, list):
+            return
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            modality = CONTENT_BLOCK_MODALITY.get(kind) if isinstance(kind, str) else None
+            if modality is not None:
+                found.add(modality)
+            if kind == "tool_result":
+                scan(block.get("content"))
+
+    for message in body.get("messages") or ():
+        if isinstance(message, dict):
+            scan(message.get("content"))
+    return frozenset(found)
+
+
 def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
     """Return the set of non-text input modalities chat messages require.
 
@@ -79,6 +109,32 @@ def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
             if modality and modality != "text":
                 required.add(modality)
     return frozenset(required)
+
+
+#: Content part types that can name a stored file: the media parts and the file ones.
+_FILE_PART_TYPES = frozenset({*CONTENT_BLOCK_MODALITY, "file", "input_file", "document"})
+
+
+def file_reference_index(content: Any) -> int | None:
+    """Return the index of the first content part that names a file by ``file_id``, or None.
+
+    The id is on the part (``input_file``, ``input_image``) or on an object it
+    holds (``file``, or the ``source`` of an Anthropic block). Only a part of a
+    type that carries a file is read: a ``file_id`` in a tool call's arguments
+    or a tool's result is the caller's own data. A bare part not wrapped in a
+    list is index 0.
+    """
+    parts = content if isinstance(content, list) else [content]
+    for index, part in enumerate(parts):
+        kind = part.get("type") if isinstance(part, dict) else None
+        if not isinstance(kind, str) or kind not in _FILE_PART_TYPES:
+            continue
+        if part.get("file_id") is not None:
+            return index
+        for held in part.values():
+            if isinstance(held, dict) and held.get("file_id") is not None:
+                return index
+    return None
 
 
 class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
@@ -109,6 +165,23 @@ class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
     # Ignore unknown extra fields to be permissive with client payloads
     model_config = ConfigDict(extra="ignore")
 
+    @field_validator("content")
+    @classmethod
+    def _no_file_reference(cls, value: Any) -> Any:
+        """Refuse a file named by ``file_id``.
+
+        The gateway holds no file a chat request may use (``/v1/files`` is for
+        batches only), and a provider's file ids belong to the account the
+        gateway calls it with, which callers cannot upload to.
+        """
+        index = file_reference_index(value)
+        if index is not None:
+            raise ValueError(
+                f"part {index} names a file by file_id, which is not supported; "
+                "send the content inline, to a model that accepts it"
+            )
+        return value
+
 
 class ResponseFormat(BaseModel):  # type: ignore[no-any-unimported]
     """Optional structured output hints for providers."""
@@ -127,6 +200,22 @@ def _json_within(value: Any, limit: int) -> Any:
     if json_chars_over(value, limit):
         raise ValueError(f"Value should take at most {limit} characters as JSON")
     return value
+
+
+def _client_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """*tool* itself, or ``ValueError`` for one that the provider would run, not the client.
+
+    The gateway charges for a request's tokens, which does not cover the work
+    such a tool does. Messages and batch requests refuse one for the same
+    reason, and the Responses API leaves it out.
+    """
+    kind = tool.get("type")
+    if kind in ("function", "custom") or (kind is None and isinstance(tool.get("function"), dict)):
+        return tool
+    raise ValueError(
+        f"tool type {echoed_value(kind)} is not supported; only function and custom tools, "
+        "which you run yourself, are"
+    )
 
 
 class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -179,8 +268,9 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     thinking: dict[str, Any] | None = None
 
     # Tools / structured output
-    tools: list[dict[str, Any]] | None = None
+    tools: list[Annotated[dict[str, Any], AfterValidator(_client_tool)]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     response_format: ResponseFormat | None = None
 
     # Pydantic v2 configuration: ignore extra fields in requests
@@ -402,7 +492,7 @@ class ModelItem(BaseModel):  # type: ignore[no-any-unimported]
     # probe traffic itself pins the shared GPUs and fails the rest of the set.
     on_demand: bool = False
     openrouter: dict[str, Any] | None = None
-    # The reasoning-effort values every route of this model delivers, in
+    # Published reasoning levels and, for strict models, default_effort, in
     # OpenRouter's shape: ``{"supported_efforts": [...]}``, an empty list when
     # none is. ``None`` when the configuration does not say (an adapter that
     # does not forward the parameter itself, or a missing or malformed domain).

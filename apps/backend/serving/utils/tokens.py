@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import concurrent.futures
+import contextlib
 import contextvars
 import functools
 import itertools
@@ -375,6 +376,72 @@ def _prompt_token_parts(messages: list[dict[str, Any]]) -> tuple[int, list[str]]
     return fixed, texts
 
 
+def tool_and_reasoning_texts(messages: Any) -> tuple[str, ...]:
+    """The text in *messages* that the prompt estimates below leave out.
+
+    The names and arguments of tool calls, reasoning, and what the ``tool_use``,
+    ``tool_result``, ``thinking``, ``document`` and ``search_result`` blocks of
+    an Anthropic message hold: most of a coding agent's prompt. An upstream
+    bills it as input, so an estimate that a request is charged by takes it as
+    *extra_texts*. Media is never read, inside a tool result or a document
+    either, so no payload is counted as text.
+    """
+    texts: list[str] = []
+    blocks: list[Any] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str):
+            texts.append(value)
+        elif value:
+            with contextlib.suppress(TypeError, ValueError, RecursionError):
+                # Not escaped to ASCII, which makes six characters of a Chinese one.
+                texts.append(json.dumps(value, ensure_ascii=False))
+
+    for message in messages if isinstance(messages, list) else ():
+        if not isinstance(message, dict):
+            continue
+        add(message.get("reasoning_content") or message.get("reasoning"))
+        calls = message.get("tool_calls")
+        for call in calls if isinstance(calls, list) else ():
+            if not isinstance(call, dict):
+                continue
+            for called in (call.get("function"), call.get("custom")):
+                if isinstance(called, dict):
+                    add(called.get("name"))
+                    add(called.get("arguments"))
+                    add(called.get("input"))
+        content = message.get("content")
+        if isinstance(content, list):
+            blocks.extend(content)
+
+    # A tool result or a document holds blocks of its own, to any depth.
+    while blocks:
+        block = blocks.pop()
+        kind = block.get("type") if isinstance(block, dict) else None
+        held = None
+        if kind == "thinking":
+            add(block.get("thinking"))
+        elif kind == "tool_use":
+            add(block.get("name"))
+            add(block.get("input"))
+        elif kind == "tool_result":
+            held = block.get("content")
+        elif kind == "search_result":
+            add(block.get("title"))
+            add(block.get("source"))
+            held = block.get("content")
+        elif kind == "document":
+            add(block.get("title"))
+            add(block.get("context"))
+            source = block.get("source")
+            if isinstance(source, dict):
+                held = source.get("data" if source.get("type") == "text" else "content")
+        _collect_content(held, texts)
+        if isinstance(held, list):
+            blocks.extend(held)
+    return tuple(texts)
+
+
 def estimate_prompt_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate token count for an OpenAI-style messages list.
 
@@ -653,4 +720,5 @@ __all__ = [
     "run_tokenization",
     "start_encoding_loader",
     "stop_encoding_loader",
+    "tool_and_reasoning_texts",
 ]

@@ -317,11 +317,15 @@ class ConfigBackupProviderKey(BaseModel):
 
 
 class ConfigBackupDisabledEnvKey(BaseModel):
-    """One disabled environment provider API key tombstone in a configuration backup."""
+    """One disabled environment provider API key tombstone in a configuration backup.
+
+    ``removed`` is None in a file from before backups held it.
+    """
 
     provider: str
     key_hash: str
     key_prefix: str
+    removed: bool | None = None
 
 
 class ConfigBackupEnvKeyMinRole(BaseModel):

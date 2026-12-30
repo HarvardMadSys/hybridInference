@@ -101,15 +101,12 @@ async def is_public_signup_enabled() -> bool:
 def research_consent_required() -> bool:
     """Whether the deployment asks for consent to research use: ``signup_research_consent``.
 
-    It decides which terms ``/site-config`` tells the console to show, and the
-    same value decides what the gateway holds clients to
-    (:mod:`serving.auth.research_consent`): whether sign-up requires research
-    consent, and which accounts the console asks at sign-in. ``/site-config``
-    is rendered on every console page, so this never reads the store: it takes
-    the runtime cache, which :meth:`RuntimeSettings.refresh` reloads for every
-    setting with one query, and the environment's value until the first load.
-    A deployment that sets ``SIGNUP_RESEARCH_CONSENT`` therefore gets its
-    research terms from the first request.
+    This switch requests collection. A registered policy supplies the terms
+    and determines which accounts need to consent. Without one, an enabled
+    switch blocks sign-up. See :mod:`serving.auth.research_consent`.
+
+    Use the runtime cache for page renders and the environment until the
+    first refresh. This check never queries the store.
     """
     fallback = get_settings().signup_research_consent
     try:

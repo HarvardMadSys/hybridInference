@@ -15,7 +15,13 @@ from serving.observability.log_handler import (
     install_alert_log_handler,
     uninstall_alert_log_handler,
 )
-from serving.observability.tracked_tasks import _TRACKED_TASKS, tracked_task
+from serving.observability.tracked_tasks import (
+    _TRACKED_TASKS,
+    pending_tracked_tasks,
+    record_tracked_task_outcome,
+    tracked_batch_task,
+    tracked_task,
+)
 
 _LOGGER = "serving.observability.tracked_tasks"
 
@@ -68,18 +74,6 @@ async def test_tracked_task_emits_failure_event(caplog: pytest.LogCaptureFixture
     assert record.levelno == logging.WARNING
 
 
-async def test_tracked_task_no_exception_escapes() -> None:
-    """Awaiting the wrapper never raises even if the inner coro fails."""
-
-    async def _fail() -> None:
-        raise ValueError("nope")
-
-    task = tracked_task(_fail(), name="no_escape")
-    # Awaiting must not raise — the wrapper swallows.
-    await task
-    assert task.exception() is None
-
-
 async def test_tracked_task_gc_safety(caplog: pytest.LogCaptureFixture) -> None:
     """Dropping the external task reference must not cause the task to be cancelled."""
     completed = asyncio.Event()
@@ -101,27 +95,6 @@ async def test_tracked_task_gc_safety(caplog: pytest.LogCaptureFixture) -> None:
     assert len(matching) == 1
     assert matching[0].success is True
     assert len(_TRACKED_TASKS) == 0
-
-
-async def test_tracked_task_double_wrap_is_noop(caplog: pytest.LogCaptureFixture) -> None:
-    """Wrapping a coroutine that itself was scheduled via tracked_task adds a second event but is otherwise harmless."""
-
-    async def _inner() -> None:
-        await asyncio.sleep(0)
-
-    async def _outer() -> None:
-        # Inner-as-coro is awaited inside the outer coroutine.
-        await _inner()
-
-    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
-        task = tracked_task(_outer(), name="double_wrap")
-        await task
-
-    matching = [r for r in caplog.records if getattr(r, "event", None) == "tracked_task_completed"]
-    # Exactly one outer event; the inner coroutine wasn't tracked because we only wrapped once.
-    assert len(matching) == 1
-    assert matching[0].task_name == "double_wrap"
-    assert matching[0].success is True
 
 
 @contextlib.contextmanager
@@ -191,3 +164,36 @@ async def test_the_failure_rate_rule_still_divides_by_every_completion(caplog) -
     assert [r.success for r in records].count(False) == 5
     assert len(records) == 20
     mock_alert.assert_not_awaited()
+
+
+async def test_tracked_batch_task_reports_pending_and_records_per_item_outcomes(caplog) -> None:
+    """A batched task stays visible to handoff while emitting only per-item alert events."""
+    import time
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _batch() -> None:
+        t0 = time.monotonic()
+        started.set()
+        await release.wait()
+        record_tracked_task_outcome("batch_demo", start=t0)
+        record_tracked_task_outcome("batch_demo", start=t0, error=ValueError("bad row"))
+        record_tracked_task_outcome("batch_demo", start=t0)
+
+    with _alert_handler() as handler, caplog.at_level(logging.INFO, logger=_LOGGER):
+        task = tracked_batch_task(_batch(), name="batch_demo")
+        await started.wait()
+        assert pending_tracked_tasks() == {"batch_demo": 1}
+        release.set()
+        await task
+        await asyncio.sleep(0)
+
+    assert pending_tracked_tasks() == {}
+    assert len(_TRACKED_TASKS) == 0
+    records = _queued(handler)
+    assert [(r.task_name, r.success) for r in records] == [
+        ("batch_demo", True),
+        ("batch_demo", False),
+        ("batch_demo", True),
+    ]

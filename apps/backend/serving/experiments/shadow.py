@@ -4,7 +4,7 @@ A shadow is a sampled request run a second time, with its experiment's variant
 applied: a prompt variant's change is made to the shadow's own parse of the
 body (:mod:`serving.experiments.prompts`), and the variant's target serves it.
 :func:`replay` runs it through the execution of the API it came in
-through -- ``execute_chat`` for chat and the legacy completions,
+through -- ``execute_chat`` for chat and ``/completion``,
 ``execute_responses`` for Responses, ``execute_messages`` for Messages -- in
 process and with no HTTP request, as the batch worker runs an item: under an
 :class:`~serving.surfaces.context.ExecutionContext` built from what the copy
@@ -57,14 +57,7 @@ from starlette.exceptions import HTTPException
 
 from serving.config.experiments import SURFACE_MESSAGES
 from serving.experiments.prompts import change_prompt
-from serving.servers.routers.anthropic_messages import (
-    MessagesConstraints,
-    MessagesError,
-    MessagesServices,
-    MessagesStream,
-    execute_messages,
-)
-from serving.servers.routers.compat import legacy_prompt_to_chat
+from serving.routing_runtime.checkout import acquire_shadow_target_lease
 from serving.servers.routers.completions import (
     ChatOptions,
     ChatServices,
@@ -79,6 +72,13 @@ from serving.servers.routers.responses import (
     execute_responses,
 )
 from serving.surfaces.context import UNTRACKED, ExecutionContext, read_only
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesServices,
+    MessagesStream,
+    execute_messages,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -99,9 +99,6 @@ class ShadowRequest:
     #: The body as the client sent it, parsed again for the shadow, so nothing
     #: the user's handler changes in its own copy reaches the shadow.
     body: bytes
-    #: Whether it came in through ``/v1/completions``, whose prompt is served
-    #: as one user message (``compat.legacy_prompt_to_chat``).
-    legacy_prompt: bool = False
     #: Where it came from, as values: the readable headers without a route pin
     #: or probe marker, and the client address already resolved.
     origin: ClientOrigin
@@ -128,6 +125,8 @@ class LiveServices:
     runtime_settings: Any
     #: Where the user's Responses conversations are kept; None when nowhere.
     response_store: Any
+    #: Live routing table for leasing source and target bundles during shadows.
+    live_routing_table: Any = None
 
 
 class RouterView:
@@ -190,10 +189,14 @@ class ShadowAppServices:
     """The application services a shadow's execution reads: no auto mode.
 
     A request naming an auto model is never sampled (an experiment copies a
-    routed model's requests), so nothing here selects a model.
+    routed model's requests), so nothing here selects a model. Carries the live
+    router and routing table when present so shadow replays still check out
+    published bundles instead of bypassing ``LiveRoutingTable``.
     """
 
     auto_mode: None = None
+    router: Any = None
+    live_routing_table: Any = None
 
 
 SHADOW_APP_SERVICES = ShadowAppServices()
@@ -280,6 +283,14 @@ def shadow_services(
         surface: The API the request came in through.
     """
     logger = CapturingLogger()
+    app_services = (
+        SHADOW_APP_SERVICES
+        if live.live_routing_table is None
+        else ShadowAppServices(
+            router=live.router,
+            live_routing_table=live.live_routing_table,
+        )
+    )
     if surface == SURFACE_MESSAGES:
         return ShadowServices(
             chat=None,
@@ -294,7 +305,7 @@ def shadow_services(
                 op_store=None,
                 visibility=live.visibility,
                 completions_logger=logger,
-                app_services=SHADOW_APP_SERVICES,
+                app_services=app_services,
                 dispatch=dispatch,
             ),
         )
@@ -310,7 +321,7 @@ def shadow_services(
             completions_logger=logger,
             pricing_lookup=live.pricing_lookup,
             cost_tracker=CostTracker(op_store=None, pricing=live.pricing_lookup),
-            app_services=SHADOW_APP_SERVICES,
+            app_services=app_services,
         ),
         response_store=response_store,
         runtime_settings=live.runtime_settings,
@@ -326,9 +337,8 @@ async def replay(
 ) -> None:
     """Run *request* through the execution of its API with *services*, reading all of it.
 
-    The body is parsed from the bytes the copy point kept, turned into its chat
-    form for ``/v1/completions``, and changed by the request's prompt variant,
-    if it has one, before the execution reads it.
+    The body is parsed from the bytes the copy point kept and changed by the
+    request's prompt variant, if it has one, before the execution reads it.
 
     Raises what the execution raises (``HTTPException`` for a request it
     refuses or a failure it answers with a status; the Messages execution's
@@ -342,8 +352,6 @@ async def replay(
             the execution tells a timeout from a cancellation.
     """
     body = json.loads(request.body)
-    if request.legacy_prompt and isinstance(body, dict):
-        body = legacy_prompt_to_chat(body)
     if request.prompt is not None:
         body = change_prompt(request.surface, body, request.prompt)
     ctx = ExecutionContext(
@@ -356,32 +364,86 @@ async def replay(
     )
     if request.surface == SURFACE_MESSAGES:
         assert services.messages is not None
-        answer = await execute_messages(body, ctx, services.messages, MessagesConstraints.online())
-        if isinstance(answer, MessagesStream):
-            await _drain_messages(answer)
-        elif isinstance(answer, MessagesError):
-            # Its own failure, if the target failed it, is the dispatch's
-            # ``target_error``; a model's queue is this answer's.
-            raise HTTPException(answer.status, answer.message) from answer.queued
+        dispatch = services.messages.dispatch
+        live_table = getattr(services.messages.app_services, "live_routing_table", None)
+        acquired_here = False
+        if (
+            live_table is not None
+            and dispatch is not None
+            and not getattr(dispatch, "has_bundle_lease", False)
+            and hasattr(dispatch, "plan")
+            and callable(getattr(dispatch, "bind_bundle_lease", None))
+        ):
+            plan = dispatch.plan
+            target_ok, target_lease = acquire_shadow_target_lease(
+                live_table,
+                target_model=plan.target_model,
+                adapter=plan.route.adapter if plan.route is not None else None,
+                router=plan.router,
+            )
+            if not target_ok:
+                raise HTTPException(503, "Shadow target unavailable")
+            if target_lease is not None:
+                dispatch.bind_bundle_lease(target_lease)
+                acquired_here = True
+        try:
+            answer = await execute_messages(
+                body, ctx, services.messages, MessagesConstraints.online()
+            )
+            if isinstance(answer, MessagesStream):
+                await _drain_messages(answer)
+            elif isinstance(answer, MessagesError):
+                # Its own failure, if the target failed it, is the dispatch's
+                # ``target_error``; a model's queue is this answer's.
+                raise HTTPException(answer.status, answer.message) from answer.queued
+        finally:
+            if acquired_here and callable(getattr(dispatch, "release", None)):
+                dispatch.release()
         return
     assert services.chat is not None
-    if request.surface == SURFACE_RESPONSES:
-        result = await execute_responses(
-            body,
-            ctx,
-            ResponsesServices(chat=services.chat, response_store=services.response_store),
+    dispatch = getattr(services.chat.model_router_registry, "_dispatch", None)
+    live_table = getattr(services.chat.app_services, "live_routing_table", None)
+    acquired_here = False
+    if (
+        live_table is not None
+        and dispatch is not None
+        and not getattr(dispatch, "has_bundle_lease", False)
+        and hasattr(dispatch, "plan")
+        and callable(getattr(dispatch, "bind_bundle_lease", None))
+    ):
+        plan = dispatch.plan
+        target_ok, target_lease = acquire_shadow_target_lease(
+            live_table,
+            target_model=plan.target_model,
+            adapter=plan.route.adapter if plan.route is not None else None,
+            router=plan.router,
         )
-        if isinstance(result, ResponsesStream):
-            await _drain_responses(result)
-        return
-    options = (
-        ChatOptions.batch()
-        if request.batch is not None
-        else ChatOptions.online(services.runtime_settings)
-    )
-    outcome = await execute_chat(body, ctx, services.chat, options)
-    if isinstance(outcome, ChatStream):
-        await _drain_chat(outcome)
+        if not target_ok:
+            raise HTTPException(503, "Shadow target unavailable")
+        if target_lease is not None:
+            dispatch.bind_bundle_lease(target_lease)
+            acquired_here = True
+    try:
+        if request.surface == SURFACE_RESPONSES:
+            result = await execute_responses(
+                body,
+                ctx,
+                ResponsesServices(chat=services.chat, response_store=services.response_store),
+            )
+            if isinstance(result, ResponsesStream):
+                await _drain_responses(result)
+            return
+        options = (
+            ChatOptions.batch()
+            if request.batch is not None
+            else ChatOptions.online(services.runtime_settings)
+        )
+        outcome = await execute_chat(body, ctx, services.chat, options)
+        if isinstance(outcome, ChatStream):
+            await _drain_chat(outcome)
+    finally:
+        if acquired_here and callable(getattr(dispatch, "release", None)):
+            dispatch.release()
 
 
 async def _drain_chat(stream: ChatStream) -> None:
@@ -396,7 +458,7 @@ async def _drain_chat(stream: ChatStream) -> None:
                 await _aclose(items)
         else:
             await stream.prime()
-            async for _ in stream.frames():
+            async for _ in stream.chunks():
                 pass
     finally:
         await stream.aclose()

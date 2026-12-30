@@ -28,6 +28,7 @@ from serving.servers.deps import get_db_pool, get_operational_store
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
 from serving.utils.jwt import create_access_token
+from tests.fixtures.site_reports import install_exports
 
 ADMIN_ID = "u-admin"
 SESSION = "sess_admin"
@@ -78,6 +79,7 @@ class _Log:
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
         conn = MagicMock()
         conn.fetch = self._fetch
+        conn.execute = AsyncMock()
         acquired = MagicMock()
         acquired.__aenter__ = AsyncMock(return_value=conn)
         acquired.__aexit__ = AsyncMock(return_value=None)
@@ -86,6 +88,8 @@ class _Log:
 
     async def _fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         self.queries.append((sql, params))
+        if "FROM users WHERE" in sql:  # the accounts the user filter names
+            return [{"id": "user-1"}]
         if self.delay:
             await asyncio.sleep(self.delay)
         return next(self._pages, [])
@@ -121,6 +125,7 @@ def log() -> _Log:
 
 @pytest.fixture
 def app(op_store: MagicMock, log: _Log, monkeypatch) -> FastAPI:
+    install_exports(monkeypatch)
     monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     application = FastAPI()
     application.include_router(export.router)
@@ -134,7 +139,7 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 def _admin_session() -> dict[str, str]:
-    token, _jti = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
+    token = create_access_token(ADMIN_ID, "admin@example.com", SESSION, role="admin")
     return _bearer(token)
 
 
@@ -310,3 +315,23 @@ def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
     # A link issued before the claim existed matched the model as a substring.
     older = {k: v for k, v in filters.to_claims().items() if k != "model_exact"}
     assert export.ExportFilters.from_claims(older).model_exact is False
+
+
+@pytest.mark.parametrize(
+    "query", [{"include_content": "true"}, {"include_content": "false", "research_consent": "true"}]
+)
+async def test_disabling_exports_revokes_unexpired_links_and_denies_new_ones(
+    app, log, monkeypatch, query
+):
+    from serving.analytics import site_reports
+
+    async with _client(app) as client:
+        url = await _issue(client, **query)
+        monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports())
+        assert (await client.get(url)).status_code == 403
+        refused = await client.post(LINK, params={**QUERY, **query}, headers=_admin_session())
+        assert refused.status_code == 403
+        assert not log.queries
+        metadata = await _issue(client, include_content="false")
+        assert (await client.get(metadata)).status_code == 200
+        assert "l.prompt," not in log.queries[0][0]

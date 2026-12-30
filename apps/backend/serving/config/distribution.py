@@ -51,7 +51,13 @@ class DistributionFeatures(_ManifestModel):
     # False disables the signup API as well as its UI.
     # True/None defer to the effective runtime/environment signup setting.
     public_signup: bool | None = None
+    # Join codes can bypass approval. Only a boolean can change the site policy.
+    join_codes: bool | None = Field(default=None, strict=True)
     rag: bool | None = None
+    # Opt-in: let visitors who are not signed in ask the docs assistant
+    # (POST /v1/rag/chat), on the RAG_API_KEY account and one question every few
+    # seconds per address. None and False keep it to signed-in accounts.
+    rag_public: bool | None = None
     # Opt-in: publish aggregate usage stats at /stats (GET /public-stats).
     # None and False keep them private.
     public_stats: bool | None = None
@@ -63,6 +69,10 @@ class DistributionFeatures(_ManifestModel):
     # and an account's organization). None and True keep them on; False turns
     # them off, and is refused while an organization exists.
     organizations: bool | None = None
+    # Opt-in: shadow traffic experiments (Admin -> Experiments, the research
+    # experiment API, and request shadow sampling). None inherits the deployment
+    # default (off unless explicitly opted in). False always disables them.
+    experiments: bool | None = None
 
 
 class DistributionPaths(_ManifestModel):

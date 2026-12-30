@@ -46,6 +46,24 @@ def test_rejects_overlapping_shards(tmp_path: Path) -> None:
         merge_duration_files((first, second))
 
 
+def test_sum_overlaps_combines_mixed_files_across_tiers(tmp_path: Path) -> None:
+    unit = tmp_path / "unit.json"
+    db = tmp_path / "db.json"
+    output = tmp_path / "merged.json"
+    _write_manifest(unit, {"tests/test_mixed.py": 0.5, "tests/test_unit.py": 1.0})
+    _write_manifest(db, {"tests/test_mixed.py": 2.25, "tests/test_db.py": 3.0})
+
+    assert main(["--sum-overlaps", str(unit), str(db), "--output", str(output)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "durations": {
+            "tests/test_db.py": 3.0,
+            "tests/test_mixed.py": 2.75,
+            "tests/test_unit.py": 1.0,
+        },
+    }
+
+
 @pytest.mark.parametrize(
     ("durations", "message"),
     [

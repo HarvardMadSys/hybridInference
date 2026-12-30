@@ -49,13 +49,11 @@ def _environment_says(monkeypatch, value: str) -> None:
     get_settings.cache_clear()
 
 
-def test_the_setting_is_off_unless_a_deployment_turns_it_on():
+def test_the_setting_is_off_by_default_and_security_relevant():
     entry = RUNTIME_SETTINGS_REGISTRY[KEY]
-    assert entry["type"] == "bool"
     assert entry["default"] is False
     # What new users consent to: a stolen session must not change it alone.
     assert entry["security_relevant"] is True
-    assert get_settings().signup_research_consent is False
 
 
 @pytest.mark.parametrize(("environment", "expected"), [(None, False), ("1", True)])

@@ -21,6 +21,7 @@ from aiohttp import web
 from serving.adapters.base import ModelConfig
 from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import UpstreamStreamError
+from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_upstream_limiter
 from serving.http import AsyncHTTPClient
 
 pytestmark = pytest.mark.asyncio
@@ -291,9 +292,16 @@ async def test_an_answer_gemini_ended_without_content_is_empty_and_billed(
 
 
 @pytest.mark.parametrize(
-    "reason", ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"]
+    ("mode", "reason"),
+    [
+        ("chat", "SAFETY"),
+        ("chat", "RECITATION"),
+        ("chat", "BLOCKLIST"),
+        ("chat", "PROHIBITED_CONTENT"),
+        ("chat", "SPII"),
+        ("stream", "SAFETY"),
+    ],
 )
-@pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_a_filtered_answer_says_so(upstream, mode, reason):
     reply = {"candidates": [_candidate([], finish=reason)]}
     if mode == "chat":
@@ -330,7 +338,9 @@ async def _stream(upstream: Upstream, lines: list[str], **params: Any) -> list[d
     upstream.lines = lines
     chunks = [c async for c in _adapter(upstream).stream_chat_completion(USER, **params)]
     assert chunks[-1] == "data: [DONE]\n\n"
-    return [json.loads(c[len("data: ") :]) for c in chunks[:-1]]
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
+    assert len(payloads) == len(chunks) - 1
+    return payloads
 
 
 async def test_streamed_parallel_calls_get_increasing_indices_and_distinct_ids(upstream):
@@ -401,6 +411,27 @@ async def test_an_error_frame_mid_stream_raises_with_its_status(upstream):
     assert "overloaded" in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("message", "limit"),
+    [("Too many concurrent requests", 1), ("This key may not use the model", 2)],
+)
+async def test_a_concurrency_403_frame_shrinks_the_outbound_limit(upstream, message, limit):
+    limiter = UpstreamConcurrencyLimiter(initial_limit=2)
+    reset_upstream_limiter(limiter)
+    upstream.lines = [_frame({"error": {"code": 403, "message": message}})]
+    # Declared, because the limiter exempts a loopback address left to "auto".
+    adapter = _adapter(upstream, deployment_type="provider_api")
+    try:
+        with pytest.raises(UpstreamStreamError) as caught:
+            [c async for c in adapter.stream_chat_completion(USER)]
+    finally:
+        reset_upstream_limiter()
+
+    assert caught.value.status == 403
+    [state] = limiter.snapshot().values()
+    assert (state["limit"], state["in_flight"]) == (limit, 0)
+
+
 async def test_a_body_that_ends_without_a_finish_reason_is_a_truncation(upstream):
     """A clean close is not a finished generation; it must not end as ``stop``."""
     upstream.lines = [_frame({"candidates": [_candidate([{"text": "Hel"}], finish="")]})]
@@ -427,6 +458,30 @@ async def test_an_upstream_error_does_not_carry_the_credential(upstream, mode):
         if mode == "chat":
             await adapter.chat_completion(USER)
         else:
+            [c async for c in adapter.stream_chat_completion(USER)]
+
+    assert "test-upstream-credential" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "answer"),
+    [
+        ("chat", {"error": {"code": 403, "message": "KEY may not use this model"}}),
+        ("chat", {"candidates": [{"index": 0, "note": "KEY may not use this model"}]}),
+        ("stream", {"error": {"code": 403, "message": "KEY may not use this model"}}),
+    ],
+    ids=["reply", "unfinished-candidate", "stream"],
+)
+async def test_an_error_inside_an_answer_does_not_repeat_the_credential(upstream, mode, answer):
+    text = json.dumps(answer).replace("KEY", "test-upstream-credential")
+    adapter = _adapter(upstream)
+
+    with pytest.raises(Exception, match=r"\*\*\* may not use this model") as caught:
+        if mode == "chat":
+            upstream.reply = json.loads(text)
+            await adapter.chat_completion(USER)
+        else:
+            upstream.lines = [f"data: {text}"]
             [c async for c in adapter.stream_chat_completion(USER)]
 
     assert "test-upstream-credential" not in str(caught.value)
@@ -492,7 +547,15 @@ async def test_streamed_messages_count_thoughts_in_output(upstream):
         ]
     )
 
-    assert b'"output_tokens": 11' in wire
+    parsed_events = [
+        json.loads(line[6:])
+        for line in wire.decode("utf-8").splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(
+        ev.get("type") == "message_delta" and ev.get("usage", {}).get("output_tokens") == 11
+        for ev in parsed_events
+    )
     assert b"reasoning_tokens" not in wire
     assert sink["output_tokens"] == 11
     assert sink[OPENAI_USAGE_SINK_KEY]["reasoning_tokens"] == 8

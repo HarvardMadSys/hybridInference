@@ -11,6 +11,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.analytics import public_stats as ps, public_stats_backfill as bf
+from tests.fixtures.site_reports import ExampleStats, install_stats
+
+
+@pytest.fixture(autouse=True)
+def _site(monkeypatch):
+    install_stats(monkeypatch)
+
 
 T0 = datetime(2026, 7, 8, 5, 38, tzinfo=UTC)  # a Wednesday
 W = date(2026, 7, 6)
@@ -202,7 +209,7 @@ def test_language_sample_keeps_the_smallest_hashes_from_their_first_rows():
             }
         ]
     )
-    for i in range(bf.LANGUAGE_SAMPLE_PER_ACCOUNT + 3):
+    for i in range(ps.stats_policy().language_sample_per_account + 3):
         backfill.add(
             _row(100 + i, last_user_msg_hash=50 - i, last_user_msg_chars=90, prompt=german)
         )
@@ -215,7 +222,7 @@ def test_language_sample_keeps_the_smallest_hashes_from_their_first_rows():
     assert sorted(held.rows) == list(range(40, 48))
     assert held.rows[40] == (1, None)
     rows, messages = backfill.language_rows()
-    assert messages == {W: bf.LANGUAGE_SAMPLE_PER_ACCOUNT - 1}
+    assert messages == {W: ps.stats_policy().language_sample_per_account - 1}
     assert rows == [(W, ps.account_key("u1"), "de")]
 
 
@@ -358,3 +365,15 @@ async def test_a_country_under_two_continents_is_written_as_one_row():
     [upsert] = [c.args for c in conn.execute.await_args_list if c.args[0] is bf.UPSERT_COUNTRY_SQL]
     assert upsert[1:] == ([week], [country], [continent], [6])
     assert summary["countries"]["rows"] == 1
+
+
+async def test_disabled_language_backfill_refuses_before_connect_or_read(monkeypatch):
+    import asyncpg
+
+    install_stats(monkeypatch, ExampleStats(language_sample_per_account=0))
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    assert await bf._main(MagicMock(tables=["languages"])) == 2
+    connect.assert_not_awaited()
+    with pytest.raises(bf.BackfillRefused, match="disabled"):
+        bf._Candidates().offer(1, 1, "not to be read")

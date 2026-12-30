@@ -15,7 +15,10 @@ for a slot instead of piling onto the wire:
 - ``limit`` starts at the configured initial value and is clamped to
   ``[1, max_limit]``.
 - Any upstream 429 attributed to the bucket is multiplicative-decrease-by-one:
-  ``limit = max(1, limit - 1)``, and the probe counter restarts.
+  ``limit = max(1, limit - 1)``, and the probe counter restarts. Some providers
+  refuse the surplus with a 403 that says so ("You've reached your concurrent
+  request limit"); that counts as a 429 here (:func:`outcome_status`), and only
+  here: the key pool, the breaker and the caller still see the 403.
 - Every ``probe_success_interval`` **successful (HTTP 200) responses** the
   controller probes for headroom: ``limit += 1`` (up to ``max_limit``), the
   bucket is marked *probing*, and the counter restarts. A 429 while probing is
@@ -59,7 +62,8 @@ may use is full does it queue, on the key it would have used.
 
 **At the limit a request waits, then fails over.** Waiting is FIFO through a
 future queue (by caller instead, when the fair queue below is on), bounded by
-``acquire_timeout``. On timeout the caller gets
+``acquire_timeout``, which a pooled request spends once across all its keys. On
+timeout the caller gets
 :class:`UpstreamSaturated`, which callers turn into an upstream failure so the
 router's existing fallback chain tries another endpoint. It is deliberately not
 a 429 and carries no HTTP status: the provider never saw the request, so
@@ -120,6 +124,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import re
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -129,6 +135,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from serving.adapters import attempt_context
 from serving.adapters.base import (
     DeploymentType,
     ExplicitDeploymentType,
@@ -772,10 +779,8 @@ class _Bucket:
         self.probing = False
         self.successes_since_probe = 0
         self.last_change = time.monotonic()
-        # A bucket already at the floor logs nothing, unless it is a probe being
-        # taken back: that one is a state change an operator should see even
-        # though the number did not move.
-        if old != self.limit or reverted_probe:
+        # A bucket already at the floor logs nothing.
+        if old != self.limit:
             self._log_limit_change(old, "429_reverted_probe" if reverted_probe else "429")
 
     def _count_success(self) -> None:
@@ -792,8 +797,9 @@ class _Bucket:
         self.last_change = now
         old = self.limit
         self.limit = min(self.max_limit, self.limit + 1)
-        self.probing = True
-        if old != self.limit:
+        # At max_limit there is no headroom to probe for: a 429 then takes nothing back.
+        self.probing = self.limit > old
+        if self.probing:
             self._log_limit_change(old, "probe")
 
     def _log_limit_change(self, old_limit: int, reason: str) -> None:
@@ -857,7 +863,7 @@ class UpstreamSlot:
     answering (:meth:`first_token`), so no request context is needed to find it.
     """
 
-    __slots__ = ("_admission", "_bucket", "_caller", "_released")
+    __slots__ = ("_admission", "_bucket", "_caller", "_error_status", "_released")
 
     def __init__(
         self,
@@ -871,6 +877,7 @@ class UpstreamSlot:
         self._caller = caller
         self._admission = admission
         self._released = bucket is None and admission is None
+        self._error_status: int | None = None
 
     @property
     def held(self) -> bool:
@@ -893,17 +900,30 @@ class UpstreamSlot:
         if self._bucket is None:
             self._released = True
 
+    def note_error(self, status_code: int) -> None:
+        """Remember an error the upstream reported inside its answer, as *status_code*.
+
+        The slot stays held, for the body is still open. Its release then
+        reports this status however the request ends: a client that leaves on
+        the error, or a clean end of the body, does not hide it.
+        """
+        if not self._released:
+            self._error_status = status_code
+
     def release(self, *, status_code: int | None = None) -> None:
         """Return the slot and report the upstream outcome.
 
         Args:
             status_code: HTTP status the upstream answered with, 0 for a
                 non-HTTP failure, or None when the outcome is unknown and must
-                not move the AIMD state.
+                not move the AIMD state. An error noted before
+                (:meth:`note_error`) takes its place.
         """
         if self._released:
             return
         self._released = True
+        if self._error_status is not None:
+            status_code = self._error_status
         admission = self._admission
         self._admission = None
         if admission is not None:
@@ -1026,7 +1046,8 @@ class UpstreamConcurrencyLimiter:
             UpstreamQueueWaitExpired: The dispatch's own queue-wait deadline
                 passed first (see :meth:`_queue_wait`), or passed while it was
                 held for its local engine (see :meth:`_admit_to_engine`).
-            UpstreamSaturated: No slot came free within the acquire timeout.
+            UpstreamSaturated: No slot came free within the acquire timeout, or
+                what a pooled request's earlier keys left of it.
         """
         if is_local_endpoint(base_url, deployment_type=deployment_type):
             return await self._admit_to_engine(base_url)
@@ -1051,6 +1072,9 @@ class UpstreamConcurrencyLimiter:
             # out the first one. Joining the queue only to leave it again would
             # take a place in line from nobody, so leave straight away.
             raise self._queue_wait_expired(bucket)
+        if wait <= 0:
+            # The keys this request tried before used up its wait.
+            raise self._saturated(bucket)
 
         report_queued()
         waiter: asyncio.Future[None] = loop.create_future()
@@ -1061,22 +1085,7 @@ class UpstreamConcurrencyLimiter:
             bucket.abandon(waiter, caller)
             if deadline_bound:
                 raise self._queue_wait_expired(bucket) from None
-            logger.warning(
-                "upstream_concurrency_saturated",
-                extra={
-                    "event": "upstream_concurrency_saturated",
-                    "provider": bucket.provider,
-                    "key_fingerprint": bucket.fingerprint,
-                    "limit": bucket.limit,
-                    "in_flight": bucket.in_flight,
-                    "waiting": len(bucket.waiters),
-                    "timeout_sec": self._acquire_timeout,
-                },
-            )
-            raise UpstreamSaturated(
-                f"No outbound slot for provider {bucket.provider!r} "
-                f"(limit={bucket.limit}) within {self._acquire_timeout:g}s"
-            ) from None
+            raise self._saturated(bucket) from None
         except BaseException:
             # Cancellation (client disconnect, router timeout) unwinds the same
             # way, but surfaces as itself rather than as saturation.
@@ -1131,7 +1140,10 @@ class UpstreamConcurrencyLimiter:
             UpstreamQueueWaitExpired: The dispatch's queue deadline passed while
                 it was held.
         """
-        hold = req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD)
+        hold = attempt_context.resolve_attempt_field(
+            "engine_hold",
+            lambda: req_ctx.get().get(req_ctx.UPSTREAM_ENGINE_HOLD),
+        )
         if not isinstance(hold, EngineHold):
             report_sent()
             return _INERT_SLOT
@@ -1198,7 +1210,10 @@ class UpstreamConcurrencyLimiter:
         context = req_ctx.get()
         if context.get(req_ctx.UPSTREAM_NO_WAIT) is True:
             return 0.0, True
-        deadline = context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE)
+        deadline = attempt_context.resolve_attempt_field(
+            "queue_deadline",
+            lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
+        )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             return self._acquire_timeout, False
         return float(deadline) - time.monotonic(), True
@@ -1228,22 +1243,48 @@ class UpstreamConcurrencyLimiter:
     def _queue_wait(self) -> tuple[float, bool]:
         """Return how long this dispatch may queue, and whether its deadline binds.
 
-        The acquire timeout is the ceiling. A dispatch's deadline can only bring
-        the end of the wait forward: one further out than the timeout is ignored,
-        and the wait then ends as plain saturation, exactly as it would without
-        a deadline. A dispatch that may not wait (``req_ctx.UPSTREAM_NO_WAIT``)
+        The acquire timeout is the ceiling, counted once for all the keys a
+        pooled request tries (``req_ctx.UPSTREAM_SLOT_WAIT_LEFT``) unless the
+        dispatch carries its own deadline. That deadline can only bring the end
+        of a key's wait forward: one further out than the timeout is ignored, and
+        the wait then ends as plain saturation. A dispatch that may not wait (``req_ctx.UPSTREAM_NO_WAIT``)
         gets no wait at all, whatever deadline a router pushed around it.
         """
         context = req_ctx.get()
         if context.get(req_ctx.UPSTREAM_NO_WAIT) is True:
             return 0.0, True
-        deadline = context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE)
+        deadline = attempt_context.resolve_attempt_field(
+            "queue_deadline",
+            lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
+        )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
-            return self._acquire_timeout, False
+            left = context.get(req_ctx.UPSTREAM_SLOT_WAIT_LEFT)
+            if left is None:
+                return self._acquire_timeout, False
+            return min(self._acquire_timeout, left), False
         remaining = float(deadline) - time.monotonic()
         if remaining < self._acquire_timeout:
             return remaining, True
         return self._acquire_timeout, False
+
+    def _saturated(self, bucket: _Bucket) -> UpstreamSaturated:
+        """Log a wait that ran out with nowhere better to go, and build its error."""
+        logger.warning(
+            "upstream_concurrency_saturated",
+            extra={
+                "event": "upstream_concurrency_saturated",
+                "provider": bucket.provider,
+                "key_fingerprint": bucket.fingerprint,
+                "limit": bucket.limit,
+                "in_flight": bucket.in_flight,
+                "waiting": len(bucket.waiters),
+                "timeout_sec": self._acquire_timeout,
+            },
+        )
+        return UpstreamSaturated(
+            f"No outbound slot for provider {bucket.provider!r} "
+            f"(limit={bucket.limit}) within {self._acquire_timeout:g}s"
+        )
 
     @staticmethod
     def _queue_wait_expired(bucket: _Bucket) -> UpstreamQueueWaitExpired:
@@ -1368,15 +1409,72 @@ def try_acquire_upstream_slot(
     )
 
 
+#: A provider's wording for "too many requests in flight on this account".
+#: Matched on the words, because the providers that send it as a 403 give it
+#: the error type they also use for a terminated account.
+_CONCURRENCY_REFUSAL_RE = re.compile(
+    r"concurren(?:t|cy)(?:[ _-]?[a-z]{1,12}){0,2}[ _-]?(?<!un)limit(?!ed|less)"
+    r"|too[ _-]?many[ _-]?concurrent"
+    r"|concurrent[ _-]requests?[ _-]exceed"
+    r"|(?<![a-z])max(?:imum)?[ _-]concurrency"
+    r"|(?<![a-z])(?:max|maximum|limit)(?![a-z])[a-z0-9 _-]{0,30}concurrent[ _-]request",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def refusal_text(answer: Any) -> str:
+    """Return what an upstream's error says in its own words: message, code and type.
+
+    *answer* is an error response's body, or an error frame's ``error``. Its
+    other fields are left out: a moderation refusal can quote the prompt in
+    one, and a prompt may be about concurrency limits. A body that is not JSON
+    is its own text.
+    """
+    if isinstance(answer, str):
+        try:
+            answer = json.loads(answer)
+        except (ValueError, RecursionError):
+            return answer
+    if isinstance(answer, list) and answer:
+        answer = answer[0]  # Gemini can wrap its error in a list.
+    if isinstance(answer, str):
+        return answer
+    if not isinstance(answer, dict):
+        return ""
+    error = answer.get("error")
+    if isinstance(error, str):
+        fields = [error, answer.get("message"), answer.get("code"), answer.get("type")]
+    else:
+        said = error if isinstance(error, dict) else answer
+        fields = [said.get("message"), said.get("code"), said.get("type"), said.get("detail")]
+    return "\n".join(field for field in fields if isinstance(field, str))
+
+
+def refusal_status(status: int, text: str) -> int:
+    """Return the status the AIMD controller should see for an upstream's refusal.
+
+    The upstream's own *status*, except that a 403 whose *text*
+    (:func:`refusal_text`) names a concurrency limit is 429.
+    """
+    if status == 403 and _CONCURRENCY_REFUSAL_RE.search(_URL_RE.sub("", text)):
+        return 429
+    return status
+
+
 def outcome_status(exc: BaseException | None) -> int | None:
     """Map how a request ended onto the status the AIMD controller should see.
 
     - ``None`` (no exception) is a success: 200, the only value that counts
       toward the next probe.
-    - An HTTP status error reports its own status, which is the only way the
-      429 that drives the decrease rule ever arrives.
+    - An HTTP status error reports its own status, which is how the 429 that
+      drives the decrease rule arrives. A 403 whose body names a concurrency
+      limit is that same refusal and reports 429
+      (:data:`_CONCURRENCY_REFUSAL_RE`).
     - Any other ``Exception`` is a non-HTTP failure: 0, the same sentinel
-      ``KeyPool`` uses.
+      ``KeyPool`` uses. That includes an error frame inside a stream
+      (``UpstreamStreamError``); an adapter whose limit should follow the
+      frame's status reads it with :func:`refusal_status` instead.
     - A ``BaseException`` that is not an ``Exception`` (cancellation, generator
       close) releases neutrally with ``None``.
 
@@ -1384,8 +1482,13 @@ def outcome_status(exc: BaseException | None) -> int | None:
     """
     if exc is None:
         return 200
+    if getattr(exc, "uncharged_policy_refusal", False):
+        return None
     if isinstance(exc, aiohttp.ClientResponseError):
-        return exc.status
+        # ``serving.http`` keeps the upstream's answer in ``error_body``; the
+        # message is all there is when the answer had no readable body.
+        body = getattr(exc, "error_body", None)
+        return refusal_status(exc.status, refusal_text(body) if body else exc.message or "")
     if isinstance(exc, Exception):
         return 0
     return None

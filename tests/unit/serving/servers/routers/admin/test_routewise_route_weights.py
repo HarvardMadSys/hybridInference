@@ -47,16 +47,6 @@ def _register(route_executor, *, staging_weight: float, prod_b_weight: float = 1
     )
 
 
-class _WeightOverrides:
-    """A weight-override resolver double, as the admin weights tab installs one."""
-
-    def __init__(self, overrides: dict[str, dict[str, float]]) -> None:
-        self._overrides = overrides
-
-    def get_snapshot_for_model(self, model_id: str) -> dict[str, float]:
-        return dict(self._overrides.get(model_id, {}))
-
-
 async def _switch(client, strategy: str):
     return await client.patch(
         f"/admin/routing/provider-route-strategies/{MODEL}",
@@ -91,12 +81,12 @@ async def test_a_switch_is_allowed_once_the_canary_is_weighted_0(
     admin_client,
     zeroed_by,
 ):
-    client, _op_store, route_executor, _fake_routewise, _verify = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify = admin_client
     if zeroed_by == "models.yaml":
         _register(route_executor, staging_weight=0.0)
     else:
         _register(route_executor, staging_weight=0.01)
-        route_executor.weight_override_resolver = _WeightOverrides({MODEL: {STAGING: 0.0}})
+        await op_store.upsert_weight_override(MODEL, STAGING, 0.0, "admin")
     assert (await _switch(client, "fixed")).status_code == 200
 
     response = await _switch(client, "routewise")

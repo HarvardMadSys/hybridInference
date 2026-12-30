@@ -49,7 +49,10 @@ the request generates past every limit and a retry would only repeat it.
 
 The same loop also starts the background work batches need besides
 inference, each in at most one task per process at a time and none of it
-holding up a claim: validating uploaded input files
+holding up a claim. Validating and sealing are looked for every
+``poll_seconds``, when a batch is created here, when the last item running here
+of a batch ends (sealing), and before an idle wait, not whenever an item
+finishes. The work is: validating uploaded input files
 (:mod:`serving.batch.validation`), sealing finished file batches
 (:mod:`serving.batch.delivery`), delivering webhooks
 (:mod:`serving.batch.webhooks`), and, every sweep, expiry, retention and file
@@ -88,6 +91,8 @@ from serving.config.batch_routes import (
 )
 from serving.observability import detached_tasks
 from serving.observability.alerts import AlertSeverity, alert_on_transition
+from serving.protocols.text_completions import completion_model, text_completion_refusal
+from serving.routing_runtime.view import resolve_readonly_model_view
 from serving.servers.auth import (
     StoredKeyOrganizationSuspended,
     StoredKeyQuotaExceeded,
@@ -97,6 +102,7 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
+    _make_model_view_lookup,
     canonical_model_id,
     request_cost_estimate,
     scope_concurrency_limits,
@@ -108,6 +114,7 @@ from serving.storage.batch_store import (
     PAUSE_ORGANIZATION_SUSPENDED,
     RESULT_BUDGET_SPENT_MESSAGE,
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
 )
 from serving.storage.pools import DatabaseBusyError
@@ -120,6 +127,7 @@ if TYPE_CHECKING:
     from serving.batch.dispatch import DispatchResult
     from serving.batch.interactive_load import SharedInteractiveLoad
     from serving.spend_ledger import SpendCheck
+    from serving.storage.batch_store import EncodedResponse
 
 logger = get_logger(__name__)
 
@@ -218,6 +226,7 @@ class _InFlight:
     expires_at: datetime | None = None
     # The batch's owner, whose batch quota the item counts against.
     user_id: str = ""
+    batch_id: str = ""
     task: asyncio.Task[None] | None = None
     # The item has been handed back to the store (finished, scheduled for
     # retry or released), so it is no longer this process's to release.
@@ -357,6 +366,10 @@ class BatchScheduler:
         self._alerts: set[asyncio.Task[Any]] = set()
         self._next_sweep = 0.0
         self._next_webhooks = 0.0
+        # Which of "validate" and "seal" to start at the next round, and when
+        # both are due next whatever happens.
+        self._phases_due: set[str] = set()
+        self._next_phases = 0.0
         self._enabled: bool | None = None
         self._shared_unavailable = False
         # This process claims nothing while paused (a release handoff drains
@@ -392,6 +405,7 @@ class BatchScheduler:
 
     def notify(self) -> None:
         """Wake the loop now, e.g. because a batch was just created."""
+        self._phases_due.update(("validate", "seal"))
         self._wake.set()
 
     def pause_claims(self) -> None:
@@ -416,7 +430,7 @@ class BatchScheduler:
             logger.info(
                 "batch worker %s resumed", self._worker_id, extra={"event": "batch_worker_resumed"}
             )
-            self._wake.set()
+            self.notify()
 
     def status_snapshot(self) -> dict[str, Any]:
         """What this process's worker is doing and holding back, for the admin console.
@@ -636,9 +650,12 @@ class BatchScheduler:
         sweep = now >= self._next_sweep
         if sweep:
             self._next_sweep = now + self._timings.sweep_seconds
-        self._spawn_background(cfg, now, sweep=sweep)
+        started = self._spawn_background(cfg, now, sweep=sweep)
         models = await self._store.active_models()
         if not models:
+            # The next look may be a long way off: leave nothing waiting for it.
+            self._phases_due.update({"validate", "seal"} - started)
+            self._spawn_background(cfg, now)
             return self._timings.idle_poll_seconds
         interactive: dict[str, int] | None = None
         if cfg.yield_to_interactive and cfg.shared_interactive_load and self._shared_load:
@@ -673,7 +690,8 @@ class BatchScheduler:
                 )
             finally:
                 self._claiming -= 1
-        return self._timings.poll_seconds
+        # The phases are due at a fixed time, which this round may have come before.
+        return min(self._timings.poll_seconds, max(self._next_phases - self._clock(), 0.0))
 
     def _note_enabled(self, enabled: bool) -> None:
         if enabled == self._enabled:
@@ -741,20 +759,28 @@ class BatchScheduler:
                 extra={"event": "batch_sweep"},
             )
 
-    def _spawn_background(self, cfg: BatchConfig, now: float, *, sweep: bool = False) -> None:
-        """Start each kind of background work that is not already running here.
+    def _spawn_background(self, cfg: BatchConfig, now: float, *, sweep: bool = False) -> set[str]:
+        """Start each kind of background work that is due and not already running here.
 
         The sweep too, when it is due: off the round, so however long it takes
         (a purge of large batches, say) it holds up no claim.
+
+        Returns:
+            The kinds started.
         """
+        started: set[str] = set()
         if self._stopping:
-            return
+            return started
         jobs: dict[str, Callable[[], Awaitable[Any]]] = {}
         if sweep:
             jobs["sweep"] = lambda: self._sweep(cfg)
-        if self._file_store is not None:
+        if now >= self._next_phases:
+            self._next_phases = now + self._timings.poll_seconds
+            self._phases_due.update(("validate", "seal"))
+        if self._file_store is not None and "validate" in self._phases_due:
             jobs["validate"] = lambda: self._work_phase("validating", cfg)
-        jobs["seal"] = lambda: self._work_phase("sealing", cfg)
+        if "seal" in self._phases_due:
+            jobs["seal"] = lambda: self._work_phase("sealing", cfg)
         if self._webhook_store is not None and now >= self._next_webhooks:
             self._next_webhooks = now + self._timings.webhook_poll_seconds
             jobs["webhooks"] = lambda: deliver_due_events(
@@ -771,6 +797,9 @@ class BatchScheduler:
                 self._guarded(name, factory), name=f"batch_{name}", context=contextvars.Context()
             )
             self._background[name] = task
+            self._phases_due.discard(name)
+            started.add(name)
+        return started
 
     async def _guarded(self, name: str, factory: Callable[[], Awaitable[Any]]) -> None:
         try:
@@ -828,12 +857,20 @@ class BatchScheduler:
         None while the model is paused for want of a lab machine
         (``batch_route_paused``): each item claimed would only be handed back,
         a claim and an attempt row apiece. Asked again every round, so claims
-        resume on the round after a machine is switched back on.
+        resume on the round after a machine is switched back on. Every item of
+        such a model waits, a text completion's too: no route of the model may
+        serve batch work now, a route that serves one included. A text
+        completion alone may be paused, its routes a subset of the model's:
+        while only those wait for a machine, text completion batches are left
+        out of the claim and the model's other work is claimed.
         """
         if self._cooling_down(model_id, now):
             return
         if batch_route_paused(self._services, model_id):
             return
+        exclude_targets = (
+            [TARGET_COMPLETIONS] if batch_route_paused(self._services, model_id, text=True) else []
+        )
         cap = cfg.default_model_concurrency
         if self._limits is not None:
             cap = await self._limits.limit_for(model_id, cfg.default_model_concurrency)
@@ -859,6 +896,7 @@ class BatchScheduler:
             # Never what runs here already, even should its lease have run out
             # (the heartbeat failing for a while): it is still running.
             exclude_ids=[e.item_id for e in self._in_flight.values() if not e.settled],
+            exclude_targets=exclude_targets,
         )
         if not items:
             return
@@ -949,9 +987,18 @@ class BatchScheduler:
     def _canonical(self, model_id: str) -> str:
         """Return the canonical id interactive load is counted under for *model_id*."""
         router = getattr(self._services, "router", None)
-        embeddings = getattr(self._services, "embedding_adapters", None)
+        view_lookup = _make_model_view_lookup(self._services, router)
+        embeddings = (
+            None if view_lookup is not None else getattr(self._services, "embedding_adapters", None)
+        )
         return (
-            canonical_model_id(model_id, router=router, embedding_adapters=embeddings) or model_id
+            canonical_model_id(
+                model_id,
+                router=router,
+                embedding_adapters=embeddings,
+                model_view_lookup=view_lookup,
+            )
+            or model_id
         )
 
     def _cooling_down(self, model_id: str, now: float) -> bool:
@@ -987,6 +1034,7 @@ class BatchScheduler:
             attempt=int(item.get("attempt_seq") or item["attempts"]),
             expires_at=item.get("expires_at"),
             user_id=str(item.get("user_id") or ""),
+            batch_id=str(item.get("batch_id") or ""),
         )
         self._in_flight[entry.item_id] = entry
         self._running[entry.model_id] += 1
@@ -1007,8 +1055,11 @@ class BatchScheduler:
             # quota, an unreachable store) has not changed, and waking the loop
             # would only claim the next of the same owner's items to defer too.
             return
+        if all(other.batch_id != entry.batch_id for other in self._in_flight.values()):
+            # Perhaps the last item of its batch, which is then ready to seal.
+            self._phases_due.add("seal")
         # A slot on the model is free again: let the loop fill it now.
-        self.notify()
+        self._wake.set()
 
     # -- each owner's batch quota -------------------------------------------------
 
@@ -1379,7 +1430,11 @@ class BatchScheduler:
             return
 
         target = item.get("target") or TARGET_CHAT
-        if target != TARGET_EMBEDDINGS and batch_route_paused(self._services, entry.model_id):
+        # A text completion is judged on the routes that serve one alone.
+        text = target == TARGET_COMPLETIONS
+        if target != TARGET_EMBEDDINGS and batch_route_paused(
+            self._services, entry.model_id, text=text
+        ):
             # Its only batch routes are lab routes an administrator switched
             # off: not a failure of the item or the model. It goes back, its
             # attempt unspent, to wait for a machine to be switched back on;
@@ -1387,17 +1442,28 @@ class BatchScheduler:
             await self._release(entry, delay=BATCH_PAUSED_RETRY_SECONDS)
             return
         if not batch_route_available(
-            self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS
+            self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS, text=text
         ):
             # No route of the model may serve batch work any more (an admin
             # changed it since the batch was created). Failed, with the reason a
             # new batch is refused for, rather than queued for a route that
-            # never comes.
+            # never comes: for a text completion on a model that batch work may
+            # still use, that none of those routes serves one.
+            message = batch_route_refusal(entry.model_id)
+            if text and (
+                batch_route_available(self._services, entry.model_id)
+                or batch_route_paused(self._services, entry.model_id)
+            ):
+                router = getattr(self._services, "router", None)
+                route = resolve_readonly_model_view(self._services, entry.model_id, router)
+                if route is None:
+                    route = (getattr(router, "routes", None) or {}).get(entry.model_id)
+                message = text_completion_refusal(entry.model_id, chat=not completion_model(route))
             await self._complete(
                 entry,
                 error={
                     "code": BATCH_ROUTE_UNAVAILABLE,
-                    "message": batch_route_refusal(entry.model_id),
+                    "message": message,
                     "status": 400,
                 },
                 status_code=400,
@@ -1576,13 +1642,19 @@ class BatchScheduler:
             raw = json.dumps(body).encode()
         except Exception:
             raw = None
+        router = getattr(self._services, "router", None)
+        view_lookup = _make_model_view_lookup(self._services, router)
+        embeddings = (
+            None if view_lookup is not None else getattr(self._services, "embedding_adapters", None)
+        )
         return request_cost_estimate(
             raw,
             body,
             [model_id],
             surface=target,
-            router=getattr(self._services, "router", None),
-            embedding_adapters=getattr(self._services, "embedding_adapters", None),
+            router=router,
+            embedding_adapters=embeddings,
+            model_view_lookup=view_lookup,
         )
 
     def _dispatch_body(self, item: dict[str, Any], entry: _InFlight, target: str) -> Any:
@@ -1781,7 +1853,7 @@ class BatchScheduler:
         self,
         entry: _InFlight,
         *,
-        response: dict[str, Any] | None = None,
+        response: EncodedResponse | None = None,
         error: dict[str, Any] | None = None,
         status_code: int | None = None,
         prompt_tokens: int | None = None,

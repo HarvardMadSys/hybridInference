@@ -8,14 +8,15 @@ import type { Catalog } from '@/lib/i18n/translate';
 /**
  * The console's language for this request, and its catalog.
  *
- * The root layout resolves both on the server — from the reader's choice
- * cookie, else their browser's languages — and hands them down as props, so the
- * server render and the hydrating client agree on the language without the
- * client looking at the cookie or `navigator.language` itself. A new choice
- * refreshes the route, and the layout hands down the new pair.
+ * The root layout resolves the language on the server — from the reader's choice
+ * cookie, else their browser's languages — and hands it down as a prop, so the
+ * server render and the hydrating client agree on it without the client looking
+ * at the cookie or `navigator.language` itself. A new choice refreshes the
+ * route, and the layout hands down the new one.
  *
- * Only the active language's catalog crosses to the client; English has none,
- * because English is the literal at every call site.
+ * `Providers` reads the catalog that goes with it. The browser loads only the
+ * active language's; English has none, because English is the literal at every
+ * call site.
  */
 interface LocaleState {
   locale: Locale;

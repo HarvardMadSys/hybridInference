@@ -19,6 +19,19 @@ export function moneyAmount(source: object | null | undefined, field: string): n
   return Number.isFinite(value) ? value : null;
 }
 
+/** One formatter per locale, currency and digits: building one costs far more than using it. */
+const formatters = new Map<string, Intl.NumberFormat>();
+
+function currencyFormatter(locale: string, options: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const key = `${locale} ${JSON.stringify(options)}`;
+  let formatter = formatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, options);
+    formatters.set(key, formatter);
+  }
+  return formatter;
+}
+
 export function formatMoney(
   value: number | null | undefined,
   currency: Currency,
@@ -26,7 +39,7 @@ export function formatMoney(
   options: Intl.NumberFormatOptions = {},
 ): string {
   if (value == null || !Number.isFinite(value)) return '—';
-  return new Intl.NumberFormat(locale, {
+  return currencyFormatter(locale, {
     style: 'currency',
     currency,
     currencyDisplay: 'narrowSymbol',

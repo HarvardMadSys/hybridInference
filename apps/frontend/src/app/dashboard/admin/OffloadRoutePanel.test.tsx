@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,6 +21,7 @@ vi.mock('react-hot-toast', () => ({
 import toast from 'react-hot-toast';
 import { clearOffloadRoute, setOffloadRoute } from '@/lib/api/admin';
 import { chooseOption } from '@/test-utils/select';
+import { typeInto } from '@/test-utils/typeInto';
 
 const MODEL = 'glm-4.7';
 
@@ -121,7 +121,7 @@ describe('OffloadRoutePanel', () => {
       'reserved (glm-4.7:reserved-api)',
     );
     expect(screen.getByLabelText('Offload wait seconds')).toHaveValue(4);
-    expect(screen.getByLabelText('Engine queue limit')).toHaveValue(null);
+    expect(screen.getByLabelText('Engine queue limit')).toHaveValue('');
     expect(screen.getByLabelText('Engine queue limit')).toHaveAttribute('placeholder', 'Off');
     expect(screen.getByTestId('offload-route-status')).toHaveTextContent('Active');
 
@@ -274,10 +274,11 @@ describe('OffloadRoutePanel', () => {
   it.each([
     ['0', 'Must be ≥ 1.'],
     ['1.5', 'Must be a whole number.'],
+    ['16k', 'Not a number.'],
   ])('rejects an engine queue limit of %s before sending it', (value, error) => {
     renderPanel({ offload: storedOffload });
 
-    fireEvent.change(screen.getByLabelText('Engine queue limit'), { target: { value } });
+    typeInto(screen.getByLabelText('Engine queue limit'), value);
 
     expect(screen.getByRole('alert')).toHaveTextContent(`Engine queue limit: ${error}`);
     fireEvent.click(saveButton());
@@ -289,7 +290,7 @@ describe('OffloadRoutePanel', () => {
     vi.mocked(setOffloadRoute).mockResolvedValue({ model_id: MODEL, offload: storedOffload });
     renderPanel({ offload: { ...storedOffload, max_input_tokens: 16000 } });
 
-    expect(screen.getByLabelText('Max offload input tokens')).toHaveValue(16000);
+    expect(screen.getByLabelText('Max offload input tokens')).toHaveValue('16000');
     expect(querySaveButton()).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Max offload input tokens'), { target: { value: '' } });
@@ -304,10 +305,11 @@ describe('OffloadRoutePanel', () => {
   it.each([
     ['0', 'Must be ≥ 1.'],
     ['1.5', 'Must be a whole number.'],
+    ['16k', 'Not a number.'],
   ])('rejects a max offload input of %s before sending it', (value, error) => {
     renderPanel({ offload: storedOffload });
 
-    fireEvent.change(screen.getByLabelText('Max offload input tokens'), { target: { value } });
+    typeInto(screen.getByLabelText('Max offload input tokens'), value);
 
     expect(screen.getByRole('alert')).toHaveTextContent(`Max offload input: ${error}`);
     fireEvent.click(saveButton());

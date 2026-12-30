@@ -118,12 +118,21 @@ ALERT_KEY = "failed_request_rate_db"
 # (``routing.routers.ProviderPinError``, ``UnsupportedInputModalityError``).
 # Each is the caller's to change and is matched by its class name too; an
 # upstream's 400 carries another class and still counts.
+#
+# And the refusals of a request sent to the wrong one of the two completions
+# endpoints (``serving.protocols.text_completions``): chat to a completion model
+# (``chat_refusal``), or a text completion to a model no engine serves
+# (``text_completion_refusal``). They are logged by their messages, except a
+# Messages request's, whose rejection row keeps the code ``not_a_chat_model``.
 FAILURE_PREDICATE_SQL = (
     "((status_code >= 500 OR (error IS NOT NULL "
     "AND status_code IS DISTINCT FROM 429 "
     "AND status_code IS DISTINCT FROM 499 "
     "AND error NOT ILIKE 'Model ''%'' not found' "
     "AND error NOT ILIKE 'Embedding model ''%'' not found' "
+    "AND error NOT LIKE 'This is not a chat model and thus not supported in the %' "
+    "AND error NOT LIKE 'Model ''%'' does not support /v1/completions, %' "
+    "AND error <> 'not_a_chat_model' "
     "AND error <> 'model_not_found')) "
     "AND (error IS NULL OR (error NOT LIKE 'UpstreamModelQueued:%' "
     "AND error NOT LIKE 'ProviderPinError:%' "

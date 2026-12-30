@@ -1,6 +1,6 @@
 name: Build Candidate Images
 
-# Manual diagnostic image slicer. Canonical deployable backend and neutral-
+# Manual diagnostic image slicer. Canonical deployable gateway and neutral-
 # console images are published only for releases, by ci.yml's run on main, as
 # multi-arch manifests under the sha-<full-sha> tag; distribution bump chains
 # consume only those images.
@@ -10,7 +10,7 @@ name: Build Candidate Images
 # problems without minting a deployable image or repointing either
 # canonical sha tag.
 #
-# Backend only: this dispatch workflow remains a narrow diagnostic slicer. The
+# Gateway only: this dispatch workflow remains a narrow diagnostic slicer. The
 # console's canonical neutral candidate is automatic because it must carry no
 # distribution branding or private route target at all; ci.yml builds that
 # exact artifact after the normal gate rather than accepting operator-supplied
@@ -61,7 +61,7 @@ jobs:
       # A dispatch runs the chosen ref's code, reviewed or not, with this
       # workflow's packages: write token, on a fresh hosted runner.
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-arm64 in ci.yml.
+        # See "Credentials" above publish-gateway-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"
@@ -87,7 +87,7 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "backend=ghcr.io/${owner}/hybridinference-backend" >> "$GITHUB_OUTPUT"
+          echo "gateway=ghcr.io/${owner}/hybridinference-gateway" >> "$GITHUB_OUTPUT"
           echo "arch=${PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Buildx
@@ -100,15 +100,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push backend
-        id: backend
+      - name: Build and push gateway
+        id: gateway
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: deploy/docker/Dockerfile.backend
           platforms: ${{ inputs.platform }}
           push: true
-          tags: ${{ steps.names.outputs.backend }}:manual-${{ github.sha }}-${{ steps.names.outputs.arch }}
+          tags: ${{ steps.names.outputs.gateway }}:manual-${{ github.sha }}-${{ steps.names.outputs.arch }}
           # Preserve source provenance for diagnosis even though distribution
           # lock chains deliberately ignore manual-* tags.
           labels: |
@@ -117,7 +117,7 @@ jobs:
 
       - name: Candidate summary
         env:
-          BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
+          GATEWAY_DIGEST: ${{ steps.gateway.outputs.digest }}
           PLATFORM: ${{ inputs.platform }}
         run: |
           {
@@ -125,7 +125,7 @@ jobs:
             echo ""
             echo "- source SHA: \`${GITHUB_SHA}\`"
             echo "- platform: \`${PLATFORM}\`"
-            echo "- diagnostic image: \`${{ steps.names.outputs.backend }}:manual-${GITHUB_SHA}-${{ steps.names.outputs.arch }}@${BACKEND_DIGEST}\`"
+            echo "- diagnostic image: \`${{ steps.names.outputs.gateway }}:manual-${GITHUB_SHA}-${{ steps.names.outputs.arch }}@${GATEWAY_DIGEST}\`"
             echo ""
             echo "Diagnostic only: upstream.lock never consumes manual-* tags."
             echo "For deployment, use the multi-arch image CI publishes for a release and the consuming distribution repository's upstream bump flow."

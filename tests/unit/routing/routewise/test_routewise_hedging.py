@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import inspect
-import json
 import time
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from llm_routewise.core import CheckpointBackupDispatch
@@ -66,7 +66,8 @@ class _FakeEventSink:
         self.failures: list[tuple[str, str]] = []
         self.failure_excs: list[BaseException | None] = []
 
-    def record_success(self, endpoint_id: str) -> None:
+    def record_success(self, endpoint_id: str, *, caller_id: str | None = None) -> None:
+        del caller_id
         self.successes.append(endpoint_id)
 
     def record_failure(
@@ -76,9 +77,26 @@ class _FakeEventSink:
         reason: str = "error",
         detail: str | None = None,
         exc: BaseException | None = None,
+        caller_id: str | None = None,
+        caller_label: str | None = None,
     ) -> None:
+        del caller_id, caller_label
         self.failures.append((endpoint_id, reason))
         self.failure_excs.append(exc)
+
+
+class _ClientLeavesOnFailure(_FakeEventSink):
+    """Cancels *request* in the loop turn after the failure of *endpoint_id* is recorded."""
+
+    def __init__(self, endpoint_id: str) -> None:
+        super().__init__()
+        self.endpoint_id = endpoint_id
+        self.request: asyncio.Task[Any] | None = None
+
+    def record_failure(self, endpoint_id: str, **details: Any) -> None:
+        super().record_failure(endpoint_id, **details)
+        if endpoint_id == self.endpoint_id:
+            asyncio.get_running_loop().call_soon(self.request.cancel, "client left")
 
 
 @pytest.mark.unit
@@ -88,6 +106,51 @@ def test_optional_endpoint_wrapper_preserves_backup_sentinel_and_provider_fallba
 
     assert hedging_module._endpoint_id_from_adapter(None) == "unknown-backup"
     assert hedging_module._endpoint_id_from_adapter(adapter) == "provider-a"
+
+
+async def _fail(error: Exception) -> None:
+    raise error
+
+
+async def _await_a_failing_task(error: Exception) -> None:
+    await hedging_module._safe_await_task(asyncio.ensure_future(_fail(error)))
+
+
+async def _await_a_failed_task(error: Exception) -> None:
+    task = asyncio.ensure_future(_fail(error))
+    await asyncio.wait([task])
+    await hedging_module._safe_await_task(task)
+
+
+async def _close_a_failing_stream(error: Exception) -> None:
+    async def _cannot_close() -> AsyncGenerator[str, None]:
+        try:
+            yield ""
+        finally:
+            raise error
+
+    stream = _cannot_close()
+    await stream.__anext__()
+    await hedging_module._safe_aclose(stream)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "swallow", [_await_a_failing_task, _await_a_failed_task, _close_a_failing_stream]
+)
+async def test_an_error_the_hedge_swallows_leads_back_to_no_frame(swallow):
+    """It would keep the request: the frames hold the task, and the task the error."""
+    error = RuntimeError("ends in the hedge")
+
+    try:
+        raise ValueError
+    except ValueError as handled:
+        await swallow(error)
+        # The error the caller goes on to raise is left alone.
+        assert handled.__traceback__ is not None
+
+    assert error.__traceback__ is None
 
 
 class _StatusError(Exception):
@@ -146,7 +209,7 @@ def _make_fake_adapter(
     chat_result: dict[str, Any] | None = None,
     chat_delay: float = 0.0,
     chat_error: Exception | None = None,
-    stream_chunks: list[str] | None = None,
+    stream_chunks: list[dict[str, Any] | str] | None = None,
     stream_delay: float = 0.0,
     stream_error: Exception | None = None,
 ) -> MagicMock:
@@ -172,13 +235,13 @@ def _make_fake_adapter(
 
     if stream_chunks is None:
         stream_chunks = [
-            'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-            'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
-            'data: {"choices":[{"delta":{"content":" world"}}]}\n\n',
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"content": "hello"}}]},
+            {"choices": [{"delta": {"content": " world"}}]},
             "data: [DONE]\n\n",
         ]
 
-    async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+    async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[dict[str, Any] | str, None]:
         if stream_error is not None:
             raise stream_error
         for chunk in stream_chunks:
@@ -244,13 +307,17 @@ class TestHedgedAdapterNonStreaming:
         hedged = HedgedAdapter(
             primary=primary,
             backup=backup,
-            hedge_threshold_sec=0.01,
+            hedge_threshold_sec=60.0,
             event_sink=sink,
         )
 
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
+        # The backup starts at once, not when the threshold passes.
+        result = await asyncio.wait_for(
+            hedged.chat_completion([{"role": "user", "content": "hi"}]), timeout=5
+        )
 
         assert result["source"] == "backup"
+        assert hedged.config.provider == "good-backup"
         assert sink.failures == [("test:fail-primary", "RuntimeError")]
 
     @pytest.mark.asyncio
@@ -314,6 +381,28 @@ class TestHedgedAdapterNonStreaming:
         } in hedged.failed_attempts
         assert len(hedged.failed_attempts) == 2
 
+    @pytest.mark.asyncio
+    async def test_client_leaving_while_the_sleeping_backup_is_stopped_ends_the_request(self):
+        """The cancellation comes through as it was sent, and no backup is asked."""
+        sink = _ClientLeavesOnFailure("test:primary")
+        backup = _make_fake_adapter(provider="backup")
+        backup.chat_completion = AsyncMock(return_value={"source": "backup"})
+        hedged = HedgedAdapter(
+            primary=_make_fake_adapter(provider="primary", chat_error=RuntimeError("down")),
+            backup=backup,
+            hedge_threshold_sec=3600.0,
+            event_sink=sink,
+        )
+
+        sink.request = asyncio.create_task(
+            hedged.chat_completion([{"role": "user", "content": "hi"}])
+        )
+        # anyio knows the cancellation of its scope by the message.
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            await sink.request
+
+        backup.chat_completion.assert_not_called()
+
 
 # ===========================================================================
 # TestHedgedAdapterStreaming
@@ -333,7 +422,7 @@ class TestHedgedAdapterStreaming:
         backup = _make_fake_adapter(
             provider="good-backup",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n',
+                {"choices": [{"delta": {"content": "backup"}}]},
                 "data: [DONE]\n\n",
             ],
         )
@@ -349,7 +438,12 @@ class TestHedgedAdapterStreaming:
             async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
         ]
 
-        assert "backup" in "".join(chunks)
+        assert any(
+            (c.get("delta") or {}).get("content") == "backup"
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
         assert sink.failures == [("test:fail-primary", "ConnectionError")]
         assert sink.successes == ["test:good-backup"]
 
@@ -360,7 +454,7 @@ class TestHedgedAdapterStreaming:
         primary = _make_fake_adapter(
             provider="good-primary",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n',
+                {"choices": [{"delta": {"content": "primary"}}]},
                 "data: [DONE]\n\n",
             ],
             stream_delay=0.05,
@@ -381,7 +475,12 @@ class TestHedgedAdapterStreaming:
             async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
         ]
 
-        assert "primary" in "".join(chunks)
+        assert any(
+            (c.get("delta") or {}).get("content") == "primary"
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
         assert sink.failures == [("test:fail-backup", "ConnectionError")]
         assert sink.successes == ["test:good-primary"]
 
@@ -397,7 +496,7 @@ class TestHedgedAdapterStreaming:
         )
         backup = _make_fake_adapter(
             provider="fast-backup",
-            stream_chunks=['data: {"choices":[{"delta":{"content":"quick"}}]}\n\n'],
+            stream_chunks=[{"choices": [{"delta": {"content": "quick"}}]}],
         )
         dispatch = CheckpointBackupDispatch(
             backup=backup,
@@ -416,7 +515,12 @@ class TestHedgedAdapterStreaming:
             async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
         ]
 
-        assert any("quick" in chunk for chunk in chunks)
+        assert any(
+            (c.get("delta") or {}).get("content") == "quick"
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
         assert released == ["backup"]
 
     @pytest.mark.asyncio
@@ -430,9 +534,7 @@ class TestHedgedAdapterStreaming:
             provider="fast-backup",
             endpoint_id="test:backup",
             stream_chunks=[
-                "data: "
-                + json.dumps({"choices": [{"delta": {"role": "assistant", "padding": padding}}]})
-                + "\n\n",
+                {"choices": [{"delta": {"role": "assistant", "padding": padding}}]},
             ],
         )
         dispatch = CheckpointBackupDispatch(
@@ -456,36 +558,44 @@ class TestHedgedAdapterStreaming:
         assert released == ["backup"]
 
     @pytest.mark.asyncio
-    async def test_stream_losing_backup_releases_after_cancellation_finishes(self):
-        """A losing backup keeps its reservation until its stream is closed."""
+    async def test_stream_race_1mb_cap_cjk_below_cap_waits_for_content_winner(self):
+        """100 role-only CJK chunks (731,700 B < 1 MB) must not trip the hedge buffer cap."""
         sink = _FakeEventSink()
-        backup_started = asyncio.Event()
-        backup_cancelled = asyncio.Event()
-        release_saw_cancellation: list[bool] = []
+        released: list[str] = []
+        primary_gate = asyncio.Event()
+        backup_prelude_done = asyncio.Event()
 
-        primary = _make_fake_adapter(provider="primary")
+        primary = _make_fake_adapter(provider="primary", endpoint_id="test:primary")
 
-        async def _primary_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
-            await backup_started.wait()
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
+        async def _primary_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
+            await primary_gate.wait()
+            yield {"choices": [{"delta": {"content": "from-primary"}}]}
+            yield "data: [DONE]\n\n"
 
         primary.stream_chat_completion = _primary_stream
-        backup = _make_fake_adapter(provider="backup")
 
-        async def _backup_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
-            backup_started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                backup_cancelled.set()
-            if False:
-                yield "unreachable"
+        backup = _make_fake_adapter(provider="backup", endpoint_id="test:backup")
+
+        async def _backup_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
+            for _ in range(100):
+                yield {
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}}],
+                    "padding": "中" * 1200,
+                }
+            backup_prelude_done.set()
+            await asyncio.sleep(10.0)
+            yield {"choices": [{"delta": {"content": "from-backup"}}]}
 
         backup.stream_chat_completion = _backup_stream
         dispatch = CheckpointBackupDispatch(
             backup=backup,
             elapsed_sec=0.0,
-            release=lambda: release_saw_cancellation.append(backup_cancelled.is_set()),
+            release=lambda: released.append("backup"),
         )
         hedged = HedgedAdapter(
             primary=primary,
@@ -494,17 +604,113 @@ class TestHedgedAdapterStreaming:
             checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
         )
 
-        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        first = await asyncio.wait_for(stream.__anext__(), timeout=0.2)
-        assert "primary" in first
-        cleanup_task = hedged._stream_backup_cleanup_task
-        assert cleanup_task is not None
-        await cleanup_task
-        assert backup_cancelled.is_set()
-        assert release_saw_cancellation == [True]
+        async def _release_primary_after_prelude() -> None:
+            await asyncio.wait_for(backup_prelude_done.wait(), timeout=5.0)
+            await asyncio.sleep(0.05)
+            primary_gate.set()
 
-        await stream.aclose()
-        assert release_saw_cancellation == [True]
+        releaser = asyncio.create_task(_release_primary_after_prelude())
+        chunks = [
+            chunk
+            async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        ]
+        await releaser
+        if hedged._stream_backup_cleanup_task is not None:
+            await hedged._stream_backup_cleanup_task
+
+        content = "".join(
+            (c.get("delta") or {}).get("content", "")
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
+        assert content == "from-primary"
+        assert released == ["backup"]
+
+    @pytest.mark.asyncio
+    async def test_stream_race_1mb_cap_ascii_quotes_above_cap_commits_backup(self):
+        """100 role-only ASCII-quote chunks (1,211,700 B >= 1 MB) must trip the hedge buffer cap.
+
+        Backup blocks before emitting content while primary emits content right
+        after backup's prelude finishes, so backup can win *only* by tripping
+        the 1 MB pre-content buffer cap during its prelude (not by content).
+        """
+        sink = _FakeEventSink()
+        released: list[str] = []
+        primary_gate = asyncio.Event()
+        backup_gate = asyncio.Event()
+        backup_prelude_done = asyncio.Event()
+
+        primary = _make_fake_adapter(provider="primary", endpoint_id="test:primary")
+
+        async def _primary_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
+            await primary_gate.wait()
+            yield {"choices": [{"delta": {"content": "from-primary"}}]}
+            yield "data: [DONE]\n\n"
+
+        primary.stream_chat_completion = _primary_stream
+        backup = _make_fake_adapter(provider="fast-backup", endpoint_id="test:backup")
+
+        async def _backup_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
+            for _ in range(100):
+                yield {
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}}],
+                    "padding": '"' * 6000,
+                }
+            backup_prelude_done.set()
+            await backup_gate.wait()
+            yield {"choices": [{"delta": {"content": "from-backup"}}]}
+            yield "data: [DONE]\n\n"
+
+        backup.stream_chat_completion = _backup_stream
+        dispatch = CheckpointBackupDispatch(
+            backup=backup,
+            elapsed_sec=0.0,
+            release=lambda: released.append("backup"),
+        )
+        hedged = HedgedAdapter(
+            primary=primary,
+            event_sink=sink,
+            hedge_checkpoints_sec=(0.0,),
+            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
+        )
+
+        async def _release_primary_if_backup_did_not_commit() -> None:
+            await asyncio.wait_for(backup_prelude_done.wait(), timeout=5.0)
+            primary_gate.set()
+
+        releaser = asyncio.create_task(_release_primary_if_backup_did_not_commit())
+        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        try:
+            # First frame is routing metadata; second must be a cap-flushed
+            # pre-content frame arriving *before* backup_gate allows content.
+            first = await asyncio.wait_for(stream.__anext__(), timeout=5.0)
+            second = await asyncio.wait_for(stream.__anext__(), timeout=5.0)
+            assert isinstance(second, dict) and "padding" in second, (
+                "backup must commit via pre-content buffer cap before any content arrives"
+            )
+            backup_gate.set()
+            rest = [chunk async for chunk in stream]
+        finally:
+            backup_gate.set()
+            primary_gate.set()
+            releaser.cancel()
+            await asyncio.gather(releaser, return_exceptions=True)
+
+        chunks = [first, second, *rest]
+        content = "".join(
+            (c.get("delta") or {}).get("content", "")
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
+        assert content == "from-backup"
+        assert released == ["backup"]
 
     @pytest.mark.asyncio
     async def test_stream_losing_backup_releases_capacity_when_close_is_cancelled(self):
@@ -530,9 +736,11 @@ class TestHedgedAdapterStreaming:
         backup_stream = _CloseRaisesCancelled()
         primary = _make_fake_adapter(provider="primary")
 
-        async def _primary_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+        async def _primary_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
             await backup_started.wait()
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "primary"}}]}
 
         primary.stream_chat_completion = _primary_stream
         backup = _make_fake_adapter(provider="backup")
@@ -556,7 +764,7 @@ class TestHedgedAdapterStreaming:
         stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
         first = await stream.__anext__()
 
-        assert "primary" in first
+        assert isinstance(first, dict) and first["choices"][0]["delta"]["content"] == "primary"
         cleanup_task = hedged._stream_backup_cleanup_task
         assert cleanup_task is not None
         await cleanup_task
@@ -598,9 +806,11 @@ class TestHedgedAdapterStreaming:
         backup_stream = _CloseBlocksUntilCancelled()
         primary = _make_fake_adapter(provider="primary")
 
-        async def _primary_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+        async def _primary_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
             await backup_started.wait()
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "primary"}}]}
 
         primary.stream_chat_completion = _primary_stream
         backup = _make_fake_adapter(provider="backup")
@@ -623,7 +833,7 @@ class TestHedgedAdapterStreaming:
 
         stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
         first = await stream.__anext__()
-        assert "primary" in first
+        assert isinstance(first, dict) and first["choices"][0]["delta"]["content"] == "primary"
         await close_started.wait()
 
         cleanup_task = hedged._stream_backup_cleanup_task
@@ -649,14 +859,18 @@ class TestHedgedAdapterStreaming:
         release_calls: list[str] = []
         primary = _make_fake_adapter(provider="primary")
 
-        async def _primary_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+        async def _primary_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
             await backup_started.wait()
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "primary"}}]}
 
         primary.stream_chat_completion = _primary_stream
         backup = _make_fake_adapter(provider="backup")
 
-        async def _backup_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+        async def _backup_stream(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
             backup_started.set()
             try:
                 await asyncio.Event().wait()
@@ -693,7 +907,11 @@ class TestHedgedAdapterStreaming:
                 "the primary's first output did not arrive within the race's loop turns"
                 " while the backup's cleanup was held"
             )
-            assert "primary" in first_output.result()
+            result_chunk = first_output.result()
+            assert (
+                isinstance(result_chunk, dict)
+                and result_chunk["choices"][0]["delta"]["content"] == "primary"
+            )
             assert await _within_loop_turns(cleanup_started.is_set), (
                 "the losing backup was not cancelled within the race's loop turns"
             )
@@ -740,7 +958,7 @@ class TestHedgedAdapterStreaming:
             hedged._stream_backup_gen = _empty_backup()
             raise RuntimeError("race failed")
 
-        async def _close_raises_cancelled(gen: AsyncGenerator[Any, None]) -> None:
+        async def _close_raises_cancelled(gen: AsyncGenerator[Any, None], **_: Any) -> None:
             raise asyncio.CancelledError
 
         monkeypatch.setattr(hedged, "_race_streams", _race_raises)
@@ -762,7 +980,7 @@ class TestHedgedAdapterStreaming:
             provider="primary",
             endpoint_id="test:primary",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"p-content"}}]}\n\n',
+                {"choices": [{"delta": {"content": "p-content"}}]},
             ],
             stream_delay=0.0,
         )
@@ -770,7 +988,7 @@ class TestHedgedAdapterStreaming:
             provider="backup",
             endpoint_id="test:backup",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"b-content"}}]}\n\n',
+                {"choices": [{"delta": {"content": "b-content"}}]},
             ],
             stream_delay=0.0,
         )
@@ -784,9 +1002,13 @@ class TestHedgedAdapterStreaming:
         async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
             chunks.append(chunk)
 
-        combined = "".join(chunks)
         # Primary should win the tiebreak.
-        assert "p-content" in combined
+        assert any(
+            (c.get("delta") or {}).get("content") == "p-content"
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
         assert "test:primary" in sink.successes
         assert "test:primary" in hedged.leg_first_content_ttft_ms
         assert hedged.leg_first_content_ttft_ms["test:primary"] >= 0.0
@@ -798,8 +1020,8 @@ class TestHedgedAdapterStreaming:
         primary = _make_fake_adapter(
             provider="primary",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-                'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"content": "hello"}}]},
                 "data: [DONE]\n\n",
             ],
             stream_delay=0.0,
@@ -817,13 +1039,13 @@ class TestHedgedAdapterStreaming:
 
         # Should see at least role chunk + content chunk + DONE.
         assert len(chunks) >= 2
-        assert "role" in chunks[0]
+        assert isinstance(chunks[0], dict) and "role" in chunks[0]["choices"][0]["delta"]
 
     @pytest.mark.asyncio
     async def test_an_empty_primary_finishes_without_waiting_for_the_checkpoint(self):
         """No backup can start once the primary is done, so nothing is left to wait for."""
         sink = _FakeEventSink()
-        finish = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        finish = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
         hedged = HedgedAdapter(
             primary=_make_fake_adapter(provider="primary", stream_chunks=[finish]),
             backup=_make_fake_adapter(provider="backup"),
@@ -831,7 +1053,7 @@ class TestHedgedAdapterStreaming:
             event_sink=sink,
         )
 
-        async def _consume() -> list[str]:
+        async def _consume() -> list[Any]:
             messages = [{"role": "user", "content": "hi"}]
             return [chunk async for chunk in hedged.stream_chat_completion(messages)]
 
@@ -853,14 +1075,14 @@ class TestHedgedAdapterStreaming:
         primary = _make_fake_adapter(
             provider="primary",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
+                {"choices": [{"delta": {"content": "slow"}}]},
             ],
             stream_delay=5.0,
         )
         backup = _make_fake_adapter(
             provider="backup",
             stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
+                {"choices": [{"delta": {"content": "slow"}}]},
             ],
             stream_delay=5.0,
         )
@@ -871,8 +1093,8 @@ class TestHedgedAdapterStreaming:
             event_sink=sink,
         )
 
-        async def _consume() -> list[str]:
-            chunks: list[str] = []
+        async def _consume() -> list[Any]:
+            chunks: list[Any] = []
             async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
                 chunks.append(chunk)
             return chunks
@@ -884,6 +1106,101 @@ class TestHedgedAdapterStreaming:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert sink.failures == []
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_as_the_primary_fails_leaves_no_unread_error(self):
+        """The race never sees that failure; asyncio must not report it as never retrieved."""
+        reports: list[str] = []
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: reports.append(context["message"])
+        )
+
+        async def _leave_as_the_primary_fails() -> None:
+            async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+                request.cancel("client left")
+                raise ConnectionError("down")
+                yield "unreachable"
+
+            primary = _make_fake_adapter(provider="primary")
+            primary.stream_chat_completion = _stream
+            hedged = HedgedAdapter(
+                primary=primary,
+                backup=_make_fake_adapter(provider="backup"),
+                hedge_threshold_sec=3600.0,
+                event_sink=_FakeEventSink(),
+            )
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            request = asyncio.create_task(anext(stream))
+            with pytest.raises(asyncio.CancelledError, match="client left"):
+                await request
+
+        await _leave_as_the_primary_fails()
+        await asyncio.sleep(0)  # Until then the loop holds the request that woke this task.
+        gc.collect()
+
+        assert reports == []
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_after_both_legs_failed_ends_the_request(self):
+        """The race still stops its timer then; the primary's error must not take over."""
+        sink = _ClientLeavesOnFailure("test:backup")
+        hedged = HedgedAdapter(
+            primary=_make_fake_adapter(provider="primary", stream_error=ConnectionError("down")),
+            backup=_make_fake_adapter(provider="backup", stream_error=ConnectionError("down")),
+            hedge_threshold_sec=3600.0,
+            event_sink=sink,
+        )
+
+        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        sink.request = asyncio.create_task(anext(stream))
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            await sink.request
+
+        assert [endpoint_id for endpoint_id, _ in sink.failures] == ["test:primary", "test:backup"]
+
+    @pytest.mark.asyncio
+    async def test_client_leaving_while_the_deadline_stops_both_legs_ends_the_request(self):
+        """It cuts a closing leg short, and is raised once both have stopped and are released."""
+        events: list[str] = []
+
+        def _silent(name: str, closing: Callable[[], Any]) -> Any:
+            async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    request.cancel("client left")
+                    try:
+                        await closing()
+                    finally:
+                        events.append(f"{name} stopped")
+                yield "unreachable"
+
+            return _stream
+
+        primary = _make_fake_adapter(provider="primary")
+        primary.stream_chat_completion = _silent("primary", closing=asyncio.Event().wait)
+        backup = _make_fake_adapter(provider="backup")
+        backup.stream_chat_completion = _silent("backup", closing=lambda: asyncio.sleep(0))
+        dispatch = CheckpointBackupDispatch(
+            backup=backup,
+            elapsed_sec=0.0,
+            release=lambda: events.append("backup released"),
+        )
+        hedged = HedgedAdapter(
+            primary=primary,
+            event_sink=_FakeEventSink(),
+            hedge_checkpoints_sec=(0.0,),
+            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
+            stream_race_deadline_sec=0.01,
+        )
+
+        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+        request = asyncio.create_task(anext(stream))
+        with pytest.raises(asyncio.CancelledError, match="client left"):
+            async with asyncio.timeout(5):
+                await request
+
+        assert events == ["backup stopped", "primary stopped", "backup released"]
 
 
 # ===========================================================================
@@ -1079,7 +1396,8 @@ class TestRouterHedgeMode:
         """A hidden hedged primary failure must feed the normal observation path."""
         config = RouteWiseConfig(
             budget_alpha=0.0,
-            latency_slo_sec=0.04,
+            # Long enough for a busy machine: a backup that could miss the limit is not sent.
+            latency_slo_sec=30.0,
             latency_hedge_mode="probability_target",
         )
         health_registry = EndpointHealthRegistry()
@@ -1203,7 +1521,7 @@ class TestRouterHedgeMode:
             yield "data: [DONE]\n\n"
 
         async def _successful_backup_stream(messages, **params):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
+            yield {"choices": [{"delta": {"content": "backup"}}]}
             yield "data: [DONE]\n\n"
 
         api_a.stream_chat_completion = _failed_primary_stream
@@ -1219,7 +1537,12 @@ class TestRouterHedgeMode:
                 chunks.append(chunk)
 
         assert raised.value is primary_error
-        assert "backup" not in "".join(chunks)
+        assert not any(
+            (c.get("delta") or {}).get("content") == "backup"
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            for c in chunk.get("choices") or []
+        )
         assert record_success.call_count == 0
         assert record_failure.call_count == 1
         assert record_failure.call_args.args == (primary_endpoint,)
@@ -1260,7 +1583,7 @@ class TestRouterHedgeMode:
         assert "test-model:api-b" in router._latency_history_priors_ms
 
     @pytest.mark.asyncio
-    async def test_probability_target_can_dispatch_concurrency_backup(self):
+    async def test_probability_target_can_dispatch_concurrency_backup(self, monkeypatch):
         """Backup selection is not restricted to on-demand providers."""
         config = RouteWiseConfig(
             budget_alpha=1.0,
@@ -1282,11 +1605,17 @@ class TestRouterHedgeMode:
             await asyncio.sleep(0.2)
             return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
 
+        slots_held = []
+
         async def _fast_backup(messages, **params):
+            slots_held.append(_conc_pool(router).active)
             return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
 
         api.chat_completion = _slow_primary
         concurrency.chat_completion = _fast_backup
+        pool = _conc_pool(router)
+        acquire = MagicMock(wraps=pool.try_acquire)
+        monkeypatch.setattr(pool, "try_acquire", acquire)
 
         resp = await router.chat_completion(
             "test-model",
@@ -1296,7 +1625,7 @@ class TestRouterHedgeMode:
         assert resp["source"] == "backup"
         assert len(router.concurrency_pools) == 1
         assert _conc_pool(router).active == 0
-        assert _conc_pool(router).get_stats()["total_acquired"] == 1
+        assert acquire.call_count == 1
         routewise = resp["_routing"]["routewise"]
         assert routewise["backup_provider"] == "test-model:concurrency-b"
         assert routewise["backup_provider_type"] == "concurrency"
@@ -1377,8 +1706,10 @@ class TestToolCallsWinnerDetection:
         sink = _FakeEventSink()
         primary = _make_fake_adapter(provider="reasoning-primary")
 
-        async def _reasoning_then_hang(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
-            yield 'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n'
+        async def _reasoning_then_hang(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
+            yield {"choices": [{"delta": {"reasoning_content": "thinking..."}}]}
             await asyncio.Event().wait()
 
         primary.stream_chat_completion = _reasoning_then_hang
@@ -1396,7 +1727,10 @@ class TestToolCallsWinnerDetection:
         finally:
             await stream.aclose()
 
-        assert "thinking" in first_chunk
+        assert (
+            isinstance(first_chunk, dict)
+            and "thinking" in first_chunk["choices"][0]["delta"]["reasoning_content"]
+        )
         assert "test:reasoning-primary" in sink.successes
 
     @pytest.mark.asyncio
@@ -1409,9 +1743,11 @@ class TestToolCallsWinnerDetection:
         sink = _FakeEventSink()
         primary = _make_fake_adapter(provider="pre-content-primary")
 
-        async def _pre_content_then_hang(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
+        async def _pre_content_then_hang(
+            *args: Any, **kwargs: Any
+        ) -> AsyncGenerator[dict[str, Any] | str, None]:
             for _ in range(3):
-                yield 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                yield {"choices": [{"delta": {"role": "assistant"}}]}
             await asyncio.Event().wait()
 
         primary.stream_chat_completion = _pre_content_then_hang
@@ -1432,7 +1768,10 @@ class TestToolCallsWinnerDetection:
             await stream.aclose()
 
         assert len(buffered_chunks) == 3
-        assert all("assistant" in chunk for chunk in buffered_chunks)
+        assert all(
+            isinstance(chunk, dict) and chunk["choices"][0]["delta"]["role"] == "assistant"
+            for chunk in buffered_chunks
+        )
         assert "test:pre-content-primary" in sink.successes
 
     @pytest.mark.asyncio
@@ -1474,49 +1813,6 @@ class TestToolCallsWinnerDetection:
 
 
 # ===========================================================================
-# TestNonStreamingFailFastBackup
-# ===========================================================================
-
-
-@pytest.mark.unit
-class TestNonStreamingFailFastBackup:
-    """Verify primary failure triggers immediate backup (no h* delay)."""
-
-    @pytest.mark.asyncio
-    async def test_primary_fail_does_not_wait_h_star(self):
-        """When primary fails, backup runs immediately, not after h* seconds."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fail-primary",
-            chat_error=RuntimeError("primary failed"),
-        )
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=60.0,  # Very long delay
-            event_sink=sink,
-        )
-        import time as _time
-
-        start = _time.monotonic()
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        elapsed = _time.monotonic() - start
-
-        assert result["source"] == "backup"
-        # Must not wait 60s for backup; should complete in well under 1s.
-        assert elapsed < 2.0, f"Expected fast failover, took {elapsed:.2f}s"
-        assert ("test:fail-primary", "RuntimeError") in sink.failures
-        assert "test:good-backup" in sink.successes
-        # Config should be swapped to backup (winner attribution).
-        assert hedged.config.provider == "good-backup"
-
-
-# ===========================================================================
 # TestStreamingReqCtxUpdate
 # ===========================================================================
 
@@ -1534,9 +1830,9 @@ def _reporting_adapter(provider: str, steps: list[_Step]) -> MagicMock:
     """A leg that reports to the request's dispatch record as it streams, like a real adapter."""
     adapter = _make_fake_adapter(provider=provider)
 
-    async def _stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[str, None]:
+    async def _stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[dict[str, Any] | str, None]:
         for step in steps:
-            if isinstance(step, str):
+            if isinstance(step, dict | str):
                 yield step
             else:
                 result = step()
@@ -1547,8 +1843,8 @@ def _reporting_adapter(provider: str, steps: list[_Step]) -> MagicMock:
     return adapter
 
 
-def _content(text: str) -> str:
-    return f'data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}\n\n'
+def _content(text: str) -> dict[str, Any]:
+    return {"choices": [{"delta": {"content": text}}]}
 
 
 def _hang() -> Any:
@@ -1598,7 +1894,10 @@ class TestStreamingDispatchRecord:
         with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
             stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
             async for chunk in stream:
-                if "more" in chunk:
+                if isinstance(chunk, dict) and any(
+                    (c.get("delta") or {}).get("content") == "more"
+                    for c in chunk.get("choices") or []
+                ):
                     break
             clock[0] = 3600.0
             usage, floor = record.reported_usage, record.output_floor(1000.0)

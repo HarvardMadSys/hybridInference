@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import aiohttp
@@ -92,7 +93,7 @@ async def upstream(monkeypatch):
     server = Upstream()
     app = web.Application()
     app.router.add_route("POST", "/{tail:.*}", server.handle)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -131,7 +132,7 @@ def _chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
     }
 
 
-async def _stream(adapter: OpenAICompatAdapter, **params: Any) -> list[str]:
+async def _stream(adapter: OpenAICompatAdapter, **params: Any) -> list[dict[str, Any] | str]:
     return [c async for c in adapter.stream_chat_completion(USER, **params)]
 
 
@@ -167,6 +168,28 @@ async def test_the_request_url(upstream, base, chat_path, extra_query, path, que
     [request] = upstream.requests
     assert request["path"] == path
     assert request["query"] == query
+
+
+async def test_the_log_names_a_route_without_its_login(upstream, caplog):
+    host = upstream.base_url.removeprefix("http://")
+    caplog.set_level(logging.DEBUG, logger="serving")
+    adapter = _adapter(upstream, base_url=f"http://gateway:made-up@{host}/v1", api_key="")
+
+    await adapter.chat_completion(USER)
+    upstream.reply = {"data": [], "model": "upstream-model", "usage": {"prompt_tokens": 1}}
+    await adapter.embeddings("hi")
+    upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
+    await _stream(adapter)
+
+    assert all("authorization" in request["headers"] for request in upstream.requests)
+    for line in (
+        f"Initialized for local-model at http://{host}/v1",
+        f"POST http://{host}/v1/chat/completions ",
+        f"POST http://{host}/v1/embeddings ",
+        f"Connected to http://{host}/v1/chat/completions,",
+    ):
+        assert line in caplog.text
+    assert "made-up" not in caplog.text
 
 
 async def test_a_custom_auth_header_and_extra_headers(upstream):
@@ -357,7 +380,7 @@ async def test_a_frame_with_a_tool_call_and_the_finish_ends_the_stream_once(upst
 
     chunks = await _stream(_adapter(upstream))
 
-    data = [json.loads(c[6:]) for c in chunks if "[DONE]" not in c]
+    data = [c for c in chunks if isinstance(c, dict)]
     assert [c["choices"][0]["finish_reason"] for c in data] == [None, "tool_calls"]
     assert "usage" not in data[0]
     assert data[-1]["usage"]["completion_tokens"] == 1
@@ -371,6 +394,29 @@ async def test_an_aborted_stream_is_an_upstream_error(upstream):
         await _stream(_adapter(upstream))
 
     assert caught.value.status == 502
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["one-key", "second-of-a-pool"])
+async def test_an_error_frame_does_not_repeat_the_key(upstream, caplog, pooled):
+    """A provider may repeat the key it was sent. A frame that is not JSON is logged as well."""
+    adapter = _adapter(upstream, api_key="test-key-two")
+    if pooled:
+        adapter = _adapter(upstream, api_key=None, api_keys=["test-key-one", "test-key-two"])
+        adapter._key_pool.remove_key("test-key-one")
+    refusal = "test-key-two may not use this model"
+    upstream.frames = [
+        _chunk({"content": "ok"}),
+        f'{{"error": {{"message": "{refusal}',
+        {"error": {"message": refusal, "code": 403}},
+    ]
+
+    with pytest.raises(aiohttp.ClientError) as caught:
+        await _stream(adapter)
+
+    assert upstream.requests[-1]["headers"]["authorization"] == "Bearer test-key-two"
+    assert (caught.value.status, str(caught.value)) == (403, "*** may not use this model")
+    assert "Failed to parse chunk: " in caplog.text
+    assert "test-key-two" not in caplog.text
 
 
 # --- what comes back ------------------------------------------------------------------------
@@ -404,15 +450,22 @@ async def test_a_stream_that_stalls_after_its_first_frame_is_an_error(
         _chunk({"content": " rest"}, "stop"),
         "[DONE]",
     ]
-    seen: list[str] = []
+    seen: list[dict[str, Any] | str] = []
 
     with pytest.raises(UpstreamStreamIdleError) as caught:
         async for chunk in _adapter(upstream).stream_chat_completion(USER):
             seen.append(chunk)
 
     assert caught.value.idle_seconds == pytest.approx(fired_after)
-    assert any("partial" in c for c in seen)
-    assert not any("[DONE]" in c for c in seen)
+    assert any(
+        isinstance(c, dict)
+        and any(
+            "partial" in ((choice.get("delta") or {}).get("content") or "")
+            for choice in c.get("choices") or ()
+        )
+        for c in seen
+    )
+    assert not any(isinstance(c, str) and "[DONE]" in c for c in seen)
 
 
 async def test_a_stream_that_never_sends_its_first_byte_in_time_fails_before_any_output(
@@ -422,7 +475,7 @@ async def test_a_stream_that_never_sends_its_first_byte_in_time_fails_before_any
     monkeypatch.setenv("STREAM_FIRST_BYTE_TIMEOUT_SECONDS", "0.2")
     upstream.first_byte_delay = 1.0
     upstream.frames = [_chunk({"content": "late"}, "stop"), "[DONE]"]
-    seen: list[str] = []
+    seen: list[dict[str, Any] | str] = []
 
     with pytest.raises(asyncio.TimeoutError):
         async for chunk in _adapter(upstream).stream_chat_completion(USER):
@@ -527,12 +580,11 @@ async def test_messages_reports_the_stop_sequence_an_engine_matched(upstream, fi
     assert stop == ("stop_sequence", "END")
 
 
-@MATCH_FIELDS
 @pytest.mark.parametrize("matched", [151645, "</s>"], ids=["token-id", "not-asked"])
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_messages_keeps_an_ordinary_end_of_turn(upstream, field, matched, stream):
+async def test_messages_keeps_an_ordinary_end_of_turn(upstream, matched, stream):
     """A stop token's id, or a string the caller never sent, is no stop-sequence hit."""
-    stop = await _anthropic_stop(upstream, stream=stream, **{field: matched})
+    stop = await _anthropic_stop(upstream, stream=stream, stop_reason=matched)
 
     assert stop == ("end_turn", None)
 
@@ -546,3 +598,88 @@ async def test_a_buffered_stream_keeps_the_matched_stop(upstream):
     reply = await _adapter(upstream)._chat_completion_from_stream(USER, {"stop": ["END"]})
 
     assert reply["_matched_stop"] == "END"
+
+
+@pytest.mark.parametrize("usage", ["missing", None, {}])
+async def test_a_reply_without_usage_is_estimated_as_its_stream_is(upstream, usage):
+    call = {"id": "c", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "a full answer", "reasoning_content": "thoughts"}
+    upstream.reply["choices"][0]["message"] = {**message, "tool_calls": [call]}
+    if usage == "missing":
+        del upstream.reply["usage"]
+    else:
+        upstream.reply["usage"] = usage
+
+    out = await _adapter(upstream).chat_completion(USER, tools=TOOLS)
+
+    upstream.frames = [
+        _chunk({"reasoning_content": "thoughts"}),
+        _chunk({"content": "a full answer"}),
+        _chunk({"tool_calls": [{"index": 0, **call}]}, "tool_calls"),
+        "[DONE]",
+    ]
+    streamed = [c for c in await _stream(_adapter(upstream), tools=TOOLS) if isinstance(c, dict)]
+    assert out["usage"]["prompt_tokens"] == streamed[-1]["usage"]["prompt_tokens"] > 0
+    assert out["usage"]["completion_tokens"] > 0
+    assert out["usage"]["total_tokens"] == sum(
+        out["usage"][name] for name in ("prompt_tokens", "completion_tokens")
+    )
+
+
+async def test_an_estimated_reply_counts_the_thinking_its_processor_removes(upstream):
+    del upstream.reply["usage"]
+    completion = []
+    for content in ("ok", "<think>a long train of thought</think>ok"):
+        upstream.reply["choices"][0]["message"] = {"role": "assistant", "content": content}
+        out = await _adapter(upstream, processor="think_block").chat_completion(USER)
+        assert out["choices"][0]["message"]["content"] == "ok"
+        completion.append(out["usage"]["completion_tokens"])
+
+    assert completion[1] > completion[0]
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ({"code": 400, "message": "prompt is too long"}, 400),
+        ({"code": 429, "message": "prompt is too long"}, 429),
+        ({"message": "prompt is too long"}, 502),
+    ],
+)
+async def test_an_error_body_in_a_200_keeps_its_status(upstream, error, status):
+    upstream.reply = {"error": error}
+
+    with pytest.raises(aiohttp.ClientError, match="prompt is too long") as caught:
+        await _adapter(upstream).chat_completion(USER)
+
+    assert caught.value.status == status
+
+
+@pytest.mark.parametrize("processor", ["default", "glm", "qwen_coder", "think_block"])
+@pytest.mark.parametrize("finish", [None, "stop"])
+async def test_a_frame_with_a_null_delta_does_not_end_the_stream(upstream, processor, finish):
+    upstream.frames = [
+        _chunk({"content": "answer "}),
+        {**_chunk({}), "choices": [{"index": 0, "delta": None, "finish_reason": finish}]},
+        _chunk({"content": "goes on"}, "stop"),
+        "[DONE]",
+    ]
+
+    chunks = [
+        c for c in await _stream(_adapter(upstream, processor=processor)) if isinstance(c, dict)
+    ]
+
+    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
+    assert text == "answer goes on"
+
+
+async def test_the_reasoning_processor_takes_a_null_delta(upstream):
+    upstream.frames = [
+        _chunk({"content": "answer"}),
+        {**_chunk({}), "choices": [{"index": 0, "delta": None, "finish_reason": "length"}]},
+        "[DONE]",
+    ]
+
+    chunks = await _stream(_adapter(upstream, processor="reasoning_extract"))
+
+    assert chunks[-2]["choices"][0]["finish_reason"] == "length"

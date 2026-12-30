@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,8 +24,14 @@ from serving.servers.concurrency import (
     intake_slot_key,
     static_limits_provider,
 )
-from serving.servers.deps import get_current_user
+from serving.servers.deps import (
+    get_current_user,
+    get_current_user_if_signed_in,
+    get_operational_store,
+)
 from serving.servers.routers import rag as rag_module
+from serving.utils import docs_question_rate_limit
+from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.application_documents import seed_site
 
 # --------------------------------------------------------------------------- #
@@ -106,6 +114,10 @@ def _make_app(index_path, monkeypatch):
     app = FastAPI()
     app.include_router(rag_module.router)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "u1", "role": "user"}
+    # The chat route's account is whichever a test signs in above.
+    app.dependency_overrides[get_current_user_if_signed_in] = lambda: app.dependency_overrides[
+        get_current_user
+    ]()
     return TestClient(app)
 
 
@@ -316,6 +328,34 @@ async def test_gateway_embed_transport_ok(monkeypatch):
     assert seen["assertion"] is None
 
 
+async def test_gateway_calls_share_one_ssl_context(monkeypatch):
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    _patch_transport(monkeypatch, handler)
+    patched = httpx.AsyncClient
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs.get("verify"))
+        return patched(*args, **kwargs)
+
+    monkeypatch.setattr(rag_module.httpx, "AsyncClient", recording)
+    settings = _settings(monkeypatch)
+    await rag_module._gateway_embed(settings, "m", "hello")
+    await rag_module._gateway_chat_json(settings, "m", [])
+    _, aclose = await rag_module._open_chat_stream(settings, "m", [])
+    await aclose()
+
+    assert len(seen) == 3
+    assert isinstance(seen[0], ssl.SSLContext)
+    assert seen[0].verify_mode is ssl.CERT_REQUIRED
+    assert seen[0] is seen[1] is seen[2]
+
+
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
     seen = {}
 
@@ -419,20 +459,6 @@ def _deny_auth():
     raise HTTPException(status_code=401, detail="unauthorized")
 
 
-def test_chat_authenticates_before_it_parses_the_body(client):
-    """An anonymous caller is refused before its body is parsed at all.
-
-    With the body model on the route, FastAPI parsed the body before any
-    dependency ran, so a malformed body answered 422 to a caller who had not
-    authenticated -- and a large one was parsed for them.
-    """
-    client.app.dependency_overrides[get_current_user] = _deny_auth
-    response = client.post(
-        "/v1/rag/chat", content=b"{not json", headers={"content-type": "application/json"}
-    )
-    assert response.status_code == 401
-
-
 @pytest.mark.asyncio
 async def test_chat_does_not_read_an_anonymous_body(client):
     client.app.dependency_overrides[get_current_user] = _deny_auth
@@ -495,21 +521,16 @@ def _conversation(count: int) -> list[dict[str, str]]:
     return [*turns, {"role": "user", "content": "How do I get an API key?"}]
 
 
-@pytest.mark.parametrize(
-    "turn",
-    [{"role": "user", "content": "hi"}, {"role": "user"}],
-    ids=["valid-turns", "invalid-turns"],
-)
-def test_chat_refuses_more_turns_than_a_request_carries_before_reading_them(
-    client, monkeypatch, turn
-):
+def test_chat_refuses_more_turns_than_a_request_carries_before_reading_them(client, monkeypatch):
     """A long list of turns is refused whole, with one error, not one per turn.
 
     Every turn used to become a model and, if invalid, an error of its own: a
     1 MiB body holds tens of thousands of them.
     """
     monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
-    response = client.post("/v1/rag/chat", json={"messages": [turn] * 20_000, "stream": False})
+    response = client.post(
+        "/v1/rag/chat", json={"messages": [{"role": "user"}] * 20_000, "stream": False}
+    )
     assert response.status_code == 422
     assert [error["loc"] for error in response.json()["detail"]] == [["body", "messages"]]
 
@@ -575,3 +596,147 @@ async def test_chat_refuses_a_body_once_the_callers_intake_budget_is_spent(clien
     assert response.json()["detail"]["error"]["code"] == "concurrency_limit_exceeded"
     assert response.headers["retry-after"] == "1"
     assert read == []
+
+
+# --------------------------------------------------------------------------- #
+# Visitors who are not signed in (features.rag_public).
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def visitor(client, tmp_path, monkeypatch):
+    """A client with no account, on a deployment that lets visitors ask."""
+    _configure_distribution(tmp_path, monkeypatch, features="  rag_public: true")
+    client.app.dependency_overrides.clear()
+    client.app.dependency_overrides[get_operational_store] = lambda: None
+    clock = SimpleNamespace(now=1000.0, address="192.0.2.1", resolved=True)
+    monkeypatch.setattr(docs_question_rate_limit, "_now", lambda: clock.now)
+    monkeypatch.setattr(
+        rag_module,
+        "get_client_ip_info",
+        lambda _request: ClientIpInfo(
+            client_ip=clock.address,
+            peer_ip="10.0.0.1",
+            source="test",
+            trusted_proxy_headers=True,
+            resolved=clock.resolved,
+        ),
+    )
+    docs_question_rate_limit.reset_docs_question_rate_limit_state()
+    client.capture = {}
+    client.clock = clock
+    monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json(client.capture))
+    monkeypatch.setattr(
+        rag_module, "_open_chat_stream", _fake_open_stream(["answer"], client.capture)
+    )
+    yield client
+    docs_question_rate_limit.reset_docs_question_rate_limit_state()
+
+
+@pytest.mark.parametrize("endpoint", ["json", "stream"])
+def test_a_visitor_is_answered_on_the_assistants_own_account(visitor, endpoint):
+    assert _request_rag(visitor, endpoint).status_code == 200
+    assert visitor.capture["on_behalf_of"] is None
+
+
+def test_a_visitor_asks_one_question_every_four_seconds(visitor):
+    assert _request_rag(visitor, "json").status_code == 200
+
+    visitor.clock.now += 1.5
+    refused = _request_rag(visitor, "json")
+    assert refused.status_code == 429
+    assert refused.headers["retry-after"] == "3"
+    assert "one question every 4 seconds" in refused.json()["detail"]
+
+    # The refused one did not restart the wait.
+    visitor.clock.now += 2.5
+    assert _request_rag(visitor, "json").status_code == 200
+
+
+def test_each_address_has_its_own_rate(visitor):
+    assert _request_rag(visitor, "json").status_code == 200
+    visitor.clock.address = "192.0.2.2"
+    assert _request_rag(visitor, "json").status_code == 200
+
+    # One IPv6 network is one visitor, whichever of its addresses it uses.
+    visitor.clock.address = "2001:db8:1:2::a"
+    assert _request_rag(visitor, "json").status_code == 200
+    visitor.clock.address = "2001:db8:1:2::b"
+    assert _request_rag(visitor, "json").status_code == 429
+
+
+def test_visitors_without_a_known_address_share_one_rate(visitor):
+    visitor.clock.resolved = False
+    assert _request_rag(visitor, "json").status_code == 200
+    visitor.clock.address = "192.0.2.9"
+    assert _request_rag(visitor, "json").status_code == 429
+
+
+def test_a_signed_in_user_is_not_held_to_the_visitors_rate(visitor):
+    visitor.app.dependency_overrides[get_current_user_if_signed_in] = lambda: {
+        "user_id": "u1",
+        "role": "user",
+    }
+    for _ in range(3):
+        assert _request_rag(visitor, "json").status_code == 200
+    assert visitor.capture["on_behalf_of"] == "u1"
+
+
+@pytest.mark.parametrize(
+    "features",
+    ["  {}", "  rag_public: false", "  rag: false\n  rag_public: true"],
+)
+def test_a_visitor_must_sign_in_unless_the_deployment_lets_them_ask(
+    visitor, tmp_path, monkeypatch, features
+):
+    _configure_distribution(tmp_path, monkeypatch, features=features)
+    assert _request_rag(visitor, "json").status_code == 401
+    assert visitor.capture == {}
+
+
+def test_a_bad_token_is_refused_rather_than_answered_as_a_visitor(visitor, monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "a-signing-secret-long-enough-for-the-test")
+    response = visitor.post(
+        "/v1/rag/chat",
+        json={"messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer expired"},
+    )
+    assert response.status_code == 401
+    assert visitor.capture == {}
+
+
+def test_the_index_status_still_needs_an_account(visitor):
+    assert _request_rag(visitor, "status").status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_a_refused_visitors_body_is_not_read_and_a_slow_one_is_dropped(visitor, monkeypatch):
+    monkeypatch.setattr(rag_module, "VISITOR_BODY_TIMEOUT_SECONDS", 0.05)
+    read = []
+
+    async def body():
+        read.append(True)
+        yield b'{"messages": '
+        await asyncio.sleep(1)
+        yield b"[]}"
+
+    transport = httpx.ASGITransport(app=visitor.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+        headers = {"content-type": "application/json"}
+        slow = await async_client.post("/v1/rag/chat", content=body(), headers=headers)
+        assert slow.status_code == 408
+        read.clear()
+        refused = await async_client.post("/v1/rag/chat", content=body(), headers=headers)
+    assert refused.status_code == 429
+    assert read == []
+
+
+def test_addresses_whose_wait_is_over_are_forgotten(monkeypatch):
+    docs_question_rate_limit.reset_docs_question_rate_limit_state()
+    now = [0.0]
+    monkeypatch.setattr(docs_question_rate_limit, "_now", lambda: now[0])
+    for i in range(3000):
+        now[0] += 1.0
+        assert docs_question_rate_limit.seconds_until_next_question(f"client-{i}") == 0
+    assert len(docs_question_rate_limit._last_question) < 1100
+    docs_question_rate_limit.reset_docs_question_rate_limit_state()

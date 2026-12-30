@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -48,7 +47,6 @@ const LEI: OrganizationMember = {
   spent_today_usd: 0,
   spent_7d_usd: 0,
   spent_alltime_usd: 0,
-  spend_days: [],
 };
 
 const ORGANIZATION = {

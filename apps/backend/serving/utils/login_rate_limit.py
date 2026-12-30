@@ -1,6 +1,6 @@
 """In-memory sliding-window rate limiters for the login and first-run setup endpoints.
 
-Login maintains five buckets. A sign-in from a browser that has not signed in
+Login maintains six buckets. A sign-in from a browser that has not signed in
 to the account before is counted in three of them:
 
 * Per account per client address: caps password-guessing against one account
@@ -18,6 +18,13 @@ to the account before is counted in three of them:
 * Per-IP: caps credential-stuffing across many accounts from the same
   source (``settings.login_rate_limit_per_hour_per_ip`` attempts per hour).
 
+A signed-in owner confirming a change (:mod:`.reauth`) is counted in the first
+under its own session, wherever it connects from, so someone else's guesses at
+the name do not reach it, and whoever holds a stolen session gets five a window
+from all addresses together. When the second is full, it is counted in one that
+only the account's sessions share, with the same limit: every sign-in makes a
+new session, and with it five more attempts.
+
 The per-address buckets tell clients apart only as well as the client address
 does. A backend that cannot resolve one — every browser reaching it through
 the console's proxy, without trusted-proxy settings, is ``"unknown"``
@@ -27,9 +34,7 @@ shared by every unresolved client, there for any one of them to fill and lock
 the rest out of every account. It is counted per account instead, in the
 per-account-per-address bucket under one :data:`UNRESOLVED_CLIENT` key, and
 in the account-wide one, so guessing at one account stays as bounded as it
-was. A signed-in owner confirming a change (:mod:`.reauth`) is counted under
-its own session there instead: someone else's guesses at the name do not
-reach it, and whoever holds a stolen session still gets five a window.
+was.
 
 Nothing refuses an unresolved sign-in for what other clients did. What the
 per-IP bucket also bounded -- one source spreading single guesses over many
@@ -127,6 +132,8 @@ _device_attempts: OrderedDict[str, list[float]] = OrderedDict()
 _account_device_attempts: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
 _account_address_attempts: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
 _account_attempts: OrderedDict[str, list[float]] = OrderedDict()
+# By identifier: its sessions' confirmations while the bucket above is full.
+_account_session_attempts: OrderedDict[str, list[float]] = OrderedDict()
 _ip_attempts: OrderedDict[str, list[float]] = OrderedDict()
 # When a refusal was last recorded, by (address bucket, reason).
 _refusals_recorded: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
@@ -229,8 +236,9 @@ async def check_and_record_login(
     *client* is the request's :class:`~serving.utils.request_ip.ClientIpInfo`
     (or an address string). An unresolved one is counted per account only,
     never in the per-IP bucket. *session_id* is the session of a signed-in
-    owner confirming a change: an unresolved one is then counted under that
-    session rather than with every other unresolved client.
+    owner confirming a change: the attempt is then counted under that session
+    rather than under its address, and past a full account-wide window in one
+    that only the account's sessions share.
 
     Recording happens on entry, in the same critical section as the check,
     so probing with varied payloads or concurrent requests cannot bypass the
@@ -282,9 +290,8 @@ async def check_and_record_login(
         # (telling an hour-blocked client to retry in 15 min would be wrong).
         if ip_key is None:
             # No address to tell this client from every other unresolved one:
-            # it is counted per account below (see the module docstring), a
-            # signed-in owner under its own session.
-            address_key = f"session:{session_id}" if session_id else UNRESOLVED_CLIENT
+            # it is counted per account below (see the module docstring).
+            address_key = UNRESOLVED_CLIENT
         else:
             ip_bucket = _window(_ip_attempts, ip_key, ip_cutoff)
             ip_count = len(ip_bucket)
@@ -292,6 +299,9 @@ async def check_and_record_login(
             if ip_count >= per_ip:
                 return False, "ip"
             address_key = ip_key
+        if session_id:
+            # A signed-in owner, under its own session from any address.
+            address_key = f"session:{session_id}"
 
         address_bucket = _window(
             _account_address_attempts, (account_key, address_key), window_cutoff
@@ -304,6 +314,10 @@ async def check_and_record_login(
         # Only attempts both per-address buckets let through reach this one,
         # so each address adds at most its own allowance to the account's.
         account_bucket = _window(_account_attempts, account_key, window_cutoff)
+        if session_id and len(account_bucket) >= per_account:
+            # Anyone's guesses at the name fill it, so it does not refuse a
+            # signed-in owner: only the account's own sessions fill this one.
+            account_bucket = _window(_account_session_attempts, account_key, window_cutoff)
         if len(account_bucket) >= per_account:
             return False, "account"
         account_bucket.append(now)
@@ -376,6 +390,7 @@ def reset_login_rate_limit_state() -> None:
     _account_device_attempts.clear()
     _account_address_attempts.clear()
     _account_attempts.clear()
+    _account_session_attempts.clear()
     _ip_attempts.clear()
     _refusals_recorded.clear()
     _setup_attempts.clear()

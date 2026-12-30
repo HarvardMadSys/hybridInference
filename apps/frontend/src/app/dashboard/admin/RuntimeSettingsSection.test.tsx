@@ -1,10 +1,10 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RuntimeSettingItem } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
+import { chooseOption } from '@/test-utils/select';
 import { RuntimeSettingsSection } from './RuntimeSettingsSection';
 
 const api = vi.hoisted(() => ({
@@ -37,7 +37,6 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
   }),
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
-  ADMIN_REAUTH_PURPOSE: 'admin_action',
   useAdminSsoReauth: () => confirm.sso,
   // As the real hook: spend the confirmation once the gateway has answered.
   useSpendAdminSso:
@@ -52,7 +51,6 @@ vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
         throw error;
       }
     },
-  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
 }));
 
 function setting(key: string, fields: Partial<RuntimeSettingItem> = {}): RuntimeSettingItem {
@@ -77,6 +75,13 @@ const SETTINGS = [
     security_relevant: true,
   }),
   setting('analytics_growth_rate_enabled'),
+  setting('playground_min_role', {
+    value: 'internal',
+    value_type: 'str',
+    default_value: 'internal',
+    choices: ['free', 'pro', 'internal'],
+    security_relevant: true,
+  }),
 ];
 
 function renderSection() {
@@ -166,6 +171,36 @@ describe('RuntimeSettingsSection, a guarded setting', () => {
     expect(api.updateRuntimeSetting).not.toHaveBeenCalled();
   });
 
+  it('offers a setting with choices as a list, and confirms the one picked', async () => {
+    api.updateRuntimeSettings.mockResolvedValue([
+      setting('playground_min_role', { value: 'free', value_type: 'str' }),
+    ]);
+    const { onToast } = renderSection();
+    const list = screen.getByRole('combobox', { name: 'playground_min_role value' });
+    expect(list).toHaveTextContent('Internal');
+
+    chooseOption('playground_min_role value', 'Pro');
+    // Back to what is saved: nothing to save.
+    chooseOption('playground_min_role value', 'Internal');
+    expect(screen.queryByRole('button', { name: /^Save/ })).not.toBeInTheDocument();
+
+    chooseOption('playground_min_role value', 'Free');
+    save();
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+    await waitFor(() =>
+      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
+        { playground_min_role: 'free' },
+        'admin-password',
+      ),
+    );
+    await waitFor(() => expect(onToast).toHaveBeenCalledWith('playground_min_role set to free'));
+  });
+
   it('keeps a wrong password inside the dialog, with the drafts', async () => {
     api.updateRuntimeSettings.mockRejectedValue(
       new APIError('BAD_REQUEST', 'Current password is incorrect.', 400),
@@ -185,28 +220,6 @@ describe('RuntimeSettingsSection, a guarded setting', () => {
     expect(await within(dialog).findByText('Current password is incorrect.')).toBeInTheDocument();
     expect(onSaved).not.toHaveBeenCalled();
     expect(screen.getByRole('spinbutton', { name: 'user_daily_quota_free value' })).toHaveValue(5);
-  });
-
-  it('asks an administrator with an authenticator for no password', async () => {
-    confirm.twoFactor = true;
-    api.updateRuntimeSettings.mockResolvedValue([
-      setting('signup_require_email_verification', { value: false, security_relevant: true }),
-    ]);
-    renderSection();
-
-    toggle('Toggle signup require email verification');
-    save();
-    const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).queryByLabelText('Your password')).not.toBeInTheDocument();
-    expect(within(dialog).getByText(/code from your authenticator app/)).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
-
-    await waitFor(() =>
-      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
-        { signup_require_email_verification: false },
-        undefined,
-      ),
-    );
   });
 
   it('offers a single sign-on administrator the provider, and spends its confirmation once', async () => {

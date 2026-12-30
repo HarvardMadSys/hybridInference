@@ -81,7 +81,7 @@ code gets one exchange attempt, successful or not.
 | 403 | `access_denied` | The account may no longer create keys, for example because it or its [organization](../operator/organizations.md) was suspended |
 | 404 | `not_configured` | This gateway does not offer API key authorization |
 | 409 | `key_limit_reached` | The account already has as many active API keys as it may |
-| 429 | `rate_limited` | Too many failed exchanges came from this address. Wait as long as `Retry-After` says |
+| 429 | `rate_limited` | Too many exchanges from this address have failed, this one included. A valid code still works, so start again from the consent page |
 
 ## Use a reserved model
 
@@ -111,15 +111,58 @@ Content-Type: application/json
 The handle identifies one of your users: random, 32 to 128 URL-safe characters
 (`A`–`Z`, `a`–`z`, `0`–`9`, `-` and `_`), used for nothing else and sent
 unchanged every time. The gateway binds it to the account it made and stores
-only its SHA-256; it never matches a handle to an email or another account.
+only its SHA-256; it never matches a handle to an email.
 
 A `200` returns `{"key": "<API key>"}`, an ordinary key labelled with your
 application, so it reaches your reserved models. Each request revokes your
 application's earlier keys on that account, leaving only the newest.
 
-These accounts have no email, password or phone, so nobody signs in to them.
+These accounts have no email, password or phone, so nobody signs in to them
+until their user opens them.
 If the operator suspends or deletes one, you get no key for its handle; once
 it's permanently deleted, the handle gets a new account.
+
+If your application also signs users in with this gateway, the answer carries
+`identity_token` too: the RS256 token that signing in to that account would
+return, so you can record which account your user has.
+
+### Let the user open their account
+
+`POST /v1/auth/application-accounts/open`, with the same body and header,
+returns `{"url": "..."}`: a one-time address on the console, valid for 30
+minutes, where your user accepts the terms and gives the account an email and a
+password. Request it when the user clicks, and redirect them at once. You can
+request another until an email is confirmed. After that, or for an account the
+user linked, the answer is a `409` with `already_open`; send the user to the
+console to sign in. A `409` with `no_account` means the handle never asked for a
+key.
+
+### Use an account the user already has
+
+Send the user through the gateway's sign-in with `scope=api_key` added to the
+`/authorize` query. The page tells them that your application will create an API
+key on their account. Then bind your handle with the identity token the
+sign-in returned, before it expires:
+
+```text
+POST /v1/auth/application-accounts/link
+X-Application-Secret: <secret>
+Content-Type: application/json
+
+{"application": "<callback host>", "handle": "<handle>", "identity_token": "<token>"}
+```
+
+A `200` returns `{"linked": true}`. The next request for a key for this handle
+answers one on that account. To move a handle to another account, send the user
+through the same steps again; an account stands behind one handle of your
+application at a time. When your user unlinks their account, add
+`"unlink": true` to the next key request, and the handle goes back to the
+account made for it. A user who revokes your application's key in the console
+also disconnects their account: your next request gets another account.
+
+A `400` with `invalid_grant` means the token
+expired, was issued for another application, or came from a sign-in without
+`scope=api_key`.
 
 Until first-run setup has created the gateway's administrator, the call
 returns 503, as sign-up does. Other errors, in OAuth's shape:
@@ -130,6 +173,7 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
 | 401 | `invalid_client` | The application is not listed, or the secret is wrong |
 | 403 | `access_denied` | The account may not create keys, for example because it was suspended |
 | 404 | `not_configured` | No application is listed |
+| 409 | `account_changed` | The user disconnected or relinked the account during the request. Ask again |
 | 409 | `key_limit_reached` | The account already has as many active API keys as it may |
 | 429 | `account_limit_reached` | The application made as many accounts this hour as it may |
 | 429 | `rate_limited` | Too many failed requests came from this address. Wait as long as `Retry-After` says |
@@ -145,7 +189,8 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
   has passed (`PATCH /admin/api-keys/{user_id}`), neither flow issues a key,
   and new keys never outlive that expiry.
 - Failed exchanges, and requests with a wrong secret, are rate-limited per
-  client address.
+  client address, each with its own count. The limit never refuses a valid
+  code.
 - The gateway can't tell which program your server is calling for: if your
   application relays whatever its users run, they reach your reserved models.
 - If your application may have accounts made, its secret can create one for

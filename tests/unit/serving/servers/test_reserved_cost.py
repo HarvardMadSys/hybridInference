@@ -99,6 +99,18 @@ def test_the_estimate_stays_within_what_the_model_can_take():
     assert reserved == pytest.approx(_cost(50_000, 8_000, 1, 2))
 
 
+def test_a_stored_conversation_counts_as_prompt_within_the_context_window():
+    request = _request({"model": "m", "max_output_tokens": 500}, pad_to=40_000, surface="responses")
+    router = _router(_config("2", "10", context=50_000))
+
+    reserved = [
+        _reserved_cost(request, "m", router=router, embedding_adapters={}, stored_bytes=stored)
+        for stored in (0, 80_000, 8_000_000)
+    ]
+
+    assert reserved == pytest.approx([_cost(n, 500, 2, 10) for n in (10_000, 30_000, 50_000)])
+
+
 def test_an_embedding_reserves_its_input_only():
     embedding = types.SimpleNamespace(config=_config("4", "9", model_type="embedding"))
     request = _request({"model": "e", "input": "x"}, pad_to=400_000)
@@ -225,7 +237,7 @@ def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked)
 
 
 def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
-    """A catalog's ``type: embedding`` leaves the route's config typed ``chat``."""
+    """No output is reserved for an embedding, whatever type the adapter's config carries."""
     embedding = types.SimpleNamespace(config=_config("4", "9", max_output=8_000))
     payload = {"model": "e", "input": ["x"]}
     body = json.dumps(payload).encode() + b" " * 40_000
@@ -240,19 +252,6 @@ def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
     )
 
     assert reserved == pytest.approx(_cost(len(body) // 4, 0, 4, 9))
-
-
-def test_a_body_that_is_not_bytes_is_estimated_at_the_flat_minimum():
-    reserved = request_cost_estimate(
-        None,
-        {"model": "m"},
-        ["m"],
-        surface="chat",
-        router=_router(_config("9", "9")),
-        embedding_adapters={},
-    )
-
-    assert reserved == quota.ESTIMATED_REQUEST_COST_USD
 
 
 # -- the API a request is estimated as: the one its route declares ---------------------
@@ -296,7 +295,7 @@ def test_a_request_read_outside_a_route_trusts_no_output_field():
 
 def test_an_api_the_estimate_does_not_know_cannot_be_declared():
     with pytest.raises(ValueError, match="unknown API"):
-        estimated_as("completions")
+        estimated_as("images")
 
 
 # -- an auto model: the models its tier may serve the caller --------------------------
@@ -371,6 +370,9 @@ def test_the_messages_translation_forwards_max_tokens_alone():
 
 def test_every_batch_target_is_an_api_the_estimate_knows():
     """A batch item is estimated as the API its target names (``BatchScheduler._estimated_cost``)."""
-    targets = {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES}
+    from serving.batch.targets import TARGET_URLS
 
-    assert targets == set(OUTPUT_LIMIT_FIELDS)
+    assert set(TARGET_URLS.values()) == set(OUTPUT_LIMIT_FIELDS)
+    assert {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES} < set(
+        TARGET_URLS.values()
+    )

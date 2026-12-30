@@ -1,11 +1,13 @@
 """Pydantic schemas for admin API endpoints."""
 
 import math
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     EmailStr,
@@ -27,7 +29,11 @@ from serving.accounting_api import (
     accounting_currency,
     native_amount,
 )
-from serving.adapters.reasoning_effort import stored_effort_map, validate_effort_map
+from serving.adapters.reasoning_effort import (
+    ReasoningOffMode,
+    stored_effort_map,
+    validate_effort_map,
+)
 from serving.config.lab_machines import (
     MAX_LABEL_LENGTH as MAX_LAB_MACHINE_LABEL_LENGTH,
     MAX_STATUS_URL_LENGTH as MAX_LAB_MACHINE_STATUS_URL_LENGTH,
@@ -36,7 +42,12 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
+from serving.schemas_auth import (
+    MAX_CONCURRENT_REQUESTS_MAX,
+    SsoIdentity,
+    check_display_name,
+    normalize_login_name,
+)
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -50,8 +61,8 @@ def _without_key_application(metadata: dict[str, Any] | None) -> dict[str, Any] 
 
     API key authorization writes those fields
     (``KEY_APPLICATION_METADATA_FIELDS``) into the keys an application creates,
-    and a model reserved for the application is served to those keys alone. An
-    administrator's metadata may hold anything else.
+    and besides administrators only those keys are served a model reserved for
+    the application. An administrator's metadata may hold anything else.
     """
     named = sorted(set(metadata or ()) & set(KEY_APPLICATION_METADATA_FIELDS))
     if named:
@@ -436,14 +447,6 @@ class UserCostHistoryPoint(MoneyResponse):
     cost: Decimal | None = None
 
 
-class UserCostHistoryResponse(BaseModel):
-    """Daily cost history for a single user."""
-
-    user_id: str
-    days: int
-    points: list[UserCostHistoryPoint]
-
-
 class BulkUserCostHistoryResponse(BaseModel):
     """Daily cost history for many users (one round-trip per page)."""
 
@@ -510,135 +513,6 @@ class BulkUserAskQuestionFractionsResponse(BaseModel):
     """Per-user ask-question fractions for many users (one round-trip per page)."""
 
     fractions: dict[str, UserAskQuestionFraction]  # keyed by user_id
-
-
-class AutomationSignal(BaseModel):
-    """One signal's contribution to a user's automation score.
-
-    ``sub`` is the signal's automation sub-score in ``[0, 1]`` (``None`` when the
-    signal lacked enough data and was dropped); ``weight`` is its default weight;
-    ``available`` is whether it contributed to the blended score.
-    """
-
-    sub: float | None = None
-    weight: float
-    available: bool
-
-
-class UserAutomationScore(BaseModel):
-    """Per-user human-vs-script automation score with its signal breakdown.
-
-    ``score`` in ``[0, 1]``: HIGH means script/batch/cron-driven, LOW means an
-    interactive human (incl. human-driven coding agents). ``confidence`` reflects
-    how much data backed the verdict; ``insufficient_data`` flags low-volume
-    users whose score is shrunk toward the neutral 0.5 prior. ``detail`` exposes
-    the raw metrics behind the sub-scores so a verdict is auditable.
-    """
-
-    user_id: str
-    days: int
-    score: float
-    confidence: float
-    band: str
-    insufficient_data: bool
-    n_req: int
-    agent_share: float
-    signals: dict[str, AutomationSignal]
-    detail: dict[str, float | None]
-
-
-class BulkUserAutomationScoresResponse(BaseModel):
-    """Per-user automation scores for many users (one round-trip per page)."""
-
-    days: int
-    scores: dict[str, UserAutomationScore]  # keyed by user_id
-
-
-class DuplicateAccountEvidence(BaseModel):
-    """One kind of evidence that two accounts may belong to one person.
-
-    ``kind`` is one of :data:`serving.analytics.duplicate_accounts.SIGNAL_WEIGHTS`,
-    counted once per pair at ``weight``. ``addresses`` are the IPv4 addresses
-    or IPv6 /64s it was seen on, for the kinds drawn on an address (empty for
-    the others); ``detail`` says what it shows, in one sentence.
-    """
-
-    kind: str
-    weight: int
-    addresses: list[str] = Field(default_factory=list)
-    detail: str
-
-
-class DuplicateAccountLink(BaseModel):
-    """The evidence between one pair of accounts, and its total weight."""
-
-    user_ids: list[str]
-    weight: int
-    evidence: list[DuplicateAccountEvidence]
-
-
-class DuplicateAccountMember(BaseModel):
-    """An account in a duplicate-account group, with its requests in the window."""
-
-    user_id: str
-    email: str | None = None
-    login_name: str | None = None
-    phone: str | None = None
-    user_name: str | None = None
-    role: str = "free"
-    status: str = "active"
-    created_at: datetime | None = None
-    requests: int = 0
-
-
-class DuplicateAccountGroup(BaseModel):
-    """Accounts that may belong to one person, with every link between them.
-
-    ``score`` is the sum of the weights of every linked pair in the group,
-    including pairs too weak to have merged on their own; ``signals`` the kinds
-    of evidence found, strongest first; ``address_only`` whether all of it is
-    shared addresses, with no timing, identity or behaviour (as often a
-    household or an office as one person);
-    ``members`` oldest account first, and ``links`` heaviest first.
-    """
-
-    score: int
-    user_ids: list[str]
-    signals: list[str]
-    address_only: bool = False
-    members: list[DuplicateAccountMember]
-    links: list[DuplicateAccountLink]
-
-
-class OversizedAccountComponent(BaseModel):
-    """Accounts linked into a component too large to be one person's.
-
-    Shared infrastructure that slipped the per-address limits; listed so the
-    limit is visible rather than silent.
-    """
-
-    user_ids: list[str]
-
-
-class DuplicateAccountScanResponse(BaseModel):
-    """The result of a duplicate-account scan over the last ``days`` days.
-
-    ``accounts_scanned`` counts the accounts active in the window (operator,
-    internal and service accounts aside). ``shared_addresses`` and
-    ``shared_browsers`` count the addresses and browsers set aside as shared by
-    too many accounts. ``total_groups`` is how many groups scored at least the
-    requested minimum; ``groups`` lists the first ``limit`` of them, highest
-    score first.
-    """
-
-    days: int
-    since: datetime
-    accounts_scanned: int
-    shared_addresses: int
-    shared_browsers: int
-    total_groups: int
-    groups: list[DuplicateAccountGroup]
-    oversized: list[OversizedAccountComponent]
 
 
 class SummaryUserItem(MoneyResponse):
@@ -923,7 +797,7 @@ class UpdateUserRequest(MoneyInput):
     quota_daily_cost_usd: Decimal | None = Field(None, ge=0)
     quota_monthly_cost_usd: Decimal | None = Field(None, ge=0)
     disabled_models: list[str] | None = None
-    max_concurrent_requests: int | None = Field(None, ge=1)
+    max_concurrent_requests: int | None = Field(None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
     # Free-text admin-only note. Send "" or null to clear it.
     admin_note: str | None = Field(None, max_length=2000)
     # Admin-authored message shown to the user on login while suspended.
@@ -1144,16 +1018,8 @@ class AdminRequestMetricsResponse(BaseModel):
     windows: list[AdminRequestMetricsWindow]
 
 
-class AdminHistogramBucket(BaseModel):
-    """A single histogram bucket for a metric distribution."""
-
-    lower_bound: float
-    upper_bound: float | None = None
-    count: int
-
-
 class AdminMetricDistribution(BaseModel):
-    """Distribution summary (count, percentiles, histogram) for a single metric."""
+    """Distribution summary (count, percentiles) for a single metric."""
 
     count: int
     mean: float | None = None
@@ -1163,7 +1029,6 @@ class AdminMetricDistribution(BaseModel):
     p90: float | None = None
     p95: float | None = None
     p99: float | None = None
-    histogram: list[AdminHistogramBucket] = Field(default_factory=list)
 
 
 class AdminPerformanceMetricsWindow(BaseModel):
@@ -1194,7 +1059,10 @@ class AdminPerformanceMetricsResponse(BaseModel):
     refresh_error: str | None = None
 
 
-class AdminTtftScatterPoint(BaseModel):
+# A slotted dataclass, not a model: a scatter holds up to 120,000 of these, and a
+# model is three objects for the garbage collector where this is one.
+@dataclass(slots=True)
+class AdminTtftScatterPoint:
     """Single point on the TTFT-vs-input-length scatter plot."""
 
     prompt_tokens: int
@@ -1611,334 +1479,6 @@ class AdminGrowthResponse(BaseModel):
 
 
 # ========================================
-# Usage Insights (LLM-powered request analysis)
-# ========================================
-
-
-class UsageInsightsRequest(BaseModel):
-    """Request body for POST /admin/usage-insights/analyze and /samples.
-
-    The analysis provider (gateway API key + model) is configured once
-    in Admin → Settings and read server-side; the request only chooses the scope
-    and sample size. Optionally analyze a single user (by id or email).
-    ``/samples`` returns the same draw without calling the analysis model.
-    """
-
-    user_id: str | None = Field(None, description="Limit the sample to this user id")
-    user_email: str | None = Field(None, description="Limit the sample to this user's email")
-    limit: int = Field(40, ge=1, le=200, description="Number of requests to randomly sample")
-    max_chars: int = Field(
-        800, ge=100, le=4000, description="Truncate each sampled message to this many characters"
-    )
-
-
-class UsageInsightsSettings(BaseModel):
-    """Stored analysis-provider configuration (GET /admin/usage-insights/settings).
-
-    The raw API key is never returned; ``api_key_hint`` is a masked tail shown for
-    recognition only and ``configured`` reports whether a key is set. ``engine``
-    says what runs every Usage Insights analysis: ``gateway`` (this gateway's API,
-    with the key and ``model``) or ``agent`` (``agent`` with ``agent_model``,
-    '' for its default, through the host's agent bridge). ``effective`` names the
-    engine as results record it; ``problem`` says why it cannot run, if it cannot.
-    """
-
-    configured: bool
-    api_key_hint: str | None = None
-    model: str
-    engine: Literal["gateway", "agent"] = "gateway"
-    agent: str | None = None
-    agent_model: str | None = None
-    #: Whether this deployment has an agent bridge (its URL and token are set).
-    agents_configured: bool = False
-    effective: str = ""
-    problem: str | None = None
-
-
-class UsageInsightsSettingsUpdate(BaseModel):
-    """Body for PUT /admin/usage-insights/settings.
-
-    ``api_key`` semantics: ``None`` (omitted) keeps the stored key, an empty
-    string clears it, any other value replaces it. ``model`` updates the analysis
-    model when provided.
-    """
-
-    api_key: str | None = Field(None, description="New API key; '' clears it, omit to keep current")
-    model: str | None = Field(None, min_length=1, max_length=200, description="Analysis model id")
-    engine: Literal["gateway", "agent"] | None = Field(
-        None, description="What runs the analyses: this gateway's API or an external agent"
-    )
-    agent: str | None = Field(None, max_length=32, description="Agent id; '' clears it")
-    agent_model: str | None = Field(
-        None, max_length=200, description="The agent's model; '' uses its default"
-    )
-
-
-class UsageInsightsAgent(BaseModel):
-    """An agent CLI the host's agent bridge knows, and whether it can run."""
-
-    id: str
-    label: str | None = None
-    installed: bool = False
-    signed_in: bool = False
-    version: str | None = None
-    models: list[str] = Field(default_factory=list)
-    default_model: str | None = None
-    #: Why it cannot run, when it cannot.
-    detail: str | None = None
-
-
-class UsageInsightsAgents(BaseModel):
-    """GET /admin/usage-insights/agents: the agents detected on the host.
-
-    ``configured`` is false when this deployment has no agent bridge.
-    """
-
-    configured: bool
-    agents: list[UsageInsightsAgent] = Field(default_factory=list)
-    checked_at: str | None = None
-
-
-class UsageInsightsAgentTestRequest(BaseModel):
-    """Body for POST /admin/usage-insights/agents/test: the agents to test, else all."""
-
-    agents: list[str] | None = Field(None, max_length=20)
-
-
-class UsageInsightsAgentTestResult(BaseModel):
-    """One agent's connectivity test: a one-word prompt through the bridge."""
-
-    agent: str
-    model: str | None = None
-    ok: bool
-    latency_ms: int | None = None
-    reply: str | None = None
-    error: str | None = None
-
-
-class UsageInsightsAgentTestResponse(BaseModel):
-    results: list[UsageInsightsAgentTestResult]
-
-
-class UsageInsightsResponse(BaseModel):
-    """Response for POST /admin/usage-insights/analyze."""
-
-    analysis: str  # Markdown narrative produced by the model
-    model: str
-    sampled_requests: int
-    scope: str  # "all users" or the resolved user email/id
-    generated_at: datetime
-
-
-class UsageInsightsSample(BaseModel):
-    """One sampled request's user-turn text, as Analyze usage would see it."""
-
-    timestamp: str | None = None
-    model_id: str | None = None
-    provider: str | None = None
-    user_agent: str | None = None
-    referer: str | None = None
-    system_opener: str | None = None
-    user_messages: list[str] = Field(default_factory=list)
-
-
-class UsageInsightsSamplesResponse(BaseModel):
-    """Response for POST /admin/usage-insights/samples."""
-
-    samples: list[UsageInsightsSample]
-    sampled_requests: int
-    scope: str
-
-
-class UserPortraitSettings(BaseModel):
-    """The user-portrait sweep's settings (GET /admin/user-portraits/settings)."""
-
-    enabled: bool
-    #: An account is portrayed once its spend for the UTC day reaches this (USD).
-    min_daily_cost: float
-    #: The most accounts portrayed per day.
-    max_users: int
-    model_override: str | None = None
-    #: What writes the portraits, as results record it: the override, else the
-    #: Usage Insights model, or ``agent:model`` when an external agent does.
-    effective_model: str
-    #: Whether the Usage Insights engine can run (its key, or its agent, is set).
-    api_key_configured: bool
-    #: The Usage Insights engine: this gateway's API or an external agent.
-    engine: Literal["gateway", "agent"] = "gateway"
-    #: Why the engine cannot run, when it cannot.
-    engine_problem: str | None = None
-
-
-class UserPortraitSettingsUpdate(BaseModel):
-    """Body for PUT /admin/user-portraits/settings; an omitted field is kept.
-
-    ``model_override``: an empty string clears it (the Usage Insights model is used).
-    """
-
-    enabled: bool | None = None
-    min_daily_cost: float | None = Field(None, ge=0.01, le=10_000)
-    max_users: int | None = Field(None, ge=1, le=1_000)
-    model_override: str | None = Field(None, max_length=200)
-
-
-class UserPortraitRun(BaseModel):
-    """The latest sweep of one day, as ``user_portrait_runs`` records it.
-
-    ``users_total``: accounts over the spend line that day (within the daily
-    cap); ``users_done``: those portrayed; ``users_failed``: those whose latest
-    attempt failed.
-    """
-
-    day: date
-    started_at: datetime | None = None
-    finished_at: datetime | None = None
-    users_total: int = 0
-    users_done: int = 0
-    users_failed: int = 0
-    triggered_by: str | None = None
-    error: str | None = None
-
-
-class UserPortrait(BaseModel):
-    """One account's portrait for one UTC day."""
-
-    user_id: str
-    email: str | None = None
-    user_name: str | None = None
-    day: date
-    status: str  # ok | no_content | error
-    stats: dict[str, Any] = Field(default_factory=dict)
-    portrait: str | None = None
-    summary: str | None = None
-    topics: list[str] = Field(default_factory=list)
-    #: The model's labels for the account itself (not user tags).
-    labels: list[str] = Field(default_factory=list)
-    risk: str | None = None
-    concerns: str | None = None
-    model: str | None = None
-    sampled_requests: int = 0
-    error: str | None = None
-    generated_at: datetime | None = None
-
-
-class UserPortraitDaySummary(BaseModel):
-    """One day of an account's portraits, in brief (its detail panel's day list)."""
-
-    day: date
-    status: str  # ok | no_content | error
-    risk: str | None = None
-    topics: list[str] = Field(default_factory=list)
-    requests: int = 0
-    cost_usd: float = 0.0
-
-
-class UserPortraitTopicDays(BaseModel):
-    """A topic of an account's daily portraits, and on how many days it came up."""
-
-    topic: str
-    days: int
-
-
-class UserPortraitModelRequests(BaseModel):
-    """A model an account used on its portrayed days, and how many requests."""
-
-    model: str
-    requests: int
-
-
-class UserPortraitMonthStats(BaseModel):
-    """An account's numbers for the past 30 UTC days.
-
-    ``active_days``, ``cost_usd`` and ``requests`` cover every day (from
-    ``user_daily_cost``); the rest come from the days with a portrait.
-    ``risk_days`` counts the portraits with content at each risk level.
-    """
-
-    active_days: int = 0
-    cost_usd: float = 0.0
-    requests: int = 0
-    portrayed_days: int = 0
-    risk_days: dict[str, int] = Field(default_factory=dict)
-    topics: list[UserPortraitTopicDays] = Field(default_factory=list)
-    models: list[UserPortraitModelRequests] = Field(default_factory=list)
-
-
-class UserPortraitMonthSummary(BaseModel):
-    """The model-written summary of an account's month, as last written."""
-
-    period_start: date
-    period_end: date
-    #: The daily portraits the model read.
-    days: int
-    overview: str
-    summary: str | None = None
-    risk: str | None = None
-    concerns: str | None = None
-    model: str | None = None
-    #: The administrator who asked for it.
-    generated_by: str | None = None
-    generated_at: datetime
-
-
-class UserPortraitMonth(BaseModel):
-    """GET/POST /admin/user-portraits/users/{user_id}/month.
-
-    ``newer_days``: the period's portraits written after the summary, so an
-    administrator can tell when it is out of date.
-    """
-
-    period_start: date
-    period_end: date
-    stats: UserPortraitMonthStats
-    summary: UserPortraitMonthSummary | None = None
-    newer_days: int = 0
-
-
-class UserLabels(BaseModel):
-    """One account's current labels: those of its latest portrait."""
-
-    labels: list[str]
-    day: date
-
-
-class UserLabelsResponse(BaseModel):
-    """GET /admin/user-portraits/labels: current labels by account id.
-
-    An account without a portrait is left out.
-    """
-
-    labels: dict[str, UserLabels]
-
-
-class UserPortraitDay(BaseModel):
-    """GET /admin/user-portraits: every portrait of one day, and its run."""
-
-    day: date
-    run: UserPortraitRun | None = None
-    portraits: list[UserPortrait]
-
-
-class UserPortraitRunRequest(BaseModel):
-    """Body for POST /admin/user-portraits/run.
-
-    ``day`` defaults to today (UTC). The accounts over the spend line that day
-    without a portrait, or whose attempts failed, are portrayed; ``force``
-    writes the portrayed ones again too.
-    """
-
-    day: date | None = None
-    force: bool = False
-
-
-class UserPortraitRunStarted(BaseModel):
-    """Response for POST /admin/user-portraits/run: the sweep runs in the background."""
-
-    day: date
-    started: bool
-
-
-# ========================================
 # Provider Quotas (Admin Dashboard)
 # ========================================
 
@@ -2077,6 +1617,8 @@ class RuntimeSettingItem(NativeOnlyFields):
     description: str
     min: float | None = None
     max: float | None = None
+    #: The values it takes, for a setting that takes only some; None for the others.
+    choices: list[str] | None = None
     #: Changing it needs the signed-in administrator's confirmation: a recent
     #: authenticator code, the account's password, or a fresh single sign-on.
     security_relevant: bool = False
@@ -2098,7 +1640,10 @@ class RuntimeSettingItem(NativeOnlyFields):
                 ("min", "min_amount"),
                 ("max", "max_amount"),
             ):
-                converted = native_amount(getattr(self, source))
+                try:
+                    converted = native_amount(getattr(self, source))
+                except (ValueError, ArithmeticError):  # a stored value that is no amount
+                    converted = None
                 setattr(self, target, None if converted is None else float(converted))
             self.description = self.description.replace("USD", self.currency)
         return self
@@ -2336,15 +1881,12 @@ class RoutewiseHedgeSummary(BaseModel):
     ``hedge_rate`` is that count over ``total_requests`` (0.0 when there are no
     requests). ``backup_won`` counts hedged rows the backup leg won and
     ``backup_win_rate`` is that count over ``hedged`` (0.0 when nothing hedged).
-    ``median_hedge_delay_ms`` is the median hedge delay across hedged rows with a
-    non-null delay, or ``None`` when there are no such samples.
     """
 
     hedged: int
     hedge_rate: float
     backup_won: int
     backup_win_rate: float
-    median_hedge_delay_ms: float | None = None
 
 
 class NimbusDecisionBucket(BaseModel):
@@ -2399,8 +1941,6 @@ class RoutewiseDecisionsResponse(BaseModel):
     range: str
     bucket_seconds: int
     total_requests: int
-    unattributed_requests: int
-    lp_status_counts: dict[str, int]
     selection_share: list[RoutewiseSelectionShareItem]
     hedge_summary: RoutewiseHedgeSummary
     buckets: list[RoutewiseDecisionBucket]
@@ -2414,7 +1954,7 @@ class ModelVisibilityItem(BaseModel):
     override_required_role: str | None = None
     effective_required_role: str
     #: The applications the model is reserved for (``API_KEY_AUTHORIZATION_RESERVED_MODELS``):
-    #: only their requests reach it. Empty when it is not reserved.
+    #: only their requests and administrators reach it. Empty when it is not reserved.
     reserved_for: list[str] = Field(default_factory=list)
 
 
@@ -2867,6 +2407,9 @@ class RouteCapabilitiesItem(BaseModel):
     supports_tools: bool
     # Public level -> the value the upstream receives as ``reasoning_effort``;
     # ``None`` when the route has no map (its legacy behavior applies).
+    reasoning_off_mode: ReasoningOffMode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     reasoning_effort_map: dict[str, str] | None = None
 
     @field_validator("reasoning_effort_map", mode="before")
@@ -2897,6 +2440,21 @@ class RouteLegacyEffortItem(BaseModel):
     """The catalog's legacy effort declaration when the edit returns to its target."""
 
     reasoning_efforts_published: list[str] | None
+
+
+class EffortCoverage(BaseModel):
+    """Enabled interactive routes that can deliver one public level."""
+
+    effort: str
+    local: int
+    cloud: int
+
+
+class ModelReasoningCoverage(BaseModel):
+    """Model-wide preview for strict routes in the admin form."""
+
+    default_effort: str | None
+    levels: list[EffortCoverage]
 
 
 class ProviderRouteItem(BaseModel):
@@ -2958,10 +2516,12 @@ class ProviderRouteItem(BaseModel):
     # The public levels this route delivers, as the model listings read it from
     # the live route: a list (maybe empty), or ``None`` when it is unknown.
     reasoning_efforts_published: list[str] | None = None
-    # The public levels the model listings publish for the whole model now
-    # (``model_effort_domain`` over its live routes): only the levels every
-    # route delivers, or ``None`` when any route's are unknown.
+    # Legacy intersection or the strict interactive union published by this worker.
     model_reasoning_efforts_published: list[str] | None = None
+    model_reasoning_coverage: ModelReasoningCoverage | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reasoning_included: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     reasoning_effort_source: Literal["preset", "override", "configured", "unknown"] = "unknown"
     reasoning_effort_preset_label: str | None = None
 
@@ -3024,6 +2584,7 @@ class RuntimeModelCapabilities(BaseModel):
     # its creation; a map replaces it. Keys are the public levels clients send
     # and the listings publish, in this order; values are what the upstream
     # receives as ``reasoning_effort``. See ``serving.adapters.reasoning_effort``.
+    reasoning_off_mode: ReasoningOffMode | None = None
     reasoning_effort_map: dict[str, str] | None = None
 
     @field_validator("reasoning_effort_map", mode="before")
@@ -3138,6 +2699,8 @@ class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
             raise ValueError("model_id must not be blank")
         if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
             raise ValueError("model_id must not contain control characters")
+        if cleaned in {"@providers", "@routewise_defaults"}:
+            raise ValueError(f"model_id {cleaned!r} is reserved")
         return cleaned
 
     @field_validator("pricing")
@@ -3557,6 +3120,8 @@ class ExperimentItem(BaseModel):
     variant_problem: str | None = None
     warnings: list[str] = Field(default_factory=list)
     shadow_endpoints: list[str] = Field(default_factory=list)
+    #: The most shadows it can run at once in one process: its own cap, the
+    #: shared-capacity one or the global one, whichever is lowest.
     effective_max_in_flight: int
     applied_here: bool
     isolation_breaches: dict[str, int] = Field(default_factory=dict)
@@ -3608,6 +3173,28 @@ class ExperimentLimits(BaseModel):
     text_storage_available: bool
 
 
+class ExperimentWorkerStatus(BaseModel):
+    """Live experiments runtime state of the single gateway worker that answered."""
+
+    instance: str
+    runner_configured: bool
+    site_config_valid: bool
+    site_config_fresh: bool
+    settings_fresh: bool
+    snapshot_fresh: bool
+    kill_switch_loaded: bool
+    kill_switch_off: bool
+    feature_enabled: bool
+    enabled: bool
+    watching: bool
+    draining: bool = False
+    running: int = 0
+    in_flight: int = 0
+    pending_pairs: int = 0
+    unwritten: int = 0
+    finished: bool = True
+
+
 class ListExperimentsResponse(BaseModel):
     """Every experiment, the global settings, and the experiments that cannot be read."""
 
@@ -3616,6 +3203,8 @@ class ListExperimentsResponse(BaseModel):
     experiments: list[ExperimentItem]
     unreadable: list[UnreadableExperiment] = Field(default_factory=list)
     limits: ExperimentLimits
+    research_source: str | None = None
+    worker: ExperimentWorkerStatus | None = None
 
 
 class DeleteExperimentResponse(BaseModel):
@@ -3730,6 +3319,7 @@ class ExperimentBreakdownRow(BaseModel):
     declined: int
     latency_delta_ms: float | None = None
     ttft_delta_ms: float | None = None
+    decode_tps_delta: float | None = None
 
 
 class ExperimentBucket(BaseModel):
@@ -3746,6 +3336,8 @@ class ExperimentBucket(BaseModel):
     shadow_latency_p50: float | None = None
     primary_ttft_p50: float | None = None
     shadow_ttft_p50: float | None = None
+    primary_decode_tps_p50: float | None = None
+    shadow_decode_tps_p50: float | None = None
 
 
 class ExperimentVersionCount(BaseModel):
@@ -3872,7 +3464,6 @@ __all__ = [
     "APIKeyDetailUsage",
     "APIKeyListItem",
     "AdminAnalyticsResponse",
-    "AdminHistogramBucket",
     "AdminMetricDistribution",
     "AdminPerformanceMetricsResponse",
     "AdminPerformanceMetricsWindow",
@@ -3941,6 +3532,7 @@ __all__ = [
     "ExperimentTargetSpec",
     "ExperimentVariantSpec",
     "ExperimentVersionCount",
+    "ExperimentWorkerStatus",
     "HardDeleteUserRequest",
     "HardDeleteUserResponse",
     "ListAPIKeysResponse",
@@ -4022,7 +3614,6 @@ __all__ = [
     "UpstreamConcurrencyConfig",
     "UpstreamConcurrencyResponse",
     "UserCostHistoryPoint",
-    "UserCostHistoryResponse",
     "UserDetailResponse",
     "UserListItem",
     "UsersSummaryResponse",
@@ -4083,11 +3674,20 @@ class CreateBroadcastResponse(BaseModel):
     scheduled_at: datetime | None
 
 
+class RetryBroadcastRequest(BaseModel):
+    scheduled_at: datetime | None = Field(None, description="When to retry; now when omitted.")
+
+
 class BroadcastListItem(BaseModel):
     id: str
     subject: str
     status: str
     recipient_count: int
+    # Recipients by status. Their sum can be below recipient_count, which an
+    # account purged since still counts towards.
+    sent_count: int
+    failed_count: int
+    pending_count: int
     scheduled_at: datetime | None
     sent_at: datetime | None
     created_by: str
@@ -4107,10 +3707,24 @@ class BroadcastRecipientItem(BaseModel):
     sent_at: datetime | None
 
 
+class BroadcastFailureReason(BaseModel):
+    error: str
+    count: int
+
+
 class BroadcastDetailResponse(BaseModel):
     broadcast: BroadcastListItem
     recipients: list[BroadcastRecipientItem]
-    total_recipients: int
+    total_recipients: int = Field(description="Recipients with the requested status, or all.")
+    failure_reasons: list[BroadcastFailureReason] = Field(
+        description="Why deliveries failed, the most frequent reasons first."
+    )
+    retryable_count: int = Field(
+        description=(
+            "Failed recipients a retry would mail: not those whose address the provider "
+            "reported as undeliverable, nor accounts deleted or suspended since."
+        )
+    )
 
 
 # ============================================================
@@ -4308,6 +3922,73 @@ class RemoveSignupAllowedDomainRequest(BaseModel):  # type: ignore[no-any-unimpo
 
     #: The signed-in administrator's password: the allowlist decides who signs up.
     password: str | None = Field(None, max_length=1024)
+
+
+# ---------------------------------------------------------------------------
+# Join codes
+# ---------------------------------------------------------------------------
+
+JoinCodeStatus = Literal["live", "revoked", "tag_deleted", "expired", "used_up"]
+
+
+class JoinCode(BaseModel):  # type: ignore[no-any-unimported]
+    """A join code, without the code itself, which only its creation returns."""
+
+    id: str
+    label: str
+    #: The tag each account gets; null once the tag was deleted.
+    tag: str | None = None
+    email_domain: str | None = None
+    max_uses: int
+    uses: int
+    expires_at: datetime
+    created_at: datetime
+    created_by: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by: str | None = None
+    status: JoinCodeStatus
+
+
+class ListJoinCodesResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """List response for ``GET /admin/join-codes``."""
+
+    join_codes: list[JoinCode]
+
+
+class CreateJoinCodeRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for ``POST /admin/join-codes``."""
+
+    label: str = Field(..., min_length=1, max_length=120)
+    tag: str = Field(..., min_length=1, max_length=32)
+    max_uses: int = Field(..., ge=1, le=1000)
+    expires_at: AwareDatetime
+    #: ``example.edu``, or ``*.example.edu`` for the domains below it.
+    email_domain: str | None = Field(None, max_length=255)
+    #: The signed-in administrator's password: a code decides who signs up.
+    password: str | None = Field(None, max_length=1024)
+
+
+class CreateJoinCodeResponse(JoinCode):
+    """The new code. ``code`` is stored only as a hash and never returned again."""
+
+    code: str
+
+
+class JoinCodeAccount(BaseModel):  # type: ignore[no-any-unimported]
+    """An account made with a join code."""
+
+    user_id: str
+    redeemed_at: datetime
+    email: str | None = None
+    user_name: str | None = None
+    status: str
+    email_verified: bool
+
+
+class ListJoinCodeAccountsResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """List response for ``GET /admin/join-codes/{code_id}/accounts``."""
+
+    accounts: list[JoinCodeAccount]
 
 
 # ---------------------------------------------------------------------------

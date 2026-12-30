@@ -5,6 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 
 from serving.audit import AuditActor, AuditTarget
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+    resolve_readonly_routing_snapshot,
+)
 from serving.schemas_admin import (
     ListModelConcurrencyResponse,
     ModelConcurrencyItem,
@@ -47,23 +52,33 @@ async def list_model_concurrency(
     exempt_ids = {row["model_id"] for row in exemption_rows}
     models: list[ModelConcurrencyItem] = []
 
-    for model_id in sorted(services.router.routes):
-        route = services.router.routes[model_id]
-        if not is_canonical_model(model_id, route):
-            continue
+    snapshot = resolve_readonly_routing_snapshot(services, getattr(services, "router", None))
+    if snapshot is not None:
+        for model_id in sorted(snapshot.models):
+            view = snapshot.models[model_id]
+            if view.model_type == "embedding" and not view.has_embedding_adapter:
+                continue
+            if view.model_type != "embedding" and not view.active_endpoints:
+                continue
+            models.append(ModelConcurrencyItem(model_id=model_id, exempt=model_id in exempt_ids))
+    else:
+        for model_id in sorted(services.router.routes):
+            route = services.router.routes[model_id]
+            if not is_canonical_model(model_id, route):
+                continue
 
-        models.append(
-            ModelConcurrencyItem(
-                model_id=model_id,
-                exempt=model_id in exempt_ids,
+            models.append(
+                ModelConcurrencyItem(
+                    model_id=model_id,
+                    exempt=model_id in exempt_ids,
+                )
             )
-        )
 
-    existing = {m.model_id for m in models}
-    for cid in _canonical_embedding_ids(services):
-        if cid not in existing:
-            models.append(ModelConcurrencyItem(model_id=cid, exempt=cid in exempt_ids))
-    models.sort(key=lambda m: m.model_id)
+        existing = {m.model_id for m in models}
+        for cid in _canonical_embedding_ids(services):
+            if cid not in existing:
+                models.append(ModelConcurrencyItem(model_id=cid, exempt=cid in exempt_ids))
+        models.sort(key=lambda m: m.model_id)
 
     return ListModelConcurrencyResponse(models=models)
 
@@ -82,11 +97,28 @@ async def update_model_concurrency(
         raise HTTPException(status_code=500, detail="Database not configured")
 
     async with model_router_transition_lock(services, model_id):
-        route = services.router.routes.get(model_id)
-        is_chat = route is not None and is_canonical_model(model_id, route)
-        is_embedding = model_id in set(_canonical_embedding_ids(services))
-        if not (is_chat or is_embedding):
-            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+        active_table = resolve_active_live_routing_table(
+            services, getattr(services, "router", None)
+        )
+        if active_table is not None:
+            view = resolve_readonly_model_view(services, model_id, live_table=active_table)
+            is_known = (
+                view is not None
+                and view.model_id == model_id
+                and (
+                    view.has_embedding_adapter
+                    if view.model_type == "embedding"
+                    else bool(view.active_endpoints)
+                )
+            )
+            if not is_known:
+                raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+        else:
+            route = services.router.routes.get(model_id)
+            is_chat = route is not None and is_canonical_model(model_id, route)
+            is_embedding = model_id in set(_canonical_embedding_ids(services))
+            if not (is_chat or is_embedding):
+                raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
         old_row = await op_store.get_model_concurrency_exemption(model_id)
         old_exempt = old_row is not None

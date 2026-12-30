@@ -56,9 +56,10 @@ def test_each_filter_names_itself(filters, features, reason):
     assert rejection(filters, _features(**features)) == reason
 
 
-def test_consent_must_come_at_or_before_the_request():
+def test_consent_must_come_at_or_before_the_request(consent_policy):
     only = ExperimentFilters(research_consent_only=True)
     assert rejection(only, _features()) == "research_consent"
+    assert rejection(only, _features(user_id=None, research_consent_at=NOW)) == "research_consent"
     assert rejection(only, _features(research_consent_at=NOW + timedelta(seconds=1))) == (
         "research_consent"
     )
@@ -71,9 +72,8 @@ def test_consent_must_come_at_or_before_the_request():
 def test_prompt_chars_reads_each_surface_from_its_body():
     chat = {"messages": [{"role": "user", "content": "hello"}]}
     assert prompt_chars("chat", chat) == 5
-    # /completion sends messages, /v1/completions a prompt.
+    # The completions surface is /completion, which sends messages.
     assert prompt_chars("completions", chat) == 5
-    assert prompt_chars("completions", {"prompt": "four"}) == 4
     assert prompt_chars("completions", {}) == 0
     responses = {
         "instructions": "be brief",
@@ -110,7 +110,6 @@ def test_prompt_chars_reads_each_surface_from_its_body():
         (1, True),
         # A value the request schema refuses asks for nothing: the request is refused.
         ("maybe", False),
-        ({"a": 1}, False),
     ],
 )
 def test_the_stream_flag_is_read_as_the_request_schema_reads_it(value, stream):

@@ -17,23 +17,22 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 from serving.http import (
     AsyncHTTPClient,
+    SentKeyMask,
     UpstreamPayloadTooLarge,
     read_error_text,
     stream_timeout,
     upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
-from serving.stream import done_sentinel, new_completion_id
+from serving.stream import StreamChunk, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
-from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
 if TYPE_CHECKING:
@@ -43,24 +42,42 @@ if TYPE_CHECKING:
 from .anthropic_translator import extract_anthropic_usage_from_event
 from .base import BaseAdapter
 from .claude_format import (
-    ToolCallAccumulator,
-    build_final_usage,
+    ClaudeChatStreamState,
+    chat_fields,
     convert_messages,
-    convert_stop,
-    convert_tool_choice,
-    convert_tools,
-    extract_system,
-    handle_stream_event,
-    is_output_event,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
+    stream_error,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s, idle_bounded
-from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
+from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
+from .upstream_limiter import (
+    UpstreamSlot,
+    refusal_status,
+    refusal_text,
+    single_key_upstream_slot,
+)
 
-logger = get_logger(__name__)
+
+class UnconfirmedStreamStart(bytes):
+    """First bytes of a native response that did not declare an SSE media type."""
+
+    __slots__ = ()
+
+
+def _declares_event_stream(resp: Any) -> bool:
+    """Return whether *resp* declares an SSE ``text/event-stream`` media type."""
+    content_type = getattr(resp, "content_type", None)
+    if isinstance(content_type, str):
+        return content_type.lower() == "text/event-stream"
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        for key in ("Content-Type", "content-type"):
+            raw = headers.get(key)
+            if isinstance(raw, str):
+                return raw.split(";", 1)[0].strip().lower() == "text/event-stream"
+    return False
 
 
 def _feed(parser: SSEParser, raw: bytes) -> list[SSEMessage]:
@@ -181,6 +198,52 @@ _NON_USAGE_EVENTS = frozenset(
         "error",
     }
 )
+
+
+#: The events an answer is made of. Anything else in the stream may be an error:
+#: an ``error`` event, one without a name, or a body that is no event stream.
+_ANSWER_EVENTS = (
+    "content_block_delta",
+    "content_block_start",
+    "content_block_stop",
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "ping",
+)
+_ANSWER_EVENT_STARTS = tuple(f"event: {name}\n" for name in _ANSWER_EVENTS)
+
+
+def _may_hold_an_error(messages: list[SSEMessage], unfinished: str) -> bool:
+    """Return whether a read may hold an error, told by the names of its events alone.
+
+    ``messages`` are the events the read ended, ``unfinished`` is the start of
+    the one still arriving.
+    """
+    if any(message.event not in _ANSWER_EVENTS for message in messages):
+        return True
+    return bool(unfinished) and not any(
+        start.startswith(unfinished[: len(start)]) for start in _ANSWER_EVENT_STARTS
+    )
+
+
+def _error_status(message: SSEMessage) -> int | None:
+    """Return the status one passthrough event counts as for the slot, or None if no error.
+
+    An error's own (:func:`stream_error`), as the limiter reads it
+    (:func:`refusal_status`).
+    """
+    if not message.data or message.event in _ANSWER_EVENTS:
+        return None
+    for payload in (message.data, *_data_lines(message)):
+        try:
+            event = json.loads(payload)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            status = getattr(stream_error(event.get("error")), "status", 0)
+            return refusal_status(status, refusal_text(event))
+    return None
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
@@ -447,6 +510,9 @@ _FREE_BETA = re.compile(
 #: A ``cache_control`` key there is data, not a marker, so :func:`_objects`
 #: does not read them.
 _DATA_KEYS = frozenset({"input_schema", "input_examples"})
+#: And in a chat-completions request: a function's schema, and a call's
+#: arguments when a client sends them as an object.
+_CHAT_DATA_KEYS = _DATA_KEYS | {"parameters", "arguments"}
 #: A name a refusal shows as sent: letters, digits, ``_`` and ``-`` only, as in
 #: every field, key and beta the API names, and short. Any other text of the
 #: caller's is shown escaped and cut (:func:`echoed_value`).
@@ -461,13 +527,15 @@ _Path = tuple[Any, str | int]
 
 
 class ServerToolRefused(aiohttp.ClientResponseError):
-    """A native request for provider-side work the gateway cannot bill.
+    """A request for provider-side work the gateway cannot bill.
 
     A server tool, or an option the provider bills outside or above the token
-    counts billing reads (:func:`refuse_unbilled_work`). A 400 raised before
-    anything is sent upstream: a ``ClientResponseError`` so ``/v1/messages``
-    answers ``invalid_request_error`` with its message, and the endpoint's
-    breaker exempts it as the caller's request, as for any 4xx.
+    counts billing reads (:func:`refuse_unbilled_work`; of a chat request, a
+    cache lifetime: :func:`refuse_long_chat_cache_lifetime`). A 400 raised
+    before anything is sent upstream: a ``ClientResponseError`` so
+    ``/v1/messages`` answers ``invalid_request_error`` with its message, the
+    chat surfaces 400 with it, and the endpoint's breaker exempts it as the
+    caller's request, as for any 4xx.
     """
 
     def __init__(self, message: str) -> None:
@@ -595,17 +663,18 @@ def _dotted(path: _Path | None) -> str:
     return f"{dotted[:kept]}…{dotted[-kept:]}"
 
 
-def _objects(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
+def _objects(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> Iterator[tuple[_Path, dict[str, Any]]]:
     """Yield ``(path, object)`` for every JSON object in ``system``, ``tools`` and ``messages``.
 
     Every object at any depth, in the order the request lists them: a system
     block, a tool, a message and its content blocks, and whatever a block holds
     -- a tool result's or search result's content, a web fetch result and its
     document, a document's source, the tool a ``tool_addition`` adds. What a
-    tool holds of the caller's own (:data:`_DATA_KEYS`) and a tool call's
-    ``input`` are not read. Walked with a stack, and each path links to its
-    parent's, so neither the depth nor the size of a request makes the walk
-    more than linear.
+    tool holds of the caller's own (*data_keys*) and a tool call's ``input``
+    are not read. Walked with a stack, and each path links to its parent's, so
+    neither the depth nor the size of a request makes the walk more than linear.
     """
     pending: list[tuple[_Path, Any]] = [
         ((None, field), body[field])
@@ -622,7 +691,7 @@ def _objects(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, Any]]]:
                 ((path, key), item)
                 for key, item in value.items()
                 if isinstance(item, (dict, list))
-                and key not in _DATA_KEYS
+                and key not in data_keys
                 and not (calls_a_tool and key == "input")
             ]
         else:
@@ -676,19 +745,23 @@ def _tool_definitions(body: dict[str, Any]) -> Iterator[tuple[_Path, dict[str, A
         )
 
 
-def _cache_markers(body: dict[str, Any]) -> Iterator[tuple[_Path, Any]]:
+def _cache_markers(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> Iterator[tuple[_Path, Any]]:
     """Yield ``(path, cache_control)`` for every cache marker *body* carries, in order.
 
     The top-level marker, then each one on an object :func:`_objects` walks.
     """
     if body.get("cache_control") is not None:
         yield (None, "cache_control"), body["cache_control"]
-    for path, found in _objects(body):
+    for path, found in _objects(body, data_keys):
         if found.get("cache_control") is not None:
             yield (path, "cache_control"), found["cache_control"]
 
 
-def long_cache_lifetime(body: dict[str, Any]) -> tuple[str, Any] | None:
+def long_cache_lifetime(
+    body: dict[str, Any], data_keys: frozenset[str] = _DATA_KEYS
+) -> tuple[str, Any] | None:
     """The first cache marker in *body* asking for a lifetime other than five minutes.
 
     Returned as ``(path, ttl)``, the path naming the marker as a refusal does
@@ -696,11 +769,34 @@ def long_cache_lifetime(body: dict[str, Any]) -> tuple[str, Any] | None:
     marker keeps the default five minutes, the only lifetime
     ``input_cache_writes`` prices.
     """
-    for path, marker in _cache_markers(body):
+    for path, marker in _cache_markers(body, data_keys):
         ttl = marker.get("ttl") if isinstance(marker, dict) else None
         if ttl is not None and ttl != _PRICED_CACHE_TTL:
             return _dotted(path), ttl
     return None
+
+
+def _lifetime_refused(where: str, ttl: Any) -> ServerToolRefused:
+    """A refusal of *ttl*, the lifetime the cache marker at the path *where* asks for."""
+    return ServerToolRefused(
+        f"`{where}.ttl` {echoed_value(ttl)} is not available through this gateway, "
+        "which bills cache writes at the five-minute rate only. Leave `ttl` out for "
+        "the default five minutes."
+    )
+
+
+def refuse_long_chat_cache_lifetime(sent: dict[str, Any], asked: dict[str, Any]) -> None:
+    """Raise :class:`ServerToolRefused` for a chat request's marker of another lifetime.
+
+    What :func:`_refuse_cache_markers` does for a Messages request, for a route
+    that sends a chat request's ``messages`` and ``tools`` on, and for the
+    lifetime alone: the rest of a marker is the provider's to read. *sent* is
+    what goes upstream, without the markers the route drops. *asked* is the
+    request as the caller sent it, where the refusal says the marker is.
+    """
+    found = long_cache_lifetime(sent, _CHAT_DATA_KEYS)
+    if found is not None:
+        raise _lifetime_refused(*(long_cache_lifetime(asked, _CHAT_DATA_KEYS) or found))
 
 
 def _refuse_cache_markers(body: dict[str, Any]) -> None:
@@ -728,11 +824,7 @@ def _refuse_cache_markers(body: dict[str, Any]) -> None:
             )
         ttl = marker.get("ttl")
         if ttl is not None and ttl != _PRICED_CACHE_TTL:
-            raise ServerToolRefused(
-                f"`{where}.ttl` {echoed_value(ttl)} is not available through this gateway, "
-                "which bills cache writes at the five-minute rate only. Leave `ttl` out for "
-                "the default five minutes."
-            )
+            raise _lifetime_refused(where, ttl)
         scope = marker.get("scope")
         if scope is not None and scope != _CACHE_SCOPE:
             raise ServerToolRefused(
@@ -982,34 +1074,12 @@ class AnthropicAdapter(BaseAdapter):
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            "max_tokens": validated.get("max_tokens", self.config.max_output_length),
+            **chat_fields(self.config, messages, params, validated),
         }
-
-        sys_text = params.get("system") or extract_system(messages)
-        if sys_text:
-            payload["system"] = sys_text
-
-        for k in ("temperature", "top_p"):
-            if k in validated:
-                payload[k] = validated[k]
-
-        # top_k is never emitted by validate_params -- read the raw params
-        # (same as openai_compat's supported-params passthrough).
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated:
-            payload["stop_sequences"] = convert_stop(validated["stop"])
-
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-                if params.get("tool_choice") is not None:
-                    convert_tool_choice(params["tool_choice"], payload)
 
         http = AsyncHTTPClient.shared()
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             upstream = await http.json_post(
                 self._upstream_url(),
                 json=payload,
@@ -1019,7 +1089,7 @@ class AnthropicAdapter(BaseAdapter):
 
         # Translate Anthropic response -> OpenAI Chat Completion shape.
         text, tool_calls = parse_response_content(upstream.get("content", []))
-        usage = parse_usage(upstream.get("usage", {}))
+        usage = reply_usage(upstream, messages, payload.get("tools"))
         finish_reason = map_stop_reason(upstream.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -1032,13 +1102,13 @@ class AnthropicAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
         Translates OpenAI-format input to Anthropic SSE upstream format and
         converts Anthropic SSE events to OpenAI-compatible delta chunks.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
@@ -1047,131 +1117,60 @@ class AnthropicAdapter(BaseAdapter):
         payload: dict[str, Any] = {
             "model": self._upstream_model(),
             "messages": convert_messages(await self._inline_remote_media(messages)),
-            "max_tokens": validated.get("max_tokens", self.config.max_output_length),
+            **chat_fields(self.config, messages, params, validated),
             "stream": True,
         }
 
-        sys_text = params.get("system") or extract_system(messages)
-        if sys_text:
-            payload["system"] = sys_text
-
-        for k in ("temperature", "top_p"):
-            if k in validated:
-                payload[k] = validated[k]
-
-        # top_k is never emitted by validate_params -- read the raw params, as
-        # chat_completion does.
-        if "top_k" in params and "top_k" in self.config.supported_params:
-            payload["top_k"] = params["top_k"]
-
-        if "stop" in validated:
-            payload["stop_sequences"] = convert_stop(validated["stop"])
-
-        if params.get("tools") and self.config.supports_tools:
-            converted_tools = convert_tools(params["tools"])
-            if converted_tools:
-                payload["tools"] = converted_tools
-                if params.get("tool_choice") is not None:
-                    convert_tool_choice(params["tool_choice"], payload)
-
         # What thinking this stream leaves out may cost: the max_tokens sent.
-        output_cap = dispatched_output_cap(
-            payload, "max_tokens", route_limit=self.config.max_output_length
+        state = ClaudeChatStreamState(
+            output_cap=dispatched_output_cap(
+                payload, "max_tokens", route_limit=self.config.max_output_length
+            )
         )
         http = AsyncHTTPClient.shared()
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
         timeout = stream_timeout()
-        accum = ToolCallAccumulator()
-
-        input_tokens = 0
-        output_tokens = 0
-        cache_read_input_tokens = 0
-        cache_creation_input_tokens = 0
-        cache_read_reported = False
-        finish_reason = "stop"
-        saw_output = False
+        headers = self._upstream_headers(streaming=True)
 
         # The slot is chained onto the response context manager so it is held for
         # the whole body iteration below — a generation in flight, not just an
         # open response — and released on every exit, client disconnect included.
-        async with (
-            self._upstream_slot() as slot,
-            session.post(
+        async with self._upstream_slot() as slot:
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
+            async with session.post(
                 self._upstream_url(),
                 json=payload,
-                headers=self._upstream_headers(streaming=True),
+                headers=headers,
                 timeout=timeout,
-            ) as resp,
+            ) as resp:
+                if resp.status >= 400:
+                    raise upstream_status_error(resp, await read_error_text(resp))
+                # The clock wraps the parsed events, so a ping counts as a sign of life.
+                async for message in idle_bounded(
+                    _sse_events(resp.content.iter_any()), self.config
+                ):
+                    for data in _data_lines(message):
+                        if data == "[DONE]":
+                            state.mark_done()
+                            continue
+                        try:
+                            evt = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+
+                        result = state.handle_event(evt, slot=slot, headers=headers)
+                        if result.text_delta:
+                            yield self.format_stream_chunk(
+                                result.text_delta, self.config.id, completion_id=completion_id
+                            )
+
+                state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
+
+        for chunk in state.final_chunks(
+            self, completion_id=completion_id, messages=messages, tools=payload.get("tools")
         ):
-            if resp.status >= 400:
-                raise upstream_status_error(resp, await read_error_text(resp))
-            # The clock wraps the parsed events, so a ping counts as a sign of life.
-            async for message in idle_bounded(_sse_events(resp.content.iter_any()), self.config):
-                for payload in _data_lines(message):
-                    try:
-                        evt = json.loads(payload)
-                    except json.JSONDecodeError:
-                        continue
-
-                    # Before the handler keeps a tool call's JSON back: a
-                    # router waiting on a first token must hear it now.
-                    if not saw_output and is_output_event(evt):
-                        saw_output = True
-                        report_first_token(slot)
-
-                    result = handle_stream_event(evt, accum)
-
-                    if result.hidden_reasoning:
-                        report_hidden_reasoning(output_cap)
-                    if result.input_tokens:
-                        input_tokens = result.input_tokens
-                    if result.output_tokens:
-                        output_tokens = result.output_tokens
-                    if result.cache_read_tokens:
-                        cache_read_input_tokens = result.cache_read_tokens
-                    if result.cache_read_reported:
-                        cache_read_reported = True
-                    if result.cache_write_tokens:
-                        cache_creation_input_tokens = result.cache_write_tokens
-
-                    if result.text_delta:
-                        yield self.format_stream_chunk(
-                            result.text_delta, self.config.id, completion_id=completion_id
-                        )
-
-                    if result.finish_reason:
-                        finish_reason = result.finish_reason
-
-        # Always emit final usage chunk and [DONE] after upstream closes,
-        # even if message_stop was never received (truncated upstream).
-        completed_tools = accum.get_completed(finish_reason)
-        if completed_tools:
-            yield self.format_tool_chunk(completed_tools, self.config.id)
-            # Do NOT override a "length" finish: a tool call truncated at
-            # max_tokens must stay "length" so the client sees max_tokens
-            # (truncated/unparseable arguments) rather than a spuriously
-            # complete tool call (same policy as openai_compat).
-            if finish_reason in (None, "", "stop"):
-                finish_reason = "tool_calls"
-
-        usage_obj = build_final_usage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_reported=cache_read_reported,
-        )
-        final_chunk: dict[str, Any] = {
-            "id": f"chatcmpl-{int(time.time() * 1000)}",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.config.id,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": usage_obj,
-        }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
-        yield done_sentinel()
+            yield chunk
 
     # ------------------------------------------------------------------
     # Anthropic-format northbound -> identity passthrough
@@ -1203,6 +1202,7 @@ class AnthropicAdapter(BaseAdapter):
 
         http = AsyncHTTPClient.shared()
         async with self._upstream_slot():
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
             return await http.json_post(
                 self._upstream_url(),
                 json=forward,
@@ -1220,7 +1220,8 @@ class AnthropicAdapter(BaseAdapter):
     ) -> AsyncGenerator[bytes, None]:
         """Anthropic-format streaming identity passthrough.
 
-        Forwards raw upstream SSE bytes to the caller and accumulates the
+        Forwards raw upstream SSE bytes to the caller, an error without the
+        request's own key (``SentKeyMask``), and accumulates the
         per-event usage counts into ``usage_sink`` so the router can
         record them in DB logging once the stream completes.
 
@@ -1251,6 +1252,8 @@ class AnthropicAdapter(BaseAdapter):
         session = await http._ensure_session()
         # No total (generation runs as long as it runs), but a bounded connect.
         timeout = stream_timeout()
+        headers = self._upstream_headers(streaming=True, extra_headers=extra_headers)
+        key_mask = SentKeyMask(headers)
 
         usage = {
             "input_tokens": 0,
@@ -1258,44 +1261,59 @@ class AnthropicAdapter(BaseAdapter):
         }
 
         # Slot held for the whole passthrough stream; see stream_chat_completion.
-        async with (
-            self._upstream_slot() as slot,
-            session.post(
+        async with self._upstream_slot() as slot:
+            req_ctx.validate_upstream_send(self, api_key=self.config.api_key)
+            async with session.post(
                 self._upstream_url(),
                 json=forward,
-                headers=self._upstream_headers(streaming=True, extra_headers=extra_headers),
+                headers=headers,
                 timeout=timeout,
-            ) as resp,
-        ):
-            if resp.status >= 400:
-                raise upstream_status_error(resp, await read_error_text(resp))
-            parser = SSEParser()
-            saw_output = False
-            reasoning_reported = False
+            ) as resp:
+                if resp.status >= 400:
+                    raise upstream_status_error(resp, await read_error_text(resp))
+                parser = SSEParser()
+                saw_output = False
+                reasoning_reported = False
 
-            def read(messages: list[SSEMessage]) -> None:
-                # A self-hosted engine behind this route frees its queue's place
-                # for the next request the moment it starts answering.
-                nonlocal saw_output, reasoning_reported
-                if not saw_output and any(_carries_output(message) for message in messages):
-                    saw_output = True
-                    report_first_token(slot)
-                for message in messages:
-                    _count_usage(message, usage)
-                    if not reasoning_reported and _opens_reasoning(message):
-                        reasoning_reported = True
-                        report_hidden_reasoning(output_cap)
+                def read(messages: list[SSEMessage]) -> None:
+                    # A self-hosted engine behind this route frees its queue's place
+                    # for the next request the moment it starts answering.
+                    nonlocal saw_output, reasoning_reported
+                    if not saw_output and any(_carries_output(message) for message in messages):
+                        saw_output = True
+                        report_first_token(slot)
+                    for message in messages:
+                        _count_usage(message, usage)
+                        if not reasoning_reported and _opens_reasoning(message):
+                            reasoning_reported = True
+                            report_hidden_reasoning(output_cap)
+                        if (status := _error_status(message)) is not None:
+                            slot.note_error(status)
 
-            async for chunk in resp.content.iter_any():
-                # Read before the bytes go on, not when the caller next pulls:
-                # this generator sleeps at the yield. They go on verbatim.
-                read(_feed(parser, chunk))
-                yield chunk
-            # Clean EOF with the last event left unterminated: complete it for
-            # usage extraction, or this request's output tokens go uncounted.
-            # Only our accounting needs this -- the client already received
-            # those bytes verbatim above, so nothing is added to the wire.
-            read(parser.flush())
+                mark_opening = not _declares_event_stream(resp)
+                async for chunk in resp.content.iter_any():
+                    # Read before the bytes go on, not when the caller next pulls:
+                    # this generator sleeps at the yield. They go on verbatim,
+                    # except for the request's own key in an error.
+                    messages = _feed(parser, chunk)
+                    read(messages)
+                    if _may_hold_an_error(messages, parser.unfinished):
+                        chunk = key_mask.feed(chunk)
+                    else:
+                        chunk = key_mask.flush() + chunk
+                    if chunk:
+                        if mark_opening:
+                            mark_opening = False
+                            yield UnconfirmedStreamStart(chunk)
+                        else:
+                            yield chunk
+                # Clean EOF with the last event left unterminated: complete it for
+                # usage extraction, or this request's output tokens go uncounted.
+                # Only our accounting needs this -- the caller already has those
+                # bytes, so nothing is added to the wire.
+                read(parser.flush())
+                if held := key_mask.flush():
+                    yield UnconfirmedStreamStart(held) if mark_opening else held
 
         if usage_sink is not None:
             usage_sink.update(usage)

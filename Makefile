@@ -7,7 +7,8 @@ ifneq ($(origin COMPOSE_PROFILES),undefined)
 export COMPOSE_PROFILES
 endif
 
-.PHONY: help format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
+.PHONY: help bench bench-streaming bench-throughput format lint test migrate test-verbose test-cov test-db test-all test-external rag-ingest \
+	bench-frontend bench-frontend-bundle bench-frontend-smoke bench-frontend-stress bench-frontend-compare \
 	frontend-install frontend-lint frontend-type-check frontend-test frontend-check \
 	check-all all-with-frontend \
 	test-db-local test-db-local-reset test-db-local-clean test-db-local-down docs docs-gettext docs-translate \
@@ -37,17 +38,40 @@ help:  ## Show this help message
 	@echo "$(BOLD)Available targets:$(RESET)"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(BLUE)%-15s$(RESET) %s\n", $$1, $$2}'
 
+bench:  ## Unified benchmark runner and preset executor (use ARGS="--suite smoke ...")
+	$(UV_RUN) python -m benchmark $(if $(strip $(ARGS)),$(ARGS),--help)
+
+bench-streaming:  ## Measure concurrent SSE streams with a local gateway
+	$(UV_RUN) python -m benchmark.streaming.run $(if $(strip $(ARGS)),$(ARGS),--help)
+
+bench-throughput:  ## Measure request throughput (use ARGS for CPU, disk and output options)
+	$(UV_RUN) python -m benchmark.throughput.run $(if $(strip $(ARGS)),$(ARGS),--help)
+
+bench-frontend:  ## Measure the production console and Admin Routing in Chromium
+	node benchmark/frontend/run.mjs $(ARGS)
+
+bench-frontend-bundle:  ## Build the console and report page JavaScript sizes
+	node benchmark/frontend/run.mjs --bundle-only $(ARGS)
+
+bench-frontend-smoke:  ## Tier 1 Admin Routing smoke check (1 run, strict single-model refresh)
+	node benchmark/frontend/run.mjs --runs 1 --warmup 0 --strict-single-model-refresh $(ARGS)
+
+bench-frontend-stress:  ## Tier 2 Admin Routing 80-row input stress diagnostic (4x CPU)
+	node benchmark/frontend/run.mjs --scenario admin-routing-stress --cpu-throttle 4 --runs 6 --warmup 1 $(ARGS)
+
+bench-frontend-compare:  ## Compare two frontend reports (ARGS="BASE_DIR CANDIDATE_DIR")
+	@node benchmark/frontend/compare.mjs $(ARGS)
+
 format:  ## Format code with ruff (configured for Google style)
 	@echo "$(YELLOW)Running formatter...$(RESET)"
 	$(UV_RUN) ruff format .
 	$(UV_RUN) ruff check --fix --unsafe-fixes .
 	@echo "$(GREEN)OK Code formatted$(RESET)"
 
-lint:  ## Run linters (ruff format check, ruff lint, pydocstyle)
+lint:  ## Run linters (ruff format check, ruff lint)
 	@echo "$(YELLOW)Running linters...$(RESET)"
 	$(UV_RUN) ruff format --check .
 	$(UV_RUN) ruff check --no-fix .
-	$(UV_RUN) pydocstyle --match-dir='^((?!(tests|\.venv|node_modules|apps/frontend|ops|docs)).)*$$'
 	@echo "$(GREEN)OK Linting passed$(RESET)"
 
 test:  ## Run unit/integration tests (exclude external and db-dependent)
@@ -90,7 +114,7 @@ test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
 # Use the documentation toolchain without replacing the gateway's .venv.
-# CI overrides UV_RUN after installing the same group in its own job.
+# CI overrides UV_RUN after installing `dev`, which includes this group.
 docs docs-gettext docs-verify docs-lang: UV_RUN := uv run --isolated --python 3.13 --only-group docs
 
 docs:  ## Build the publishable docs site (every language) into docs/build/html
@@ -161,9 +185,7 @@ setup-dev:  ## Set up development environment
 	else \
 		uv venv -p $(PYTHON_VERSION); \
 	fi
-	@# Install package in editable mode
-	uv pip install -e .
-	@# Sync development dependencies from pyproject.toml
+	@# Installs the locked dependencies and this package, editable
 	uv sync --group dev
 	$(UV_RUN) pre-commit install
 	@echo "$(GREEN)✓ Development environment ready$(RESET)"

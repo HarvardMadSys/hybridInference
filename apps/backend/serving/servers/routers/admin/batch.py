@@ -91,14 +91,24 @@ async def list_batch_model_limits(
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
+    from serving.routing_runtime.view import resolve_readonly_routing_snapshot
+
     default = batch_config().default_model_concurrency
     overrides = await batch_store.list_model_limits()
     stats = await batch_store.model_stats()
-    model_ids = {
-        model_id
-        for model_id, route in services.router.routes.items()
-        if is_canonical_model(model_id, route)
-    }
+    snapshot = resolve_readonly_routing_snapshot(services, getattr(services, "router", None))
+    if snapshot is not None:
+        model_ids = {
+            mid
+            for mid, view in snapshot.models.items()
+            if view.model_type != "embedding" and view.active_endpoints
+        }
+    else:
+        model_ids = {
+            model_id
+            for model_id, route in services.router.routes.items()
+            if is_canonical_model(model_id, route)
+        }
     model_ids.update(overrides, stats)
 
     return ListBatchModelLimitsResponse(
@@ -129,10 +139,27 @@ async def update_batch_model_limit(
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
+    from serving.routing_runtime.view import (
+        resolve_active_live_routing_table,
+        resolve_readonly_model_view,
+    )
+
     new = payload.max_concurrency
     async with model_router_transition_lock(services, model_id):
-        route = services.router.routes.get(model_id)
-        routed = route is not None and is_canonical_model(model_id, route)
+        active_table = resolve_active_live_routing_table(
+            services, getattr(services, "router", None)
+        )
+        if active_table is not None:
+            view = resolve_readonly_model_view(services, model_id, live_table=active_table)
+            routed = (
+                view is not None
+                and view.model_type != "embedding"
+                and view.model_id == model_id
+                and bool(view.active_endpoints)
+            )
+        else:
+            route = services.router.routes.get(model_id)
+            routed = route is not None and is_canonical_model(model_id, route)
         if not routed and new is not None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
         old = (await batch_store.list_model_limits()).get(model_id)
@@ -269,10 +296,9 @@ async def batch_summary(
     return {"users": users, "totals": totals}
 
 
-#: How far back the health view counts the attempts of unfinished batches.
-HEALTH_RECENT_SECONDS = 3600
 #: How recent a worker's heartbeat must be for the health view to list it
-#: idle. Workers publish one every two seconds (the shared interactive load).
+#: idle. An idle worker publishes one about every ten seconds, a busy one every two
+#: (the shared interactive load).
 HEALTH_SEEN_SECONDS = 30.0
 
 #: The statuses a batch item has.
@@ -325,19 +351,17 @@ async def batch_health(
     batch work only on lab machines, which are switched off for it now) and
     ``lab_routes`` (its batch work may run on a lab machine, switched on or
     not).
-    ``workers`` lists the batch workers holding requests or seen lately,
-    ``paused`` the paused batches by reason, and ``recent`` the outcomes of the
-    last hour's attempts of unfinished batches by error code. ``this_worker``
-    is what only the worker of the process answering knows: models it gives no
-    new claims for a while (after failures in a row, or while their upstream
-    queues them for capacity), and those it probes with one request after such
-    a wait. Nothing a request sent or was answered is returned.
+    ``workers`` lists the batch workers holding requests or seen lately, and
+    ``paused`` the paused batches by reason. ``this_worker`` is what only the
+    worker of the process answering knows: models it gives no new claims for a
+    while (after failures in a row, or while their upstream queues them for
+    capacity), and those it probes with one request after such a wait. Nothing
+    a request sent or was answered is returned.
     """
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     cfg = batch_config()
     health = await batch_store.health(
-        recent_seconds=HEALTH_RECENT_SECONDS,
         seen_seconds=HEALTH_SEEN_SECONDS,
         # Interactive load as the workers count it, so `room` is what they see.
         load_ttl_seconds=LOAD_TTL_SECONDS,
@@ -345,8 +369,11 @@ async def batch_health(
     overrides = await batch_store.list_model_limits()
     default = cfg.default_model_concurrency
     interactive = health.pop("interactive")
+    from serving.servers.concurrency import _make_model_view_lookup
+
     router_exec = getattr(services, "router", None)
-    embeddings = getattr(services, "embedding_adapters", None)
+    view_lookup = _make_model_view_lookup(services, router_exec)
+    embeddings = None if view_lookup is not None else getattr(services, "embedding_adapters", None)
     for row in health["models"]:
         override = overrides.get(row["model_id"])
         row["max_concurrency"] = override
@@ -355,7 +382,12 @@ async def batch_health(
         # reads it (BatchScheduler._canonical): an alias's batch work yields to
         # the traffic of the model it names.
         canonical = (
-            canonical_model_id(row["model_id"], router=router_exec, embedding_adapters=embeddings)
+            canonical_model_id(
+                row["model_id"],
+                router=router_exec,
+                embedding_adapters=embeddings,
+                model_view_lookup=view_lookup,
+            )
             or row["model_id"]
         )
         row["interactive"] = int(interactive.get(canonical, 0))
@@ -393,7 +425,6 @@ async def batch_health(
         # Each owner's batch quota by role: how many of their requests one
         # worker runs at a time (0: no cap).
         "role_concurrency": dict(sorted(cfg.role_concurrency.items())),
-        "recent_seconds": HEALTH_RECENT_SECONDS,
         **health,
         "this_worker": scheduler.status_snapshot() if scheduler is not None else None,
     }

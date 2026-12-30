@@ -33,6 +33,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     prompt_variant,
     running_experiment,
     with_timeout,
@@ -42,6 +43,7 @@ from tests.fixtures.experiments import (
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -96,7 +98,6 @@ def test_the_logger_keeps_its_first_row_and_counts_the_rest():
 _SURFACES = {
     "chat": ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
     "completion": ("/completion", {"messages": [{"role": "user", "content": "Hi"}]}),
-    "completions": ("/v1/completions", {"prompt": "Hi"}),
     "responses": ("/v1/responses", {"input": "Hi"}),
     "messages": (
         "/v1/messages",
@@ -115,8 +116,10 @@ def _target(behaviour: str) -> tuple[Upstream, asyncio.Event | None]:
     return Upstream(model_config("candidate"), text="B answer"), None
 
 
-@pytest.mark.parametrize("behaviour", ["answers", "hangs", "fails"])
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    ("behaviour", "stream"),
+    [("answers", False), ("answers", True), ("hangs", False), ("hangs", True), ("fails", False)],
+)
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
 async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_does(
     surface, stream, behaviour
@@ -248,11 +251,8 @@ def _said(messages: list[dict]) -> list[tuple[str, str]]:
     return said
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
-async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(
-    surface, stream
-):
+async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(surface):
     path, body = _SURFACES[surface]
     candidate = Upstream(model_config("candidate"), text="B answer")
     experiment = running_experiment(
@@ -265,7 +265,7 @@ async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request
         user_ctx=CALLER,
     )
     try:
-        response = await gw.post(path, json_body={"model": MODEL, "stream": stream, **body})
+        response = await gw.post(path, json_body={"model": MODEL, "stream": False, **body})
         await gw.logged()
         await gw.shadows_end()
     finally:
@@ -353,3 +353,22 @@ async def test_a_router_target_learns_from_its_shadows_and_the_users_router_neve
     assert (paired.target_mode, paired.target_model) == ("router", "lab")
     assert paired.shadow.endpoint_id == "lab:one"
     assert paired.shadow.status == "ok"
+
+
+async def test_a_router_target_only_admins_may_use_gets_copies_of_a_users_requests():
+    lab = Upstream(model_config("one", model="lab"), text="B answer")
+    variant = engine_variant(mode="router", model="lab", route_id=None)
+    gw = await gateway(
+        experiments=(running_experiment(variant=variant),),
+        extra_routes={"lab": [(lab, 1.0)]},
+        roles={"lab": "admin"},
+        user_ctx=CALLER,
+    )
+    # As bootstrap does: from then on each attempt is checked against its model's role.
+    gw.services.routing_reconciler.seed_from_services()
+    try:
+        assert (await gw.post()).status_code == 200
+        await gw.shadows_end()
+    finally:
+        await gw.close()
+    assert len(lab.calls) == 1

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,21 +9,6 @@ import { Pagination } from './Pagination';
 afterEach(cleanup);
 
 describe('Pagination', () => {
-  it('disables Previous on the first page and enables Next', () => {
-    render(
-      <Pagination
-        page={0}
-        pageSize={50}
-        total={120}
-        count={50}
-        onPageChange={vi.fn()}
-        onPageSizeChange={vi.fn()}
-      />,
-    );
-    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
-  });
-
   it('advances the page when Next is clicked', () => {
     const onPageChange = vi.fn();
     render(

@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -26,7 +25,6 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
-  useBranding: () => ({ appName: 'Test App' }),
   // No accounting section: the console's USD default.
   useSiteConfig: () => ({}),
 }));
@@ -462,18 +460,6 @@ describe('ApiKeyManager with several keys', () => {
 
     expect(push).toHaveBeenCalledWith('/dashboard/keys/hyi-aaaaaaaa');
   });
-
-  it("says that regenerating keeps the key's name, limits and spend", () => {
-    mockKeys([makeItem({ key_prefix: 'hyi-aaaaaaaa', name: 'ci' })]);
-    render(<ApiKeyManager />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for ci' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate' }));
-
-    expect(
-      within(screen.getByRole('dialog')).getByText(/keeps its name, limits and spend/),
-    ).toBeInTheDocument();
-  });
 });
 
 function project(overrides: Partial<Project> = {}): Project {
@@ -487,7 +473,6 @@ function project(overrides: Partial<Project> = {}): Project {
     max_concurrent_requests: null,
     spent_today_usd: 0,
     spent_month_usd: 0,
-    key_count: 0,
     created_at: '2026-11-01T00:00:00Z',
     ...overrides,
   };
@@ -520,7 +505,7 @@ describe('ApiKeyManager and projects', () => {
   });
 
   it('groups keys under their projects once there is more than one', () => {
-    mockProjects([project({ key_count: 1 }), CI]);
+    mockProjects([project(), CI]);
     mockKeys([
       makeItem({ key_prefix: 'hyi-aaaaaaaa', name: 'laptop', project_id: 'proj_default' }),
       makeItem({ key_prefix: 'hyi-bbbbbbbb', name: 'runner', project_id: 'proj_ci' }),
@@ -623,23 +608,5 @@ describe('ApiKeyManager and projects', () => {
     expect(
       screen.queryByRole('button', { name: 'Set limits for Default' }),
     ).not.toBeInTheDocument();
-  });
-
-  it('keeps the revoked keys of an archived project, under their old project name', () => {
-    mockProjects([project(), CI]);
-    mockKeys([
-      makeItem({
-        key_prefix: 'hyi-cccccccc',
-        name: 'old',
-        status: 'revoked',
-        project_id: 'proj_gone',
-        project_name: 'Gone',
-      }),
-    ]);
-    render(<ApiKeyManager />);
-
-    const archived = screen.getByRole('region', { name: 'Archived projects' });
-    expect(within(archived).getByRole('link', { name: 'old' })).toBeInTheDocument();
-    expect(within(archived).getByText('Gone')).toBeInTheDocument();
   });
 });

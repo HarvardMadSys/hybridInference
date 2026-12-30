@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from typing import TYPE_CHECKING
@@ -15,6 +16,8 @@ from serving.utils.logging import _QUIET_PATHS, _QUIET_WHEN_OK_PATHS, get_logger
 from serving.utils.request_ip import get_client_ip_info
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = get_logger(__name__)
@@ -58,6 +61,8 @@ def loggable(value: str | None, max_chars: int = MAX_LOGGED_VALUE_CHARS) -> str 
     """
     if value is None:
         return None
+    if len(value) <= max_chars and value.isprintable():
+        return value
     clipped = value[:max_chars]
     if not clipped.isprintable():
         clipped = "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in clipped)
@@ -84,8 +89,8 @@ def loggable_url(value: str | None) -> str | None:
         parts = urlsplit(value)
     except ValueError:
         # Not a URL Python can split (an unbalanced IPv6 bracket): keep only
-        # what precedes a query or a fragment.
-        return loggable(re.split(r"[?#]", value, maxsplit=1)[0])
+        # what follows a login and precedes a query or a fragment.
+        return loggable(re.split(r"[?#]", value, maxsplit=1)[0].rpartition("@")[2])
     host = parts.netloc.rpartition("@")[2]
     prefix = f"{parts.scheme}://{host}" if parts.scheme and host else ""
     return loggable(prefix + parts.path)
@@ -103,16 +108,15 @@ class RequestLogMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request = Request(scope)
         start = time.perf_counter()
         status_code = 500
         exc_to_raise: Exception | None = None
 
-        async def send_wrapper(message: dict) -> None:
+        def send_wrapper(message: dict) -> Awaitable[None]:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = message.get("status", 500)
-            await send(message)
+            return send(message)
 
         try:
             await self.app(scope, receive, send_wrapper)
@@ -125,49 +129,8 @@ class RequestLogMiddleware:
             else:
                 status_code = 500
 
-        duration_ms = int((time.perf_counter() - start) * 1000)
         ctx = req_ctx.get()
-        ip_info = get_client_ip_info(request)
-        remote_ip = ip_info.client_ip
-        user_agent = request.headers.get("user-agent")
-        host = request.headers.get("host")
-        origin = request.headers.get("origin")
-        referer = request.headers.get("referer")
-        request_id = ctx.get("request_id")
-        canonical_session_id = request.headers.get("X-Session-ID")
-
-        # Every value a client chooses is cut and escaped (``loggable``).
-        log_extra = {
-            "method": loggable(request.method),
-            "path": loggable(request.url.path, MAX_LOGGED_PATH_CHARS),
-            "status_code": status_code,
-            "duration_ms": duration_ms,
-            # Proxy discovery runs outside this middleware, so it is not part
-            # of duration_ms; reported separately, None when it did not run.
-            "proxy_discovery_ms": proxy_discovery_ms(request),
-            "model": loggable(ctx.get("model")),
-            "provider": ctx.get(req_ctx.PROVIDER),
-            "remote_ip": remote_ip,
-            "peer_ip": ip_info.peer_ip,
-            "ip_source": ip_info.source,
-            "ip_resolved": ip_info.resolved,
-            "trusted_forwarded_headers": ip_info.trusted_forwarded_headers,
-            "trusted_cloudflare_headers": ip_info.trusted_cloudflare_headers,
-            "x_forwarded_for": loggable(ip_info.x_forwarded_for),
-            "x_real_ip": loggable(ip_info.x_real_ip),
-            "cf_connecting_ip": loggable(ip_info.cf_connecting_ip),
-            "cf_connecting_ipv6": loggable(ip_info.cf_connecting_ipv6),
-            "user_agent": loggable(user_agent),
-            "host": loggable(host),
-            "origin": loggable_url(origin),
-            "referer": loggable_url(referer),
-            "request_id": loggable(request_id),
-            "session_id": loggable(canonical_session_id),
-            # Gateway-generated client-error tag (e.g. model-not-found), set by the
-            # handler via req_ctx so failure-rate alerts can exclude user-driven 404s.
-            "client_error_kind": ctx.get(req_ctx.CLIENT_ERROR_KIND),
-        }
-        path = request.url.path
+        path = scope.get("path", "")
         # A path whose callers post every second (OpenInfra's reporters) logs a
         # successful request at DEBUG, as uvicorn's access log leaves it out
         # (``_QuietPathFilter``); a refusal or a failure keeps its level.
@@ -192,15 +155,75 @@ class RequestLogMiddleware:
         is_auth_challenge = status_code == 401 and not ctx.get(req_ctx.PROVIDER)
 
         if exc_to_raise:
-            log_extra["error"] = loggable(str(exc_to_raise), MAX_LOGGED_PATH_CHARS)
-            log_extra["error_type"] = type(exc_to_raise).__name__
-            logger.error("http_request", extra=log_extra)
+            log_level = logging.ERROR
         elif is_quiet_path or is_synthetic_probe or is_auth_challenge:
-            logger.debug("http_request", extra=log_extra)
+            log_level = logging.DEBUG
         else:
-            logger.info("http_request", extra=log_extra)
+            log_level = logging.INFO
 
-        if logger.isEnabledFor(10):
+        debug_enabled = logger.isEnabledFor(logging.DEBUG)
+        request: Request | None = None
+        if logger.isEnabledFor(log_level):
+            duration_ms = int((time.perf_counter() - start) * 1000)
+            request = Request(scope)
+            ip_info = get_client_ip_info(request)
+            user_agent: str | None = None
+            host: str | None = None
+            origin: str | None = None
+            referer: str | None = None
+            canonical_session_id: str | None = None
+            for raw_name, raw_value in scope.get("headers") or ():
+                if raw_name == b"user-agent" and user_agent is None:
+                    user_agent = raw_value.decode("latin-1")
+                elif raw_name == b"host" and host is None:
+                    host = raw_value.decode("latin-1")
+                elif raw_name == b"origin" and origin is None:
+                    origin = raw_value.decode("latin-1")
+                elif raw_name == b"referer" and referer is None:
+                    referer = raw_value.decode("latin-1")
+                elif raw_name == b"x-session-id" and canonical_session_id is None:
+                    canonical_session_id = raw_value.decode("latin-1")
+            request_id = ctx.get("request_id")
+
+            # Every value a client chooses is cut and escaped (``loggable``).
+            log_extra = {
+                "method": loggable(scope.get("method")),
+                "path": loggable(path, MAX_LOGGED_PATH_CHARS),
+                "status_code": status_code,
+                "duration_ms": duration_ms,
+                # Proxy discovery runs outside this middleware, so it is not part
+                # of duration_ms; reported separately, None when it did not run.
+                "proxy_discovery_ms": proxy_discovery_ms(request),
+                "model": loggable(ctx.get("model")),
+                "provider": ctx.get(req_ctx.PROVIDER),
+                "remote_ip": ip_info.client_ip,
+                "peer_ip": ip_info.peer_ip,
+                "ip_source": ip_info.source,
+                "ip_resolved": ip_info.resolved,
+                "trusted_forwarded_headers": ip_info.trusted_forwarded_headers,
+                "trusted_cloudflare_headers": ip_info.trusted_cloudflare_headers,
+                "x_forwarded_for": loggable(ip_info.x_forwarded_for),
+                "x_real_ip": loggable(ip_info.x_real_ip),
+                "cf_connecting_ip": loggable(ip_info.cf_connecting_ip),
+                "cf_connecting_ipv6": loggable(ip_info.cf_connecting_ipv6),
+                "user_agent": loggable(user_agent),
+                "host": loggable(host),
+                "origin": loggable_url(origin),
+                "referer": loggable_url(referer),
+                "request_id": loggable(request_id),
+                "session_id": loggable(canonical_session_id),
+                # Gateway-generated client-error tag (e.g. model-not-found), set by the
+                # handler via req_ctx so failure-rate alerts can exclude user-driven 404s.
+                "client_error_kind": ctx.get(req_ctx.CLIENT_ERROR_KIND),
+            }
+            if exc_to_raise:
+                log_extra["error"] = loggable(str(exc_to_raise), MAX_LOGGED_PATH_CHARS)
+                log_extra["error_type"] = type(exc_to_raise).__name__
+            logger.log(log_level, "http_request", extra=log_extra)
+
+        if debug_enabled:
+            if request is None:
+                request = Request(scope)
             masked_headers: dict[str, str] = {}
             for k, v in request.headers.items():
                 if _is_masked(k):

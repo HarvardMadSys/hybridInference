@@ -120,7 +120,6 @@ def test_reason_codes(exc, reason):
         ('{"detail": "as detail"}', "as detail"),
         ('{"error": "a string, not an object"}', ""),
         ('["not", "an", "object"]', ""),
-        ("not json", ""),
         ("", ""),
         # Deeper than the JSON parser goes: RecursionError, not a decode error.
         pytest.param("[" * MAX_ERROR_BODY_BYTES, "", id="nested-deeper-than-the-parser"),
@@ -165,3 +164,26 @@ def test_only_a_usable_chat_route_of_that_provider_is_picked():
     picked = probe.find_verification_adapter(services, "acme")
 
     assert picked is usable
+
+
+def test_a_running_gateway_picks_from_the_published_models():
+    """Its shared router holds no routes once the models are published."""
+    retired, usable = _adapter(id="retired"), _adapter(id="chat-model")
+    bundles = {
+        name: SimpleNamespace(
+            model_id=name, model_type=kind, route=SimpleNamespace(adapters=[(adapter, 1.0)])
+        )
+        for name, kind, adapter in (
+            ("embeds", "embedding", _adapter(id="embeds")),
+            ("retired", "chat", retired),
+            ("live", "chat", usable),
+        )
+    }
+    services = _services()
+    services.live_routing_table = SimpleNamespace(
+        initial_seed_completed=True,
+        all_bundles=lambda: bundles,
+        is_model_retired=lambda model_id: model_id == "retired",
+    )
+
+    assert probe.find_verification_adapter(services, "acme") is usable

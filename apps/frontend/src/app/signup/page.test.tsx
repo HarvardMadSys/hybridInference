@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import { consentTerms } from '@/test-utils/consent';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -30,12 +31,18 @@ const CONSENT_CHECKBOXES = [
 ] as const;
 const RESEARCH_CONSENT_CHECKBOXES = [
   ...CONSENT_CHECKBOXES,
-  /i consent to participate in this research/i,
-  /i understand and consent to the sharing and possible public release/i,
+  /i agree to join the study/i,
+  /i agree to publication/i,
 ] as const;
 
 const RESEARCH_CONFIG = {
+  consentTerms,
   ...buildTimeSiteConfig,
+  branding: {
+    ...buildTimeSiteConfig.branding,
+    appName: 'Study Lab',
+    contactEmail: 'team@example.org',
+  },
   features: { ...buildTimeSiteConfig.features, researchConsent: true },
 };
 
@@ -94,12 +101,6 @@ async function submitSignup(response: SignupResponse): Promise<void> {
 }
 
 describe('SignupPage', () => {
-  it('keeps the login link after consent in classic mode', () => {
-    render(<SignupPage />);
-    completeConsentStep();
-    expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
-  });
-
   afterEach(() => {
     cleanup();
     mockedSignup.mockReset();
@@ -137,12 +138,13 @@ describe('SignupPage', () => {
       for (const name of RESEARCH_CONSENT_CHECKBOXES) {
         expect(screen.getByRole('checkbox', { name })).not.toBeChecked();
       }
-      expect(
-        screen.getByText(/is an experimental research service\. please read and confirm/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText('Review the terms of Study Lab')).toBeInTheDocument();
+      expect(screen.getByText(/please review the extra items for/i)).toBeInTheDocument();
       const terms = screen.getByRole('region', { name: 'Terms of Service' });
-      expect(terms).toHaveTextContent(/is an experimental research service that provides/i);
-      expect(terms).toHaveTextContent(/may be published or open-sourced/i);
+      expect(terms).toHaveTextContent(/is an example service/i);
+      expect(terms).toHaveTextContent('Study Lab data use. Questions go to team@example.org.');
+      expect(terms).toHaveTextContent(/Example publication policy/i);
+      expect(screen.getByText('Contact team@example.org.')).toBeInTheDocument();
     });
 
     it('links back to sign-in exactly once', () => {
@@ -164,15 +166,6 @@ describe('SignupPage', () => {
       expect(link).toHaveAttribute('target', '_blank');
     });
 
-    it('embeds the Terms of Service text in a scrollable region', () => {
-      render(<SignupPage />);
-
-      const region = screen.getByRole('region', { name: 'Terms of Service' });
-      expect(region).toBeInTheDocument();
-      expect(screen.getByRole('heading', { name: /logging and data use/i })).toBeInTheDocument();
-      expect(screen.getByText(/you must be at least 18 years old/i)).toBeInTheDocument();
-    });
-
     it('disables the Terms checkbox until the terms are scrolled to the bottom', () => {
       render(<SignupPage />);
       const checkbox = screen.getByRole('checkbox', { name: /i agree to the terms of service/i });
@@ -186,15 +179,8 @@ describe('SignupPage', () => {
       scrollTermsTo(1);
       expect(checkbox).toBeEnabled();
       expect(screen.queryByText(/scroll to the end of the terms/i)).not.toBeInTheDocument();
-    });
 
-    it('keeps the Terms checkbox enabled after scrolling back up', () => {
-      render(<SignupPage />);
-      const checkbox = screen.getByRole('checkbox', { name: /i agree to the terms of service/i });
-
-      scrollTermsTo(1);
       scrollTermsTo(0);
-
       expect(checkbox).toBeEnabled();
     });
 
@@ -204,42 +190,23 @@ describe('SignupPage', () => {
       expect(screen.getByText(/only to adults age 18 or older/i)).toBeInTheDocument();
     });
 
-    it('describes what is logged for research and warns against sensitive data', () => {
+    it('renders the additional checklist details and contact text as plain text', () => {
       renderWithResearch();
-
-      expect(screen.getByText(/prompts sent through/i)).toBeInTheDocument();
-      expect(screen.getByText(/model responses/i)).toBeInTheDocument();
-      expect(screen.getByText(/tool calls and tool outputs/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/do not submit passwords, credentials, confidential information/i),
-      ).toBeInTheDocument();
+      expect(screen.getByText('First item')).toBeInTheDocument();
+      expect(screen.getByText('Second item')).toBeInTheDocument();
+      expect(screen.getByText('Example limits.')).toBeInTheDocument();
+      expect(screen.getByText(/^Contact /)).toBeInTheDocument();
     });
 
-    it('says all data will be anonymized, in the data-sharing consent and in the terms', () => {
-      renderWithResearch();
-
-      expect(
-        screen.getByText(
-          /^all data will be anonymized before they are used for research or released: we remove or redact direct identifiers/i,
-        ),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByText(
-          /^all data will be anonymized before they are used for research or released: we sanitize all text/i,
-        ),
-      ).toBeInTheDocument();
-    });
-
-    it('explains public release, sanitization limits, and irreversibility', () => {
-      renderWithResearch();
-
-      expect(screen.getByText(/released as a research dataset/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/sanitization cannot guarantee removal of every sensitive/i),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByText(/may no longer be possible to withdraw or delete those copies/i),
-      ).toBeInTheDocument();
+    it('cannot accept neutral terms during a mixed-version rollout', () => {
+      render(
+        <SiteConfigProvider initialConfig={{ ...RESEARCH_CONFIG, consentTerms: undefined }}>
+          <SignupPage />
+        </SiteConfigProvider>,
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent('required terms are unavailable');
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+      expect(screen.queryByRole('checkbox')).toBeNull();
     });
 
     it('keeps Continue disabled until every consent is checked', () => {
@@ -259,16 +226,8 @@ describe('SignupPage', () => {
         screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[CONSENT_CHECKBOXES.length - 1] }),
       );
       expect(continueButton).toBeEnabled();
-    });
-
-    it('re-disables Continue when a consent is unchecked', () => {
-      render(<SignupPage />);
-      checkAllConsents();
-      const continueButton = screen.getByRole('button', { name: 'Continue' });
-      expect(continueButton).toBeEnabled();
 
       fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }));
-
       expect(continueButton).toBeDisabled();
     });
 
@@ -556,19 +515,6 @@ describe('SignupPage', () => {
       expect(useCase).toHaveAttribute('data-auth', 'control');
     });
 
-    it('sends accepted_tos: true once the consent step has been completed', async () => {
-      await submitSignup({
-        message: 'Account created successfully. You can now log in.',
-        email: 'admin@local.dev',
-        user_id: '01LOCALADMIN',
-        requires_approval: false,
-      });
-
-      expect(mockedSignup).toHaveBeenCalledWith(
-        expect.objectContaining({ email: 'admin@local.dev', accepted_tos: true }),
-      );
-    });
-
     it('sends no research consent where the deployment does not ask for it', async () => {
       await submitSignup({
         message: 'Account created successfully. You can now log in.',
@@ -615,12 +561,6 @@ describe('SignupPage', () => {
         'Account created successfully. Your registration is pending admin approval.',
         true,
         'Registration Submitted',
-      ],
-      [
-        'email verification',
-        'Account created successfully. Please check your email to verify your account.',
-        false,
-        'Registration Successful!',
       ],
     ] as const)(
       'renders the backend message for a %s signup',

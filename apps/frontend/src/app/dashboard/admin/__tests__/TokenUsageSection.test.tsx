@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -68,12 +67,6 @@ describe('TokenUsageSection', () => {
     // rather than one merged row.
     expect(await screen.findByText('Local box A · local-a')).toBeInTheDocument();
     expect(screen.getByText('Local box B · local-b')).toBeInTheDocument();
-  });
-
-  it('falls back to the raw label when no display name is configured', async () => {
-    render(<TokenUsageSection range="24h" />);
-
-    expect(await screen.findByText('zai')).toBeInTheDocument();
   });
 
   it('keeps the range now selected when an earlier one answers late', async () => {

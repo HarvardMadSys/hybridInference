@@ -7,6 +7,7 @@ All requests in a batch go to one target:
 | Target | `url` / `endpoint` | Request body |
 |---|---|---|
 | Chat completions | `/v1/chat/completions` | A chat completion request |
+| Text completions | `/v1/completions` | A text completion request, for models on self-hosted engines (see [Text completions in a batch](#text-completions-in-a-batch)) |
 | Embeddings | `/v1/embeddings` | An embeddings request |
 | Responses | `/v1/responses` | An independent Responses request |
 | Messages | `/v1/messages` | An Anthropic Messages request; the create call also sends the `anthropic-version` header |
@@ -18,7 +19,7 @@ You submit the requests in one of two ways:
 | Direct requests | `POST /v1/batches` with the requests in a `requests` array | Paged from `/v1/batches/{id}/results`, or one JSONL export |
 | JSONL file | Upload a JSONL file to `/v1/files`, then `POST /v1/batches` with its `input_file_id` | An output file and an error file, downloaded from `/v1/files` |
 
-Both produce the same batch object. The shapes follow OpenAI's Batch API, so the OpenAI SDKs work with the file flow for the chat, embeddings and Responses targets: set the base URL to `https://your-gateway.example/v1` and pass your API key ([Calling the API](api.md)). Call the rest over HTTP. Anthropic's Message Batches API isn't served; see [Moving from Message Batches](#moving-from-message-batches).
+Both produce the same batch object. The shapes follow OpenAI's Batch API, so the OpenAI SDKs work with the file flow for the chat, text completions, embeddings and Responses targets: set the base URL to `https://your-gateway.example/v1` and pass your API key ([Calling the API](api.md)). Call the rest over HTTP. Anthropic's Message Batches API isn't served; see [Moving from Message Batches](#moving-from-message-batches).
 
 ```{note}
 By default only `internal` users and administrators may create batches; your operator can change that. If batch inference is off or the gateway has no database, every batch route returns `404`.
@@ -41,7 +42,7 @@ Each request succeeds or fails on its own:
 | `408`, `425`, `429` or a `5xx` | Retried with exponential backoff and jitter, 5 seconds up to 15 minutes, while the batch's window is open. A retry that would start after the window closes fails with the last error |
 | Any other `4xx` | Fails immediately |
 | A timeout (`504` or the upstream call's own) | Fails immediately with `timeout`, since a long or repetitive output with a large `max_tokens` would time out again. A connection that times out while opening is retried |
-| A provider response that isn't valid JSON and UTF-8 | Fails with `upstream_error` (`502`), not retried. Any known charge stays recorded |
+| A provider's answer that the gateway can't store as JSON and UTF-8 | Fails with `upstream_error` (`502`), not retried. Any known charge stays recorded |
 | `503` `model_queued` from an on-demand model waiting for a GPU | Not a failure and uses no attempt. The request waits for the deployment's `Retry-After` (two minutes if missing or invalid, at most 168 hours), the model gets no new batch requests for that long (at most 15 minutes), and this repeats until the model is up or the window ends |
 
 If your operator turned the completion window off (`BATCH_COMPLETION_WINDOW_HOURS=0`), new batches have a `null` `expires_at` and never expire, and a request is tried at most 2,000 times (about two weeks at the backoff cap).
@@ -221,6 +222,7 @@ A finished request is `completed`, with the endpoint's response in `response.bod
 | `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
 | `upstream_error` | Another server error after every retry, such as the provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response exceeded the per-request limit, or the batch reached its storage limit (remaining requests then fail without running) |
+| `batch_route_unavailable` | Not run: batches may no longer use any endpoint of the model (`400`) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the window closed |
 
@@ -406,6 +408,17 @@ Old `msgbatch_` batches still run and are managed through `/v1/batches` and the 
 
 Both batch like chat, inline or from a file. A Responses request must stand alone: `store` absent or `false`, and no `previous_response_id`, `conversation`, `background` or `stream`. Hosted tools, file inputs and any field the gateway would drop are rejected. `metadata` follows `/v1/responses`: at most 16 string pairs, keys up to 64 characters, values up to 512.
 
+## Text completions in a batch
+
+A `/v1/completions` batch holds the same requests as [Complete raw text](api.md#complete-raw-text), inline or from a file:
+
+- Only models with a self-hosted engine (vLLM or SGLang) that batch work may use accept them. A request for any other model rejects the whole batch, like any invalid request; send it in a chat completions batch instead.
+- A model with `completions` in `supported_features` takes only these requests. A chat completions, Messages or Responses batch that names it is refused when it's created. A direct-request batch gets `400`. A file batch ends `failed`, with the line in `errors`, and runs nothing.
+- Each request holds one prompt, a string or one list of token ids, and returns one completion: `n` and `best_of` must be 1, and `stream` must not be `true`.
+- `max_tokens` defaults to 16, as on OpenAI, so set it for longer answers.
+
+Each result's `response.body` is a `text_completion` object: the answer is in `choices[0].text`, with `logprobs` in the completions shape if you asked for them.
+
 ## Submitting safely twice
 
 A create call can time out after the batch was stored. Send an `Idempotency-Key` header (the SDKs don't) so you can retry it:
@@ -470,6 +483,7 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 | JSON values in a create request body or input file line | 1.5 million, counted as below (`413` above, for a body) | Not configurable |
 | Unfinished batches per user (`validating`, `in_progress`, `finalizing`, `cancelling`) | 10 (`429` above) | `BATCH_MAX_ACTIVE_PER_USER` |
 | Unfinished requests per user, across batches | 100,000 (`429` above) | `BATCH_MAX_QUEUED_REQUESTS_PER_USER` |
+| Create requests per user in progress, from the first byte until the batch is stored (per gateway process) | 4 (`429` above) | Not configurable |
 | Batches created per user per hour, including finished and cancelled | 60 (`429` above) | `BATCH_MAX_CREATES_PER_HOUR` |
 | One line of an input file | 4 MiB | `BATCH_MAX_LINE_KB` |
 | Input files a user may keep | 512 MiB | `BATCH_FILES_MAX_TOTAL_MB_PER_USER` |
@@ -482,13 +496,13 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 
 A batch keeps the window and retention it was created with.
 
-JSON values are counted on a body's bytes before it is decoded, as for any request: each string counts 2, whatever its text, and outside strings each comma counts 2 and each colon, `[` or `{` 4. A chat request with one message counts about 100, so a direct batch reaches the limit at about 15,000 such requests, and the `413` gives the body's count. Send a larger batch as a file, which is counted a line at a time.
+JSON values are counted on a body's bytes before it is decoded, as for any request: each string counts 2, whatever its text, and outside strings each comma counts 2 and each colon, `[` or `{` 4. A chat request with one message counts about 100, so a direct batch reaches the limit at about 15,000 such requests, and the `413` gives the body's count. Send a larger batch as a file, which is counted a line at a time. The JSON text in a request's tool calls, such as `function.arguments`, is counted apart, by the same rule: all the calls of one request may hold 1.5 million together.
 
 ## Errors from the create call
 
 | Status | When |
 |---|---|
-| `400` | Invalid JSON or batch; an invalid request, unknown or auto model, or repeated `custom_id`; too many requests; a missing, unknown or disallowed `anthropic-version` on a Messages batch, or one on another batch; an `anthropic_version` field; an `anthropic-beta` header; or an `X-On-Behalf-Of` header |
+| `400` | Invalid JSON or batch; an invalid request, unknown or auto model, chat request to a model that answers only `/v1/completions`, or repeated `custom_id`; too many requests; a missing, unknown or disallowed `anthropic-version` on a Messages batch, or one on another batch; an `anthropic_version` field; an `anthropic-beta` header; or an `X-On-Behalf-Of` header |
 | `401` | The API key is invalid or expired, or the account became unavailable before the batch was stored |
 | `403` | Your role may not create batches, or the credential is an inference grant (`insufficient_scope`) |
 | `404` | Batch inference isn't available |

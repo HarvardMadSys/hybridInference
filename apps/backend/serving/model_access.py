@@ -353,13 +353,15 @@ async def model_access_denial(
     user_ctx: dict[str, Any] | None,
     *,
     visibility_resolver: Any | None = None,
+    effective_required_role: str | None = None,
     grant_scope: bool = True,
 ) -> ModelAccessDenial | None:
     """Return why ``user_ctx`` may not use the model behind ``route``, or None.
 
     The check every surface applies before it serves or lists a model: the
     route is published, the model is not reserved for an application whose key
-    the caller does not present (:mod:`serving.reserved_models`), the caller's
+    the caller does not present, unless the caller is an administrator
+    (:mod:`serving.reserved_models`), the caller's
     role meets the role the model requires (unless the request comes from an
     application the model is reserved for)
     (after the runtime visibility override), the caller has not disabled the
@@ -377,6 +379,8 @@ async def model_access_denial(
             an anonymous caller.
         visibility_resolver: Source of runtime required-role overrides, if the
             deployment has one.
+        effective_required_role: The role the model requires, when the caller
+            has resolved it already; *visibility_resolver* is not asked then.
         grant_scope: Whether to apply an inference grant's model list. The
             inference surfaces do; the model listings and the agent catalog do
             not.
@@ -394,9 +398,14 @@ async def model_access_denial(
     # the model's role: the deployment offers it through that application to
     # every user (serving.reserved_models). Everyone else is.
     if not is_model_reserved_for(canonical, user_ctx):
-        required = baseline_required_role(route)
-        if visibility_resolver is not None:
-            required = await visibility_resolver.get_effective_required_role(canonical, required)
+        if effective_required_role is not None:
+            required = effective_required_role
+        else:
+            required = baseline_required_role(route)
+            if visibility_resolver is not None:
+                required = await visibility_resolver.get_effective_required_role(
+                    canonical, required
+                )
         if not has_role((user_ctx or {}).get("role") or "free", required):
             return ModelAccessDenial.ROLE
     if is_model_disabled_for_user(canonical, user_ctx):
@@ -410,3 +419,87 @@ async def model_access_denial(
     if grant_scope and is_model_outside_grant_scope(canonical, user_ctx):
         return ModelAccessDenial.OUTSIDE_GRANT
     return None
+
+
+async def model_view_access_denial(
+    view: Any,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+    grant_scope: bool = True,
+) -> ModelAccessDenial | None:
+    """Return why ``user_ctx`` may not use the model projected by ``view``, or None.
+
+    Applies the same access predicate as :func:`model_access_denial` and
+    :meth:`serving.routing_runtime.checkout.BoundRequestExecution.check_access`
+    directly against an immutable :class:`~serving.routing_runtime.view.PublishedModelView`.
+    """
+    if not getattr(view, "published", True):
+        return ModelAccessDenial.UNPUBLISHED
+    canonical = view.model_id
+    if is_model_reserved_from(canonical, user_ctx):
+        return ModelAccessDenial.RESERVED
+    if not is_model_reserved_for(canonical, user_ctx):
+        caller_role = (user_ctx or {}).get("role") or "free"
+        if view.effective_required_role is not None:
+            required = view.effective_required_role
+        else:
+            required = view.declared_required_role
+            if visibility_resolver is not None:
+                required = await visibility_resolver.get_effective_required_role(
+                    canonical, required
+                )
+        gate_role = getattr(view, "security_gate_required_role", None)
+        if not has_role(caller_role, required) or (
+            gate_role is not None and not has_role(caller_role, gate_role)
+        ):
+            return ModelAccessDenial.ROLE
+    if is_model_disabled_for_user(canonical, user_ctx):
+        return ModelAccessDenial.DISABLED
+    if is_model_outside_key_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_KEY
+    if is_model_outside_project_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_PROJECT
+    if is_model_outside_tag_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_TAG
+    if grant_scope and is_model_outside_grant_scope(canonical, user_ctx):
+        return ModelAccessDenial.OUTSIDE_GRANT
+    return None
+
+
+async def is_model_listed_for(
+    route: Any,
+    model_id: str,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+) -> bool:
+    """Return whether a model listing or agent catalog exposes ``route`` to ``user_ctx``.
+
+    Applies the inference path's own access check without an inference grant's
+    model list (``grant_scope=False``).
+    """
+    denial = await model_access_denial(
+        route,
+        model_id,
+        user_ctx,
+        visibility_resolver=visibility_resolver,
+        grant_scope=False,
+    )
+    return denial is None
+
+
+async def is_model_view_listed_for(
+    view: Any,
+    user_ctx: dict[str, Any] | None,
+    *,
+    visibility_resolver: Any | None = None,
+) -> bool:
+    """Return whether a model listing or agent catalog exposes immutable ``view`` to ``user_ctx``."""
+    denial = await model_view_access_denial(
+        view,
+        user_ctx,
+        visibility_resolver=visibility_resolver,
+        grant_scope=False,
+    )
+    return denial is None

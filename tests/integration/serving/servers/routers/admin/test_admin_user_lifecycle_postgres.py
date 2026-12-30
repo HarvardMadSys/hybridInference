@@ -105,6 +105,36 @@ async def test_resuming_a_suspended_user_does_not_revive_the_revoked_key(
     assert (await client.get("/whoami", headers=_key(user))).status_code in (401, 403)
 
 
+@pytest.mark.parametrize(("before", "target"), [("suspended", "active"), ("active", "suspended")])
+async def test_a_status_change_does_not_undo_a_deletion_made_meanwhile(
+    gateway, test_user_with_key, monkeypatch, before, target
+):
+    """The account is deleted after the request read it and before it writes."""
+    client, store, pool = gateway
+    user_id = test_user_with_key["id"]
+    if before == "suspended":
+        await store.suspend_user(user_id)
+    read = store.get_user_by_id
+
+    async def read_then_deleted(asked: str) -> Any:
+        row = await read(asked)
+        await store.delete_user(user_id, admin_id="another-admin")
+        return row
+
+    monkeypatch.setattr(store, "get_user_by_id", read_then_deleted)
+    response = await client.patch(
+        f"/admin/users/{user_id}",
+        headers=ADMIN,
+        json={"status": target, "admin_note": "not written"},
+    )
+
+    assert response.status_code == 409, response.text
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT status, admin_note FROM users WHERE id = $1", user_id)
+    assert dict(row) == {"status": "deleted", "admin_note": None}
+    assert await _audit(pool, user_id, "update_user") == []
+
+
 @pytest.mark.parametrize(("decision", "status"), [("approve", "active"), ("reject", "rejected")])
 async def test_a_pending_signup_is_decided_once_and_audited(gateway, test_user, decision, status):
     client, store, pool = gateway
@@ -170,8 +200,6 @@ async def test_suspending_a_user_signs_out_every_session(gateway, test_user, aut
         await store.create_session(
             session_id=f"s-{uuid4()}",
             user_id=test_user["id"],
-            refresh_token_hash=f"h-{uuid4()}",
-            jti=str(uuid4()),
             sid=str(uuid4()),
             expires_at=datetime.now(UTC) + timedelta(days=1),
         )
@@ -205,8 +233,6 @@ async def test_a_suspension_that_fails_part_way_commits_nothing(gateway, test_us
     await store.create_session(
         session_id=f"s-{uuid4()}",
         user_id=user["id"],
-        refresh_token_hash=f"h-{uuid4()}",
-        jti=str(uuid4()),
         sid=str(uuid4()),
         expires_at=datetime.now(UTC) + timedelta(days=1),
     )

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import _uncharged_failure_event, http_status_of
 from routing.endpoints import endpoint_id_for_adapter
-from serving.exceptions import operator_safe_error
+from serving.exceptions import lost_answer, operator_safe_error
 from serving.pricing import effective_pricing
 
 if TYPE_CHECKING:
@@ -49,7 +48,8 @@ def failed_attempt(
     later -- a learning router's feedback, the request log -- can tell a
     refused request from an endpoint fault. ``uncharged`` is present, and True,
     for a failure no endpoint is charged with (``is_uncharged_failure``), so the
-    same readers can leave it out.
+    same readers can leave it out. ``earlier_answer_lost`` is present, and True,
+    when another key of the route may have been charged (``mark_lost_answer``).
     """
     if adapter is None:
         provider = "unknown-backup"
@@ -68,6 +68,8 @@ def failed_attempt(
         attempt["status_code"] = status
     if is_uncharged_failure(exc):
         attempt["uncharged"] = True
+    if lost_answer(exc):
+        attempt["earlier_answer_lost"] = True
     return attempt
 
 
@@ -89,8 +91,8 @@ def routing_chunk(
     failed_attempts: list[dict[str, Any]] | None = None,
     offload: str | None = None,
     offload_endpoint_id: str | None = None,
-) -> str:
-    """Build a synthetic SSE chunk carrying ``_routing`` metadata for streaming.
+) -> dict[str, Any]:
+    """Build a synthetic structured chunk carrying ``_routing`` metadata for streaming.
 
     Mirrors the ``resp["_routing"]`` injection used by ``chat_completion`` so
     the ``completions`` router can recover the actual upstream provider,
@@ -125,4 +127,4 @@ def routing_chunk(
         routing["offload"] = offload
     if offload_endpoint_id:
         routing["offload_endpoint_id"] = offload_endpoint_id
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+    return {"choices": [], "_routing": routing}

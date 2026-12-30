@@ -54,11 +54,13 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.adapters import attempt_context
 from serving.config.app_config import config_value
 from serving.stream import StreamText
 from serving.utils import context as req_ctx
@@ -313,7 +315,12 @@ class DispatchRecord:
             return
         self._attempts.pop(key, None)
         self._attempts[key] = _AttemptState(self._clock())
-        provider = req_ctx.get().get(req_ctx.PROVIDER)
+        provider = attempt_context.resolve_attempt_field(
+            "provider",
+            lambda: req_ctx.get().get(req_ctx.PROVIDER),
+        )
+        if not isinstance(provider, str) or provider in ("", req_ctx.ROUTER_PROVIDER_SENTINEL):
+            provider = req_ctx.get().get(req_ctx.PROVIDER)
         if isinstance(provider, str) and provider not in ("", req_ctx.ROUTER_PROVIDER_SENTINEL):
             self.provider = provider
 
@@ -428,9 +435,12 @@ def report_usage(usage: dict[str, Any]) -> None:
     """Tell the dispatch record the usage the upstream has reported so far.
 
     OpenAI-shaped (``prompt_tokens``, ``completion_tokens``, ``total_tokens``
-    and, when reported, ``reasoning_tokens`` and ``cache_read_tokens``), with
-    the upstream's own counts only. Call it before the frame the usage came with
-    is passed on, so a stream cut off after that frame is billed those counts.
+    and, when reported, ``reasoning_tokens``, ``cache_read_tokens`` and
+    ``cache_write_tokens``), with the upstream's own counts only. Leave
+    ``completion_tokens`` out while the upstream has not counted its output: a
+    stream cut off then is billed the prompt reported and an estimate of the
+    output. Call it before the frame the usage came with is passed on, so a
+    stream cut off after that frame is billed those counts.
     """
     _tell("on_usage", usage, key=req_ctx.UPSTREAM_DISPATCH_RECORD)
 
@@ -462,13 +472,29 @@ def _attempt() -> object:
     if scoped is not None:
         return scoped
     try:
-        return asyncio.current_task()
+        task = asyncio.current_task()
     except RuntimeError:
         return None
+    # Weak: the task's context holds the record, and what checks the request before each
+    # send. Together they would keep the request until a full garbage collection.
+    return None if task is None else weakref.ref(task)
+
+
+_ATTEMPT_FIELD_BY_KEY = {
+    req_ctx.UPSTREAM_DISPATCH_WATCH: "dispatch_watch",
+    req_ctx.UPSTREAM_ENGINE_HOLD: "engine_hold",
+}
 
 
 def _tell(hook: str, *args: Any, key: str = req_ctx.UPSTREAM_DISPATCH_WATCH) -> None:
-    target = req_ctx.get().get(key)
+    field_name = _ATTEMPT_FIELD_BY_KEY.get(key)
+    if field_name is not None:
+        target = attempt_context.resolve_attempt_field(
+            field_name,
+            lambda: req_ctx.get().get(key),
+        )
+    else:
+        target = req_ctx.get().get(key)
     if target is None:
         return
     try:

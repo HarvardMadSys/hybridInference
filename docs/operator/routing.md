@@ -65,7 +65,9 @@ The `fixed` router narrows a model's routes in this order:
    administrator enables such a route. `routewise` and `nimbus` models answer
    the same way. Inside a dispatch scope (a pool, a batch item's range, an exact
    dispatch) it's `AllCircuitsOpenError` instead, so the caller can look
-   elsewhere.
+   elsewhere. On `/v1/messages`, a `fixed` model's Anthropic-format route that
+   doesn't declare the media still gets the request when no other route can take
+   it, because it forwards the media.
 3. An administrator's `X-Route-Pin: <provider-or-endpoint-id>` on
    `/v1/chat/completions` selects that route with no fallback; a pin that
    matches nothing raises `ProviderPinError`.
@@ -110,7 +112,8 @@ and shared by all routers in it:
   closes or reopens it. Meanwhile a request with no other route gets **503**.
 
 One failing client can't open a circuit for everyone. Callers are told apart
-by affinity key (API key, inference grant or anonymous address):
+by account, whichever of its API keys or inference grants they use, and
+anonymous clients by address:
 
 - while the endpoint serves others, a caller's repeat failures after its first
   counted one are ignored (`caller_repeat_skip_breaker`);
@@ -149,7 +152,7 @@ health verdict degraded.
 |---|---|---|
 | `weight_override` | a `provider_weight_overrides` row for that (model, endpoint) | admin console → routing weights |
 | `provider_disabled` | a `disabled_providers` row for that provider label | admin console → providers |
-| `route_disabled` | a `provider_route_states` row that disables or removes the route | admin console → routing (enable or restore the route) |
+| `route_disabled` | a `provider_route_states` row that disables or removes the route | Enable a disabled route in Admin → Routing. For a removed catalog route, use the [provider-route-removals API](#api-endpoints). |
 | `routing_yaml` | the local/remote split `RoutingManager` applies once at boot, only without a database | the overlay's `ROUTING_POLICY` |
 | `configured_zero` | `weight: 0` in the model registry | the overlay's `MODEL_CATALOG` |
 
@@ -194,12 +197,12 @@ address there's no pin.
 
 The gateway caps open requests per provider label and API key and queues the
 rest, trying another key with room first. The cap starts at
-`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429`, and rises by one
-every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first
-success a minute after it last changed. That minute doubles, up to 32, each
-time a rise draws a `429`. A request queued past
-`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` fails over without counting against
-the breaker.
+`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429` (or per `403` that
+names a concurrency limit), and rises by one every
+`UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first success
+a minute after it last changed. That minute doubles, up to 32, each time a rise
+draws a `429`. A request queued past `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`
+fails over without counting against the breaker.
 
 A key's queue is served in arrival order, so one caller who sends hundreds of
 requests at once holds everyone else back. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=true`
@@ -374,9 +377,10 @@ won't switch such a model to `routewise`, and the router logs
 **Quota sources.** `quota_source:` gives a `provider`, `usage_label` and `unit`
 that must exactly match a usage record from that provider's quota fetcher.
 
-- The gateway ships no fetchers; a backend extension registers one with
-  `register_quota_fetcher` (see
-  [Quota reporting](../developer/backend-extensions.md#quota-reporting)).
+- A backend extension registers a fetcher with `register_quota_fetcher` (see
+  [Quota reporting](../developer/backend-extensions.md#quota-reporting)). The
+  gateway's only built-in one, for OpenCode Go, reports percentages, which
+  RouteWise refuses.
 - A source that never matches silently leaves the route unready and skipped,
   so check it against its fetcher. The
   [local quota example](../../config/examples/models.routewise.quota.json)
@@ -454,17 +458,18 @@ uses a static catalog entry and an external socket.
 }
 ```
 
-Run Nimbus 0.3.0 on the gateway host with `--engine sglang`,
-`--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
+Install `llm-nimbus[server]>=0.4.0,<0.5` on the gateway host and run it with
+`--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
 `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to
 the same socket, including old and new instances during a rolling update.
 Only one Nimbus process can manage a given engine's queue.
 
-Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`,
-rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`.
-If you used `fcfs`, `greedy` or `all_remote`, review the
+`--policy` is `certified_commit` by default, or `eager` or `lazy`. If you
+upgrade from a release before 0.3.0, rename `fcfs_spillover` to `eager` and
+`fcfs_cutoff` to `lazy`. That release removed `fcfs`, `greedy` and
+`all_remote`: if you used one, review the
 [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)
-before restarting. Those policies were removed.
+before restarting.
 
 SGLang can run on another host. Use its address in both `--engine-url` and
 `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event
@@ -527,7 +532,7 @@ that bypasses admission invalidates its view of the queue.
 These requests go straight to the cloud routes:
 
 - a `tool_choice` that forces a call;
-- `parallel_tool_calls: false`;
+- `parallel_tool_calls: false` with nonempty `tools` and `tool_choice` other than `none`;
 - the legacy `functions` and `function_call` fields;
 - a `response_format` other than text that the route doesn't take.
 
@@ -572,7 +577,7 @@ Example, distribution and pinned-image deployments manage this service separatel
 
 To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine.
 
-With Docker Compose, recreate existing backend containers during the upgrade
+With Docker Compose, recreate existing gateway containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
 manager from the repository root.
@@ -616,7 +621,7 @@ sudo systemctl enable --now hybrid_inference_nimbus_manager.service
    estimates in milliseconds, the fixed delay and the delay per input token.
    The example values are placeholders. Set a maximum cloud input length if
    needed, then save the routing policy. Workers pick up the change without
-   a backend restart.
+   a gateway restart.
 
 For a managed process, use a Hugging Face model ID in the profile's `name`.
 Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events
@@ -694,20 +699,28 @@ key.
 Reservations apply immediately. New keys accept `min_role` on
 `POST /admin/provider-keys`. Environment reservations survive the key leaving
 rotation, and the most restrictive one wins for a credential configured twice.
-They work only through the key pool (`openai_compat`, `openrouter`, and
-single-key routes once reserved); the `anthropic`, `claude` and `gemini`
-adapters ignore them, so gate those models with `required_role`.
+When you disable or delete its database key, the environment key stays in use
+and takes over the reservation. Reservations work only through the key pool
+(`openai_compat`, `openrouter`, and single-key routes once reserved); the
+`anthropic`, `claude` and `gemini` adapters ignore them, so gate those models
+with `required_role`.
 
 `POST /admin/provider-keys/remove-env` (same body as disable) removes an
 environment key for good: it blanks the settings that contain it and blocks
 re-enabling until it's configured again.
 
+- Adding the same key in the Keys tab creates a database key with its own
+  `min_role`. The environment key stays removed, so no request uses the
+  credential once that database key is disabled or deleted.
 - Catalog routes that referenced it (`api_key: ${DEEPSEEK_API_KEY}` or an
   `api_keys` entry) keep serving after a restart on the provider's other key
   settings and Keys-tab keys. With neither, the route isn't registered and a
   model left without routes is skipped, as with a setting never set.
 - It returns 409 if a route would be left with no key; disable the key or add
   another first.
+- Restoring a [backup](configuration.md#backup-and-restore) from before the
+  removal brings the key back. The preview names the key, and an administrator
+  has to confirm the restore.
 
 ## Auto models
 
@@ -771,12 +784,29 @@ section). Otherwise they get 404 and aren't listed.
 when:
 
 - the caller may not use its model;
+- its model is a `model_type: completion` model, which takes no chat request
+  (boot logs a warning for it);
 - none of its endpoints is admitted;
 - the request needs tools or an input kind the model lacks;
 - the prompt estimate (times 1.25, plus `max_tokens`) doesn't fit its smallest
   context window;
 - the model doesn't accept the candidate's `reasoning_effort` (applied only
   when the request sets none).
+
+**Reasoning defaults.** Auto applies a candidate's effort only when the
+caller leaves reasoning unspecified. For example, setting
+`chat_template_kwargs.enable_thinking` to `false` in Chat or
+`reasoning.effort` to `none` in Responses prevents Auto from adding an
+effort. Messages requests with explicit reasoning controls also skip the
+small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking
+alongside `output_config.effort`, which Claude Code sends, is no conflict in
+Messages: a native Anthropic endpoint gets both as sent, and for any other
+endpoint the request counts as thinking off and its effort is left out. When a
+candidate model enables `strict_reasoning` (see
+[Strict reasoning selection](adding-models.md#strict-reasoning-selection)),
+Auto rechecks the chosen level after leasing the candidate's published bundle
+and skips candidates that cannot satisfy both the requested level and the
+request's other constraints.
 
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations

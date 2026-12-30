@@ -18,14 +18,13 @@ saw complete is the serving layer's verdict on the response, not an outage.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any
 
 import pytest
 
+from routing.feedback import outcome_from_routing_metadata, record_routing_feedback
 from routing.routewise.config import RouteWiseConfig
-from serving.servers.routers.completions_logging import CompletionsLogger
 from tests.fixtures.routewise import _make_router_with_two_api
 
 A = "test-model:api-a"  # cheaper (3/15 per M)
@@ -47,13 +46,15 @@ def _weights(router: Any) -> dict[str, float]:
 
 
 def _observe(router: Any, routing: dict[str, Any], **kw: Any) -> None:
-    """Feed an observation exactly the way the completions handlers do."""
-    CompletionsLogger.__new__(CompletionsLogger).record_routing_observation(
+    """Feed an observation through the routing feedback contract."""
+    record_routing_feedback(
         router,
-        "test-model",
-        routing,
-        request_id="req-x",
-        **kw,
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=routing,
+            request_id="req-x",
+            **kw,
+        ),
     )
 
 
@@ -61,16 +62,18 @@ def _routing(endpoint_id: str, **routewise: Any) -> dict[str, Any]:
     return {"provider": "p", "endpoint_id": endpoint_id, "routewise": routewise}
 
 
-def _content(text: str) -> str:
-    return "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+def _content(text: str) -> dict[str, Any]:
+    return {"choices": [{"delta": {"content": text}}]}
 
 
 def _decision_routing(chunks: list[Any]) -> dict[str, Any]:
     """Return the trailing ``_routing`` block a RouteWise stream ends with."""
     blocks = [
-        json.loads(chunk[6:])["_routing"]
+        chunk["_routing"]
         for chunk in chunks
-        if isinstance(chunk, str) and chunk.startswith("data: ") and '"routewise"' in chunk
+        if isinstance(chunk, dict)
+        and isinstance(chunk.get("_routing"), dict)
+        and "routewise" in chunk["_routing"]
     ]
     assert blocks, "a RouteWise stream ends with its decision metadata"
     return blocks[-1]
@@ -141,6 +144,8 @@ def test_an_empty_stream_completion_is_not_a_latency_failure():
             prompt_tokens=12,
             completion_tokens=1,
             success=False,
+            status_code=None,
+            uncharged=False,
         )
 
     assert router._latency_profiles[A].total_count(time.time()) == before
@@ -182,7 +187,7 @@ async def test_an_empty_stream_carries_no_attempt_ttft():
     _warm(router)
 
     async def stream(messages, **params):
-        yield 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+        yield {"choices": [{"delta": {"role": "assistant"}}]}
         yield "data: [DONE]\n\n"
 
     a.stream_chat_completion = stream

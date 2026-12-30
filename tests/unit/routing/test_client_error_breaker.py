@@ -128,7 +128,16 @@ class _CaptureRouteWise(RouteWiseRouter):
         raise _StatusError(400)
         yield  # unreachable; marks this coroutine as an async generator
 
-    def _on_failure(self, endpoint_id, *, reason="error", detail=None, exc=None):  # type: ignore[override]
+    def _on_failure(
+        self,
+        endpoint_id,
+        *,
+        reason="error",
+        detail=None,
+        exc=None,
+        caller_id=None,
+        caller_label=None,
+    ):  # type: ignore[override]
         self.captured.append({"endpoint_id": endpoint_id, "reason": reason, "exc": exc})
 
 

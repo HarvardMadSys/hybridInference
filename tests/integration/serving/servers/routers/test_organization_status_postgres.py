@@ -662,14 +662,19 @@ async def test_the_internal_lookups_and_the_grant_routes_answer_as_for_a_suspend
             # check of the account, each read the account by its id.
             "catalog": await _answer_of(
                 internal_lookups.model_catalog(
-                    user_id, store=store, router_exec=MagicMock(), visibility_resolver=None
+                    request=Request({"type": "http", "method": "GET", "app": app}),
+                    user_id=user_id,
+                    store=store,
+                    router_exec=MagicMock(),
+                    visibility_resolver=None,
                 )
             ),
             "grant": await _answer_of(agent_grants._active_user(store, user_id)),
             # The route that mints a grant, called as the control plane calls it.
             "mint": await _answer_of(
                 agent_grants.mint_grant(
-                    agent_grants.MintGrantRequest(
+                    request=Request({"type": "http", "method": "POST", "app": app}),
+                    body=agent_grants.MintGrantRequest(
                         user_id=user_id, external_job_id="job-1", external_attempt_id="1"
                     ),
                     store=store,

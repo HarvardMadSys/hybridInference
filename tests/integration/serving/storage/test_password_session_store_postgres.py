@@ -84,8 +84,6 @@ def _sign_in(
     return store.create_session(
         session_id=f"as-{sid}",
         user_id=user_id,
-        refresh_token_hash=f"refresh-{sid}",
-        jti=f"jti-{sid}",
         sid=f"sid-{sid}",
         expires_at=datetime.now(UTC) + timedelta(days=30),
         password_hash=password_hash,

@@ -61,6 +61,16 @@ class _Experiments:
 
     def __init__(self) -> None:
         self.report = {
+            "runner_configured": True,
+            "site_config_valid": True,
+            "site_config_fresh": True,
+            "settings_fresh": True,
+            "snapshot_fresh": True,
+            "kill_switch_loaded": True,
+            "kill_switch_off": True,
+            "feature_enabled": False,
+            "enabled": False,
+            "watching": False,
             "running": 0,
             "pending_pairs": 0,
             "unwritten": 0,
@@ -238,11 +248,23 @@ def test_experiment_rows_that_were_dropped_do_not_hold_a_drain(world):
 
 
 def test_a_process_without_experiments_has_nothing_of_them_left(world):
+    from serving.experiments.feature import worker_quiesced_for_rollback
+
     del world.services.experiment_runner
     _drain(world)
 
     report = handoff.leftovers(world.services)["experiments"]
+    assert report["runner_configured"] is False
+    assert report["settings_fresh"] is False
+    assert report["snapshot_fresh"] is False
+    assert report["kill_switch_loaded"] is False
+    assert report["kill_switch_off"] is False
     assert report["finished"] is True
+    assert report["enabled"] is False
+    assert report["watching"] is False
+    assert worker_quiesced_for_rollback(report) is False
+    assert handoff.seal(world.services, by="test") == []
+    assert isinstance(report["feature_enabled"], bool)
     assert set(report) == set(_Experiments().report)
     assert handoff.seal(world.services, by="test") == []
 
@@ -617,15 +639,14 @@ async def test_the_playground_badge_wrapper_closes_the_stream_it_wraps():
 # -- Responses: the events own the chat stream they re-frame ----------------------------
 
 
-def _chat_frame(text: str) -> str:
-    chunk = {
+def _chat_frame(text: str) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "m",
         "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
     }
-    return f"data: {json.dumps(chunk)}\n\n"
 
 
 class _Session:
@@ -661,6 +682,7 @@ def _primed_chat_stream(session: _Session):
             self._head = None
             self._tail = session.stream
             self._frames_started = False
+            self.frame_shape = None
 
         async def prime(self) -> None:
             return None
@@ -822,7 +844,7 @@ async def _responses_route(chat_stream):
     from serving.servers.routers import responses
 
     events = responses._response_events(
-        chat_stream.frames(),
+        chat_stream.chunks(),
         response_store=None,
         body={"model": "m"},
         model="m",

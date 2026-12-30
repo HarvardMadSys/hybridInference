@@ -171,6 +171,14 @@ def test_params_tool_choice_string_passthrough():
     assert params["tool_choice"] == "required"
 
 
+def test_params_parallel_tool_calls_are_forwarded():
+    """It was only echoed, so a caller told ``false`` could still get several calls at once."""
+    params, _ = responses_request_to_chat_params({"parallel_tool_calls": False})
+
+    assert params == {"parallel_tool_calls": False}
+    assert responses_request_to_chat_params({"parallel_tool_calls": None}) == ({}, [])
+
+
 # --- non-streaming response translation ------------------------------------
 
 
@@ -204,8 +212,8 @@ def test_tool_choice_function_not_a_dict_does_not_raise():
 
 def test_stream_length_finish_emits_incomplete_terminal():
     chunks = [
-        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n',
-        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n',
+        {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
     ]
     t, joined = _collect(chunks)
     assert "event: response.incomplete" in joined
@@ -286,8 +294,8 @@ def test_a_stored_turn_has_content_or_tool_calls(answer, finish_reason, content,
 def test_a_stream_echoes_the_same_from_its_request_echo_as_from_the_request(body):
     """A stream holds its request for as long as it runs, and echoes only these fields."""
     events = [
-        'data: {"id":"c","choices":[{"delta":{"content":"Hi"}}]}\n\n',
-        'data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        {"id": "c", "choices": [{"delta": {"content": "Hi"}}]},
+        {"id": "c", "choices": [{"delta": {}, "finish_reason": "stop"}]},
         "data: [DONE]\n\n",
     ]
 

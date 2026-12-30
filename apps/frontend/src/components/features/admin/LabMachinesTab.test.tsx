@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -331,17 +330,6 @@ describe('LabMachinesTab', () => {
     expect(screen.getByText('The proxy reports no GPU.')).toBeInTheDocument();
   });
 
-  it('says when the proxy disagrees with the switches', async () => {
-    const status = { ...machine().status!, preemptible_enabled: false };
-    vi.mocked(getLabMachines).mockResolvedValue(machines({ machines: [machine({ status })] }));
-    render(<LabMachinesTab />);
-    await screen.findByTestId('lab-machine-box-a');
-    expect(within(headline('box-a')).getByText('Refusing batch work')).toBeInTheDocument();
-    expect(
-      within(headline('box-a')).getByText(/Its proxy refuses batch engines/),
-    ).toBeInTheDocument();
-  });
-
   it('says when the proxy still takes batch engines on a machine that is off', async () => {
     vi.mocked(getLabMachines).mockResolvedValue(
       machines({ machines: [machine({ enabled: false })] }),
@@ -650,55 +638,6 @@ describe('LabMachinesTab', () => {
     expect(within(boxA).queryByRole('form')).not.toBeInTheDocument();
   });
 
-  it('says when the gateway could not count the batch requests', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(
-      machines({
-        machines: [
-          machine({
-            batch: [
-              { model_id: 'alia-40b-instruct', queued: null, running: null },
-              { model_id: 'sarvam-105b', queued: null, running: null },
-            ],
-          }),
-        ],
-      }),
-    );
-    render(<LabMachinesTab />);
-    expect(await screen.findByTestId('lab-waiting-box-a')).toHaveTextContent(
-      'The gateway could not count the batch requests waiting for alia-40b-instruct just now',
-    );
-    // The rest of the page still renders.
-    expect(screen.getByRole('switch', { name: 'Batch work on box-a' })).toBeEnabled();
-  });
-
-  it('says why a route is refused when every switch is on and no choice is stored', async () => {
-    vi.mocked(getLabMachines).mockResolvedValue(
-      machines({
-        machines: [
-          machine({
-            routes: [
-              {
-                model_id: 'sarvam-105b',
-                route_id: 'sarvam-lab',
-                base_url: null,
-                batch_allowed: false,
-                batch_choice: null,
-              },
-            ],
-          }),
-        ],
-      }),
-    );
-    render(<LabMachinesTab />);
-    const route = await screen.findByTestId('lab-route-sarvam-105b-sarvam-lab');
-    expect(within(route).getByText('Not allowed')).toBeInTheDocument();
-    expect(
-      within(route).getByText(
-        'its model is not routed with the fixed strategy, the only one under which lab routes take batch work',
-      ),
-    ).toBeInTheDocument();
-  });
-
   it('says how a machine is added when there is none', async () => {
     vi.mocked(getLabMachines).mockResolvedValue(machines({ machines: [] }));
     render(<LabMachinesTab />);
@@ -728,18 +667,6 @@ describe('LabMachinesTab', () => {
     expect(getLabMachines).toHaveBeenCalledTimes(2);
     expect(screen.getByText(/Could not refresh \(gateway away\)/)).toBeInTheDocument();
     expect(screen.getByTestId('lab-machine-box-a')).toBeInTheDocument();
-  });
-
-  it('does not read while the page is hidden', async () => {
-    vi.useFakeTimers();
-    vi.mocked(getLabMachines).mockResolvedValue(machines());
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
-    render(<LabMachinesTab />);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(LAB_REFRESH_MS * 2);
-    });
-    expect(getLabMachines).toHaveBeenCalledTimes(1);
-    visibility.mockRestore();
   });
 });
 

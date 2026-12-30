@@ -15,12 +15,12 @@ import pytest
 
 from routing.endpoint_health import _ALERT_TASKS, _CircuitBreaker, _CircuitState
 from serving.observability.alert_config import (
-    AlertConfig,
     CircuitOpenStateChange,
     StateChange,
     StateChanges,
 )
 from serving.observability.alerts import reset_transition_state
+from serving.observability.routing_sink import ServingHealthAlertSink
 from serving.observability.state_alert_policy import (
     apply_state_change_policy,
     circuit_open_policy,
@@ -59,25 +59,44 @@ def test_defaults_match_the_config_models():
     assert db_disconnect_policy() == StateChange()
 
 
-def test_a_config_with_no_state_changes_block_still_yields_defaults():
-    # An alerts document with only ``rules:`` validates to the default
-    # container rather than None, so the apply path cannot install a null policy.
-    apply_state_change_policy(AlertConfig().state_changes)
-    assert circuit_open_policy().cooldown_sec == 300
-
-
 async def test_circuit_disabled_never_pages(monkeypatch):
     _trip_env(monkeypatch)
     apply_state_change_policy(StateChanges(circuit_open=CircuitOpenStateChange(enabled=False)))
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
+    cb = _CircuitBreaker(provider="zai:api.z.ai:443", alert_sink=ServingHealthAlertSink())
 
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
+    with patch(
+        "serving.observability.routing_sink.alert_on_transition", new=AsyncMock()
+    ) as mock_alert:
         cb.on_failure(reason="chat_exception", detail="boom")
         cb.on_failure(reason="chat_exception", detail="boom")
         assert cb.state == _CircuitState.OPEN
         await _drain_alert_tasks()
         fired = [call for call in mock_alert.await_args_list if call.kwargs.get("breached") is True]
         assert fired == []
+
+
+async def test_circuit_uses_configured_cooldown_and_settle(monkeypatch):
+    _trip_env(monkeypatch)
+    apply_state_change_policy(
+        StateChanges(circuit_open=CircuitOpenStateChange(cooldown_sec=900, settle_sec=45.0))
+    )
+    cb = _CircuitBreaker(provider="zai:api.z.ai:443", alert_sink=ServingHealthAlertSink())
+
+    with patch(
+        "serving.observability.routing_sink.alert_on_transition", new=AsyncMock()
+    ) as mock_alert:
+        cb.on_failure(reason="chat_exception", detail="boom")
+        cb.on_failure(reason="chat_exception", detail="boom")
+        await _drain_alert_tasks()
+        cb.on_success()
+        await _drain_alert_tasks()
+
+    assert len(mock_alert.await_args_list) == 2
+    assert mock_alert.await_args_list[0].kwargs["breached"] is True
+    assert mock_alert.await_args_list[0].kwargs["cooldown_sec"] == 900
+    assert mock_alert.await_args_list[1].kwargs["breached"] is False
+    assert mock_alert.await_args_list[1].kwargs["cooldown_sec"] == 900
+    assert mock_alert.await_args_list[1].kwargs["settle_sec"] == 45.0
 
 
 def _broken_store():

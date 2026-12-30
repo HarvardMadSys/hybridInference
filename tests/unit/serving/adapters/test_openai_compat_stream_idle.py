@@ -89,19 +89,18 @@ def _frame(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
 _DONE = b"data: [DONE]\n\n"
 
 
-async def _collect(adapter) -> list[str]:
+async def _collect(adapter) -> list[dict[str, Any] | str]:
     return [
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
 
 
-def _text(chunks: list[str]) -> str:
+def _text(chunks: list[dict[str, Any] | str]) -> str:
     out = ""
     for chunk in chunks:
-        if not chunk.startswith("data: ") or chunk.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        payload = json.loads(chunk[6:])
-        for choice in payload.get("choices") or []:
+        for choice in chunk.get("choices") or []:
             out += (choice.get("delta") or {}).get("content", "") or ""
     return out
 
@@ -134,7 +133,7 @@ async def test_slow_first_token_is_not_killed(monkeypatch):
     chunks = await _collect(_adapter())
 
     assert _text(chunks) == "hello"
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 # --- what must NOT fire it -------------------------------------------------
@@ -164,7 +163,10 @@ async def test_client_disconnect_is_not_an_idle_timeout(monkeypatch):
             async for chunk in _adapter().stream_chat_completion(
                 [{"role": "user", "content": "hi"}]
             ):
-                if "hi" in chunk:
+                if isinstance(chunk, dict) and any(
+                    "hi" in ((choice.get("delta") or {}).get("content") or "")
+                    for choice in chunk.get("choices") or ()
+                ):
                     seen.set()
         except BaseException as exc:
             raised.append(exc)
@@ -215,3 +217,30 @@ async def test_env_override_widens_the_budget(monkeypatch):
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "2")
     _serve(monkeypatch, steps)
     assert _text(await _collect(_adapter())) == "late"
+
+
+async def test_slow_consumer_pause_at_yield_is_not_charged_to_upstream_idle(monkeypatch):
+    """Pausing between yields for longer than the idle budget must not trip the idle clock."""
+    monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "0.05")
+    _serve(
+        monkeypatch,
+        [
+            (0.0, _frame({"role": "assistant"})),
+            (0.0, _frame({"content": "a"})),
+            (0.0, _frame({"content": "b"})),
+            (0.0, _frame({"content": "c"})),
+            (0.0, _frame({}, finish_reason="stop")),
+            (0.0, _DONE),
+        ],
+    )
+
+    seen: list[str] = []
+    async for chunk in _adapter().stream_chat_completion([{"role": "user", "content": "hi"}]):
+        if isinstance(chunk, dict):
+            for choice in chunk.get("choices") or ():
+                if text := (choice.get("delta") or {}).get("content"):
+                    seen.append(text)
+        # Consumer pauses 3x the idle budget at yield; upstream was never quiet.
+        await asyncio.sleep(0.12)
+
+    assert "".join(seen) == "abc"

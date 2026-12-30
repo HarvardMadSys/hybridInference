@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RecentRequestItem } from '@/lib/api/user';
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import catalog from '@/lib/i18n/messages/zh-CN.json';
+import { plainHttpClipboard, secureClipboard } from '@/test-utils/clipboard';
 import { RecentRequests } from './RecentRequests';
 
 vi.mock('@/lib/hooks', () => ({
@@ -110,10 +110,7 @@ describe('RecentRequests', () => {
       isLoading: false,
       error: null,
     } as ReturnType<typeof useRecentRequests>);
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: vi.fn().mockResolvedValue(undefined) },
-      configurable: true,
-    });
+    secureClipboard(async () => {});
     render(
       <LocaleProvider locale="zh-CN" catalog={catalog} moduleLocale="">
         <RecentRequests />
@@ -124,6 +121,24 @@ describe('RecentRequests', () => {
     fireEvent.click(screen.getByRole('button', { name: '复制请求 ID' }));
 
     expect(await screen.findByRole('button', { name: '已复制' })).toBeInTheDocument();
+  });
+
+  it('copies a request ID on a plain-http console', async () => {
+    const { useRecentRequests } = await import('@/lib/hooks');
+    const request = makeRequest();
+    vi.mocked(useRecentRequests).mockReturnValue({
+      data: { requests: [request], total: 1, limit: 20, offset: 0 },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useRecentRequests>);
+    const copied = plainHttpClipboard();
+    render(<RecentRequests />);
+
+    fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy request ID' }));
+
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(copied.text).toBe(request.request_id);
   });
 
   it('marks a total that stops at how far the list reaches back', async () => {

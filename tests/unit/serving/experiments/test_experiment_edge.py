@@ -13,11 +13,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers
-from starlette.requests import Request
 
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
-from serving.experiments import edge
 from serving.experiments.context import SHADOW_REQUEST_PREFIX, ExperimentFork
 from serving.experiments.edge import batch_copy
 from serving.servers.concurrency import enforce_user_concurrency
@@ -33,15 +31,17 @@ from tests.fixtures.experiments import (
     Upstream,
     gateway,
     model_config,
+    offer_experiments,
     until,
 )
 from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
-#: The routes an experiment copies, and the surface each serves.
+#: The routes an experiment copies, and the surface each serves. ``/v1/completions``
+#: is not among them: its prompt reaches the engine untemplated, which no chat
+#: shadow reproduces.
 COVERED = {
     "/v1/chat/completions": "chat",
     "/completion": "completions",
-    "/v1/completions": "completions",
     "/v1/responses": "responses",
     "/v1/messages": "messages",
     "/anthropic/v1/messages": "messages",
@@ -51,6 +51,7 @@ COVERED = {
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 def _candidate(**kwargs) -> Upstream:
@@ -67,8 +68,6 @@ def _candidate(**kwargs) -> Upstream:
             "chat",
         ),
         ("/completion", {"messages": [{"role": "user", "content": "Hi"}]}, "completions"),
-        ("/v1/completions", {"prompt": "Once upon"}, "completions"),
-        ("/v1/completions", {"prompt": "Once upon", "stream": True}, "completions"),
         ("/v1/responses", {"input": "Hi"}, "responses"),
         ("/v1/responses", {"input": "Hi", "stream": True}, "responses"),
     ],
@@ -321,6 +320,8 @@ async def test_a_batch_item_is_copied_around_its_execution():
 async def test_only_chat_and_responses_items_naming_a_model_are_copied():
     runner = _Runner()
     assert await _item(runner, target="embeddings") is None
+    # A text completion is sent untemplated, which no chat shadow reproduces.
+    assert await _item(runner, target="completions") is None
     assert await _item(runner, body={"messages": []}) is None
     assert runner.captures == []
     assert runner.ended == []
@@ -344,29 +345,3 @@ async def test_a_batch_item_that_raised_or_was_abandoned_is_paired_with_how_it_e
 
 
 # -- the copy's own read ----------------------------------------------------------
-
-
-async def test_the_copy_leaves_a_body_of_too_many_values_undecoded(monkeypatch):
-    """A body nothing decoded first is counted before the copy reads it, and not copied."""
-    decoded = record_decodes(monkeypatch)
-    body = with_too_many_values({"model": MODEL, "messages": []})
-    delivered = False
-
-    async def receive():
-        nonlocal delivered
-        if delivered:
-            return {"type": "http.disconnect"}
-        delivered = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/v1/chat/completions",
-        "headers": [(b"content-type", b"application/json")],
-        "query_string": b"",
-    }
-    runner = _Runner()
-    assert await edge._take(runner, Request(scope, receive), CALLER, "chat", False) is None
-    assert runner.captures == []
-    assert decoded == []

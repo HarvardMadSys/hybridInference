@@ -1,4 +1,5 @@
-"""The console create routes' boundary: session tokens only, and what a batch may be copied as."""
+"""The console create routes' boundary: session tokens only, what a batch may be copied as,
+and the models it offers."""
 
 from __future__ import annotations
 
@@ -9,6 +10,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from routing.routers import FixedRouter
+from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.servers.deps import AppServices
 from serving.servers.routers import batch_console, batch_console_create
 from serving.servers.routers.batch_console import batch_detail
@@ -173,3 +176,47 @@ def test_a_credential_revision_changes_with_the_key_and_reveals_nothing():
     assert first != credential_revision(7, "hash-b")  # regenerated in place
     assert first != credential_revision(8, "hash-a")  # another key row
     assert "hash-a" not in first and len(first) == 24
+
+
+# -- the models the console offers ------------------------------------------------------
+
+
+class _Model(BaseAdapter):
+    async def chat_completion(self, messages, **params):  # pragma: no cover - never called
+        raise AssertionError("listing the models runs no request")
+
+    async def stream_chat_completion(self, messages, **params):  # pragma: no cover
+        raise AssertionError("listing the models runs no request")
+        yield
+
+
+def _model(model_id: str, model_type: str = "chat") -> _Model:
+    return _Model(
+        ModelConfig(
+            id=model_id,
+            name=model_id,
+            provider="test",
+            base_url="http://test",
+            model_type=model_type,
+        )
+    )
+
+
+async def test_the_console_offers_a_completion_model_for_neither_chat_nor_embeddings():
+    """It takes no chat item, and the console creates chat and embeddings batches only."""
+    router = FixedRouter()
+    router.register_route("chat-model", [(_model("chat-model"), 1.0)])
+    router.register_route("base-model", [(_model("base-model", "completion"), 1.0)])
+    embedder = _model("embed-model", "embedding")
+    router.register_embedding_route("embed-model", [(embedder, 1.0)], required_role="free")
+
+    models, info = await batch_console_create._catalog(
+        {"user_id": "alice", "role": "internal", "authenticated": True, "is_admin": False},
+        router_exec=router,
+        embedding_adapters={"embed-model": embedder},
+        visibility_resolver=None,
+    )
+
+    assert [model["id"] for model in models["chat"]] == ["chat-model"]
+    assert [model["id"] for model in models["embeddings"]] == ["embed-model"]
+    assert set(info) == {"chat-model", "embed-model"}

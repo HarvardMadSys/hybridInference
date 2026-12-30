@@ -53,6 +53,26 @@ EXPERIMENT_ID = "candidate-check"
 CANDIDATE = f"{MODEL}:candidate"
 
 
+def offer_experiments(monkeypatch: Any, on: bool | None = True) -> None:
+    """Set the deployment's ``features.experiments`` to *on*; None leaves the key out.
+
+    Experiments are opt-in, so a test of the runner, the copy point or their
+    routes turns them on first, as a deployment does in ``SITE_CONFIGURATION``.
+    The parsed site configuration is cached, so the cache is cleared here; the
+    shared ``_reset_settings_cache`` fixture clears it again after each test.
+    """
+    from serving.config.distribution import get_distribution_config
+
+    features: dict[str, Any] = {} if on is None else {"experiments": on}
+    monkeypatch.setenv(
+        "SITE_CONFIGURATION",
+        json.dumps(
+            {"schema_version": 1, "distribution": {"id": "experiments"}, "features": features}
+        ),
+    )
+    get_distribution_config.cache_clear()
+
+
 def engine_variant(
     mode: str = "route", model: str = MODEL, route_id: str | None = "candidate"
 ) -> EngineVariant:
@@ -239,25 +259,17 @@ def reply(text: str = "B answer", *, prompt_tokens: int = 10, completion_tokens:
     }
 
 
-def frames(*pieces: str, usage: dict | None = None) -> list[str]:
-    """A streamed reply as an adapter yields it: SSE frames, usage last, then [DONE]."""
-    out = [
-        "data: "
-        + json.dumps(
-            {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
-        )
-        + "\n\n"
+def frames(*pieces: str, usage: dict | None = None) -> list[dict[str, Any] | str]:
+    """A streamed reply as an adapter yields it: structured chunks, usage last, then [DONE]."""
+    out: list[dict[str, Any] | str] = [
+        {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
         for piece in pieces
     ]
     out.append(
-        "data: "
-        + json.dumps(
-            {
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                "usage": usage or {"prompt_tokens": 10, "completion_tokens": len(pieces)},
-            }
-        )
-        + "\n\n"
+        {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": usage or {"prompt_tokens": 10, "completion_tokens": len(pieces)},
+        }
     )
     out.append("data: [DONE]\n\n")
     return out

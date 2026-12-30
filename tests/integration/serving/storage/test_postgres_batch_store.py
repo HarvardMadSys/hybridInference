@@ -20,9 +20,9 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from serving.batch.renderers import result_line
 from serving.storage import batch_store
 from serving.storage.batch_store import (
-    ACTIVE_BATCH_STATUSES,
     PAUSE_ORGANIZATION_SUSPENDED,
     TERMINAL_BATCH_STATUSES,
     BatchDeleteInProgress,
@@ -31,7 +31,7 @@ from serving.storage.batch_store import (
     BatchStore,
 )
 from serving.storage.pools import SingleConnectionPool
-from tests.fixtures import batch_results, postgres
+from tests.fixtures import batch_results, batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -227,7 +227,7 @@ async def _rows(pool: Any, batch_id: str) -> list[dict[str, Any]]:
     """The batch's items as stored, in id order, JSON columns still encoded."""
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, custom_id, status, attempts, claimed_by, lease_expires_at, "
+            "SELECT id, custom_id, status, attempts, claimed_by, started_at, lease_expires_at, "
             "next_attempt_at, error FROM batch_items WHERE batch_id = $1 ORDER BY id",
             batch_id,
         )
@@ -630,6 +630,44 @@ async def test_a_late_completion_does_not_write_into_a_batch_being_deleted(pool,
     assert await _statuses(pool, created["id"]) == ["running"]
 
 
+@pytest.mark.parametrize("ending", ["expiry", "finalization", "fail"])
+async def test_a_batch_being_deleted_queues_no_webhook(pool, store, ending):
+    # Its rows stay while a download reads them, or while they go in slices.
+    created = await _create(store, _items(_model(), 1))
+    if ending == "finalization":
+        # What a deletion cut short leaves: the batch, with its items gone.
+        await _execute(pool, "DELETE FROM batch_items WHERE batch_id = $1", created["id"])
+    await _execute(
+        pool,
+        "UPDATE batch_jobs SET delete_requested_at = now(), "
+        "read_lease_until = now() + interval '1 hour', "
+        "expires_at = CASE WHEN $2 THEN now() - interval '1 second' ELSE expires_at END "
+        "WHERE id = $1",
+        created["id"],
+        ending == "expiry",
+    )
+    await _execute(
+        pool,
+        "INSERT INTO batch_webhooks (user_id, url, secret_encrypted) "
+        "VALUES ('alice', 'https://hooks.example/batch', 'whsec_test')",
+    )
+    try:
+        if ending == "fail":
+            assert not await store.fail_batch(
+                created["id"], {"code": "owner_unauthorized", "message": "no"}
+            )
+        else:
+            await store.sweep(retention_days=7)
+
+        async with pool.acquire() as conn:
+            events = await conn.fetchval(
+                "SELECT count(*) FROM batch_webhook_events WHERE batch_id = $1", created["id"]
+            )
+        assert events == 0
+    finally:
+        await _execute(pool, "DELETE FROM batch_webhooks WHERE user_id = 'alice'")
+
+
 async def test_an_error_message_cut_inside_a_surrogate_pair_is_stored(store):
     # A provider's error message, truncated in UTF-16 units (an echoed emoji
     # cut in half), decodes to a lone surrogate. PostgreSQL refuses one in a
@@ -700,7 +738,6 @@ async def test_active_batches_are_counted_per_user(store):
 
     statuses = [(await store.get_batch(b["id"]))["status"] for b in (started, fresh, cancelled)]
     assert statuses == ["in_progress", "validating", "cancelled"]
-    assert set(statuses[:2]) <= ACTIVE_BATCH_STATUSES
     assert statuses[2] in TERMINAL_BATCH_STATUSES
     assert await store.count_active_batches("alice") == 2
     assert await store.count_active_batches("bob") == 1
@@ -825,8 +862,8 @@ async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
     assert (item["user_id"], item["key_hash"]) == ("alice", "hash-of-key")
     stored = (await _rows(pool, created["id"]))[0]
     assert (stored["status"], stored["claimed_by"]) == ("running", "worker-a")
-    lease_left = stored["lease_expires_at"] - datetime.now(UTC)
-    assert timedelta(seconds=100) < lease_left <= timedelta(seconds=120)
+    # The first claim sets both timestamps from the same PostgreSQL now().
+    assert stored["lease_expires_at"] - stored["started_at"] == timedelta(seconds=120)
     batch = await store.get_batch(created["id"])
     assert batch["status"] == "in_progress"
     assert batch["in_progress_at"] is not None
@@ -1443,6 +1480,25 @@ async def test_a_retry_during_cancelling_does_not_resurrect_the_item(pool, store
     assert (await store.get_batch(created["id"]))["status"] == "cancelled"
 
 
+async def test_an_item_cancelled_before_its_retry_keeps_no_earlier_error(pool, store):
+    # Its export line says "batch_cancelled": the message of the attempt that
+    # failed before, a rate limit here, would explain something else.
+    model = _model()
+    created = await _create(store, _items(model, 1))
+    (item,) = await _claim(store, model)
+    assert await _retry(store, item, when=datetime.now(UTC) + timedelta(hours=1))
+
+    await store.cancel_batch(created["id"])
+
+    (row,) = await _rows(pool, created["id"])
+    assert (row["status"], row["error"]) == ("cancelled", None)
+    line = json.loads(result_line(row))
+    assert line["error"] == {
+        "code": "batch_cancelled",
+        "message": "The batch was cancelled before this request ran.",
+    }
+
+
 async def test_a_cancel_racing_a_claim_is_never_lost(pool, store):
     model = _model()
     for _ in range(5):
@@ -1793,8 +1849,8 @@ async def test_a_sweep_finds_the_batches_it_purges_in_one_read(pool, store):
             conn.remove_query_logger(_record)
 
     assert counts["purged"] == 3
-    assert [await store.batch_exists(batch_id) for batch_id in gone] == [False] * 3
-    assert await store.batch_exists(kept)
+    assert [await batch_rows.batch_exists(store, batch_id) for batch_id in gone] == [False] * 3
+    assert await batch_rows.batch_exists(store, kept)
     searches = [s for s in sent if "j.id <> ALL(" in s]
     purges = [s for s in sent if s.startswith("WITH victim AS")]
     assert (len(searches), len(purges)) == (1, 3)
@@ -1816,11 +1872,13 @@ async def test_the_purge_takes_the_oldest_first_and_the_next_sweep_the_rest(
     )
 
     assert (await store.sweep(retention_days=7))["purged"] == 2
-    remaining = {b for b in (oldest, deleted, middle, newest) if await store.batch_exists(b)}
+    remaining = {
+        b for b in (oldest, deleted, middle, newest) if await batch_rows.batch_exists(store, b)
+    }
     assert remaining == {middle, newest}
     assert (await store.sweep(retention_days=7))["purged"] == 2
-    assert not await store.batch_exists(middle)
-    assert not await store.batch_exists(newest)
+    assert not await batch_rows.batch_exists(store, middle)
+    assert not await batch_rows.batch_exists(store, newest)
 
 
 async def test_a_batch_another_sweep_holds_is_skipped_for_the_next_one(pool, store, monkeypatch):
@@ -1840,9 +1898,9 @@ async def test_a_batch_another_sweep_holds_is_skipped_for_the_next_one(pool, sto
         await pool.release(holder)
 
     assert counts["purged"] == 2
-    assert await store.batch_exists(held)
-    assert not await store.batch_exists(second)
-    assert not await store.batch_exists(third)
+    assert await batch_rows.batch_exists(store, held)
+    assert not await batch_rows.batch_exists(store, second)
+    assert not await batch_rows.batch_exists(store, third)
 
 
 async def _finished_with(store: BatchStore, pool: Any, count: int, *, days_ago: int) -> str:
@@ -1885,7 +1943,7 @@ async def test_a_purge_takes_a_large_batch_apart_a_slice_at_a_time(pool, store, 
         finally:
             conn.remove_query_logger(_record)
 
-    assert not await store.batch_exists(big)
+    assert not await batch_rows.batch_exists(store, big)
     assert await _rows(pool, big) == []
     assert await _attempts(pool, big) == 0
     # Seven items in slices of two; the batch row goes with the last slice.
@@ -1920,7 +1978,7 @@ async def test_a_purge_that_fails_goes_on_with_the_others_and_finishes_later(
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(timing_out))
 
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(newer)
+    assert not await batch_rows.batch_exists(store, newer)
     # The first slice stayed deleted; the batch is hidden and stays purgeable.
     assert len(await _rows(pool, oldest)) == 3
     assert await store.get_batch(oldest) is None
@@ -1933,7 +1991,7 @@ async def test_a_purge_that_fails_goes_on_with_the_others_and_finishes_later(
 
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(real))
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(oldest)
+    assert not await batch_rows.batch_exists(store, oldest)
     assert await _rows(pool, oldest) == []
 
 
@@ -1966,7 +2024,7 @@ async def test_delete_takes_a_large_batch_apart_outside_the_model_lock(pool, sto
     assert await store.delete_batch(created["id"], user_id="alice")
 
     assert free == [True, True, True]
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
     assert await _attempts(pool, created["id"]) == 0
 
@@ -1995,7 +2053,7 @@ async def test_a_delete_cut_short_is_finished_by_the_sweep(pool, store, monkeypa
 
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(real))
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
 
 
@@ -2016,10 +2074,10 @@ async def test_a_delete_answers_in_its_time_and_leaves_the_rest_to_the_sweep(
     assert not await store.delete_batch(created["id"], user_id="alice")
     # A batch its first slice takes whole is deleted before the answer.
     assert await store.delete_batch(small["id"], user_id="alice")
-    assert not await store.batch_exists(small["id"])
+    assert not await batch_rows.batch_exists(store, small["id"])
 
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
 
 
@@ -2738,12 +2796,13 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
     await store.publish_interactive_load(process_id="worker-1", load={model: 2})
     await store.publish_interactive_load(process_id="worker-idle", load={})
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     counts = {key: row[key] for key in ("running", "stalled", "ready", "backing_off")}
     assert counts == {"running": 1, "stalled": 1, "ready": 3, "backing_off": 1}
-    assert (row["paused"], row["held"], row["retrying"], row["ready_owners"]) == (2, 1, 1, 1)
+    assert (row["paused"], row["held"], row["retrying"]) == (2, 1, 1)
+    assert "ready_owners" not in row
     assert row["oldest_ready_at"] is not None
     assert abs(row["next_retry_at"] - retry_at) < timedelta(seconds=1)
     assert health["interactive"] == {model: 2}
@@ -2759,8 +2818,6 @@ async def test_health_tells_running_stalled_ready_backing_off_paused_and_held_ap
 
     [pause] = health["paused"]
     assert (pause["reason"], pause["batches"], pause["users"]) == ("quota", 1, 1)
-    # Only finished attempts count: the retried one; the running ones have none yet.
-    assert health["recent"] == [{"outcome": "retry", "code": "rate_limited", "attempts": 1}]
 
 
 async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, store):
@@ -2778,7 +2835,7 @@ async def test_health_forgets_a_worker_not_seen_lately_that_holds_nothing(pool, 
         "WHERE process_id = 'worker-quiet'",
     )
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     listed = {worker["worker_id"] for worker in health["workers"]}
     assert "worker-gone" not in listed
@@ -2794,7 +2851,7 @@ async def test_health_counts_only_a_batch_that_would_run_as_paused(pool, store):
     # A cancel under way leaves the pause behind: its requests are held, not paused.
     await _execute(pool, "UPDATE batch_jobs SET status = 'cancelling' WHERE id = $1", paused["id"])
 
-    health = await store.health(recent_seconds=3600, seen_seconds=30, load_ttl_seconds=10)
+    health = await store.health(seen_seconds=30, load_ttl_seconds=10)
 
     [row] = [row for row in health["models"] if row["model_id"] == model]
     assert (row["paused"], row["held"]) == (0, 2)

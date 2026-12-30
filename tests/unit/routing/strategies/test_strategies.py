@@ -97,13 +97,20 @@ def test_build_router_injects_explicit_shared_dependencies():
     from routing.strategies import build_router
 
     health_registry = EndpointHealthRegistry()
-    dependencies = RouterBuildDependencies(health_registry=health_registry)
+    dependencies = RouterBuildDependencies(health_registry=health_registry, worker_count=3)
 
     fixed = build_router("fixed", {}, dependencies=dependencies)
     routewise = build_router("routewise", {}, dependencies=dependencies)
+    nimbus = build_router(
+        "nimbus",
+        {"cloud_ttft": {"fixed_ms": 100.0, "per_input_token_ms": 0.01}, "routewise": {}},
+        dependencies=dependencies,
+    )
 
     assert fixed._health_registry is health_registry
     assert routewise._health_registry is health_registry
+    assert routewise._worker_count == 3
+    assert nimbus._worker_count == 3
     assert isinstance(fixed, RouterProtocol)
     assert isinstance(routewise, RouterProtocol)
 

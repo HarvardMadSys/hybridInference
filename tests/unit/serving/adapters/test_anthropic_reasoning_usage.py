@@ -21,6 +21,7 @@ from serving.adapters.anthropic_translator import (
     openai_usage_record,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.utils.tokens import estimate_text_tokens
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -102,10 +103,10 @@ def _response(usage: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _chunk(delta: dict[str, Any] | None = None, **extra: Any) -> bytes:
+def _chunk(delta: dict[str, Any] | None = None, **extra: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {"choices": [{"index": 0, "delta": delta or {}}] if delta else []}
     payload.update(extra)
-    return f"data: {json.dumps(payload)}\n\n".encode()
+    return payload
 
 
 def test_the_stream_translator_merges_usage_split_across_chunks():
@@ -147,9 +148,11 @@ def test_the_stream_translator_merges_usage_split_across_chunks():
 
 
 class _Adapter(BaseAdapter):
-    """An OpenAI-native adapter whose upstream is a scripted list of SSE chunks."""
+    """An OpenAI-native adapter whose upstream is a scripted list of stream chunks."""
 
-    def __init__(self, chunks: list[bytes | Exception], response: dict[str, Any] | None = None):
+    def __init__(
+        self, chunks: list[dict[str, Any] | Exception], response: dict[str, Any] | None = None
+    ):
         super().__init__(ModelConfig(id="m", name="m", provider="p", base_url="http://x"))
         self._chunks = chunks
         self._response = response or {}
@@ -157,19 +160,21 @@ class _Adapter(BaseAdapter):
     async def chat_completion(self, messages, **params) -> dict[str, Any]:
         return self._response
 
-    async def stream_chat_completion(self, messages, **params) -> AsyncGenerator[str, None]:
+    async def stream_chat_completion(
+        self, messages, **params
+    ) -> AsyncGenerator[dict[str, Any], None]:
         for item in self._chunks:
             if isinstance(item, Exception):
                 raise item
-            yield item.decode()
+            yield item
 
 
 BODY = {"model": "m", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
 USAGE = {"prompt_tokens": 10, "completion_tokens": 30, "total_tokens": 40, "reasoning_tokens": 20}
 
 
-def _stream_chunks(usage: dict[str, Any] | None = USAGE) -> list[bytes | Exception]:
-    chunks: list[bytes | Exception] = [
+def _stream_chunks(usage: dict[str, Any] | None = USAGE) -> list[dict[str, Any] | Exception]:
+    chunks: list[dict[str, Any] | Exception] = [
         _chunk({"reasoning_content": THINKING}),
         _chunk({"content": "answer"}),
     ]
@@ -193,6 +198,25 @@ async def test_a_stream_closed_before_usage_arrives_leaves_the_sink_unflushed():
     assert isinstance(seed, int)
     assert seed > 0
     assert sink == {"input_tokens": 0, "output_tokens": 0}
+
+
+@pytest.mark.asyncio
+async def test_the_seed_counts_tool_definitions_as_written():
+    """Escaped to ASCII, a Chinese description would count several times its tokens."""
+    description = "查询一个城市的天气预报。" * 20
+
+    async def seed(text: str) -> int:
+        tool = {"name": "weather", "description": text, "input_schema": {"type": "object"}}
+        sink: dict[str, Any] = {}
+        body = {**BODY, "tools": [tool]}
+        async for _ in _Adapter(_stream_chunks()).stream_messages(
+            body, request_id="r", usage_sink=sink
+        ):
+            pass
+        return sink[INPUT_SEED_SINK_KEY]
+
+    added = await seed(f"Forecast. {description}") - await seed("Forecast. ")
+    assert added == pytest.approx(estimate_text_tokens(description), abs=2)
 
 
 @pytest.mark.asyncio

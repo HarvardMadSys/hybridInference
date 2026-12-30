@@ -48,6 +48,7 @@ import {
 } from '@/components/features/admin/batchModelsView';
 import { BATCH_SETTINGS_PATH } from '@/components/features/admin/batchRoutes';
 import { getModelQueue, type BatchHealth, type ModelQueue } from '@/lib/api/batches';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 /** The setting that points the gateway at an on-demand GPU host; the link opens the Advanced section it sits in. */
@@ -245,11 +246,9 @@ function useModelQueue(): QueueState {
   const [loading, setLoading] = useState(true);
   const [readAt, setReadAt] = useState<number | null>(null);
   const generation = useRef(0);
-  const askedAt = useRef(0);
 
   const load = useCallback(async () => {
     const mine = ++generation.current;
-    askedAt.current = Date.now();
     setLoading(true);
     try {
       const next = await getModelQueue();
@@ -266,25 +265,12 @@ function useModelQueue(): QueueState {
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void load();
-    }, MODEL_QUEUE_REFRESH_MS);
-    const onVisible = () => {
-      if (
-        document.visibilityState !== 'hidden' &&
-        Date.now() - askedAt.current >= MODEL_QUEUE_REFRESH_MS
-      ) {
-        void load();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
       // An answer arriving after the page is gone is dropped.
       generation.current += 1;
     };
   }, [load]);
+  useVisiblePolling(load, MODEL_QUEUE_REFRESH_MS, !loading);
 
   return { queue, error, loading, readAt, load };
 }

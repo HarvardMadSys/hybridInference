@@ -23,6 +23,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from serving.accounting import get_accounting_policy
 from serving.audit import AuditTarget
 from serving.model_access import route_canonical_model_id
+from serving.routing_runtime.view import (
+    resolve_active_live_routing_table,
+    resolve_readonly_model_view,
+)
 from serving.schemas_admin import (
     AddUserTagMembersRequest,
     AddUserTagMembersResponse,
@@ -46,6 +50,7 @@ from serving.servers.deps import (
     get_embedding_adapters,
     get_operational_store,
     get_router,
+    get_services,
     verify_admin_access,
 )
 from serving.storage.user_tags import TAG_WRITABLE_COLUMNS
@@ -105,7 +110,11 @@ async def _require_tag(op_store: Any, name: str) -> dict[str, Any]:
 
 
 def _canonical_models(
-    models: list[str], router_exec: Any, embedding_adapters: dict[str, Any] | None
+    models: list[str],
+    router_exec: Any,
+    embedding_adapters: dict[str, Any] | None,
+    *,
+    services: Any = None,
 ) -> list[str]:
     """An allowlist as canonical ids, sorted and unique; 422 naming any unknown model.
 
@@ -114,14 +123,28 @@ def _canonical_models(
     embedding model by the embedding adapters. Without a router (a deployment
     still starting) the ids are taken as given.
     """
-    routes = getattr(router_exec, "routes", None)
-    embeddings = embedding_adapters or {}
+    active_table = resolve_active_live_routing_table(services, router_exec)
+    routes = None if active_table is not None else getattr(router_exec, "routes", None)
+    embeddings = {} if active_table is not None else (embedding_adapters or {})
     canonical: set[str] = set()
     unknown: list[str] = []
     for raw in models:
         model = raw.strip()
         if not model:
             raise HTTPException(422, "A model id in allowed_models is empty")
+        if active_table is not None:
+            view = resolve_readonly_model_view(
+                services, model, router_exec, live_table=active_table
+            )
+            if view is not None and (
+                view.has_embedding_adapter
+                if view.model_type == "embedding"
+                else bool(view.active_endpoints)
+            ):
+                canonical.add(view.model_id)
+            else:
+                unknown.append(model)
+            continue
         route = routes.get(model) if routes is not None else None
         if route is not None:
             canonical.add(route_canonical_model_id(route, model))
@@ -143,6 +166,7 @@ def _column_values(
     current: dict[str, Any] | None,
     router_exec: Any,
     embedding_adapters: dict[str, Any] | None,
+    services: Any = None,
 ) -> dict[str, Any]:
     """The columns a write sets, validated against the tag as it would become."""
     # The name is a create's key, and the currency only qualifies the amounts.
@@ -155,7 +179,7 @@ def _column_values(
         values["description"] = values["description"].strip()
     if values.get("allowed_models") is not None:
         values["allowed_models"] = _canonical_models(
-            values["allowed_models"], router_exec, embedding_adapters
+            values["allowed_models"], router_exec, embedding_adapters, services=services
         )
     if {"quota_daily_cost", "quota_monthly_cost"} & sent:
         ledger = get_accounting_policy().currency
@@ -228,6 +252,7 @@ async def create_user_tag(
     payload: CreateUserTagRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
 ) -> UserTagItem:
@@ -237,7 +262,11 @@ async def create_user_tag(
     """
     op_store = _require_store(op_store)
     values = _column_values(
-        payload, current=None, router_exec=router_exec, embedding_adapters=embedding_adapters
+        payload,
+        current=None,
+        router_exec=router_exec,
+        embedding_adapters=embedding_adapters,
+        services=services,
     )
     try:
         row = await op_store.create_user_tag(payload.name, values)
@@ -261,6 +290,7 @@ async def update_user_tag(
     payload: UpdateUserTagRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
+    services=Depends(get_services),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
 ) -> UserTagItem:
@@ -274,7 +304,11 @@ async def update_user_tag(
     op_store = _require_store(op_store)
     current = await _require_tag(op_store, name)
     values = _column_values(
-        payload, current=current, router_exec=router_exec, embedding_adapters=embedding_adapters
+        payload,
+        current=current,
+        router_exec=router_exec,
+        embedding_adapters=embedding_adapters,
+        services=services,
     )
     try:
         row = await op_store.update_user_tag(name, values)

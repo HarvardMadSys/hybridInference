@@ -1,6 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useAuth } from '@/components/providers';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { Button } from '@/components/ui/Button';
 import { Markdown } from '@/components/ui/Markdown';
@@ -60,7 +62,7 @@ function SourceChips({ sources, docsUrl }: { sources: RagSource[]; docsUrl: stri
   );
 }
 
-function ChatView() {
+function ChatView({ visitor = false }: { visitor?: boolean }) {
   const t = useT();
   const runtimeBranding = useBranding();
   const exampleQuestions = [
@@ -139,6 +141,7 @@ function ChatView() {
       try {
         await streamRagChat({
           messages: [...history, { role: 'user', content: question }],
+          visitor,
           signal: controller.signal,
           onSources: (sources) => setMessages((prev) => updateLast(prev, { sources })),
           onToken: (delta) => {
@@ -168,7 +171,7 @@ function ChatView() {
         abortRef.current = null;
       }
     },
-    [isStreaming, messages, t],
+    [isStreaming, messages, t, visitor],
   );
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
@@ -198,6 +201,18 @@ function ChatView() {
           )}
           .
         </p>
+        {visitor && (
+          // Also what a session that ended on this page leaves its user with.
+          <p className="mt-1 text-sm text-gray-500">
+            {t(
+              'chat.visitor_note',
+              'You are not signed in, so you can ask one question every few seconds.',
+            )}{' '}
+            <Link href="/login" prefetch={false} className="text-crimson hover:underline">
+              {t('chat.visitor_sign_in', 'Sign in')}
+            </Link>
+          </p>
+        )}
       </div>
 
       <div
@@ -298,7 +313,12 @@ function ChatView() {
 
 export default function ChatPage() {
   const t = useT();
+  const { state } = useAuth();
   const { features } = useSiteConfig();
+  // While the session loads, ProtectedRoute shows its spinner to everyone.
+  if (features.rag && features.ragPublic && !state.loading && !state.isAuthenticated) {
+    return <ChatView visitor />;
+  }
   return (
     <ProtectedRoute>
       {features.rag ? (

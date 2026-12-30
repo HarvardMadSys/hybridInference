@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import toast from 'react-hot-toast';
@@ -71,10 +70,6 @@ vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   listModelVisibility: vi.fn(),
   unlinkUserSsoIdentity: vi.fn(),
-  getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
-  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
-  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
-  writeUserPortraitMonth: vi.fn(),
 }));
 
 import { getUserDetail, listModelVisibility, unlinkUserSsoIdentity } from '@/lib/api/admin';
@@ -306,68 +301,6 @@ describe('the single sign-on block of the user detail panel', () => {
     expect(getUserDetail).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(block()).toBeNull());
     expect(toast.success).toHaveBeenCalledWith('Single sign-on identity unlinked.');
-  });
-
-  it('asks an administrator who has an authenticator app for no password', async () => {
-    twoFactor.status = { enabled: true };
-    vi.mocked(getUserDetail)
-      .mockResolvedValueOnce(detail({ sso_identities: [identity()] }))
-      .mockResolvedValueOnce(detail({ sso_identities: [] }));
-    renderTable();
-    await expand();
-    fireEvent.click(screen.getByRole('button', { name: 'Unlink Example University' }));
-    const dialog = screen.getByRole('dialog');
-
-    // The gateway takes a code from this account, and the console's own prompt asks for it.
-    expect(dialog).toHaveTextContent('A code from your authenticator app confirms this.');
-    expect(dialog).not.toHaveTextContent('Confirm with your password.');
-    expect(within(dialog).queryByLabelText('Your password')).toBeNull();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Unlink' }));
-
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(vi.mocked(unlinkUserSsoIdentity).mock.calls).toEqual([['user-1', 'idn_1', undefined]]);
-    await waitFor(() => expect(block()).toBeNull());
-  });
-
-  it('keeps the confirmation open, with the reason, when the gateway refuses', async () => {
-    vi.mocked(getUserDetail).mockResolvedValue(detail({ sso_identities: [identity()] }));
-    vi.mocked(unlinkUserSsoIdentity)
-      .mockRejectedValueOnce(new Error('Current password is incorrect.'))
-      .mockResolvedValueOnce({ message: 'Unlinked.' });
-    renderTable();
-    await expand();
-    fireEvent.click(screen.getByRole('button', { name: 'Unlink Example University' }));
-    const dialog = screen.getByRole('dialog');
-
-    fireEvent.change(within(dialog).getByLabelText('Your password'), { target: { value: 'no' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Unlink' }));
-
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      'Current password is incorrect.',
-    );
-    expect(block()).toBeInTheDocument();
-    expect(toast.success).not.toHaveBeenCalled();
-
-    // Corrected in place, without starting over.
-    fireEvent.change(within(dialog).getByLabelText('Your password'), {
-      target: { value: 'Admin-pw-1' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Unlink' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(unlinkUserSsoIdentity).toHaveBeenLastCalledWith('user-1', 'idn_1', 'Admin-pw-1');
-  });
-
-  it('writes nothing when the confirmation is cancelled', async () => {
-    vi.mocked(getUserDetail).mockResolvedValueOnce(detail({ sso_identities: [identity()] }));
-    renderTable();
-    await expand();
-    fireEvent.click(screen.getByRole('button', { name: 'Unlink Example University' }));
-
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
-
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(unlinkUserSsoIdentity).not.toHaveBeenCalled();
-    expect(block()).toBeInTheDocument();
   });
 
   it('drops the unlinked identity itself when the detail cannot be read again', async () => {

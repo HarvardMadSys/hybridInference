@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -17,7 +16,6 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/components/providers', () => ({
   useAuth: () => ({ state: { loading: false, isAuthenticated: true, user: { is_admin: true } } }),
 }));
-vi.mock('@/components/features/admin/AdminTabNav', () => ({ AdminTabNav: () => null }));
 afterEach(cleanup);
 
 function LanguageProbe({ portal = false }: { portal?: boolean }) {

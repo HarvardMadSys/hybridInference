@@ -24,17 +24,16 @@ selection and resource accounting. Each step runs through
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from routing.backends import CloudBackend, FixedCloudBackend, LocalBackend, RouteWiseCloudBackend
-from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
+from routing.observability import TaskTracker, noop_task_tracker
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.pool_attempts import (
     AttemptLedger,
@@ -53,19 +52,20 @@ from routing.routers import (
     _serves_caller,
     adapter_supports_modalities,
 )
-from serving.adapters.engine_admission import AdmissionTerms, admission_context
+from serving.adapters import attempt_context
+from serving.adapters.engine_admission import AdmissionTerms
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     engine_address,
     is_local_endpoint,
 )
-from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Collection
 
     from routing.routers import FixedRouter, RoutingObservation
+    from routing.routewise.quota import QuotaFetcherResolver
     from routing.routewise.router import RouteWiseRouter
     from routing.strategies.nimbus import CloudTtft, NimbusParams
 
@@ -125,7 +125,7 @@ def unsupported_locally(params: Mapping[str, Any]) -> str | None:
         return "response_format"
     if params.get("tool_choice") not in (None, "auto", "none"):
         return "tool_choice"
-    if params.get("parallel_tool_calls") is False:
+    if params.get("parallel_tool_calls") is False and _asks_for_tools(params):
         return "parallel_tool_calls"
     if "functions" in params or "function_call" in params:
         return "functions"
@@ -245,9 +245,9 @@ def _eligible_cloud_endpoints(
     return routewise.feasible_endpoints(model_id, eligible, prompt_tokens=prompt_tokens)
 
 
-def _frame(routing: dict[str, Any]) -> str:
-    """Build a synthetic routing frame, as the shared router's ``routing_chunk`` does."""
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+def _frame(routing: dict[str, Any]) -> dict[str, Any]:
+    """Build a synthetic routing chunk, as the shared router's ``routing_chunk`` does."""
+    return {"choices": [], "_routing": routing}
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,8 +283,8 @@ class _Step:
         if self.offload is not None:
             routing.setdefault("offload", self.offload)
 
-    def lead_frame(self) -> str | None:
-        """Return the routing frame this step opens with, or None when it has nothing to say."""
+    def lead_frame(self) -> dict[str, Any] | None:
+        """Return the routing chunk this step opens with, or None when it has nothing to say."""
         routing: dict[str, Any] = {}
         if self.after_local:
             routing["fallback"] = True
@@ -388,8 +388,25 @@ class NimbusRouter:
         health_registry: Process-wide endpoint health shared with the cloud router.
     """
 
-    def __init__(self, *, params: NimbusParams, health_registry: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        params: NimbusParams,
+        health_registry: Any = None,
+        dispatch_gate: Any = None,
+        quota_fetcher_resolver: QuotaFetcherResolver | None = None,
+        task_tracker: TaskTracker = noop_task_tracker,
+        runtime_state: Any = None,
+        stage_runtime_state: bool = False,
+        worker_count: int | None = None,
+    ) -> None:
         self._health_registry = health_registry
+        self._dispatch_gate = dispatch_gate
+        self._quota_fetcher_resolver = quota_fetcher_resolver
+        self._task_tracker = task_tracker
+        self._runtime_state = runtime_state
+        self._stage_runtime_state = bool(stage_runtime_state)
+        self._worker_count = worker_count
         self._params = params
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
@@ -397,6 +414,26 @@ class NimbusRouter:
         self._cloud: CloudBackend | None = None
         self._started = False
         self._lifecycle_lock = asyncio.Lock()
+
+    @property
+    def dispatch_gate(self) -> Any:
+        """Return the outbound security dispatch gate, if attached."""
+        return self._dispatch_gate
+
+    @dispatch_gate.setter
+    def dispatch_gate(self, value: Any) -> None:
+        self._dispatch_gate = value
+        rw = self.cloud_routewise_router
+        if rw is not None:
+            rw.dispatch_gate = value
+
+    def activate_runtime_state(self) -> Any | None:
+        """Activate any staged cloud RouteWiseRuntimeState upon atomic bundle publish."""
+        self._stage_runtime_state = False
+        rw = self.cloud_routewise_router
+        if rw is not None:
+            return rw.activate_runtime_state()
+        return None
 
     # ------------------------------------------------------------------
     # Composition
@@ -477,16 +514,22 @@ class NimbusRouter:
             )
             return
 
-        from routing.strategies import build_router
+        from routing.strategies import validate_router_config
 
-        dependencies = (
-            RouterBuildDependencies(health_registry=self._health_registry)
-            if self._health_registry is not None
-            else None
-        )
-        router = cast(
-            "RouteWiseRouter",
-            build_router("routewise", self._params.routewise, dependencies=dependencies),
+        # Validated before the import: without the RouteWise package the name is
+        # unregistered, and that error says so.
+        validated = validate_router_config("routewise", self._params.routewise)
+        from routing.routewise.router import RouteWiseRouter
+
+        router = RouteWiseRouter(
+            params=validated,
+            health_registry=self._health_registry,
+            dispatch_gate=self._dispatch_gate,
+            quota_fetcher_resolver=self._quota_fetcher_resolver,
+            task_tracker=self._task_tracker,
+            runtime_state=self._runtime_state,
+            stage_runtime_state=self._stage_runtime_state,
+            worker_count=self._worker_count,
         )
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
@@ -631,6 +674,15 @@ class NimbusRouter:
             self._started = True
             return True
 
+    async def pause_maintenance(self) -> None:
+        """Pause cloud background maintenance loops without stopping this router."""
+        async with self._lifecycle_lock:
+            cloud_rw = self.cloud_routewise_router
+            if cloud_rw is not None:
+                pause_fn = getattr(cloud_rw, "pause_maintenance", None)
+                if callable(pause_fn):
+                    await pause_fn()
+
     async def stop(self) -> bool:
         """Stop this router and its owned cloud work once."""
         async with self._lifecycle_lock:
@@ -693,6 +745,7 @@ class NimbusRouter:
             required_modalities=base.required_modalities,
             session_id=params.get("session_id"),
             request_id=params.get("request_id"),
+            caller_role=base.caller_role,
         )
         return _Plan(
             base=base,
@@ -721,6 +774,7 @@ class NimbusRouter:
         required_modalities: frozenset[str] = frozenset(),
         session_id: str | None = None,
         request_id: str | None = None,
+        caller_role: str | None = None,
     ) -> AdmissionSurfacePlan:
         """Plan a request for a surface that dispatches its own adapter.
 
@@ -754,7 +808,11 @@ class NimbusRouter:
                 in_range = formats
             local, too_long_local = self._fitting(model_id, in_range, prompt_tokens)
         cloud, too_long_cloud, capped = self._cloud_range(
-            model_id, imposed, prompt_tokens, required_modalities
+            model_id,
+            imposed,
+            prompt_tokens,
+            required_modalities,
+            caller_role=caller_role,
         )
         line = self._params.cloud_ttft
         return AdmissionSurfacePlan(
@@ -806,6 +864,8 @@ class NimbusRouter:
         imposed: frozenset[str] | None,
         prompt_tokens: int,
         required_modalities: frozenset[str],
+        *,
+        caller_role: str | None = None,
     ) -> tuple[frozenset[str], frozenset[str], bool]:
         """Return the cloud endpoints a step may use now, those too small, and whether the cap cut it."""
         fixed, _local_pool, cloud_pool = self._require_attached()
@@ -814,7 +874,8 @@ class NimbusRouter:
         cloud = frozenset(
             endpoint
             for adapter in self._adapters()
-            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud and _serves_caller(adapter)
+            if (endpoint := endpoint_id_for_adapter(adapter)) in cloud
+            and _serves_caller(adapter, caller_role=caller_role)
         )
         cloud, too_long = self._fitting(model_id, cloud, prompt_tokens)
         cap = self._params.cloud_max_input_tokens
@@ -829,7 +890,11 @@ class NimbusRouter:
     def _cloud_options(self, model_id: str, plan: _Plan) -> RoutingRequestOptions | None:
         """Return the cloud step's options with its range worked out now, or None for none."""
         cloud, _too_long, _capped = self._cloud_range(
-            model_id, plan.imposed, plan.prompt_tokens, plan.base.required_modalities
+            model_id,
+            plan.imposed,
+            plan.prompt_tokens,
+            plan.base.required_modalities,
+            caller_role=plan.base.caller_role,
         )
         # The shared router's affinity belongs to the caller's local engine.
         return replace(plan.base, endpoint_scope=cloud, affinity=False) if cloud else None
@@ -1011,46 +1076,46 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     return await fixed.chat_completion(
                         model_id, messages, routing_options=routing_options, **params
                     )
             except EngineDeclined as declined:
                 raise self._declined_where_chosen(model_id, declined) from declined
         plan = self._plan(model_id, messages, routing_options, params)
-        ledger = AttemptLedger()
+        with AttemptLedger() as ledger:
 
-        async def run(
-            pool: Any, name: str, options: RoutingRequestOptions, *, may_decline: bool
-        ) -> dict[str, Any] | None:
-            return await chat_attempt(
-                PoolAttempt(
-                    backend=pool, backend_name=name, endpoint_id=None, routing_options=options
-                ),
-                model_id=model_id,
-                messages=messages,
-                params=params,
-                ledger=ledger,
-                left_unsent=_declined if may_decline else None,
-            )
+            async def run(
+                pool: Any, name: str, options: RoutingRequestOptions, *, may_decline: bool
+            ) -> dict[str, Any] | None:
+                return await chat_attempt(
+                    PoolAttempt(
+                        backend=pool, backend_name=name, endpoint_id=None, routing_options=options
+                    ),
+                    model_id=model_id,
+                    messages=messages,
+                    params=params,
+                    ledger=ledger,
+                    left_unsent=_declined if may_decline else None,
+                )
 
-        step = _Step(decision=self.decision_metadata(model_id, local=True))
-        if plan.local is not None:
-            with req_ctx.push(**admission_context(plan.terms)):
-                response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
-            if response is not None:
-                return step.served(response, _LOCAL)
-        ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
-        cloud = None if ended else self._cloud_options(model_id, plan)
-        if cloud is not None:
-            step = self._cloud_step(model_id, ledger, plan)
-            self._log_offload(model_id, plan, step, ledger)
-            response = await run(cloud_pool, _CLOUD, cloud, may_decline=False)
-            if response is not None:
-                return step.served(response, _CLOUD)
-        else:
-            step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
-        self._finish(ledger, model_id, routing_options, plan, step)
+            step = _Step(decision=self.decision_metadata(model_id, local=True))
+            if plan.local is not None:
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
+                    response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
+                if response is not None:
+                    return step.served(response, _LOCAL)
+            ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
+            cloud = None if ended else self._cloud_options(model_id, plan)
+            if cloud is not None:
+                step = self._cloud_step(model_id, ledger, plan)
+                self._log_offload(model_id, plan, step, ledger)
+                response = await run(cloud_pool, _CLOUD, cloud, may_decline=False)
+                if response is not None:
+                    return step.served(response, _CLOUD)
+            else:
+                step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
+            self._finish(ledger, model_id, routing_options, plan, step)
 
     def stream_chat_completion(
         self,
@@ -1078,7 +1143,7 @@ class NimbusRouter:
         fixed, local_pool, cloud_pool = self._require_attached()
         if _caller_owns_dispatch(routing_options):
             try:
-                with req_ctx.push(**admission_context(self._chosen_terms(params))):
+                with attempt_context.push_attempt_state(admission_terms=self._chosen_terms(params)):
                     async with aclosing(
                         fixed.stream_chat_completion(
                             model_id, messages, routing_options=routing_options, **params
@@ -1090,61 +1155,66 @@ class NimbusRouter:
                 raise self._declined_where_chosen(model_id, declined) from declined
             return
         plan = self._plan(model_id, messages, routing_options, params)
-        ledger = AttemptLedger()
+        with AttemptLedger() as ledger:
 
-        def run(
-            pool: Any,
-            name: str,
-            options: RoutingRequestOptions,
-            outcome: StreamOutcome,
-            step: _Step,
-            *,
-            may_decline: bool,
-        ) -> Any:
-            # Closing the pool stream also releases any unfinished lease.
-            return aclosing(
-                stream_attempt(
-                    PoolAttempt(
-                        backend=pool, backend_name=name, endpoint_id=None, routing_options=options
-                    ),
-                    model_id=model_id,
-                    messages=messages,
-                    params=params,
-                    ledger=ledger,
-                    outcome=outcome,
-                    lead_frame=step.lead_frame,
-                    stamp=step.stamp,
-                    left_unsent=_declined if may_decline else None,
+            def run(
+                pool: Any,
+                name: str,
+                options: RoutingRequestOptions,
+                outcome: StreamOutcome,
+                step: _Step,
+                *,
+                may_decline: bool,
+            ) -> Any:
+                # Closing the pool stream also releases any unfinished lease.
+                return aclosing(
+                    stream_attempt(
+                        PoolAttempt(
+                            backend=pool,
+                            backend_name=name,
+                            endpoint_id=None,
+                            routing_options=options,
+                        ),
+                        model_id=model_id,
+                        messages=messages,
+                        params=params,
+                        ledger=ledger,
+                        outcome=outcome,
+                        lead_frame=step.lead_frame,
+                        stamp=step.stamp,
+                        left_unsent=_declined if may_decline else None,
+                    )
                 )
-            )
 
-        step = _Step(decision=self.decision_metadata(model_id, local=True))
-        if plan.local is not None:
-            outcome = StreamOutcome()
-            # Pushed around the whole step, as the shared router pushes its own
-            # dispatch terms around a stream: the adapter reads them as it sends.
-            with req_ctx.push(**admission_context(plan.terms)):
+            step = _Step(decision=self.decision_metadata(model_id, local=True))
+            if plan.local is not None:
+                outcome = StreamOutcome()
+                # Pushed around the whole step, as the shared router pushes its own
+                # dispatch terms around a stream: the adapter reads them as it sends.
+                with attempt_context.push_attempt_state(admission_terms=plan.terms):
+                    async with run(
+                        local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
+                    ) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                if outcome.served:
+                    return
+            ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
+            cloud = None if ended else self._cloud_options(model_id, plan)
+            if cloud is not None:
+                step = self._cloud_step(model_id, ledger, plan)
+                self._log_offload(model_id, plan, step, ledger)
+                outcome = StreamOutcome()
                 async with run(
-                    local_pool, _LOCAL, plan.local, outcome, step, may_decline=True
+                    cloud_pool, _CLOUD, cloud, outcome, step, may_decline=False
                 ) as chunks:
                     async for chunk in chunks:
                         yield chunk
-            if outcome.served:
-                return
-        ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
-        cloud = None if ended else self._cloud_options(model_id, plan)
-        if cloud is not None:
-            step = self._cloud_step(model_id, ledger, plan)
-            self._log_offload(model_id, plan, step, ledger)
-            outcome = StreamOutcome()
-            async with run(cloud_pool, _CLOUD, cloud, outcome, step, may_decline=False) as chunks:
-                async for chunk in chunks:
-                    yield chunk
-            if outcome.served:
-                return
-        else:
-            step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
-        self._finish(ledger, model_id, routing_options, plan, step)
+                if outcome.served:
+                    return
+            else:
+                step = _Step(after_local=plan.local is not None, earlier=tuple(ledger.attempts))
+            self._finish(ledger, model_id, routing_options, plan, step)
 
     # ------------------------------------------------------------------
     # Feedback and status

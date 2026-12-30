@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -16,6 +17,12 @@ from fastapi.testclient import TestClient
 from serving.servers.deps import get_admin_audit_actor, get_db_pool, get_operational_store
 from serving.servers.routers.admin import export
 from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.site_reports import install_exports
+
+
+@pytest.fixture
+def allow_exports(monkeypatch):
+    install_exports(monkeypatch)
 
 
 def _make_mock_row(
@@ -90,6 +97,7 @@ def _make_mock_pool(rows_per_batch: list[list[dict]]):
     pool = MagicMock()
     conn = pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(side_effect=itertools.chain(rows_per_batch, itertools.repeat([])))
+    conn.transaction = MagicMock()
     return pool
 
 
@@ -119,18 +127,6 @@ def test_export_requires_both_data_and_audit_stores(missing):
 @pytest.mark.parametrize(
     ("name", "value", "predicates"),
     [
-        # A substring match across user id, name, email and login name, as on
-        # /admin/recent-requests, so the export matches what the admin filtered
-        # in the Requests tab.
-        pytest.param(
-            "user_id",
-            "user-1",
-            [
-                f"{column} ILIKE '%' || $3 || '%' ESCAPE '\\'"
-                for column in ("l.user_id", "u.user_name", "u.email", "u.login_name")
-            ],
-            id="user-id",
-        ),
         pytest.param(
             "model_id", "gpt-4o", ["l.model_id ILIKE '%' || $3 || '%' ESCAPE '\\'"], id="model-id"
         ),
@@ -174,6 +170,53 @@ def test_export_applies_a_filter_and_audits_it(name, value, predicates):
         assert predicate in query
     store.log_admin_action.assert_awaited_once()
     assert store.log_admin_action.await_args.kwargs["details"][name] == value
+
+
+def test_export_refuses_a_range_that_ends_before_it_starts():
+    """An empty file would read as "no requests"; both bounds are inclusive, so
+    one instant is a range."""
+    store = AsyncMock()
+    client = _client(_make_mock_pool([[]]), store)
+    noon = "2024-01-02T12:00:00Z"
+
+    inverted = {"start_time": noon, "end_time": "2024-01-01T00:00:00Z"}
+    for response in (
+        client.get("/admin/export/requests", params=inverted),
+        client.post("/admin/export/requests/link", params=inverted),
+        # No end is now.
+        client.get("/admin/export/requests", params={"start_time": "9999-01-01T00:00:00Z"}),
+    ):
+        assert response.status_code == 422, response.text
+        assert "end_time" in response.json()["detail"]
+    store.log_admin_action.assert_not_awaited()
+
+    instant = client.get("/admin/export/requests", params={"start_time": noon, "end_time": noon})
+    assert instant.status_code == 200
+
+
+def test_export_takes_the_requests_of_every_account_a_search_names():
+    """The accounts are looked up as /admin/recent-requests looks them up, by a
+    substring of the id, name, email or login name, and their ids select the rows:
+    the export holds what the admin filtered in the Requests tab."""
+    store = AsyncMock()
+    pool = _make_mock_pool([[{"id": "u-ada"}, {"id": "u-adam"}], [_make_mock_row()]])
+    resp = _client(pool, store).get(
+        "/admin/export/requests",
+        params={
+            "start_time": "2024-01-01T00:00:00Z",
+            "end_time": "2024-12-31T23:59:59Z",
+            "user_id": "ada",
+        },
+    )
+
+    assert resp.status_code == 200
+    assert len(resp.text.strip().split("\n")) == 1
+    lookup, page = pool.acquire.return_value.__aenter__.return_value.fetch.call_args_list
+    assert "FROM users WHERE" in lookup.args[0]
+    assert lookup.args[1] == "ada"
+    assert "l.user_id = ANY($3::text[])" in page.args[0]
+    assert page.args[3] == ("ada", "u-ada", "u-adam")
+    assert store.log_admin_action.await_args.kwargs["details"]["user_id"] == "ada"
 
 
 def test_export_matches_the_model_exactly_when_asked():
@@ -270,6 +313,7 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
 
 
 @pytest.mark.parametrize("research_consent", [True, False])
+@pytest.mark.usefixtures("allow_exports")
 def test_a_research_export_takes_only_requests_sent_after_consent(research_consent):
     """research_consent=true leaves out every account without consent, and what it sent before.
 
@@ -313,6 +357,7 @@ def test_export_rejects_unknown_outcome():
     mock_conn.fetch.assert_not_called()
 
 
+@pytest.mark.usefixtures("allow_exports")
 def test_export_is_audited_before_any_row_is_streamed():
     """An export whose download is dropped must not go unrecorded.
 
@@ -353,6 +398,7 @@ def _tracking_pool(rows_per_batch: list[list[dict]]):
 
     mock_conn = AsyncMock()
     mock_conn.fetch = AsyncMock(side_effect=lambda *a, **kw: next(fetch_results, []))
+    mock_conn.transaction = MagicMock()
 
     class _Acquire:
         async def __aenter__(self):
@@ -401,6 +447,48 @@ def test_export_sends_a_page_per_chunk_with_the_same_lines():
     assert [json.loads(line)["request_id"] for line in lines[:-1]] == [
         f"req-{i}" for i in range(502)
     ]
+
+
+class _Row(dict):
+    """A row a test can ask about after the export is done with it."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("allow_exports")
+@pytest.mark.parametrize(("include_content", "page_size"), [(True, 20), (False, 500)])
+async def test_a_page_is_short_with_content_and_freed_before_the_next_is_read(
+    include_content, page_size
+):
+    """A page is held in memory whole, and with content one row can be megabytes."""
+    pages = [[_Row(_make_mock_row(request_id=f"req-{i}")) for i in range(page_size)]]
+    sent = [weakref.ref(row) for row in pages[0]]
+    limits: list[int] = []
+    held: list[str] = []
+
+    async def fetch(_query: str, *params: Any) -> list[dict]:
+        limits.append(params[-1])
+        if pages:
+            return pages.pop()
+        held.extend(row["request_id"] for ref in sent if (row := ref()) is not None)
+        return []
+
+    pool = MagicMock()
+    conn = pool.acquire.return_value.__aenter__.return_value
+    conn.fetch = fetch
+    conn.transaction = MagicMock()
+
+    response = await export.admin_export_requests(
+        request=_request(),
+        filters=_filters(include_content=include_content),
+        actor=ADMIN_ACTOR,
+        pool=pool,
+        op_store=AsyncMock(),
+    )
+    lines = "".join([chunk async for chunk in response.body_iterator]).splitlines()
+
+    assert len(lines) == page_size
+    assert limits == [page_size, page_size]
+    assert held == []
 
 
 # --- the export never builds a page on the event loop (review M2) -----------
@@ -467,58 +555,68 @@ def test_a_line_written_in_pieces_is_the_line_written_whole():
             assert json.loads(written) == json.loads(_old_line(row, include_content))
 
 
-def _research_and_plain(**overrides: Any) -> tuple[dict, dict]:
-    row = _make_mock_row(**overrides)
-    return tuple(
-        json.loads("".join(export._record_pieces(row, include_content=True, research=research)))
-        for research in (True, False)
+@pytest.mark.parametrize("option", ["include_content", "research_consent"])
+def test_unregistered_export_is_rejected_before_log_access(option):
+    pool = _make_mock_pool([[_make_mock_row()]])
+    store = AsyncMock()
+    resp = _client(pool, store).get(
+        "/admin/export/requests?start_time=2024-01-01T00:00:00Z&" + option + "=true"
     )
+    assert resp.status_code == 403
+    pool.acquire.assert_not_called()
+    store.log_admin_action.assert_not_awaited()
 
 
-@pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["object", "string"])
-def test_a_research_export_leaves_out_what_identifies_the_caller(stored):
-    kept_metadata = {"surface": "anthropic_messages", "terminal_state": "completed"}
-    kept_payload = {"model": "m", "temperature": 0.2, "extra_field": 1}
-    metadata = {
-        **kept_metadata,
-        "ip": "203.0.113.7",
-        "peer_ip": "203.0.113.8",
-        "x_forwarded_for": "203.0.113.7",
-        "x_real_ip": "203.0.113.7",
-        "user_agent": "client/1.0",
-        "referer": "https://example.org/people/ada",
-        "session_id": "s-1",
-        "api_key_id": 7,
-        "endpoint_id": "m:local-1",
-        "a_key_added_later": "x",
-    }
-    payload = {
-        **kept_payload,
-        "user": "ada@example.org",
-        "metadata": {"user_id": "user_ada"},
-        "client_metadata": {"session_id": "s-1"},
-        "safety_identifier": "ada",
-        "prompt_cache_key": "ada",
-        "mcp_servers": [{"url": "https://example.org", "authorization_token": "t"}],
-    }
+@pytest.mark.parametrize("include_content", [False, True])
+def test_a_projection_can_remove_all_identifying_fields(include_content):
+    from serving.analytics.site_reports import ResearchExport
 
-    research, plain = _research_and_plain(
-        metadata=stored(metadata), request_payload=stored(payload), tools=[{"type": "function"}]
+    def content_only(name, value):
+        return {} if name == "record" else value
+
+    prompt = "x" * export._FIELD_SLICE_CHARS + ' "quoted"'
+    written = "".join(
+        export._record_pieces(
+            _make_mock_row(prompt=prompt, metadata='{"surface":"chat"}'),
+            include_content=include_content,
+            research=ResearchExport("Content only", content_only),
+        )
     )
+    expected = {}
+    if include_content:
+        expected = {
+            "prompt": prompt,
+            "response": "World",
+            "tools": None,
+            "metadata": {"surface": "chat"},
+            "request_payload": None,
+        }
+    assert json.loads(written) == expected
+    assert written == json.dumps(expected) + "\n"
 
-    assert research["metadata"] == kept_metadata
-    assert research["request_payload"] == kept_payload
-    # The conversation itself goes out as stored.
-    assert (research["prompt"], research["response"]) == ("Hello", "World")
-    assert research["tools"] == [{"type": "function"}]
-    # Any other export is unchanged.
-    assert (plain["metadata"], plain["request_payload"]) == (metadata, payload)
 
+def test_research_projection_runs_for_metadata_only_and_for_every_content_field():
+    from serving.analytics.site_reports import ResearchExport
 
-def test_a_research_export_leaves_out_a_payload_it_cannot_filter():
-    research, plain = _research_and_plain(request_payload="{ada@example.org", metadata=None)
-    assert (research["request_payload"], research["metadata"]) == (None, None)
-    assert plain["request_payload"] == "{ada@example.org"
+    def project(name, data):
+        if name == "record":
+            return {"request_id": data["request_id"]}
+        return "restricted"
+
+    for content in (False, True):
+        written = "".join(
+            export._record_pieces(
+                _make_mock_row(),
+                include_content=content,
+                research=ResearchExport("Example", project),
+            )
+        )
+        row = json.loads(written)
+        assert row.pop("request_id") == "req-abc"
+        assert set(row) == (
+            {"prompt", "response", "tools", "metadata", "request_payload"} if content else set()
+        )
+        assert all(value == "restricted" for value in row.values())
 
 
 class _Pool:
@@ -526,6 +624,7 @@ class _Pool:
         self.pages = pages
         conn = MagicMock()
         conn.fetch = AsyncMock(side_effect=lambda *a, **k: self.pages.pop(0) if self.pages else [])
+        conn.execute = AsyncMock()
         ctx = MagicMock()
         ctx.__aenter__ = AsyncMock(return_value=conn)
         ctx.__aexit__ = AsyncMock(return_value=None)
@@ -533,6 +632,7 @@ class _Pool:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("allow_exports")
 async def test_a_page_goes_out_in_bounded_chunks_with_the_loop_given_back():
     """A page of long prompts was one 35-126 MB string, built in one 114-375 ms step."""
     import asyncio

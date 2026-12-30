@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 21:40+0000\n"
+"POT-Creation-Date: 2026-12-30 05:42+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../user/api.md:1
 msgid "Calling the API"
@@ -102,45 +102,174 @@ msgstr "`supported_features` 中含 `embeddings` 的模型只能通过 `/v1/embe
 
 #: ../user/api.md:50
 msgid ""
+"Models with `completions` in `supported_features` work only through "
+"`/v1/completions` ([Complete raw text](#complete-raw-text))."
+msgstr ""
+"`supported_features` 中含 `completions` 的模型只能通过 `/v1/completions` "
+"调用（见[补全原始文本](#complete-raw-text)）。"
+
+#: ../user/api.md:52
+msgid ""
 "A model with `on_demand: true` starts on shared GPUs at its first "
 "request. Expect a slow first answer, or `503` while it waits for a GPU."
 msgstr "`on_demand: true` 的模型会在第一次被请求时才在共享 GPU 上启动。第一次回答会较慢，等待 GPU 期间也可能返回 `503`。"
 
-#: ../user/api.md:52
+#: ../user/api.md:54
 msgid "`auto` and `auto-<name>` models pick a suitable model for each request."
 msgstr "`auto` 和 `auto-<name>` 模型会为每个请求挑选一个合适的模型。"
 
-#: ../user/api.md:53
+#: ../user/api.md:55
 msgid ""
 "`/anthropic/v1/models` returns Anthropic's shape, as does `/v1/models` "
-"with an `anthropic-version` header."
+"with an `anthropic-version` header. That list leaves out the models that "
+"work only through `/v1/embeddings` or `/v1/completions`."
 msgstr ""
-"`/anthropic/v1/models` 返回 Anthropic 的格式；带 `anthropic-version` 请求头的 "
-"`/v1/models` 也一样。"
+"`/anthropic/v1/models` 返回 Anthropic 的格式，带 `anthropic-version` 请求头的 "
+"`/v1/models` 也一样。这份列表不包含只能通过 `/v1/embeddings` 或 `/v1/completions` 调用的模型。"
 
-#: ../user/api.md:56
+#: ../user/api.md:59
 msgid "Send a chat completion"
 msgstr "发送一次 Chat Completions 请求"
 
-#: ../user/api.md:67
+#: ../user/api.md:70
 msgid ""
 "With the OpenAI Python SDK, or any OpenAI client, set the base URL to "
 "your gateway's `/v1`:"
 msgstr "使用 OpenAI Python SDK 或任何 OpenAI 客户端时，把 base URL 设为你网关的 `/v1`："
 
-#: ../user/api.md:84
-msgid "The older `POST /v1/completions` works too."
-msgstr "旧的 `POST /v1/completions` 也可以用。"
+#: ../user/api.md:87
+msgid ""
+"`tools` takes `function` and `custom` tools, which your client runs. A "
+"tool of any other type, such as a provider's own web search, gets a "
+"`400`."
+msgstr ""
+"`tools` 接受 `function` 和 `custom` "
+"两种类型的工具，它们由你的客户端执行。其他类型的工具（例如提供方自带的网页搜索）会返回 `400`。"
 
-#: ../user/api.md:86
+#: ../user/api.md:90
+msgid ""
+"A content part that names a file by `file_id` gets a `400`: files "
+"uploaded to `/v1/files` are for [batches](batches.md) only. Send the "
+"content inline, to a model that accepts it."
+msgstr ""
+"用 `file_id` 引用文件的内容块会返回 `400`：上传到 `/v1/files` 的文件只能用于"
+"[批处理](batches.md)。请直接内联发送内容，并选用支持该内容的模型。"
+
+#: ../user/api.md:94
+msgid ""
+"A prompt-cache marker (`cache_control`) can leave out `ttl` or set it to "
+"`5m`. The gateway prices cache writes for five minutes only, so a marker "
+"with any other `ttl` gets a `400` if it would reach the provider."
+msgstr ""
+"提示词缓存标记（`cache_control`）可以省略 `ttl`，或把它设为 `5m`。网关只有五分钟缓存写入的价格，因此带有其他 `ttl`"
+" 的标记如果会被发送到提供方，就会返回 `400`。"
+
+#: ../user/api.md:98
+#, python-brace-format
+msgid ""
+"For models that list `reasoning_effort` values in `/v1/models`, pass "
+"`reasoning_effort` in Chat Completions or `reasoning.effort` in Responses"
+" (use `\"none\"` to turn reasoning off). In Anthropic's Messages API, "
+"pass `output_config.effort` for a level or `thinking: {\"type\": "
+"\"disabled\"}` to turn reasoning off. On models with strict reasoning "
+"enabled, an unsupported level returns `400` and a supported level with no"
+" online route returns `503`."
+msgstr ""
+"对于在 `/v1/models` 中列出了 `reasoning_effort` 取值的模型，可在 Chat Completions 中传入 "
+"`reasoning_effort`，或在 Responses 中传入 `reasoning.effort`（传入 `\"none\"` "
+"可关闭推理）。在 Anthropic Messages API 中，传入 `output_config.effort` 指定档位，或传入 "
+"`thinking: {\"type\": \"disabled\"}` 关闭推理。对于启用严格推理档位筛选的模型，不支持的档位返回 "
+"`400`，受支持但当前没有在线路由的档位返回 `503`。"
+
+#: ../user/api.md:105
+msgid "Complete raw text"
+msgstr "补全原始文本"
+
+#: ../user/api.md:107
+msgid ""
+"`POST /v1/completions` is OpenAI's text-completions endpoint. The model "
+"continues the `prompt` exactly as you send it, with no chat template, "
+"which is what a base model needs and what scoring text needs:"
+msgstr ""
+"`POST /v1/completions` 是 OpenAI 的文本补全端点。模型按你发送的原样续写 "
+"`prompt`，不套用聊天模板，这正是基座模型和文本打分所需要的："
+
+#: ../user/api.md:121
+msgid ""
+"Only models served on self-hosted engines (vLLM and SGLang) answer it. "
+"Any other model answers 400 and is used through `/v1/chat/completions` "
+"instead."
+msgstr "只有部署在自托管引擎（vLLM 和 SGLang）上的模型支持它。其他模型会返回 400，请改用 `/v1/chat/completions`。"
+
+#: ../user/api.md:123
+msgid ""
+"A model with `completions` in `supported_features`, such as a base model,"
+" has no chat template and answers only here. A chat request to it, "
+"through `/v1/chat/completions`, `/v1/responses` or `/v1/messages`, gets "
+"400 with OpenAI's message, which names the endpoint you called: `This is "
+"not a chat model and thus not supported in the v1/chat/completions "
+"endpoint. Did you mean to use v1/completions?` OpenAI answers 404 here, "
+"but on the gateway a 404 means an unknown model."
+msgstr ""
+"`supported_features` 中含 `completions` 的模型（例如基座模型）没有聊天模板，只响应这个端点。通过 "
+"`/v1/chat/completions`、`/v1/responses` 或 `/v1/messages` 向它发送 chat 请求会得到 "
+"400，错误信息沿用 OpenAI 的原文，其中写的是你调用的端点：`This is not a chat model and thus not "
+"supported in the v1/chat/completions endpoint. Did you mean to use "
+"v1/completions?` OpenAI 在这种情况下返回 404，但在网关上 404 表示模型未知。"
+
+#: ../user/api.md:129
+msgid ""
+"The answer has OpenAI's completions shape: `choices[0].text`, and with "
+"`logprobs` (0 to 20) the `tokens`, `token_logprobs`, `top_logprobs` and "
+"`text_offset` of each generated token."
+msgstr ""
+"回答采用 OpenAI 的补全格式：`choices[0].text`；设置 `logprobs`（0 到 20）时，还会返回每个生成 token"
+" 的 `tokens`、`token_logprobs`、`top_logprobs` 和 `text_offset`。"
+
+#: ../user/api.md:132
+msgid "`max_tokens` defaults to 16, as on OpenAI."
+msgstr "`max_tokens` 默认为 16，与 OpenAI 相同。"
+
+#: ../user/api.md:133
+msgid ""
+"`echo: true` returns the prompt before the answer, and with `logprobs` "
+"the prompt's own token logprobs. On vLLM, `max_tokens: 0` with `echo` "
+"scores a prompt without generating anything."
+msgstr ""
+"`echo: true` 会在回答前返回提示词；同时设置 `logprobs` 时，还会返回提示词本身各 token 的 logprobs。在 "
+"vLLM 上，`max_tokens: 0` 配合 `echo` 可以只给提示词打分，不生成任何内容。"
+
+#: ../user/api.md:136
+msgid ""
+"`prompt` is a string or one list of token ids. Each request returns one "
+"completion, so `n` and `best_of` must be 1; send one request per prompt."
+msgstr ""
+"`prompt` 是一个字符串或一个 token id 列表。每个请求只返回一个补全，因此 `n` 和 `best_of` 必须为 "
+"1；每个提示词请单独发送一个请求。"
+
+#: ../user/api.md:138
+msgid ""
+"`top_k`, `min_p` and `logprob_token_ids` work where the model's listing "
+"includes them, as on chat."
+msgstr "`top_k`、`min_p` 和 `logprob_token_ids` 在模型列表包含它们时可用，与 chat 相同。"
+
+#: ../user/api.md:140
+msgid ""
+"Batches accept `/v1/completions` too, with the same body; see [Text "
+"completions in a batch](batches.md#text-completions-in-a-batch)."
+msgstr ""
+"批处理同样支持 `/v1/completions`，请求体相同；参见[批次中的文本补全](batches.md#text-completions-"
+"in-a-batch)。"
+
+#: ../user/api.md:143
 msgid "Stream the answer"
 msgstr "流式获取回答"
 
-#: ../user/api.md:88
+#: ../user/api.md:145
 msgid "Set `stream` to `true` to receive server-sent events:"
 msgstr "把 `stream` 设为 `true`，即可接收 server-sent events："
 
-#: ../user/api.md:101
+#: ../user/api.md:158
 msgid ""
 "Stream anything slow. By default a non-streamed request that runs past "
 "120 seconds gets `504`, while a stream can run much longer, with a "
@@ -149,54 +278,59 @@ msgstr ""
 "耗时较长的请求请用流式。默认情况下，非流式请求超过 120 秒会得到 `504`，而流式请求可以运行长得多的时间，每 15 秒还会收到一次 "
 "keepalive。"
 
-#: ../user/api.md:105
+#: ../user/api.md:162
 msgid "Embeddings"
 msgstr "Embeddings"
 
-#: ../user/api.md:107
+#: ../user/api.md:164
 msgid "`POST /v1/embeddings` takes one string or a list as `input`:"
 msgstr "`POST /v1/embeddings` 的 `input` 可以是一个字符串或一个列表："
 
-#: ../user/api.md:117
+#: ../user/api.md:174
 msgid "The Responses API"
 msgstr "Responses API"
 
-#: ../user/api.md:119
+#: ../user/api.md:176
 msgid "`POST /v1/responses` accepts OpenAI Responses requests for chat models:"
 msgstr "`POST /v1/responses` 接受对话模型的 OpenAI Responses 请求："
 
-#: ../user/api.md:126
+#: ../user/api.md:183
 #, python-brace-format
 msgid ""
-"On a gateway that keeps request content (off by default), the response is "
-"stored unless you send `\"store\": false`: pass its `id` as "
-"`previous_response_id` to continue, `GET /v1/responses/{id}` to fetch it, or "
-"`DELETE /v1/responses/{id}` to delete it. The response's `store` field says "
-"whether it was stored; if it's `false`, those requests get a `404`, so send "
-"the whole conversation in `input` instead. Streaming works as for chat."
-msgstr "如果网关保留请求内容（默认不保留），除非你发送 `\"store\": false`，响应会被保存：把它的 `id` 作为 `previous_response_id` 传入可继续对话，用 `GET /v1/responses/{id}` 获取，用 `DELETE /v1/responses/{id}` 删除。响应中的 `store` 字段说明它是否已保存；如果是 `false`，这些请求会返回 `404`，请改为在 `input` 中发送完整的对话。流式的用法与对话接口相同。"
+"On a gateway that keeps request content (off by default), the response is"
+" stored unless you send `\"store\": false`: pass its `id` as "
+"`previous_response_id` to continue, `GET /v1/responses/{id}` to fetch it,"
+" or `DELETE /v1/responses/{id}` to delete it. The response's `store` "
+"field says whether it was stored; if it's `false`, those requests get a "
+"`404`, so send the whole conversation in `input` instead. Streaming works"
+" as for chat."
+msgstr ""
+"如果网关保留请求内容（默认不保留），除非你发送 `\"store\": false`，响应会被保存：把它的 `id` 作为 "
+"`previous_response_id` 传入可继续对话，用 `GET /v1/responses/{id}` 获取，用 `DELETE "
+"/v1/responses/{id}` 删除。响应中的 `store` 字段说明它是否已保存；如果是 `false`，这些请求会返回 "
+"`404`，请改为在 `input` 中发送完整的对话。流式的用法与对话接口相同。"
 
-#: ../user/api.md:130
+#: ../user/api.md:190
 msgid "Anthropic's Messages API"
 msgstr "Anthropic 的 Messages API"
 
-#: ../user/api.md
+#: ../user/api.md:192
 msgid "Endpoint"
 msgstr "端点"
 
-#: ../user/api.md
+#: ../user/api.md:192
 msgid "Does"
 msgstr "作用"
 
-#: ../user/api.md
+#: ../user/api.md:194
 msgid "`POST /anthropic/v1/messages`, or `POST /v1/messages`"
 msgstr "`POST /anthropic/v1/messages` 或 `POST /v1/messages`"
 
-#: ../user/api.md
+#: ../user/api.md:194
 msgid "Sends a message, streamed or not"
 msgstr "发送一条消息，可流式也可非流式"
 
-#: ../user/api.md
+#: ../user/api.md:195
 msgid ""
 "`POST /anthropic/v1/messages/count_tokens`, or `POST "
 "/v1/messages/count_tokens`"
@@ -204,15 +338,15 @@ msgstr ""
 "`POST /anthropic/v1/messages/count_tokens` 或 `POST "
 "/v1/messages/count_tokens`"
 
-#: ../user/api.md
+#: ../user/api.md:195
 msgid "Counts a request's input tokens"
 msgstr "统计一个请求的输入 token 数"
 
-#: ../user/api.md:137
+#: ../user/api.md:197
 msgid "With Anthropic's Python SDK, use the `/anthropic` base URL:"
 msgstr "使用 Anthropic 的 Python SDK 时，用 `/anthropic` 作为 base URL："
 
-#: ../user/api.md:156
+#: ../user/api.md:216
 msgid ""
 "Use the gateway's model ids from `/v1/models`. Errors here come in "
 "Anthropic's shape. For Claude Code, see [Claude Code Setup](claude-code-"
@@ -221,11 +355,11 @@ msgstr ""
 "请使用 `/v1/models` 中的网关模型 id。这里的错误采用 Anthropic 的格式。Claude Code 的用法见 [Claude"
 " Code 配置](claude-code-setup.md)。"
 
-#: ../user/api.md:159
+#: ../user/api.md:219
 msgid "What the gateway adds to a response"
 msgstr "网关在响应中附加的信息"
 
-#: ../user/api.md:161
+#: ../user/api.md:221
 msgid ""
 "Responses from `/v1/chat/completions`, `/v1/responses` and "
 "`/v1/embeddings` report cost and remaining allowance in `usage`:"
@@ -233,13 +367,13 @@ msgstr ""
 "`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 的响应会在 `usage` "
 "中报告费用和剩余额度："
 
-#: ../user/api.md:181
+#: ../user/api.md:241
 msgid ""
 "`cost_usd` is this request's charge: `0` for a free model, absent if the "
 "price is unknown."
 msgstr "`cost_usd` 是这次请求的计费金额：免费模型为 `0`，价格未知时没有这个字段。"
 
-#: ../user/api.md:183
+#: ../user/api.md:243
 msgid ""
 "`quota` is the daily or monthly limit of your key, project or account "
 "(`scope`, `window`) with the least left after this charge. Organization "
@@ -248,7 +382,7 @@ msgstr ""
 "`quota` 是这次扣费后剩余最少的那个限额，来自你的 "
 "key、项目或账号的每日或每月限额（`scope`、`window`）。机构的限额不会出现在这里。"
 
-#: ../user/api.md:186
+#: ../user/api.md:246
 msgid ""
 "Streams report both in the chat usage chunk or the Responses "
 "`response.completed` event. Anthropic `/v1/messages` responses don't."
@@ -256,7 +390,7 @@ msgstr ""
 "流式响应在对话的 usage chunk 或 Responses 的 `response.completed` "
 "事件中报告这两项。Anthropic `/v1/messages` 的响应不包含它们。"
 
-#: ../user/api.md:188
+#: ../user/api.md:248
 msgid ""
 "On a gateway that bills in another currency, `usage` adds `cost` and "
 "`currency`, and `quota` adds `quota`, `spent`, `remaining` and "
@@ -265,15 +399,15 @@ msgstr ""
 "如果网关以其他货币计费，`usage` 会增加 `cost` 和 `currency`，`quota` 会增加 "
 "`quota`、`spent`、`remaining` 和 `currency`。"
 
-#: ../user/api.md:191
+#: ../user/api.md:251
 msgid "Include a response's `X-Request-ID` header when you report a problem."
 msgstr "报告问题时，请附上响应的 `X-Request-ID` 请求头。"
 
-#: ../user/api.md:193
+#: ../user/api.md:253
 msgid "Errors"
 msgstr "错误"
 
-#: ../user/api.md:195
+#: ../user/api.md:255
 #, python-brace-format
 msgid ""
 "OpenAI-compatible endpoints usually return `{\"error\": {\"message\", "
@@ -286,129 +420,132 @@ msgstr ""
 " 状态码相同。配额或预算用尽时返回的 `429` 在 `error` 中放一个简短字符串，`code`、`message` "
 "和下文的字段位于顶层。来自模型 provider 的错误以 `(request_id: …)` 结尾。"
 
-#: ../user/api.md
+#: ../user/api.md:260
 msgid "Status"
 msgstr "状态码"
 
-#: ../user/api.md
+#: ../user/api.md:260
 msgid "What it means"
 msgstr "含义"
 
-#: ../user/api.md
+#: ../user/api.md:260
 msgid "What to do"
 msgstr "怎么办"
 
-#: ../user/api.md
+#: ../user/api.md:262
 msgid "`400`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:262
 msgid ""
 "The request is malformed, or asks for something the model can't do, such "
-"as a prompt longer than its context window. The message says what"
-msgstr "请求格式有误，或要求了模型做不到的事，例如提示词超过了它的上下文窗口。错误信息会说明具体原因"
+"as a prompt longer than its context window or a chat request to a model "
+"that answers only `/v1/completions`. The message says what"
+msgstr ""
+"请求格式有误，或要求了模型做不到的事，例如提示词超过了它的上下文窗口，或向只响应 `/v1/completions` 的模型发送 chat "
+"请求。错误信息会说明具体原因"
 
-#: ../user/api.md
+#: ../user/api.md:262
 msgid "Fix the request"
 msgstr "修正请求"
 
-#: ../user/api.md
+#: ../user/api.md:263
 msgid "`401`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:263
 msgid "The key is missing, mistyped, expired or revoked"
 msgstr "缺少 key、key 输入有误、已过期或已被撤销"
 
-#: ../user/api.md
+#: ../user/api.md:263
 msgid "Check the key you send, or create a new one on **API Keys**"
 msgstr "检查你发送的 key，或在 **API Keys** 上新建一个"
 
-#: ../user/api.md
+#: ../user/api.md:264
 msgid "`403`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:264
 msgid ""
 "Your account can't make requests right now, for example because your "
 "email isn't verified yet or your organization is suspended"
 msgstr "你的账号目前不能发出请求，例如邮箱尚未验证，或你所在的机构已被暂停"
 
-#: ../user/api.md
+#: ../user/api.md:264
 msgid "Follow the message, or ask your gateway's operator"
 msgstr "按错误信息处理，或询问网关的运营方"
 
-#: ../user/api.md
+#: ../user/api.md:265
 msgid "`404`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:265
 msgid ""
 "No model has that id, or you may not use it. The gateway doesn't "
 "distinguish the two"
 msgstr "没有这个 id 的模型，或者你无权使用它。网关不区分这两种情况"
 
-#: ../user/api.md
+#: ../user/api.md:265
 msgid "Pick an id from `GET /v1/models`"
 msgstr "从 `GET /v1/models` 中选一个 id"
 
-#: ../user/api.md
+#: ../user/api.md:266
 msgid "`413`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:266
 msgid "The request body is too large, or has too many JSON values"
 msgstr "请求体过大，或包含的 JSON 值过多"
 
-#: ../user/api.md
+#: ../user/api.md:266
 msgid "Send less in one request"
 msgstr "减少单个请求发送的内容"
 
-#: ../user/api.md
+#: ../user/api.md:267
 msgid "`429`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:267
 msgid ""
 "A spending limit is used up, you have too many requests running at once, "
 "or too many failed sign-ins came from your address"
 msgstr "某个花费限额已用完，你同时运行的请求过多，或者来自你地址的认证失败次数过多"
 
-#: ../user/api.md
+#: ../user/api.md:267
 msgid "See below"
 msgstr "见下文"
 
-#: ../user/api.md
+#: ../user/api.md:268
 msgid "`503`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:268
 msgid ""
 "No route can serve the model right now, or an on-demand model is still "
 "waiting for a GPU"
 msgstr "目前没有路由能为该模型提供服务，或者按需启动的模型仍在等待 GPU"
 
-#: ../user/api.md
+#: ../user/api.md:268
 msgid "Retry later, or choose another model"
 msgstr "稍后重试，或换一个模型"
 
-#: ../user/api.md
+#: ../user/api.md:269
 msgid "`504`"
 msgstr ""
 
-#: ../user/api.md
+#: ../user/api.md:269
 msgid "A non-streamed request ran past the gateway's time limit"
 msgstr "非流式请求超出了网关的时间限制"
 
-#: ../user/api.md
+#: ../user/api.md:269
 msgid "Stream it, or ask for less output"
 msgstr "改用流式，或减少要求的输出"
 
-#: ../user/api.md:211
+#: ../user/api.md:271
 msgid "A `429` has a `Retry-After` header in seconds."
 msgstr "`429` 带有 `Retry-After` 响应头，单位为秒。"
 
-#: ../user/api.md:213
+#: ../user/api.md:273
 msgid ""
 "**A spent quota or budget** has `code` `budget_exceeded`, with `scope`, "
 "`window`, `reset_at` and a `message` naming the limit. Account quotas "
@@ -419,7 +556,7 @@ msgstr ""
 "以及说明是哪个限额的 `message`。账号额度在 00:00 UTC（每日）和每月 1 日（每月）重置；key "
 "和项目的预算可以在控制台中提高。"
 
-#: ../user/api.md:217
+#: ../user/api.md:277
 msgid ""
 "**Too many requests at once** has `error.code` "
 "`concurrency_limit_exceeded`. Wait for one to finish. A project's keys "
@@ -429,7 +566,7 @@ msgstr ""
 "`concurrency_limit_exceeded`。等某个请求完成后再试。一个项目的所有 key 共享它的限制，所以一个 key "
 "即使没到自己的上限也可能遇到这个错误。"
 
-#: ../user/api.md:221
+#: ../user/api.md:281
 msgid ""
 "The console's **Requests** page shows what you've sent, and the "
 "[Glossary](../glossary.md) explains the gateway's terms."

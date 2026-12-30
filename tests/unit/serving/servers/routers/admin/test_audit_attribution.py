@@ -54,7 +54,7 @@ def _admin_row(user_id: str) -> dict[str, Any]:
 
 
 def _bearer(user_id: str) -> dict[str, str]:
-    token, _jti = create_access_token(user_id, f"{user_id}@example.test", role="admin")
+    token = create_access_token(user_id, f"{user_id}@example.test", role="admin")
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -119,7 +119,7 @@ async def test_model_exemption_change_records_the_jwt_admin_and_the_model(
     concurrency_app, client_ip, exempt
 ):
     """The original bug: this row had a model but no actor, and the address as its 'source'."""
-    client, _op_store, recorder, _app = concurrency_app
+    client, op_store, recorder, _app = concurrency_app
 
     response = await _set_exempt(
         client, exempt, {**_bearer("u-alice"), "X-Test-Client": "192.0.2.44"}
@@ -136,6 +136,11 @@ async def test_model_exemption_change_records_the_jwt_admin_and_the_model(
     assert (row["target_type"], row["target_id"]) == ("model", MODEL)
     # A model is not an affected user: the user filter and erasure never reach it.
     assert row["target_user_id"] is None
+    if exempt:
+        # ``updated_by`` keeps receiving the display identity it always did.
+        op_store.set_model_concurrency_exemption.assert_awaited_once_with(
+            MODEL, "u-alice@example.test"
+        )
 
 
 @pytest.mark.asyncio
@@ -216,14 +221,3 @@ async def test_an_audited_route_refuses_rather_than_invent_an_actor(concurrency_
     assert response.status_code == 500
     op_store.set_model_concurrency_exemption.assert_not_awaited()
     assert recorder.rows == []
-
-
-@pytest.mark.asyncio
-async def test_verify_admin_access_still_returns_the_display_identity(concurrency_app, client_ip):
-    """The dependency's return contract is unchanged; the actor is a companion."""
-    client, op_store, _recorder, _app = concurrency_app
-
-    await _set_exempt(client, True, {**_bearer("u-alice"), "X-Test-Client": "192.0.2.9"})
-
-    # ``updated_by`` keeps receiving the display identity it always did.
-    op_store.set_model_concurrency_exemption.assert_awaited_once_with(MODEL, "u-alice@example.test")

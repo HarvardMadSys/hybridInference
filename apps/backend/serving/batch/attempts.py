@@ -2,13 +2,13 @@
 
 Every inference surface already charges its caller at one point of its own:
 ``CostTracker.charge`` for chat completions (and the Responses API,
-which delegates to it), ``embeddings._schedule_cost_increment`` and the
-Anthropic surface's success logging. A batch attempt runs through the same
-protocol executions, so it is charged there, once per execution, and nowhere
-else. This module only *watches* those points: the batch dispatcher opens an
-:class:`AttemptObserver` around the execution (:func:`observing`), and each
-billing point reports what it charged to :func:`observe_billing`. Outside a
-batch attempt there is no observer and the call does nothing.
+which delegates to it), ``spend_ledger.charge`` in the embeddings route and
+in the Anthropic surface's success logging. A batch attempt runs through the
+same protocol executions, so it is charged there, once per execution, and
+nowhere else. This module only *watches* those points: the batch dispatcher
+opens an :class:`AttemptObserver` around the execution (:func:`observing`),
+and each billing point reports what it charged to :func:`observe_billing`.
+Outside a batch attempt there is no observer and the call does nothing.
 
 An attempt the observer saw billed has a **known** cost (zero for a free
 model). A successful attempt with no report -- pricing missing, or no log

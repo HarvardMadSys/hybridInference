@@ -101,7 +101,6 @@ async def test_control_plane_real_wire_roundtrip_preserves_each_fact(monkeypatch
     }
     monkeypatch.setattr(app_config, "config_value", lambda key, default=None: config.get(key))
     monkeypatch.setattr(app_config, "seconds_since_read", lambda: 0.0)
-    auth._CACHE.clear()
     for module in (auth, ingest, reads):
         monkeypatch.setattr(module, "get_runtime", lambda: runtime)
     app = FastAPI()

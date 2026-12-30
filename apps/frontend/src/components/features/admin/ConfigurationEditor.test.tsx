@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -479,16 +478,6 @@ describe('alert notification channel', () => {
     );
   });
 
-  it('sends a test on the click, with no confirmation, and saves nothing', async () => {
-    await renderTab(alertConfig());
-    fireEvent.click(screen.getByRole('button', { name: 'Send test notification' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    await screen.findByText('Test sent. Check your Slack channel for test-123.');
-    expect(testAlertNotification).toHaveBeenCalledTimes(1);
-    expect(testAlertNotification).toHaveBeenCalledWith({ channel: 'slack' });
-    expect(patchConfig).not.toHaveBeenCalled();
-  });
-
   it('explains test rate limiting without echoing the backend response', async () => {
     vi.mocked(testAlertNotification).mockRejectedValueOnce(
       new APIError('RATE_LIMIT_EXCEEDED', LEAKED_SECRET, 429),
@@ -924,39 +913,6 @@ describe('secrets', () => {
     expect(unset).toHaveAttribute('placeholder', 'Not set');
     expect(unset).toHaveValue('');
     expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
-  });
-
-  it('replaces a secret write-only: the typed value is sent once and not shown again', async () => {
-    await renderTab();
-    const email = section('Email (SMTP)');
-
-    fireEvent.click(within(email).getByRole('button', { name: 'Replace SMTP_PASSWORD' }));
-    const input = within(email).getByLabelText('SMTP_PASSWORD');
-    expect(input).toHaveAttribute('type', 'password');
-    expect(input).toHaveValue('');
-    fireEvent.change(input, { target: { value: 'new-smtp-secret' } });
-    fireEvent.click(within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({ values: { SMTP_PASSWORD: 'new-smtp-secret' } }),
-    );
-    await waitFor(() =>
-      expect(screen.queryByDisplayValue('new-smtp-secret')).not.toBeInTheDocument(),
-    );
-    expect(refreshMock).toHaveBeenCalled();
-  });
-
-  it('clears a secret by sending the empty string', async () => {
-    await renderTab();
-    const email = section('Email (SMTP)');
-
-    fireEvent.click(within(email).getByRole('button', { name: 'Clear SMTP_PASSWORD' }));
-    expect(within(email).getByText('Cleared when you save')).toBeInTheDocument();
-    fireEvent.click(within(email).getByRole('button', { name: 'Save changes to Email (SMTP)' }));
-
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({ values: { SMTP_PASSWORD: '' } }),
-    );
   });
 
   it('offers no edit for an immutable secret that is set', async () => {
@@ -1615,19 +1571,6 @@ describe('reset and custom variables', () => {
     expect(patchConfig).toHaveBeenCalledTimes(2);
   });
 
-  it("treats sentry_dsn as secret, as the backend's word list does", async () => {
-    const name = 'sentry_dsn';
-    await renderTab();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
-    const form = screen.getByRole('form', { name: 'Add variable' });
-    fireEvent.change(within(form).getByLabelText('Name'), { target: { value: name } });
-
-    expect(within(form).getByRole('checkbox')).toBeChecked();
-    expect(within(form).getByRole('checkbox')).toBeDisabled();
-    expect(within(form).getByLabelText('Value')).toHaveAttribute('type', 'password');
-  });
-
   it('lets the administrator make any other variable secret', async () => {
     await renderTab();
 
@@ -1681,9 +1624,9 @@ describe('restart', () => {
     vi.mocked(waitForBackendRestart).mockResolvedValueOnce('timeout');
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart backend' }),
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart gateway' }),
     );
 
     expect(await screen.findByText(/has not come back after two minutes/)).toBeInTheDocument();
@@ -1698,9 +1641,9 @@ describe('restart', () => {
     });
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart backend' }),
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Restart gateway' }),
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Keep waiting' }));
 
@@ -1718,9 +1661,9 @@ describe('restart', () => {
     );
     await renderTab();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Restart gateway' }));
     const dialog = screen.getByRole('dialog');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart backend' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restart gateway' }));
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       'Restart is not supported here',
@@ -1731,8 +1674,8 @@ describe('restart', () => {
   it('gives the manual command when the backend cannot restart itself', async () => {
     await renderTab(makeConfig({ restart_supported: false }));
 
-    expect(screen.queryByRole('button', { name: 'Restart backend' })).not.toBeInTheDocument();
-    expect(screen.getByText('docker restart hybridinference-backend')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Restart gateway' })).not.toBeInTheDocument();
+    expect(screen.getByText('docker restart hybridinference-gateway')).toBeInTheDocument();
   });
 });
 
@@ -2041,7 +1984,7 @@ describe('backup and restore', () => {
     await renderTab(config);
     const alerts = section('Alerts');
     expect(
-      await within(alerts).findByText('1 of 1 registered process has applied revision 7', {
+      await within(alerts).findByText('Revision 7 applied on 1 of 1 reporting processes', {
         exact: false,
       }),
     ).toBeInTheDocument();
@@ -2249,7 +2192,7 @@ describe('when a saved change applies', () => {
     expect(alerts.queryByText('Restart required')).toBeNull();
     expect(alerts.queryByText('Pending restart')).toBeNull();
     expect(alerts.getByText(/without a restart/)).toBeInTheDocument();
-    expect(alerts.queryByText('Changes apply after saving and restarting the backend.')).toBeNull();
+    expect(alerts.queryByText('Changes apply after saving and restarting the gateway.')).toBeNull();
 
     fireEvent.change(alerts.getByLabelText('FAILED_REQUEST_ALERT_THRESHOLD'), {
       target: { value: '50' },

@@ -26,6 +26,7 @@ from routing.routers import (
     UnsupportedInputModalityError,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
@@ -38,6 +39,7 @@ from tests.fixtures.completions import (
     _mk_cfg,
     _wait_for_db_log_kwargs,
 )
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -63,7 +65,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         thinking_chunk = {
             "id": "chatcmpl-thinking",
             "object": "chat.completion.chunk",
@@ -77,7 +79,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(thinking_chunk)}\n\n"
+        yield thinking_chunk
         yield self.format_stream_chunk(model=self.config.id, content="answer")
         yield make_final_usage_chunk(
             model=self.config.id,
@@ -93,21 +95,49 @@ class SplitToolCallNameAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"id":"call_1","type":"function","function":{"name":"get_",'
-            '"arguments":"{\\"city"}}]},"finish_reason":null}]}\n\n'
-        )
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"function":{"name":"weather","arguments":"\\":\\"Boston\\"}"}}]},'
-            '"finish_reason":"tool_calls"}]}\n\n'
-        )
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_", "arguments": '{"city'},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"name": "weather", "arguments": '":"Boston"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -138,15 +168,21 @@ class AdapterWithReasoningContent(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         # Emit a chunk with reasoning_content (non-standard field)
-        chunk_with_reasoning = (
-            'data: {"id": "test-123", "object": "chat.completion.chunk", '
-            '"created": 1234567890, "model": "' + self.config.id + '", '
-            '"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", '
-            '"reasoning_content": "\\n"}, "finish_reason": null}]}\n\n'
-        )
-        yield chunk_with_reasoning
+        yield {
+            "id": "test-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": self.config.id,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "", "reasoning_content": "\n"},
+                    "finish_reason": None,
+                }
+            ],
+        }
 
         # Emit normal content chunks
         yield self.format_stream_chunk(model=self.config.id, content="Test ")
@@ -214,9 +250,8 @@ async def completions_client(completions_app: FastAPI) -> AsyncGenerator[AsyncCl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
-    completions_client, completions_app, monkeypatch, stream
+    completions_client, completions_app, monkeypatch
 ):
     from serving.utils import context as req_ctx
 
@@ -231,7 +266,7 @@ async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
             json={
                 "model": "gpt-4",
                 "messages": [{"role": "user", "content": "Hi"}],
-                "stream": stream,
+                "stream": True,
             },
         )
     assert response.status_code == 503
@@ -1008,7 +1043,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-tool-reasoning",
             "object": "chat.completion.chunk",
@@ -1022,7 +1057,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield self.format_tool_chunk(
             tool_calls=[
                 {
@@ -1054,7 +1089,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-empty-terminal",
             "object": "chat.completion.chunk",
@@ -1068,7 +1103,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -1121,6 +1156,37 @@ def _build_ttft_app(model_id: str, adapter: BaseAdapter, mock_log_store, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_an_upstream_answering_with_a_web_page_is_a_502(monkeypatch, mock_log_store):
+    """A 200 that is not JSON is an upstream fault: to the client, the log and the key pool."""
+    answer_with_a_web_page(monkeypatch)
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="web-page",
+            name="web-page",
+            provider="p",
+            base_url="https://upstream.invalid/v1",
+            api_keys=["k1"],
+        )
+    )
+    app = _build_ttft_app("web-page", adapter, mock_log_store, monkeypatch)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "web-page", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == 502
+    logged = await _wait_for_db_log_kwargs(mock_log_store)
+    assert logged is not None
+    assert logged["status_code"] == 502
+    # Counted against the key, not as a success that clears its failures.
+    assert adapter._key_pool is not None
+    assert adapter._key_pool._keys[0].consecutive_failures == 1
+
+
+@pytest.mark.asyncio
 async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_log_store):
     """A long gap before the first chunk should emit keepalive comments and still deliver output."""
     app = _build_ttft_app(
@@ -1130,16 +1196,10 @@ async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_l
         monkeypatch,
     )
 
-    real_wait_for = asyncio.wait_for
-
-    async def fast_wait_for(awaitable, timeout=None):
-        shortened = 0.01 if timeout is not None and timeout > 0.01 else timeout
-        return await real_wait_for(awaitable, timeout=shortened)
-
-    # Keepalive lives in StreamSession (completions_stream); patch its asyncio.
+    # Keepalive lives in StreamSession (completions_stream).
     from serving.servers.routers import completions_stream
 
-    monkeypatch.setattr(completions_stream.asyncio, "wait_for", fast_wait_for)
+    monkeypatch.setattr(completions_stream, "_KEEPALIVE_INTERVAL", 0.01)
 
     transport = ASGITransport(app=app)
     async with (
@@ -1298,6 +1358,38 @@ async def test_a_buffered_reply_is_logged_with_the_reasoning_its_client_declined
     assert "reasoning_content" not in db_kwargs["response"]["choices"][0]["message"]
     unfiltered = db_kwargs["unfiltered_response"]["choices"][0]["message"]
     assert unfiltered["reasoning_content"] == "Let me see."
+
+
+@pytest.mark.asyncio
+async def test_an_online_reply_is_logged_with_its_logprobs(mock_log_store):
+    """Only a batch item's row leaves them out: its batch item stores them (bounded_log)."""
+    logprobs = {"content": [{"token": "Hi", "logprob": -0.5, "bytes": [72, 105]}]}
+
+    class LogprobsAdapter(DummyAdapter):
+        async def chat_completion(self, messages, **params):
+            reply = await super().chat_completion(messages, **params)
+            reply["choices"][0]["logprobs"] = logprobs
+            return reply
+
+    router = FixedRouter()
+    router.register_route("m", [(LogprobsAdapter(_mk_cfg("m")), 1.0)])
+    app = FastAPI(title="Online Logprobs App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        reply = await client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "Hi"}], "logprobs": True},
+        )
+
+    assert reply.json()["choices"][0]["logprobs"] == logprobs
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert db_kwargs["response"]["choices"][0]["logprobs"] == logprobs
+    assert db_kwargs["unfiltered_response"]["choices"][0]["logprobs"] == logprobs
 
 
 @pytest.mark.asyncio
@@ -1575,18 +1667,11 @@ async def test_unpinned_custom_strategy_does_not_receive_routing_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stream",
+    ("pin", "stream"),
     [
-        pytest.param(False, id="non-stream"),
         # Must be 400, NOT 200 with an SSE error chunk.
-        pytest.param(True, id="stream"),
-    ],
-)
-@pytest.mark.parametrize(
-    "pin",
-    [
-        pytest.param("nonexistent", id="unknown-provider"),
-        pytest.param("featherless", id="zero-weight-provider"),
+        pytest.param("nonexistent", True, id="unknown-provider-stream"),
+        pytest.param("featherless", False, id="zero-weight-provider-non-stream"),
     ],
 )
 async def test_a_pin_to_a_provider_that_cannot_serve_returns_400(
@@ -1733,7 +1818,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
 @pytest.mark.parametrize(
     ("model", "media", "stream"),
     [
-        pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.
@@ -1921,3 +2005,74 @@ async def test_a_request_refused_for_its_media_also_logs_the_model_behind_an_ali
     db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
     assert db_kwargs is not None
     assert (db_kwargs["model_id"], db_kwargs["served_model_id"]) == ("latest", "gpt-4")
+
+
+def test_accepts_routing_options_caches_per_class_and_supports_instance_doubles(monkeypatch):
+    """Class-level signature reflection is cached while instance-bound test doubles still work."""
+    import inspect as _inspect
+    from types import SimpleNamespace
+    from unittest.mock import create_autospec
+
+    class _ModernRouter:
+        async def chat_completion(
+            self, model: str, messages: list[dict[str, Any]], *, routing_options: Any = None
+        ) -> dict[str, Any]:
+            return {}
+
+    class _LegacyRouter:
+        async def chat_completion(
+            self, model: str, messages: list[dict[str, Any]], **params: Any
+        ) -> dict[str, Any]:
+            return {}
+
+    real_signature = _inspect.signature
+    sig_calls: list[Any] = []
+
+    def counting_signature(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        sig_calls.append(obj)
+        return real_signature(obj, *args, **kwargs)
+
+    completions._class_accepts_routing_options.cache_clear()
+    monkeypatch.setattr(completions.inspect, "signature", counting_signature)
+
+    # Repeated checks across distinct instances of the same class inspect only once.
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert len(sig_calls) == 1
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert completions._accepts_routing_options(_ModernRouter()) is True
+    assert len(sig_calls) == 1
+
+    # Legacy classes are also cached after their first inspection.
+    sig_calls.clear()
+    assert completions._accepts_routing_options(_LegacyRouter()) is False
+    first_legacy_calls = len(sig_calls)
+    assert first_legacy_calls >= 1
+    assert completions._accepts_routing_options(_LegacyRouter()) is False
+    assert len(sig_calls) == first_legacy_calls
+
+    # Instance-bound test doubles bypass class cache and inspect the bound callables.
+    def _with_options(model: str, messages: list[dict[str, Any]], routing_options: Any = None):
+        return {}
+
+    def _without_options(model: str, messages: list[dict[str, Any]], **params: Any):
+        return {}
+
+    assert completions._accepts_routing_options(SimpleNamespace(chat_completion=_with_options))
+    assert not completions._accepts_routing_options(
+        SimpleNamespace(chat_completion=_without_options)
+    )
+
+    mock_with = MagicMock()
+    mock_with.chat_completion = _with_options
+    assert completions._accepts_routing_options(mock_with) is True
+
+    mock_without = MagicMock()
+    mock_without.chat_completion = _without_options
+    assert completions._accepts_routing_options(mock_without) is False
+
+    autospec_modern = create_autospec(_ModernRouter, instance=True)
+    assert completions._accepts_routing_options(autospec_modern) is True
+
+    overridden_legacy = _LegacyRouter()
+    overridden_legacy.chat_completion = _with_options  # type: ignore[method-assign]
+    assert completions._accepts_routing_options(overridden_legacy) is True

@@ -11,17 +11,143 @@ shadow costs them only the work of handling it in the same process
 
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
-`/v1/completions`, `/completion`, `/v1/responses` and `/v1/messages`, and of
-chat and Responses batch items. The
+`/completion`, `/v1/responses` and `/v1/messages`, and of chat and Responses
+batch items. Neither `/v1/completions` nor its batch items are shadowed: their
+prompt reaches the engine untemplated, which no chat shadow reproduces. The
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 explains why, and what may follow.
 ```
 
 Manage experiments in **Admin → Experiments**
 ([The Experiments tab](#the-experiments-tab)) or the [Admin API](#admin-api).
-Outside researchers propose experiments through openEval; their ids start
-`oe-`, which Admin's own experiments can't use, they follow a stricter policy,
-and only an administrator starts one ([Research Platform](research-platform.md)).
+
+A distribution can accept outside proposals through a [research platform](research-platform.md). The `oe-` prefix stays reserved for those records. The gateway enforces a stricter policy and only an administrator can start one.
+
+## Turn experiments on
+
+Experiments default to off. To enable them, set `features.experiments: true`
+in `SITE_CONFIGURATION` or turn on **Experiments** under **Admin → Settings →
+General → Site & features**. Sites already using experiments can instead opt
+in before an upgrade as described below.
+
+Until then the **Experiments** tab is hidden, every `/admin/experiments` route
+and the research platform's `/internal/research` API return 404, and no
+request is copied, whatever `experiments_enabled` and the stored experiments
+say. Turning the feature off again takes effect immediately on the worker that
+handles the save (cancelling its shadows in flight within about a second on
+the watch loop) and propagates to other replicas on the `SITE_CONFIGURATION`
+refresh (up to about ten seconds) plus the one-second watch loop, while
+keeping every experiment and result. If a worker cannot refresh
+`SITE_CONFIGURATION`, runtime settings, or stored experiments from the
+database for 60 seconds, it fails closed, stops copying new requests, and
+cancels shadows in flight with `config_stale`. With the feature on,
+`experiments_enabled` is the kill switch ([An experiment](#an-experiment)).
+
+### Rolling upgrades and rollback
+
+Pre-flag gateway and console releases validate `SITE_CONFIGURATION.features`
+and `/site-config`'s `features` strictly (`extra="forbid"`), and pre-flag
+gateway workers do not check `features.experiments` — they gate shadow traffic
+solely on `experiments_enabled` in `site_settings`.
+
+**Keep existing experiments available.** Before the first upgrade, set
+`HI_EXPERIMENTS_DEFAULT_ON=1` on every gateway and console server. Older
+releases ignore it. Leave `features.experiments` absent from the database
+during the mixed release and throughout the rollback window. The gateway
+advertises the default and effective policy separately in `/site-config` under
+`experiments_policy`. Older consoles ignore this field. This preserves API
+access without changing `experiments_enabled`, individual states or results.
+
+Before switching traffic, confirm that the new worker reports
+`feature_enabled: true`, has loaded the current sampling switch and has a
+fresh experiment snapshot. Verify the same running and stopped experiments and
+historical results after the switch. To roll back with the key still absent,
+keep the environment setting and return to the previous images. An explicit
+site value overrides the deployment default. If a site override was written,
+use the shutdown and drain procedure below. With the deployment default on,
+remove the key in the JSON editor after the drain and expect the API to remain
+available with sampling off.
+
+**Sites without a deployment default** should follow these steps.
+
+- **Upgrading**: roll out the updated backend and frontend releases across all
+  replicas first before setting `features.experiments: true` in
+  `SITE_CONFIGURATION`. Deployments that do not use experiments leave
+  `features.experiments` unset (off by default), which stays compatible with
+  both pre-flag and updated replicas.
+- **Rolling back**: order matters. Turning off or removing
+  `features.experiments` hides **Admin → Experiments** (making every
+  `/admin/experiments/*` route return `404`) while keeping
+  `experiments_enabled` and any running experiments in `site_settings`. If you
+  remove `features.experiments` first while `experiments_enabled` is still
+  `true`, you can no longer turn `experiments_enabled` off through the Admin
+  API without re-enabling `features.experiments`, and any replica rolled back
+  to a pre-flag release will immediately resume copying user requests. Always
+  follow these four steps before rolling back any replica to a pre-flag
+  release:
+
+  1. While `features.experiments: true` is still enabled, turn
+     `experiments_enabled` off (`false`) in **Admin → Experiments** (or via
+     `PATCH /admin/experiments/settings`).
+  2. Wait for `experiments_enabled: false` to propagate across every gateway
+     replica (runtime settings refresh takes up to about ten seconds, plus the
+     one-second watch loop) and verify per-worker confirmation and drain
+     directly on **every** replica rather than relying on stored database
+     state (`settings.enabled` and `experiments[*].active` reflect the
+     database, not whether a given worker has refreshed its local cache). Note
+     that `enabled: false` and `watching: false` alone can also occur during a
+     60-second stale fail-closed outage while a worker's local cache still
+     holds `experiments_enabled: true`, so they do **not** prove the worker
+     received `experiments_enabled: false`. On each replica, query either:
+
+     - `GET /admin/experiments` directly against that replica, confirming
+       `settings.enabled: false`, no active experiments, and the answering
+       worker's live `worker` block reports `worker.runner_configured == true`,
+       `worker.site_config_valid == true`, `worker.site_config_fresh == true`,
+       `worker.settings_fresh == true`, `worker.snapshot_fresh == true`,
+       `worker.kill_switch_loaded == true`, `worker.kill_switch_off == true`,
+       `worker.enabled == false`, `worker.watching == false`,
+       `worker.running == 0`, `worker.unwritten == 0`, and
+       `worker.finished == true`, while verifying every expected replica's
+       `worker.instance` is accounted for (for example against your replica
+       inventory or `GET /admin/config/live`); or
+     - `GET /internal/handoff` directly against that replica when
+       `HANDOFF_TOKEN` (at least 32 characters; the endpoint returns `404`
+       without it) is configured, confirming
+       `experiments.runner_configured == true`,
+       `experiments.site_config_valid == true`,
+       `experiments.site_config_fresh == true`,
+       `experiments.settings_fresh == true`,
+       `experiments.snapshot_fresh == true`,
+       `experiments.kill_switch_loaded == true`,
+       `experiments.kill_switch_off == true`, `experiments.enabled == false`,
+       `experiments.watching == false`, `experiments.running == 0`,
+       `experiments.unwritten == 0`, and `experiments.finished == true`.
+
+     If any required field above is missing, `false`, stale, invalid, or
+     unconfigured (for example `worker` is missing, `runner_configured`,
+     `site_config_valid`, `site_config_fresh`, `settings_fresh`,
+     `snapshot_fresh`, `kill_switch_loaded`, or `kill_switch_off` is `false`,
+     multiple workers share one port without confirming every live
+     `instance_id`, a replica is unreachable, or database refreshes are
+     failing), or any worker still reports `watching: true`, `enabled: true`,
+     `running > 0`, `unwritten > 0`, or `finished: false`, **pause the
+     rollback** until every live worker is confirmed quiesced with fresh
+     configuration and a loaded local `experiments_enabled: false`.
+  3. Remove `features.experiments` completely from `SITE_CONFIGURATION`
+     (toggling the **Experiments** switch off under **Admin → Settings →
+     General → Site & features** omits the key; confirm in the **JSON** view
+     that neither `true` nor `false` remains).
+  4. Wait for `SITE_CONFIGURATION` refresh (about ten seconds) to propagate
+     across all replicas and verify directly on **every** replica that
+     `GET /site-config` omits `features.experiments` and
+     `GET /admin/experiments` returns `404` (and, when `HANDOFF_TOKEN` is
+     configured, `GET /internal/handoff` reports
+     `experiments.feature_enabled: false` and `experiments.watching: false`)
+     before rolling back any backend or frontend replica to a pre-flag
+     release. If any replica still advertises `features.experiments` or is
+     unreachable, **pause the rollback** until propagation is confirmed on
+     every replica.
 
 ## Variants
 
@@ -75,7 +201,6 @@ with 1 to 2,000 characters, not only whitespace, added exactly as written:
 | API | `system` adds to | `user` adds to |
 |---|---|---|
 | `chat`, `/completion` | The leading `system` or `developer` messages: `start` the first, `end` the last; a new first `system` message when there is none | The last `user` message |
-| `/v1/completions` | As chat, once its prompt is served as one user message | That message |
 | `responses` | `instructions`, set when there are none | `input` when it is text, else its last `user` message item |
 | `messages` | `system`, set when there is none | The last `user` turn not made only of `tool_result` blocks; text at its `start` goes after those blocks, which must lead the turn |
 
@@ -121,8 +246,8 @@ can delete it.
 | `variant` | | What the shadow changes, as above |
 | `rate` | | The share of the source's requests sampled, above `0` and at most `1` |
 | `sample_by`, `salt` | `conversation`, a new salt | What a sample is: a whole `conversation`, every request of a `caller`, or each `request`. Lowering the rate keeps a subset of the samples, and experiments sharing a salt sample the same requests |
-| `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/v1/completions` and `/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
-| `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
+| `filters` | every API its variant serves, every role, `interactive` only | `surfaces`, the APIs whose requests are sampled: `chat` (`/v1/chat/completions`), `completions` (`/completion`), `messages` (`/v1/messages`, for a route target) and `responses` (`/v1/responses`), at least one. Then `include_roles`, `exclude_roles`, `exclude_users`, `exclude_projects`, `exclude_organizations`, `research_consent_only`, `stream` (`any`, `stream`, `non_stream`), `source` (`interactive`, `batch`, `any`) and `max_prompt_chars` |
+| `caps` | 4, USD 10, none, 300 s | `max_in_flight` shadows at once per process (at most 64, and never more than `experiments_max_in_flight` allows), `daily_budget_usd` and `daily_requests` per UTC day across processes, `timeout_s` per shadow (at most 900). `null` lifts a daily cap |
 | `priority` | `lowest` | `lowest` sends shadows at the lowest upstream priority, `faithful` at the user's |
 | `store_text` | `false` | Keep the prompt and both answers; see [Results](#results) |
 | `state` | `stopped` | `running` or `stopped` |
@@ -136,7 +261,7 @@ Settings page:
 | Setting | Default | Meaning |
 |---|---|---|
 | `experiments_enabled` | off | The kill switch. Off, nothing runs in shadow; experiments and results are kept |
-| `experiments_max_in_flight` | `8` | Shadows one process runs at once, across every experiment (at most 256) |
+| `experiments_max_in_flight` | `8` | Shadows one process runs at once, across every experiment (at most 256). It also bounds each experiment's own `max_in_flight` |
 | `experiments_retention_days` | `30` | Days a result is kept (at most 365) |
 
 A deployment holds at most 50 experiments, stopped and research ones included,
@@ -147,7 +272,8 @@ With N processes, in-flight caps allow N times as many shadows. Daily caps sum
 all processes' shadows from the results table, read every minute, so they can
 overshoot by what other processes run meanwhile. A save applies at once in its
 own process and within about ten seconds in the others. A process that can't
-reload experiments for a minute treats them all as stopped.
+reload site configuration, runtime settings, or experiments for a minute fails
+closed and treats them all as stopped.
 
 ## Engine targets
 
@@ -156,6 +282,8 @@ otherwise the save returns `422` with the reason:
 
 - the source or target model, or the named route, doesn't exist, or several of
   the model's routes share the `route_id`;
+- the target model is a `model_type: completion` model, which takes no chat
+  request;
 - an administrator disabled the route or its provider;
 - the route sends each request to several endpoints (a hedged route): name one
   of them instead;
@@ -298,7 +426,7 @@ A sample the gateway doesn't run is declined, and its row says why:
 | `prompt_not_editable` | A prompt variant's request has no place for its change: no user message, or a part of the prompt of a shape no API takes |
 | `backoff` | The target is backing off: a shadow to it timed out, failed to connect or lost its connection, reported an error in its stream, got 429 or 5xx, or found no capacity. The wait is 30 seconds, doubling to 15 minutes; a shadow that succeeds ends it |
 | `daily_budget`, `daily_requests` | The experiment reached a daily cap |
-| `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process, of this experiment, or to this shared-capacity target |
+| `global_cap`, `experiment_cap`, `target_cap` | Enough shadows are running already: in this process (`experiments_max_in_flight`), of this experiment, or to this shared-capacity target |
 
 A shadow that ran ends with one of these statuses:
 
@@ -311,11 +439,14 @@ A shadow that ran ends with one of these statuses:
 | `not_sent` | The gateway wouldn't send it, for a reason in the request itself: its media, keys kept for roles above its caller's, or a prompt with no place for a prompt variant's change (`prompt_not_editable`). The target isn't backed off |
 | `cancelled` | The gateway stopped it; `error_class` says why: `experiment_stopped`, `experiment_expired`, `experiment_deleted`, `experiments_off`, `config_stale`, `draining` or `shutdown` |
 
-Shadows stop within about a second when their experiment is stopped, expires
-or is deleted, when experiments are switched off, or when the process hasn't
-reloaded experiments for a minute. A draining process copies nothing more and
-cancels shadows still running after five seconds (two on shutdown); the
-release waits until every shadow has ended and its row is written
+Shadows stop within about a second on the worker that handles the change (and
+after settings refresh, up to about ten seconds, plus the one-second watch
+loop on other replicas) when their experiment is stopped, expires or is
+deleted, when `features.experiments` or `experiments_enabled` is switched off,
+or when the process hasn't reloaded site configuration, runtime settings, or
+experiments for a minute (`config_stale`). A draining process copies nothing
+more and cancels shadows still running after five seconds (two on shutdown);
+the release waits until every shadow has ended and its row is written
 (`experiments_unwritten`), except rows that were dropped.
 
 ### What a shadow can change for users
@@ -401,12 +532,20 @@ the experiment's creation at the earliest), for every version or one:
 
 - a 2×2 table of outcomes and each arm's success rate, with the paired
   difference and its 95% confidence interval;
-- for latency, time to first token, completion tokens, answer length and cost:
-  each arm's mean, median, 90th and 99th percentiles, over the samples both
-  arms answered, and the paired difference with its 95% confidence interval;
+- for latency, time to first token, throughput, completion tokens, answer
+  length and cost: each arm's mean, median, 90th and 99th percentiles, over the
+  samples both arms answered, and the paired difference with its 95% confidence
+  interval;
 - identical answers, the shadows' cost, declines by reason, shadow statuses,
   breakdowns by API, stream mode and endpoint, and a time series;
 - the versions with results in the window, and their counts.
+
+Throughput (`decode_tps`) is the output speed once an answer has begun: the
+tokens after the first, over the time after the first token. Like the Decode
+column under **Admin → Requests**, it covers streamed requests with at least 2
+seconds of output and 8 tokens, since shorter ones give implausible speeds. A
+sample counts only when both arms qualify, so throughput has fewer pairs than
+the other measurements.
 
 A summary is cached for 20 seconds, each process computes one at a time, and
 one whose query runs past 15 seconds returns `503`.
@@ -452,7 +591,7 @@ Every endpoint is behind admin authentication, under `/admin/experiments`:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET` | Every experiment, whether it runs now (`active`, `inactive_reason`), its warnings, its spend today, whether this process applied the stored version (`applied_here`), and the writes of its shadows the isolation guards stopped in this process (`isolation_breaches`); the global settings; unreadable rows |
+| `GET` | Every experiment, whether it runs now according to stored settings (`active`, `inactive_reason`), its warnings, its spend today, whether this process applied the stored version (`applied_here`), and the writes of its shadows the isolation guards stopped in this process (`isolation_breaches`); the stored global settings (`settings`); the answering worker's live runtime status (`worker`, including `instance`, `runner_configured`, `site_config_valid`, `site_config_fresh`, `settings_fresh`, `snapshot_fresh`, `kill_switch_loaded`, `kill_switch_off`, `feature_enabled`, `enabled`, `watching`, `draining`, `running`, `in_flight`, `pending_pairs`, `unwritten`, `finished`); unreadable rows |
 | `GET` / `PATCH .../settings` | The three global settings; a `PATCH` returns `409` if a setting it changes was changed since it was read |
 | `GET` / `PUT .../{experiment_id}` | Read, create or replace an experiment |
 | `POST .../{experiment_id}/stop` | Stop an experiment |

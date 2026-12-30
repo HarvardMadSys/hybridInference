@@ -29,19 +29,87 @@ formulation in the paper: each request routed to S_Q consumes one slot.
 from __future__ import annotations
 
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
-from serving.admin.provider_quotas import quota_fetcher
-from serving.schemas_admin import ProviderQuotaResult
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from .candidates import QuotaPolicy, QuotaSource
 
-QuotaFetcher = Callable[[], Awaitable[list[ProviderQuotaResult]]]
+
+class QuotaUsageWindowLike(Protocol):
+    """Structural contract for one provider-reported quota usage window."""
+
+    @property
+    def label(self) -> str:
+        """Usage window label matched against ``QuotaSource.usage_label``."""
+        ...
+
+    @property
+    def unit(self) -> str:
+        """Usage unit matched against ``QuotaSource.unit``."""
+        ...
+
+    @property
+    def used(self) -> float | None:
+        """Amount consumed in this window, or ``None`` if unavailable."""
+        ...
+
+    @property
+    def limit(self) -> float | None:
+        """Window quota ceiling, or ``None`` if unlimited or unavailable."""
+        ...
+
+    @property
+    def reset_at(self) -> datetime | None:
+        """Timestamp when the window resets, if reported by the provider."""
+        ...
+
+
+class QuotaReportLike(Protocol):
+    """Structural contract for a provider quota snapshot payload."""
+
+    @property
+    def name(self) -> str:
+        """Provider identifier matched against ``QuotaSource.provider``."""
+        ...
+
+    @property
+    def ok(self) -> bool:
+        """Whether the quota fetch succeeded."""
+        ...
+
+    @property
+    def usages(self) -> Sequence[QuotaUsageWindowLike]:
+        """Reported usage windows for the provider."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaUsageWindow:
+    """One provider-reported quota usage window."""
+
+    label: str
+    unit: str
+    used: float | None
+    limit: float | None
+    reset_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderQuotaReport:
+    """Provider quota snapshot payload consumed by RouteWise."""
+
+    name: str
+    ok: bool
+    usages: tuple[QuotaUsageWindow, ...] = ()
+
+
+QuotaFetcher = Callable[[], Awaitable[Sequence[QuotaReportLike]]]
+QuotaFetcherResolver = Callable[[str], QuotaFetcher | None]
 logger = get_logger(__name__)
 
 
@@ -92,28 +160,25 @@ class ProviderQuotaSnapshotStore:
         self,
         *,
         fetchers: dict[str, QuotaFetcher] | None = None,
+        resolver: QuotaFetcherResolver | None = None,
     ) -> None:
         # An explicit table wins (tests); otherwise each provider resolves at
-        # refresh time through the registry backend extensions populate, so a
-        # fetcher registered at startup is seen without rebuilding the store.
+        # refresh time through the injected resolver, so a fetcher registered
+        # at startup is seen without rebuilding the store.
         self._fetchers = fetchers
+        self._resolver = resolver
         self._snapshots: dict[QuotaSource, ProviderQuotaSnapshot] = {}
         self._local_increments: dict[QuotaSource, int] = {}
         self._local_fallback_sources: set[QuotaSource] = set()
         self._lock = threading.Lock()
 
     def _fetcher_for(self, provider: str) -> QuotaFetcher | None:
-        """Resolve a provider's fetcher: the explicit table, else the registry."""
+        """Resolve a provider's fetcher: the explicit table, else the resolver."""
         if self._fetchers is not None:
             return self._fetchers.get(provider)
-        spec = quota_fetcher(provider)
-        if spec is None:
+        if self._resolver is None:
             return None
-
-        async def run() -> list[ProviderQuotaResult]:
-            return await spec.fetch(None, None)
-
-        return run
+        return self._resolver(provider)
 
     def get(self, source: QuotaSource) -> ProviderQuotaSnapshot | None:
         """Return the effective snapshot for a quota source, if available."""
@@ -196,7 +261,7 @@ class ProviderQuotaSnapshotStore:
     def _store_provider_results(
         self,
         sources: list[QuotaSource],
-        results: list[ProviderQuotaResult],
+        results: Sequence[QuotaReportLike],
     ) -> None:
         now = datetime.now(UTC)
         updates: dict[QuotaSource, ProviderQuotaSnapshot] = {}
@@ -363,7 +428,7 @@ class QuotaPool:
 
 
 def _find_usage(
-    results: list[ProviderQuotaResult],
+    results: Sequence[QuotaReportLike],
     source: QuotaSource,
 ) -> tuple[float, float, datetime | None] | None:
     for result in results:

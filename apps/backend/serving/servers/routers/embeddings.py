@@ -14,7 +14,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
-from serving.accounting import Money, get_accounting_policy
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from serving.accounting import get_accounting_policy
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
@@ -22,8 +23,10 @@ from serving.config.batch_routes import batch_embedding_adapter, batch_route_ref
 from serving.config.runtime_settings import get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user, user_safe_upstream_error
 from serving.grant_auth import ledger_attribution
-from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
+from serving.model_access import ModelAccessDenial, route_canonical_model_id
 from serving.pricing import effective_pricing, require_embedding_pricing
+from serving.reserved_models import is_model_reserved_for
+from serving.routing_runtime.checkout import BoundRequestExecution, checkout_embedding_model
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
 from serving.servers.concurrency import enforce_user_concurrency, estimated_as
@@ -35,13 +38,12 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
-from serving.servers.embedding_fallback import rejects_the_input
+from serving.servers.embedding_fallback import FallbackEmbeddingAdapter, rejects_the_input
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.servers.usage_billing import spent_now, with_billing, without_billing
-from serving.spend_ledger import ledger_for, spend_check_of
-from serving.storage.utils import calculate_cost
+from serving.spend_ledger import charge, spend_check_of
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db
@@ -49,7 +51,6 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers
-from serving.utils.token_utils import normalize_usage
 from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_texts_tokens_bounded
 
 if TYPE_CHECKING:
@@ -57,51 +58,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-# Retains the cost-counter writes carrying this surface's increments, for
-# callers that wait on them (tests); the spend ledger owns the writes.
-_increment_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _schedule_cost_increment(
-    op_store: Any,
-    user_id: str | None,
-    usage: dict[str, Any] | None,
-    pricing: dict[str, str] | None,
-    *,
-    api_key_id: int | None = None,
-) -> Money | None:
-    """Record the daily quota cost of a billed embedding in the spend ledger.
-
-    Mirrors the chat path's ``CostTracker.charge`` effect: the
-    ``api_logs.cost_usd`` column alone is not read by ``verify_api_key`` for
-    quota enforcement, so paid embeddings must also bump the operational
-    counter. Uses the same ``calculate_cost`` helper as the log row, so the
-    increment and the logged cost stay in lockstep. No-ops for unauthenticated
-    callers, missing stores, or zero-cost (free) models.
-
-    Returns the charge in the configured accounting currency (the exact amount
-    this function bills, or would log when no counter is available), or ``None``
-    when pricing is unknown. The callers use it to report the USD-compatible
-    observer charge without recomputing a second, possibly divergent amount.
-    """
-    normalized_usage = normalize_usage(usage)
-    if not pricing:
-        # No resolvable price (missing or empty): the charge is unknown, never a
-        # fabricated zero.
-        return None
-    cost = calculate_cost(normalized_usage if normalized_usage is not None else usage, pricing)
-    if op_store is None or not user_id:
-        return cost
-    if not cost or cost <= 0:
-        return cost
-
-    # In the ledger currency, as priced (``effective_pricing``).
-    task = ledger_for(op_store).record(user_id, cost, api_key_id=api_key_id)
-    if task is not None:
-        _increment_tasks.add(task)
-        task.add_done_callback(_increment_tasks.discard)
-    return cost
 
 
 def _response_summary(response: Any, model: str) -> dict[str, Any]:
@@ -154,6 +110,8 @@ class EmbeddingServices:
     op_store: Any
     #: Read only for the ``log_synthetic_probes`` toggle; None reads as off.
     runtime_settings: Any
+    #: Full application services container when available (for ``live_routing_table``).
+    app_services: Any | None = None
 
 
 #: Reads the body once ``verify_api_key`` has run; see ``create_embeddings``.
@@ -207,7 +165,7 @@ async def create_embeddings(
         raw_body: Any = await take_json_body(http_request)
     except Exception:  # pragma: no cover - validation would have rejected it
         raw_body = None
-    return await execute_embeddings(
+    executing = execute_embeddings(
         request,
         raw_body,
         ExecutionContext(
@@ -225,8 +183,11 @@ async def create_embeddings(
             completions_logger=completions_logger,
             op_store=op_store,
             runtime_settings=runtime_settings,
+            app_services=getattr(getattr(http_request.app, "state", None), "services", None),
         ),
     )
+    del raw_body, request
+    return await executing
 
 
 async def execute_embeddings(
@@ -247,7 +208,6 @@ async def execute_embeddings(
     user_ctx = ctx.user_ctx
     embedding_adapters = services.embedding_adapters
     router_exec = services.router
-    model_visibility_resolver = services.visibility
     log_store = services.log_store
     completions_logger = services.completions_logger
     op_store = services.op_store
@@ -261,6 +221,7 @@ async def execute_embeddings(
     # Resolved the same way as on the chat surfaces, so a client that labels its
     # session one way does not have to label it another way here.
     declared_session = session_identity(ctx.origin.headers, raw_body)
+    del raw_body
 
     # Synthetic health-probe traffic is suppressed from api_logs unless the
     # ``log_synthetic_probes`` toggle opts it in — mirrors the chat-completions
@@ -292,8 +253,9 @@ async def execute_embeddings(
         {
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": derive_affinity_key(auth_key_hash, ip_info),
-            # Who the request is, as the chat and Messages surfaces publish it:
-            # the outbound limiter's fair queue counts by account.
+            # Whose request it is, as the chat surface publishes it: the key pool
+            # and the outbound limiter's fair queue tell callers apart by
+            # account, not by key (``req_ctx.caller``).
             "user_id": user_ctx.get("user_id") or "anonymous",
             "user_name": user_ctx.get("user_name"),
             # Trusted-probe verdict for downstream readers that never see
@@ -323,7 +285,7 @@ async def execute_embeddings(
         metadata["project_id"] = user_ctx["project_id"]
     metadata.update(ledger_attribution(user_ctx, started_at=start_time))
     # Batch attribution (serving/batch/dispatch.py); nothing for other traffic.
-    metadata.update(ctx.batch_log_metadata())
+    metadata.update(ctx.source_log_metadata())
     if is_synthetic_probe:
         metadata["synthetic_probe"] = True
     if declared_session is not None:
@@ -374,7 +336,14 @@ async def execute_embeddings(
             },
         )
 
-    def _finalize_cancelled(*, sent: bool, config: Any) -> None:
+    def _finalize_cancelled(
+        *,
+        sent: bool,
+        config: Any,
+        provider: str,
+        endpoint_id: str | None,
+        served_model_id: str,
+    ) -> None:
         """Bill and log the request a cancellation cut off before it answered.
 
         The gateway's own deadline (504) or the client leaving (499). The
@@ -403,7 +372,7 @@ async def execute_embeddings(
                 tokens = estimate_texts_tokens_bounded(texts, max_chars=INLINE_ESTIMATE_MAX_CHARS)
                 usage = {"prompt_tokens": tokens, "total_tokens": tokens}
                 metadata["usage_estimated"] = True
-                _schedule_cost_increment(
+                charge(
                     op_store,
                     user_ctx.get("user_id"),
                     usage,
@@ -426,7 +395,45 @@ async def execute_embeddings(
         except Exception:
             logger.exception(f"[{request_id}] Logging a cancelled embedding request failed")
 
-    if model not in embedding_adapters:
+    execution = checkout_embedding_model(
+        model,
+        router_exec=router_exec,
+        embedding_adapters=embedding_adapters,
+        app_services=services.app_services,
+    )
+    async with execution:
+        return await _execute_embeddings_bound(
+            execution,
+            request=request,
+            ctx=ctx,
+            services=services,
+            request_id=request_id,
+            schedule_log=_schedule_log,
+            finalize_cancelled=_finalize_cancelled,
+        )
+
+
+async def _execute_embeddings_bound(
+    execution: BoundRequestExecution,
+    *,
+    request: EmbeddingRequest,
+    ctx: ExecutionContext,
+    services: EmbeddingServices,
+    request_id: str,
+    schedule_log: Any,
+    finalize_cancelled: Any,
+) -> dict[str, Any]:
+    _schedule_log = schedule_log
+    _finalize_cancelled = finalize_cancelled
+    user_ctx = ctx.user_ctx
+    model_visibility_resolver = services.visibility
+    op_store = services.op_store
+    model = request.model
+
+    effective_router_exec = execution.effective_router_exec
+    security_gate = execution.security_gate
+
+    if execution.embedding_adapter is None:
         _schedule_log(
             provider="router",
             status_code=404,
@@ -456,8 +463,7 @@ async def execute_embeddings(
     # It is refused exactly like an unknown model, with an internal
     # ``embedding_access_policy_missing`` error naming the gap. The error
     # carries only the model id: the caller sees the standard 404 either way.
-    embedding_routes = getattr(router_exec, "embedding_routes", None)
-    route = embedding_routes.get(model) if embedding_routes else None
+    route = execution.route
     if route is None:
         logger.error(
             "embedding_access_policy_missing: embedding adapter registered without "
@@ -476,8 +482,9 @@ async def execute_embeddings(
         raise HTTPException(
             404, model_not_found_detail(model, user_ctx=user_ctx, noun="Embedding model")
         )
-    denial = await model_access_denial(
-        route, model, user_ctx, visibility_resolver=model_visibility_resolver
+    denial = await execution.check_access(
+        user_ctx,
+        visibility_resolver=model_visibility_resolver,
     )
     if denial is not None:
         if denial is ModelAccessDenial.ROLE:
@@ -489,8 +496,6 @@ async def execute_embeddings(
                     "role": user_ctx.get("role", "free"),
                 },
             )
-        # An unpublished route is refused without a request log row, as
-        # on the chat surface.
         if denial is not ModelAccessDenial.UNPUBLISHED:
             _schedule_log(
                 provider="router",
@@ -506,12 +511,9 @@ async def execute_embeddings(
             model_not_found_detail(model, user_ctx=user_ctx, noun="Embedding model"),
         )
 
-    adapter = embedding_adapters[model]
+    adapter = execution.embedding_adapter
     if ctx.batch is not None:
-        # A batch item runs only on the backends batch work may use
-        # (serving/config/batch_routes.py). The batch worker fails an item whose
-        # model has none before dispatch; this is the backstop.
-        adapter = batch_embedding_adapter(adapter, model, router_exec)
+        adapter = batch_embedding_adapter(adapter, model, effective_router_exec)
         if adapter is None:
             raise HTTPException(400, batch_route_refusal(model))
     require_embedding_pricing(adapter)
@@ -531,8 +533,59 @@ async def execute_embeddings(
     dispatch = DispatchRecord()
     try:
         try:
-            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}):
-                response = await adapter.embeddings(request.input, **params)
+            caller_role_for_gate = (user_ctx or {}).get("role") or "free"
+            model_role_exempt = bool(is_model_reserved_for(served_model_id, user_ctx))
+            gate_ctx: Any = contextlib.nullcontext()
+            if security_gate is not None:
+                security_gate.check_model_entry(served_model_id)
+                if not isinstance(adapter, FallbackEmbeddingAdapter):
+                    security_gate.check_attempt(
+                        model_id=served_model_id,
+                        endpoint_id=endpoint_id or "",
+                        adapter=adapter,
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                    )
+                    gate_ctx = req_ctx.push(
+                        **{
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None: (
+                                security_gate.check_attempt(
+                                    model_id=served_model_id,
+                                    endpoint_id=endpoint_id or "",
+                                    adapter=a,
+                                    caller_role=caller_role_for_gate,
+                                    model_role_exempt=model_role_exempt,
+                                    selected_api_key=k,
+                                )
+                            )
+                        }
+                    )
+                else:
+                    gate_ctx = req_ctx.push(
+                        **{
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None: (
+                                security_gate.check_attempt(
+                                    model_id=served_model_id,
+                                    endpoint_id=endpoint_id_for_config(getattr(a, "config", None))
+                                    or "",
+                                    adapter=a,
+                                    caller_role=caller_role_for_gate,
+                                    model_role_exempt=model_role_exempt,
+                                    selected_api_key=k,
+                                )
+                            )
+                        }
+                    )
+            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}), gate_ctx:
+                if isinstance(adapter, FallbackEmbeddingAdapter):
+                    response = await adapter.embeddings(
+                        request.input,
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                        **params,
+                    )
+                else:
+                    response = await adapter.embeddings(request.input, **params)
         finally:
             # Attribute the log row and cost increment to the backend whose
             # answer the request got. For a fallback chain
@@ -602,7 +655,7 @@ async def execute_embeddings(
         # client is told: taken first, since the charge goes into the spend
         # ledger this reads.
         billing_check = spent_now(spend_check_of(user_ctx))
-        charged = _schedule_cost_increment(
+        charged = charge(
             op_store, user_ctx.get("user_id"), usage, pricing, api_key_id=user_ctx.get("api_key_id")
         )
         # What this request is charged, for a batch attempt watching it. The
@@ -626,6 +679,9 @@ async def execute_embeddings(
             _finalize_cancelled(
                 sent=dispatch.sent,
                 config=serving_cfg if serving_cfg is not None else adapter_config,
+                provider=provider,
+                endpoint_id=endpoint_id,
+                served_model_id=served_model_id,
             )
         raise
     except HTTPException:
@@ -690,6 +746,19 @@ async def execute_embeddings(
             else "Embedding service error"
         )
         raise HTTPException(exc.status, detail) from exc
+    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+        logger.warning(f"Embedding request unavailable for model={model}: {exc}")
+        _schedule_log(
+            provider=provider,
+            endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
+            status_code=503,
+            response=None,
+            usage=None,
+            pricing=None,
+            error=format_exception_for_db(exc),
+        )
+        raise HTTPException(503, "Embedding service unavailable") from exc
     except KeyPoolExhausted as exc:
         # Every key the adapter could use is muted or reserved above this
         # caller's tier — raised before anything was sent, a local

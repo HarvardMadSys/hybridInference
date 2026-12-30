@@ -17,16 +17,20 @@ offline by ``python -m serving.rag.ingest`` and loaded lazily (cached, with
 mtime-based invalidation).
 
 Frontend access is gated by ``get_current_user`` (JWT — the same dependency the
-dashboard uses); the upstream model calls are billed to the ``RAG_API_KEY``
-account, or, for a signed-in user, made on that user's behalf
+dashboard uses). The upstream model calls are made on the signed-in user's behalf
 (``X-On-Behalf-Of``, with the assertion :mod:`serving.auth.on_behalf` signs for each
 call's user, route and model) and billed to them.
+
+A deployment that sets ``features.rag_public`` also answers visitors who are not
+signed in. Their calls name nobody and are billed to the ``RAG_API_KEY`` account,
+whose quota bounds what they can spend together, and each address may ask one
+question every few seconds (:mod:`serving.utils.docs_question_rate_limit`).
 
 ``/v1/rag/mcp`` serves the same index to MCP clients, authenticated by the
 caller's API key: the retrieval step alone, since the client is a model already.
 
 Both routes read their body under the caller's intake slot
-(:func:`serving.servers.concurrency._take_intake_slot`), as the inference
+(:func:`serving.servers.concurrency.intake_slot`), as the inference
 routes do, within the request body limit of ``/v1/rag/``
 (:data:`serving.servers.middleware.body_limit.RAG_MAX_BODY_BYTES`). A chat
 request carries at most :data:`MAX_CHAT_MESSAGES` turns of at most
@@ -39,8 +43,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from contextlib import asynccontextmanager, suppress
-from functools import cached_property
+from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -51,19 +56,30 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
 from serving.auth import on_behalf
-from serving.config.distribution import DistributionConfigError, get_active_distribution_config
+from serving.config.distribution import (
+    DistributionConfigError,
+    DistributionFeatures,
+    get_active_distribution_config,
+)
 from serving.rag import docs_mcp
 from serving.rag.config import RagSettings, load_rag_settings
 from serving.rag.embedder import HashEmbedder
 from serving.rag.pipeline import MAX_HISTORY_MESSAGES, build_messages, sources_payload
 from serving.rag.store import Record, VectorStore
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import _take_intake_slot
-from serving.servers.deps import get_current_user
+from serving.servers.concurrency import intake_slot
+from serving.servers.deps import get_current_user, get_current_user_if_signed_in
 from serving.servers.streaming_response import ClosingStreamingResponse
+from serving.utils.docs_question_rate_limit import (
+    QUESTION_INTERVAL_SECONDS,
+    question_bucket,
+    seconds_until_next_question,
+)
 from serving.utils.logging import get_logger
+from serving.utils.request_ip import get_client_ip_info
 
 if TYPE_CHECKING:
+    import ssl
     from collections.abc import AsyncIterator
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -82,8 +98,19 @@ MCP_STATE = "docs_mcp"
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
 # Non-streamed generation has no intermediate chunks to reset the read clock, so
 # a slow-but-successful answer needs a long total read budget — otherwise it 503s
-# spuriously while the upstream call keeps running and gets billed to RAG_API_KEY.
+# spuriously, and what was sent upstream is still billed to RAG_API_KEY.
 _HTTP_TIMEOUT_JSON = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+
+
+@cache
+def _ssl_context() -> ssl.SSLContext:
+    """The TLS settings every self-call shares.
+
+    A client builds its own otherwise, reading the CA bundle on the event loop
+    for each call. The clients are not shared: one is bound to an event loop.
+    """
+    return httpx.create_ssl_context()
+
 
 # Lazily-loaded index, cached across requests and invalidated when the file's
 # mtime changes so a re-ingest is picked up without a restart. The stat + parse
@@ -234,7 +261,7 @@ async def _gateway_embed(
     _require_api_key(settings)
     url = f"{settings.api_base_url}/embeddings"
     try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, verify=_ssl_context()) as client:
             resp = await client.post(
                 url,
                 headers=_auth_headers(settings, on_behalf_of, route=_EMBEDDINGS_ROUTE, model=model),
@@ -273,7 +300,7 @@ async def _gateway_chat_json(
         "max_tokens": settings.max_tokens,
     }
     try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON, verify=_ssl_context()) as client:
             resp = await client.post(
                 url,
                 headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
@@ -315,7 +342,7 @@ async def _open_chat_stream(
         "temperature": settings.temperature,
         "max_tokens": settings.max_tokens,
     }
-    client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+    client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT, verify=_ssl_context())
     request = client.build_request(
         "POST",
         url,
@@ -364,17 +391,73 @@ async def _embed_query(
     return await _gateway_embed(settings, store.embed_model, query, on_behalf_of)
 
 
-def _require_rag_enabled(
-    user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    """Authenticate the caller, then enforce the deployment's RAG restriction."""
+def _rag_features() -> DistributionFeatures:
+    """The deployment's feature policy, or the 403/503 that closes RAG."""
     try:
         distribution = get_active_distribution_config()
     except DistributionConfigError:
         raise HTTPException(status_code=503, detail="RAG configuration is unavailable.") from None
-    if distribution is not None and distribution.features.rag is False:
+    features = DistributionFeatures() if distribution is None else distribution.features
+    if features.rag is False:
         raise HTTPException(status_code=403, detail="RAG is disabled for this deployment.")
+    return features
+
+
+def _require_rag_enabled(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Authenticate the caller, then enforce the deployment's RAG restriction."""
+    _rag_features()
     return user
+
+
+#: The caller :func:`_chat_caller` returns for a visitor: no ``user_id``.
+_VISITOR: dict[str, Any] = {}
+
+#: How long a visitor may take to send a question. An account's slow bodies are
+#: bounded by its intake slots; a visitor has none, and with one question every
+#: few seconds this keeps at most three of an address's arriving at once.
+VISITOR_BODY_TIMEOUT_SECONDS = 10.0
+
+
+def _open_to_visitors() -> bool:
+    """Whether the deployment answers callers who are not signed in."""
+    try:
+        return _rag_features().rag_public is True
+    except HTTPException:
+        # Off or unreadable: the visitor gets the sign-in 401, not the policy.
+        return False
+
+
+async def _chat_caller(
+    request: Request,
+    user: dict[str, Any] | None = Depends(get_current_user_if_signed_in),
+) -> dict[str, Any]:
+    """The caller of the chat route: an account, or a visitor where those are let in.
+
+    FastAPI runs a dependency once per request, so a visitor's question is
+    counted once although the route and its body reader both depend on this.
+    It is counted before the body is read.
+    """
+    if user is not None:
+        _rag_features()
+        return user
+    if not _open_to_visitors():
+        raise HTTPException(
+            status_code=401,
+            detail="Missing authentication token. Use 'Authorization: Bearer {token}' header.",
+        )
+    wait = seconds_until_next_question(question_bucket(get_client_ip_info(request)))
+    if wait > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"You can ask one question every {QUESTION_INTERVAL_SECONDS:g} seconds. "
+                "Please wait a moment and try again."
+            ),
+            headers={"Retry-After": str(math.ceil(wait))},
+        )
+    return _VISITOR
 
 
 @router.get("/status")
@@ -406,28 +489,6 @@ def _concurrency_limiter(request: Request) -> UserConcurrencyLimiter | None:
     return getattr(services, "user_concurrency_limiter", None)
 
 
-@asynccontextmanager
-async def _intake_slot(
-    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter | None
-) -> AsyncIterator[None]:
-    """Hold one of the caller's intake slots while its body is read.
-
-    The budget the inference routes read their bodies under
-    (:data:`~serving.servers.concurrency.INTAKE_USER_CONCURRENCY_LIMIT`), taken
-    before anything of the body is read, so a caller has only a few bodies
-    arriving and being decoded at once; past that the request is refused with
-    the concurrency 429, its body unread. It is given back before the request
-    embeds or generates anything: those calls take the caller's slots of
-    their own, and must not wait on this one.
-    """
-    key = None if limiter is None else await _take_intake_slot(request, user, limiter)
-    try:
-        yield
-    finally:
-        if limiter is not None and key is not None:
-            limiter.release(key)
-
-
 async def _read_body(request: Request) -> bytes:
     try:
         return await request.body()
@@ -437,20 +498,30 @@ async def _read_body(request: Request) -> bytes:
 
 async def _authenticated_chat_body(
     request: Request,
-    user: dict[str, Any] = Depends(_require_rag_enabled),
+    user: dict[str, Any] = Depends(_chat_caller),
     limiter: UserConcurrencyLimiter | None = Depends(_concurrency_limiter),
 ) -> RagChatRequest:
-    """Read and validate the chat body once the caller is authenticated.
+    """Read and validate the chat body once the caller is known.
 
     A body model declared on the route would be read and parsed by FastAPI
-    before any dependency runs, authentication included, so an anonymous
-    request could make the server parse whatever it sent before refusing it.
-    This dependency depends on authentication, so the body is not read until
-    the caller is known; it answers an invalid body the way FastAPI would, with
+    before any dependency runs, authentication included, so a request that is
+    refused could make the server parse whatever it sent first. This dependency
+    depends on :func:`_chat_caller`, so the body is not read until the caller is
+    known and, for a visitor, within their address's rate; it answers an invalid body the way FastAPI would, with
     a 422 that names the fields. The body is read, decoded and validated under
-    the caller's intake slot (:func:`_intake_slot`).
+    the caller's intake slot (:func:`~serving.servers.concurrency.intake_slot`),
+    or a visitor's within :data:`VISITOR_BODY_TIMEOUT_SECONDS`.
     """
-    async with _intake_slot(request, user, limiter):
+    if user is _VISITOR:
+        try:
+            async with asyncio.timeout(VISITOR_BODY_TIMEOUT_SECONDS):
+                raw = await _read_body(request)
+        except TimeoutError:
+            raise HTTPException(
+                status_code=408, detail="The question took too long to arrive."
+            ) from None
+        return _validated_chat_body(request, raw)
+    async with intake_slot(request, user, limiter):
         return _validated_chat_body(request, await _read_body(request))
 
 
@@ -513,13 +584,14 @@ def _validated_chat_body(request: Request, raw: bytes) -> RagChatRequest:
 )
 async def rag_chat(
     body: RagChatRequest = Depends(_authenticated_chat_body),
-    user: dict[str, Any] = Depends(_require_rag_enabled),
+    user: dict[str, Any] = Depends(_chat_caller),
 ) -> Any:
     """Answer the latest user question, grounded in retrieved docs."""
     settings = load_rag_settings()
     # The gateway self-calls (embed + generate) act on behalf of this JWT-verified
     # end user, so their api_logs / cost / quota / concurrency attribute to the
-    # real user rather than to the shared RAG_API_KEY service account.
+    # real user rather than to the shared RAG_API_KEY service account. A visitor
+    # has no account, so theirs name nobody and stay on the service account.
     on_behalf_of = user.get("user_id")
     store = await _load_store()
     if store is None:
@@ -685,7 +757,7 @@ async def rag_mcp(
     # for the signed-in user; with user auth off there is no account to name.
     on_behalf_of = user.get("user_id") if user.get("authenticated") else None
     request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
-    async with _intake_slot(request, user, limiter):
+    async with intake_slot(request, user, limiter):
         message = await _read_body(request)
     return _TransportResponse(manager, message)
 

@@ -15,8 +15,8 @@ items from here, so whatever coordinates the processes lives in SQL:
 - **Kinds and phases.** A batch has an ``api_surface`` -- how its requests
   arrived: ``openai_inline`` (a ``requests`` array) or ``openai_file`` (an
   uploaded JSONL file); ``anthropic`` only on batches the retired Message
-  Batches API stored -- a ``target`` (``chat``, ``embeddings``, ``messages``,
-  ``responses``) and a ``schema_version``. A worker only touches
+  Batches API stored -- a ``target`` (``chat``, ``completions``,
+  ``embeddings``, ``messages``, ``responses``) and a ``schema_version``. A worker only touches
   the kinds it knows (:data:`SUPPORTED_JOB_KINDS`): the claim, the list of
   models with work and the sweep all share one predicate
   (``_CLAIMABLE_JOB``), so a batch a newer worker created is never run, settled
@@ -83,8 +83,10 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, NamedTuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
+
+import msgspec
 
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
@@ -93,6 +95,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
+    from datetime import datetime
 
 logger = get_logger(__name__)
 
@@ -228,6 +231,9 @@ SURFACE_ANTHROPIC = "anthropic"
 _KEY_SHARING_SURFACES = (SURFACE_OPENAI_INLINE, SURFACE_OPENAI_FILE)
 
 TARGET_CHAT = "chat"
+#: OpenAI's text completions (``/v1/completions``): the prompt goes to the
+#: engine untemplated (``serving.protocols.text_completions``).
+TARGET_COMPLETIONS = "completions"
 TARGET_EMBEDDINGS = "embeddings"
 TARGET_MESSAGES = "messages"
 
@@ -248,16 +254,19 @@ SCHEMA_VERSION = 2
 
 #: The (surface, target) pairs this worker can run, at :data:`SCHEMA_VERSION`
 #: or below. Claims, the list of models with work and every sweep step are
-#: restricted to them. Messages through ``/v1/batches`` (inline or from a file)
-#: are pairs a worker of an earlier version does not list, so during a rolling
-#: upgrade only this version runs, validates, seals or expires them.
+#: restricted to them. Messages and text completions through ``/v1/batches``
+#: (inline or from a file) are pairs a worker of an earlier version does not
+#: list, so during a rolling upgrade only this version runs, validates, seals or
+#: expires them.
 SUPPORTED_JOB_KINDS: frozenset[tuple[str, str]] = frozenset(
     {
         (SURFACE_OPENAI_INLINE, TARGET_CHAT),
+        (SURFACE_OPENAI_INLINE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_INLINE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_INLINE, TARGET_RESPONSES),
         (SURFACE_OPENAI_INLINE, TARGET_MESSAGES),
         (SURFACE_OPENAI_FILE, TARGET_CHAT),
+        (SURFACE_OPENAI_FILE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_FILE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_FILE, TARGET_RESPONSES),
         (SURFACE_OPENAI_FILE, TARGET_MESSAGES),
@@ -273,8 +282,6 @@ PHASE_SEALED = "sealed"
 #: A batch in one of these statuses is finished: its status never changes again
 #: (items already running when it expired or failed may still finish).
 TERMINAL_BATCH_STATUSES: frozenset[str] = frozenset({"completed", "failed", "expired", "cancelled"})
-#: Batches in these statuses count toward a user's cap on active batches.
-ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset({"validating", "in_progress", "cancelling"})
 
 #: Item error codes that may pass when the request is sent again. The rest
 #: (``invalid_request``, ``forbidden``, ``model_not_found``, ``batch_failed``,
@@ -319,9 +326,7 @@ _RESULT_BYTES_TRACKED = 4096
 # did not run). The response that did not fit was never stored, so these
 # failures are the only lasting record that the budget was spent.
 RESULT_BUDGET_SPENT_MESSAGE = "The batch's responses reached their storage limit of {budget} bytes"
-_RESULT_BUDGET_SPENT_PATTERN = (
-    RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0].replace("%", r"\%").replace("_", r"\_") + "%"
-)
+_RESULT_BUDGET_SPENT_PATTERN = like_escape(RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0]) + "%"
 
 
 class _ResultCount(NamedTuple):
@@ -572,22 +577,12 @@ _CONTENT_PAGE_SQL = """
     WHERE page.running <= $3 OR page.position = 1
     ORDER BY page.id
 """
-# Stored JSON an administrator's page decodes between two yields to the loop.
+# Stored JSON an administrator's page or a retry decodes between two yields to
+# the loop.
 _CONTENT_YIELD_BYTES = 1024 * 1024
 # Filled by COPY in this order; every other column takes its default, and
 # ``id`` follows the order the rows arrive in.
 _ITEM_COPY_COLUMNS = ("batch_id", "custom_id", "model_id", "request", "line_no")
-_FAILED_ITEM_COPY_COLUMNS = (
-    "batch_id",
-    "custom_id",
-    "model_id",
-    "request",
-    "line_no",
-    "status",
-    "error",
-    "status_code",
-    "completed_at",
-)
 
 # Candidates for one claim: the claimable batches that hold the model, each
 # contributing its claimable items in id order. Users take turns first (the
@@ -598,7 +593,8 @@ _FAILED_ITEM_COPY_COLUMNS = (
 # items, and none at a room of 0: the claimant's own count of the user's
 # running cap. Anyone else may get up to the claim's limit ($2). Items the
 # claimant names as its own running ones ($5) are never candidates, even with
-# their lease run out. Read without locks; the claim re-checks.
+# their lease run out. Batches of the targets the claimant leaves out ($6) are
+# skipped. Read without locks; the claim re-checks.
 _CLAIM_CANDIDATES_SQL = f"""
     WITH rooms AS (
         SELECT t.user_id, t.room FROM unnest($3::text[], $4::int[]) AS t(user_id, room)
@@ -612,6 +608,7 @@ _CLAIM_CANDIDATES_SQL = f"""
         WHERE {_claimable_job_sql("j")}
           AND j.model_ids ? $1
           AND COALESCE(r.room, $2) > 0
+          AND j.target <> ALL($6::text[])
     ),
     candidates AS (
         SELECT jobs.user_id, jobs.user_seq, jobs.user_room, jobs.id AS batch_id, i.id,
@@ -772,7 +769,9 @@ _CLOSE_ATTEMPT_SQL = """
 """
 
 # What the open items of a batch in each of these statuses become when it
-# settles: the item status, and the error recorded (None keeps the item's own).
+# settles: the item status, and the error recorded. It replaces the one an item
+# keeps from an attempt before the retry it waited for, which is not why the item
+# ended; a cancelled item has none, and its export line says it was cancelled.
 _ITEM_VERDICTS: dict[str, tuple[str, dict[str, str] | None]] = {
     "cancelling": ("cancelled", None),
     "failed": (
@@ -800,7 +799,7 @@ _EXPIRED_RUNNING_SQL = """
 # longer be claimed from, nothing would ever pick those up again.
 _SETTLE_ITEMS_SQL = """
     UPDATE batch_items
-    SET status = $2, error = COALESCE($3::jsonb, error), completed_at = now(),
+    SET status = $2, error = $3::jsonb, completed_at = now(),
         next_attempt_at = NULL, lease_expires_at = NULL
     WHERE batch_id = $1
       AND (status = 'queued' OR (status = 'running' AND lease_expires_at <= now()))
@@ -1101,16 +1100,15 @@ class BatchStore:
             model_ids: The models the items use. A model an item names but
                 this list lacks is added, so no item can be stranded.
             items: ``{"custom_id", "model_id", "request"}`` per request, in
-                submission order; item ids follow it. An item carrying an
-                ``error`` (``{"code", "message", ...}``) failed admission: it is
-                stored already ``failed`` and never claimed.
+                submission order; item ids follow it.
             metadata: The caller's metadata, or None.
             completion_window_seconds: Time the batch has before its
                 unstarted items expire; None for no window (``expires_at``
                 stays null and the batch never expires).
             api_surface: ``openai_inline`` or ``openai_file`` (``anthropic`` only
                 for a batch stored the way the retired Message Batches API stored them).
-            target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+            target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+                ``responses``.
             protocol_profile: The protocol version the batch was created under
                 (the ``anthropic-version`` of a Messages batch).
             phase: ``runnable``, or ``validating`` for a file batch whose items
@@ -1149,32 +1147,13 @@ class BatchStore:
             if "\x00" in custom_id:
                 raise ValueError("custom_id must not contain a NUL character")
             seen.add(custom_id)
-        models = list(
-            dict.fromkeys(
-                [*model_ids, *(item["model_id"] for item in items if item.get("error") is None)]
-            )
-        )
+        models = list(dict.fromkeys([*model_ids, *(item["model_id"] for item in items)]))
         # Encoded before the pool is acquired: an unstorable request is refused
         # before any connection or lock is taken.
         encoded = await _dump_requests(items)
-        queued_records = [
+        records = [
             (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
             for item, request in zip(items, encoded, strict=True)
-            if item.get("error") is None
-        ]
-        failed_records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                request,
-                item.get("line_no"),
-                "failed",
-                _dump_json(item["error"]),
-                item["error"].get("status"),
-            )
-            for item, request in zip(items, encoded, strict=True)
-            if item.get("error") is not None
         ]
         async with self._pool.acquire() as conn, conn.transaction():
             if key_hash is not None:
@@ -1191,7 +1170,7 @@ class BatchStore:
                 user_id,
                 max_active=max_active,
                 max_queued=max_queued,
-                requested=len(queued_records),
+                requested=len(records),
                 max_per_hour=max_per_hour,
             )
             if input_file_id is not None:
@@ -1214,8 +1193,7 @@ class BatchStore:
                 input_file_id=input_file_id,
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
-                queued_records=queued_records,
-                failed_records=failed_records,
+                records=records,
             )
 
     async def _lock_owner(self, conn: Any, user_id: str) -> None:
@@ -1251,8 +1229,7 @@ class BatchStore:
         input_file_id: str | None,
         retention_seconds: int | None,
         idempotency: dict[str, str] | None,
-        queued_records: list[tuple[Any, ...]],
-        failed_records: list[tuple[Any, ...]],
+        records: list[tuple[Any, ...]],
         console: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a batch, its idempotency record and its items on *conn*.
@@ -1313,20 +1290,12 @@ class BatchStore:
                 idempotency["digest"],
                 batch_id,
             )
-        if queued_records:
+        if records:
             await conn.copy_records_to_table(
-                "batch_items", records=queued_records, columns=_ITEM_COPY_COLUMNS
+                "batch_items", records=records, columns=_ITEM_COPY_COLUMNS
             )
-        if failed_records:
-            await self._insert_failed_items(conn, failed_records)
-            await conn.execute(
-                "UPDATE batch_jobs SET failed_count = failed_count + $2 WHERE id = $1",
-                batch_id,
-                len(failed_records),
-            )
-        if phase == PHASE_RUNNABLE and (failed_records or not queued_records):
-            # Every request may have failed admission: no item will ever
-            # report back, so the batch is final now.
+        elif phase == PHASE_RUNNABLE:
+            # No item will ever report back, so the batch is final now.
             await self._settle(conn, batch_id, status)
             row = await conn.fetchrow(
                 f"SELECT {_BATCH_COLUMNS} FROM batch_jobs WHERE id = $1", batch_id
@@ -1481,8 +1450,7 @@ class BatchStore:
                 input_file_id=input_file_id,
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
-                queued_records=[],
-                failed_records=[],
+                records=[],
                 console=console,
             )
 
@@ -1695,14 +1663,6 @@ class BatchStore:
         if found is None:
             raise BatchInputUnavailable(file_id)
 
-    async def _insert_failed_items(self, conn: Any, failed_records: list[tuple[Any, ...]]) -> None:
-        """Insert the items that failed admission, encoded by :meth:`create_batch`."""
-        await conn.copy_records_to_table(
-            "batch_items",
-            records=[(*record, datetime.now(UTC)) for record in failed_records],
-            columns=_FAILED_ITEM_COPY_COLUMNS,
-        )
-
     async def _idempotent_replay(
         self, conn: Any, owner_id: str, api_surface: str, key: str, digest: str
     ) -> dict[str, Any] | None:
@@ -1860,7 +1820,6 @@ class BatchStore:
         user_id: str | None,
         limit: int,
         after: str | None = None,
-        before: str | None = None,
         status: str | None = None,
         query: str | None = None,
         category: str | None = None,
@@ -1873,8 +1832,6 @@ class BatchStore:
             after: Id of the last batch of the previous page: return older
                 ones. One that does not exist (any more), or is someone
                 else's, ends the listing.
-            before: Id of the first batch of the next page: return the newer
-                ones just before it (still newest first).
             status: Only batches showing this status (:func:`display_status_sql`,
                 the status the API and the console report), not the stored one.
             category: Only batches in this console category
@@ -1903,27 +1860,20 @@ class BatchStore:
             conditions.append(
                 f"(j.id = ${len(args) - 1} OR j.display_name ILIKE ${len(args)} ESCAPE '\\')"
             )
-        order = "DESC"
-        cursor = after if after is not None else before
-        if cursor is not None:
-            args.append(cursor)
-            comparison = "<" if after is not None else ">"
-            order = "DESC" if after is not None else "ASC"
+        if after is not None:
+            args.append(after)
             conditions.append(
-                f"(j.created_at, j.id) {comparison} (SELECT created_at, id FROM batch_jobs "
+                f"(j.created_at, j.id) < (SELECT created_at, id FROM batch_jobs "
                 f"WHERE id = ${len(args)} AND ($1::text IS NULL OR user_id = $1))"
             )
         columns = ", ".join(f"j.{name.strip()}" for name in _BATCH_COLUMNS.split(","))
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {columns} FROM batch_jobs AS j WHERE {' AND '.join(conditions)} "
-                f"ORDER BY j.created_at {order}, j.id {order} LIMIT $2",
+                f"ORDER BY j.created_at DESC, j.id DESC LIMIT $2",
                 *args,
             )
-        result = [_batch_row(row) for row in rows]
-        if order == "ASC":
-            result.reverse()
-        return result
+        return [_batch_row(row) for row in rows]
 
     async def batch_summary(self) -> list[dict[str, Any]]:
         """Per-user totals across every batch still stored (administrators).
@@ -2021,24 +1971,31 @@ class BatchStore:
 
         Returns:
             ``(items, skipped)``: the retryable items as
-            ``{"custom_id", "model_id", "request"}`` in submission order, and
-            how many of the batch's failed items are not among them.
+            ``{"custom_id", "model_id", "request", "bytes"}`` in submission
+            order (``bytes`` is the size of the request's stored JSON), and how
+            many of the batch's failed items are not among them.
         """
         error_codes = sorted(codes)
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(_RETRYABLE_ITEMS_SQL, batch_id, error_codes)
             skipped = await conn.fetchval(_NON_RETRYABLE_FAILED_COUNT_SQL, batch_id, error_codes)
-        return (
-            [
+        items: list[dict[str, Any]] = []
+        decoded = 0
+        for row in rows:
+            size = len(row["request"] or "")
+            items.append(
                 {
                     "custom_id": row["custom_id"],
                     "model_id": row["model_id"],
                     "request": _load_json(row["request"]),
+                    "bytes": size,
                 }
-                for row in rows
-            ],
-            skipped or 0,
-        )
+            )
+            decoded += size
+            if decoded >= _CONTENT_YIELD_BYTES:
+                decoded = 0
+                await asyncio.sleep(0)
+        return items, skipped or 0
 
     async def result_page(
         self,
@@ -2062,8 +2019,9 @@ class BatchStore:
         prompt_tokens, completion_tokens, cost_usd, request_id, completed_at,
         usage, cost_status, attempts, model_id, bytes``. The response is left
         as its stored JSON text under ``response_text``, for the caller to
-        decode one item at a time (:func:`load_response`), and ``bytes`` is
-        the size of the item's stored text.
+        pass on (:func:`raw_response`) or to decode one item at a time
+        (:func:`load_response`), and ``bytes`` is the size of the item's
+        stored text.
 
         Returns:
             ``(rows, more)``: the rows, and whether the batch has items after
@@ -2370,6 +2328,7 @@ class BatchStore:
         lease_seconds: int,
         user_rooms: dict[str, int] | None = None,
         exclude_ids: list[int] | None = None,
+        exclude_targets: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Claim up to *limit* items of one model for *worker_id*.
 
@@ -2386,6 +2345,9 @@ class BatchStore:
         ``exclude_ids`` are items the claimant is running itself: never claimed,
         not even once their lease has run out, so a worker whose heartbeat
         lapsed never starts a second run of an item it is still running.
+
+        ``exclude_targets`` are targets whose batches give nothing: those the
+        claimant could only hand back, their routes paused.
 
         A claimed item becomes ``running`` under a lease of *lease_seconds*,
         with its attempt counted and an attempt record opened; an item taken
@@ -2426,6 +2388,7 @@ class BatchStore:
                 list(rooms),
                 [max(0, int(value)) for value in rooms.values()],
                 [int(item_id) for item_id in exclude_ids or ()],
+                list(exclude_targets or ()),
             )
             if not candidates:
                 return []
@@ -2609,7 +2572,7 @@ class BatchStore:
         item_id: int,
         worker_id: str,
         attempt: int,
-        response: dict[str, Any] | None,
+        response: dict[str, Any] | EncodedResponse | None,
         error: dict[str, Any] | None,
         status_code: int | None,
         prompt_tokens: int | None = None,
@@ -2630,7 +2593,19 @@ class BatchStore:
         zero), and settles.
 
         Args:
+            item_id: The item.
+            worker_id: The worker whose claim this is.
             attempt: The item's ``attempt_seq`` at the claim (its fencing token).
+            response: The response to store, decoded or encoded already
+                (:func:`encode_response`); either way the column receives the
+                same text.
+            error: The error to store; None completes the item.
+            status_code: The HTTP status the request ended with.
+            prompt_tokens: The attempt's prompt tokens, when reported.
+            completion_tokens: The attempt's completion tokens, when reported.
+            cost_usd: What the attempt cost, when known.
+            request_id: The attempt's ``api_logs`` request id.
+            usage: The upstream's usage object.
             cost_status: ``billed`` (``cost_usd`` was charged), ``not_billed``
                 or ``unknown``. Derived when None: billed with a cost, else
                 unknown for a success and not billed for an error.
@@ -2667,11 +2642,13 @@ class BatchStore:
                 cost_status = "unknown" if error is None else "not_billed"
         if cost_status == "unknown":
             cost_usd = None
-        stored_response = _dump_json(response)
+        stored_response = (
+            response.text if isinstance(response, EncodedResponse) else _dump_json(response)
+        )
         if (
             max_result_bytes is not None
             and stored_response is not None
-            and len(stored_response.encode("utf-8")) > max_result_bytes
+            and _utf8_size(stored_response) > max_result_bytes
         ):
             stored_response = None
             response = None
@@ -3003,12 +2980,14 @@ class BatchStore:
         already running finish normally.
 
         Returns:
-            True when the batch was failed, False when absent or in another
-            status (a cancel in progress wins, and so does sealing).
+            True when the batch was failed, False when absent, being deleted or
+            in another status (a cancel in progress wins, and so does sealing).
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT status, phase FROM batch_jobs WHERE id = $1 FOR NO KEY UPDATE", batch_id
+                "SELECT status, phase FROM batch_jobs "
+                "WHERE id = $1 AND delete_requested_at IS NULL FOR NO KEY UPDATE",
+                batch_id,
             )
             if row is None or row["status"] not in ("validating", "in_progress"):
                 return False
@@ -3503,6 +3482,9 @@ class BatchStore:
         is removed in the same transaction, so exactly one set is valid.
 
         Args:
+            batch_id: The batch.
+            worker_id: The worker holding its lease.
+            generation: The ``seal_generation`` the files were made for.
             files: ``{"id", "kind" ("output"|"error"), "filename", "bytes",
                 "sha256", "line_count", "renderer_version"}`` per file.
             event: A webhook event ``{"id", "type", "payload"}`` to enqueue,
@@ -3721,11 +3703,6 @@ class BatchStore:
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM batch_read_leases WHERE lease_id = $1", lease_id)
 
-    async def batch_exists(self, batch_id: str) -> bool:
-        """Whether the batch's rows are still stored (deleted-but-read ones included)."""
-        async with self._pool.acquire() as conn:
-            return bool(await conn.fetchval("SELECT TRUE FROM batch_jobs WHERE id = $1", batch_id))
-
     async def batch_intact(self, batch_id: str) -> bool:
         """Whether a download that has read the batch to its end read all of it.
 
@@ -3888,9 +3865,7 @@ class BatchStore:
             }
         return activity
 
-    async def health(
-        self, *, recent_seconds: float, seen_seconds: float, load_ttl_seconds: float
-    ) -> dict[str, Any]:
+    async def health(self, *, seen_seconds: float, load_ttl_seconds: float) -> dict[str, Any]:
         """What batch work is doing across the deployment, for the admin console.
 
         Read from the database, so every process's work is in it; the
@@ -3907,10 +3882,9 @@ class BatchStore:
             for its owner's quota, budget or role), ``held`` (queued in a batch
             nothing may be claimed from for another reason: still being
             prepared, cancelling, being deleted, its window just closed),
-            ``retrying`` (queued after a failed attempt), ``ready_owners``
-            (the owners of the ready items: each runs only their role's batch
-            quota at a time per worker), ``oldest_ready_at`` (when the
-            longest-waiting ready item was created) and ``next_retry_at``.
+            ``retrying`` (queued after a failed attempt), ``oldest_ready_at``
+            (when the longest-waiting ready item was created) and
+            ``next_retry_at``.
 
             ``interactive``: the interactive requests in flight per canonical
             model id, as every process last published them within
@@ -3925,11 +3899,6 @@ class BatchStore:
 
             ``paused``: one row per pause reason: ``batches``, ``users``,
             ``until`` (the latest).
-
-            ``recent``: the attempts of unfinished batches that ended within
-            ``recent_seconds``, one row per ``outcome`` and error ``code``,
-            with ``attempts``. Only unfinished batches, so the read stays on
-            the attempts index; a finished batch's outcome is in its counts.
         """
         async with self._pool.acquire() as conn:
             models = await conn.fetch(
@@ -3959,10 +3928,6 @@ class BatchStore:
                        count(*) FILTER (
                            WHERE i.status = 'queued' AND i.attempts > 0
                        ) AS retrying,
-                       count(DISTINCT j.user_id) FILTER (
-                           WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
-                             AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
-                       ) AS ready_owners,
                        min(i.created_at) FILTER (
                            WHERE i.status = 'queued' AND {_claimable_job_sql("j")}
                              AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
@@ -4026,24 +3991,11 @@ class BatchStore:
                 ORDER BY 1
                 """
             )
-            recent = await conn.fetch(
-                """
-                SELECT a.outcome, a.error->>'code' AS code, count(*) AS attempts
-                FROM batch_jobs AS j
-                JOIN batch_attempts AS a ON a.batch_id = j.id
-                WHERE j.status IN ('validating', 'in_progress', 'finalizing', 'cancelling')
-                  AND a.finished_at > now() - make_interval(secs => $1)
-                GROUP BY 1, 2
-                ORDER BY 3 DESC, 1, 2
-                """,
-                float(recent_seconds),
-            )
         return {
             "models": [dict(row) for row in models],
             "interactive": {row["model_id"]: row["in_flight"] for row in interactive},
             "workers": [dict(row) for row in workers],
             "paused": [dict(row) for row in paused],
-            "recent": [dict(row) for row in recent],
         }
 
     async def item_diagnostics(
@@ -4173,13 +4125,16 @@ class BatchStore:
 
         Must run inside the caller's transaction, holding the batch row's lock.
         A batch still validating is never touched here: its items are staged,
-        not open, and its validator decides.
+        not open, and its validator decides. Nor is one being deleted: nothing
+        reads it again, and its owner is not told of its end.
 
         Returns:
             The final status the batch moved to, or None when it did not move.
         """
         phase_row = await conn.fetchrow(
-            "SELECT phase, schema_version FROM batch_jobs WHERE id = $1", batch_id
+            "SELECT phase, schema_version FROM batch_jobs "
+            "WHERE id = $1 AND delete_requested_at IS NULL",
+            batch_id,
         )
         if phase_row is None or phase_row["phase"] != PHASE_RUNNABLE:
             return None
@@ -4403,6 +4358,18 @@ def load_response(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def raw_response(row: dict[str, Any]) -> Any:
+    """The response of a :meth:`BatchStore.result_page` row, for msgspec to encode.
+
+    It goes into the encoded answer as its stored JSON text. Only a response in
+    the envelope of :func:`_dump_json` is decoded. None when the row has none.
+    """
+    text = row["response_text"]
+    if text is not None and text.startswith("{"):
+        return msgspec.Raw(text)
+    return _load_json(text)
+
+
 def load_request(row: dict[str, Any]) -> dict[str, Any]:
     """Decode the request of a :meth:`BatchStore.request_page` row, in place; return the row."""
     if "request_text" in row:
@@ -4450,6 +4417,35 @@ async def _check_creates_per_hour(conn: Any, user_id: str, max_per_hour: int) ->
             current=int(row["created"]),
             retry_after=float(row["wait"]),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class EncodedResponse:
+    """An item's response as :meth:`BatchStore.complete_item` stores it, encoded already.
+
+    The batch worker encodes an answer as soon as it has it
+    (:func:`encode_response`) and keeps only this text until the item's write
+    commits. The decoded answer it came from is several times larger -- tens of
+    megabytes for a long completion with ``top_logprobs`` -- and a burst of
+    finished items waiting for the database held as many of those at once.
+    """
+
+    #: The JSON text the ``response`` column receives (:func:`_dump_json`).
+    text: str
+
+
+def encode_response(value: dict[str, Any]) -> EncodedResponse:
+    """Encode *value*, a response, as :meth:`BatchStore.complete_item` stores one."""
+    return EncodedResponse(cast("str", _dump_json(value)))
+
+
+def _utf8_size(text: str) -> int:
+    """The size of *text* in UTF-8, without encoding it when it is ASCII.
+
+    :func:`_dump_json` writes ASCII (``json.dumps`` escapes every other
+    character), and ``str.isascii`` reads a flag rather than the text.
+    """
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 def _dump_json(value: Any) -> str | None:
@@ -4633,7 +4629,6 @@ def _load_json_envelope(value: list[Any] | tuple[Any, ...]) -> Any:
 
 
 __all__ = [
-    "ACTIVE_BATCH_STATUSES",
     "RETRYABLE_ITEM_ERROR_CODES",
     "SUPPORTED_JOB_KINDS",
     "TERMINAL_BATCH_STATUSES",
@@ -4643,7 +4638,9 @@ __all__ = [
     "BatchLimitExceeded",
     "BatchOwnerUnavailable",
     "BatchStore",
+    "EncodedResponse",
     "IdempotencyConflict",
     "IdempotencyTombstoned",
     "display_status_sql",
+    "encode_response",
 ]

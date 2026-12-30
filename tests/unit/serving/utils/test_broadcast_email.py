@@ -5,20 +5,25 @@ from __future__ import annotations
 import pytest
 
 
-def test_email_templates_keys_exist():
-    from serving.utils.email import EMAIL_TEMPLATES
-
-    assert "maintenance" in EMAIL_TEMPLATES
-    assert "announcement" in EMAIL_TEMPLATES
-    assert "quota_change" in EMAIL_TEMPLATES
-
-
 def test_render_broadcast_template_missing_var_leaves_placeholder():
     from serving.utils.email import render_broadcast_template
 
     result = render_broadcast_template("maintenance", {})
     # Missing vars should appear as {var_name} — no KeyError raised
     assert "{date}" in result["body_html"] or "{duration}" in result["body_html"]
+
+
+def test_render_broadcast_template_escapes_values_in_the_html_only():
+    from serving.utils.email import render_broadcast_template
+
+    result = render_broadcast_template(
+        "announcement", {"feature_name": "R&D <beta>", "description": "limit < 5"}
+    )
+
+    assert "New: R&amp;D &lt;beta&gt;</h2>" in result["body_html"]
+    assert "<p>limit &lt; 5</p>" in result["body_html"]
+    assert result["subject"] == "Announcing R&D <beta>"
+    assert result["body_text"] == "New: R&D <beta>\n\nlimit < 5"
 
 
 def test_render_broadcast_template_markdown_takes_precedence_over_html():
@@ -168,6 +173,3 @@ async def test_execute_broadcast_persists_exception_message():
     # Args include the per-user error list; the actual message should be in there.
     args_str = str(failed_call)
     assert "RuntimeError" in args_str and "smtp boom" in args_str
-
-
-# ── Recipient WHERE-clause builder ────────────────────────────────────────

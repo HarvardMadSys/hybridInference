@@ -114,7 +114,7 @@ async def test_a_block_holds_only_its_own_source(admin_app):
 async def test_a_console_session_is_neither_counted_nor_refused_for_its_address(
     admin_app, monkeypatch
 ):
-    expired, _jti = create_access_token(
+    expired = create_access_token(
         "u-admin", "admin@example.com", expires_delta=timedelta(minutes=-5), is_admin=True
     )
     async with _client(admin_app) as client:
@@ -131,7 +131,7 @@ async def test_a_console_session_is_neither_counted_nor_refused_for_its_address(
         return "admin@example.com"
 
     monkeypatch.setattr(deps, "admit_admin_session", admit)
-    live, _jti = create_access_token("u-admin", "admin@example.com", is_admin=True)
+    live = create_access_token("u-admin", "admin@example.com", is_admin=True)
     async with _client(admin_app) as client:
         for _ in range(THRESHOLD):
             await client.get("/admin-probe", headers=_bearer(WRONG))

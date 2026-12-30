@@ -522,9 +522,9 @@ def _check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
 
         check_models_document(value, in_force=in_force)
     elif kind == "routing":
-        from routing.config import routing_config_from_data
+        from serving.config.app_config import routing_config_from_serving_data
 
-        routing_config_from_data(value)
+        routing_config_from_serving_data(value)
     elif kind == "alerts":
         from serving.observability.alert_config import alert_config_from_data
 

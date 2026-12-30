@@ -13,13 +13,33 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import aiohttp
+
+from serving.http import mask_sent_keys
+from serving.protocols.structured_output import (
+    has_instruction,
+    instruction_text,
+    requested_format,
+)
+from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
+from serving.utils.tokens import estimate_text_tokens
 
 from .anthropic_translator import _normalize_tool_input
-from .base import UsageInfo, converts_client_body
+from .base import (
+    ModelConfig,
+    UsageInfo,
+    converts_client_body,
+    estimate_request_prompt_tokens,
+)
+from .dispatch_watch import report_first_token, report_hidden_reasoning, report_usage
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # ---------------------------------------------------------------------------
 # Image constants
@@ -219,6 +239,55 @@ def convert_stop(stop: str | list[str]) -> list[str]:
     return [stop] if isinstance(stop, str) else stop
 
 
+def chat_fields(
+    config: ModelConfig,
+    messages: list[dict[str, Any]],
+    params: dict[str, Any],
+    validated: dict[str, Any],
+) -> dict[str, Any]:
+    """Return what an OpenAI chat request sets in a Messages body beside its messages.
+
+    Chat and stream, direct and through Vertex, all send these fields. Each
+    caller adds the converted messages and what its own API wants beside them
+    (the model, the API version, ``stream``). *messages* are the client's own,
+    before remote media is fetched: a system message's picture is sent as its
+    link, not as its data. *validated* is ``validate_params(params)``.
+    """
+    fields: dict[str, Any] = {
+        "max_tokens": validated.get("max_tokens", config.max_output_length),
+    }
+    system = params.get("system") or extract_system(messages)
+    # Not forwarded, so the model is told the shape in the prompt instead.
+    wanted = requested_format(params)
+    if wanted is not None and not has_instruction(messages, wanted):
+        instruction = instruction_text(wanted)
+        if isinstance(system, list):
+            system = [*system, {"type": "text", "text": instruction}]
+        else:
+            system = f"{system}\n\n{instruction}" if system else instruction
+    if system:
+        fields["system"] = system
+    for key in ("temperature", "top_p"):
+        if key in validated:
+            fields[key] = validated[key]
+    # top_k is never emitted by validate_params -- read the raw params
+    # (same as openai_compat's supported-params passthrough).
+    if "top_k" in params and "top_k" in config.supported_params:
+        fields["top_k"] = params["top_k"]
+    if "stop" in validated:
+        fields["stop_sequences"] = convert_stop(validated["stop"])
+
+    tools = convert_tools(params["tools"]) if params.get("tools") and config.supports_tools else []
+    if tools:
+        fields["tools"] = tools
+        convert_tool_choice(params.get("tool_choice"), fields)
+        if params.get("parallel_tool_calls") is False:
+            choice = fields.setdefault("tool_choice", {"type": "auto"})
+            if choice["type"] != "none":
+                choice["disable_parallel_tool_use"] = True
+    return fields
+
+
 @converts_client_body
 def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI-format messages to Claude format.
@@ -292,11 +361,17 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "is_error": False,
             }
             if isinstance(content, str):
-                tool_result_block["content"] = [{"type": "text", "text": content}]
+                result_blocks = [{"type": "text", "text": content}]
             elif isinstance(content, list):
-                tool_result_block["content"] = [convert_content_block(item) for item in content]
+                result_blocks = [convert_content_block(item) for item in content]
             else:
-                tool_result_block["content"] = [{"type": "text", "text": json.dumps(content or "")}]
+                result_blocks = [{"type": "text", "text": json.dumps(content or "")}]
+            # Anthropic rejects a blank text block, and a result may have no content.
+            result_blocks = [
+                b for b in result_blocks if b["type"] != "text" or str(b["text"] or "").strip()
+            ]
+            if result_blocks:
+                tool_result_block["content"] = result_blocks
 
             raw_converted.append(
                 {
@@ -340,12 +415,7 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             tool_use_ids = msg.get("_tool_use_ids", [])
 
             if converted and converted[-1]["role"] == "assistant":
-                existing_content = converted[-1]["content"]
-                existing_text = [b for b in existing_content if b.get("type") != "tool_use"]
-                existing_tools = [b for b in existing_content if b.get("type") == "tool_use"]
-                new_text = [b for b in content if b.get("type") != "tool_use"]
-                new_tools = [b for b in content if b.get("type") == "tool_use"]
-                converted[-1]["content"] = existing_text + new_text + existing_tools + new_tools
+                converted[-1]["content"].extend(content)
                 pending_tool_use_ids.extend(tool_use_ids)
             else:
                 if pending_tool_use_ids:
@@ -407,6 +477,12 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 converted[-1]["content"].extend(tool_result_blocks)
             else:
                 converted.append({"role": "user", "content": tool_result_blocks})
+
+    # Text before tool calls, also in an assistant message merged from several.
+    # Once, at the end: at each merge it would copy every block merged so far.
+    for msg in converted:
+        if msg["role"] == "assistant":
+            msg["content"].sort(key=lambda block: block["type"] == "tool_use")
 
     return converted
 
@@ -473,6 +549,34 @@ def parse_usage(usage_data: dict[str, Any] | None) -> UsageInfo:
         cache_read_reported=usage_data.get("cache_read_input_tokens") is not None,
         reasoning_reported=usage_data.get("thinking_tokens") is not None,
     )
+
+
+def estimate_usage(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, output: str
+) -> UsageInfo:
+    """Estimate the usage of an answer whose upstream reported none."""
+    prompt_tokens = estimate_request_prompt_tokens(messages, tools)
+    completion_tokens = estimate_text_tokens(output)
+    return UsageInfo(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+
+
+def reply_usage(
+    reply: dict[str, Any], messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> UsageInfo:
+    """Return a whole reply's usage: what it reports, or an estimate if that is nothing."""
+    if reply.get("usage"):
+        return parse_usage(reply["usage"])
+    output = "".join(
+        (block.get("name") or "") + json.dumps(block.get("input") or {})
+        if block.get("type") == "tool_use"
+        else block.get("text") or block.get("thinking") or ""
+        for block in reply.get("content") or []
+    )
+    return estimate_usage(messages, tools, output)
 
 
 def map_stop_reason(claude_stop_reason: str) -> str:
@@ -598,10 +702,13 @@ def _event_usage(usage: Any) -> dict[str, Any]:
 def handle_stream_event(
     event: dict[str, Any],
     accumulator: ToolCallAccumulator,
+    headers: Mapping[str, str] | None = None,
 ) -> StreamEventResult:
     """Dispatch a single Claude SSE event and return typed result.
 
-    Returns a StreamEventResult with the relevant delta populated.
+    Returns a StreamEventResult with the relevant delta populated. An ``error``
+    event raises :func:`stream_error`, without the key that *headers*, those of
+    the request, carried.
 
     The chat stream leaves out ``thinking`` and ``redacted_thinking`` blocks,
     whose text is empty or a summary. The start of one sets
@@ -656,7 +763,7 @@ def handle_stream_event(
         return StreamEventResult(is_done=True)
 
     if event_type == "error":
-        raise stream_error(event.get("error"))
+        raise stream_error(event.get("error"), headers)
 
     return StreamEventResult()
 
@@ -676,7 +783,7 @@ _ERROR_TYPE_STATUS = {
 }
 
 
-def stream_error(error: Any) -> Exception:
+def stream_error(error: Any, headers: Mapping[str, str] | None = None) -> Exception:
     """Return the exception for an ``error`` event a Messages stream ended with.
 
     Skipped as an unknown event, it let the stream end as though complete
@@ -684,7 +791,8 @@ def stream_error(error: Any) -> Exception:
     partial tool call dropped, nothing for the router to fall back from. An
     ``UpstreamStreamError`` carries the status the type stands for, so the
     circuit breaker classifies it as it would the same refusal before the
-    stream began; an unknown type is a 502.
+    stream began; an unknown type is a 502. Its text leaves out the key that
+    the request's *headers* carried.
     """
     from .openai_compat import UpstreamStreamError
 
@@ -692,7 +800,8 @@ def stream_error(error: Any) -> Exception:
     message = error.get("message") if isinstance(error, dict) else None
     status = _ERROR_TYPE_STATUS.get(error_type, 502) if isinstance(error_type, str) else 502
     text = message.strip() if isinstance(message, str) and message.strip() else None
-    return UpstreamStreamError(text or "Upstream reported an error mid-stream", status)
+    text = mask_sent_keys(text or "Upstream reported an error mid-stream", headers)
+    return UpstreamStreamError(text, status)
 
 
 class StreamEventResult:
@@ -761,3 +870,159 @@ def build_final_usage(
     if cache_creation_input_tokens > 0:
         usage["cache_write_tokens"] = int(cache_creation_input_tokens)
     return usage
+
+
+#: The events of a stream that carry token counts.
+USAGE_EVENTS = ("message_start", "message_delta")
+
+
+def report_usage_so_far(event: dict[str, Any], usage: dict[str, Any]) -> None:
+    """Report *usage*, a stream's counts up to *event*, for billing it if it is cut off.
+
+    ``message_start`` counts the whole prompt, what was read from and written to
+    the cache included. What it says of the output is a placeholder: that is
+    counted when the answer ends (``message_delta``), so until then it is left
+    out and billing estimates it. *usage* is :func:`build_final_usage`'s.
+    """
+    if not usage["prompt_tokens"]:
+        return  # A server that knows the prompt's size only at the end.
+    if not _event_usage(event.get("usage")).get("output_tokens"):
+        usage = {
+            key: count
+            for key, count in usage.items()
+            if key not in ("completion_tokens", "total_tokens")
+        }
+    report_usage(usage)
+
+
+class ClaudeChatStreamState:
+    """Shared SSE-to-OpenAI Chat streaming state for Anthropic and Vertex Claude adapters."""
+
+    def __init__(self, *, output_cap: int) -> None:
+        self.output_cap = output_cap
+        self.accumulator = ToolCallAccumulator()
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cache_read_input_tokens = 0
+        self.cache_creation_input_tokens = 0
+        self.cache_read_reported = False
+        self.finish_reason = "stop"
+        self.saw_output = False
+        self.saw_end = False
+        self.saw_usage = False
+        # What the stream generated before it reported any usage, thinking and
+        # tool calls included: all there is to estimate from if it never does.
+        self._uncounted: list[str] = []
+
+    def usage_so_far(self) -> dict[str, Any]:
+        """Return the OpenAI-shape usage dict accumulated so far."""
+        return build_final_usage(
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_read_input_tokens=self.cache_read_input_tokens,
+            cache_creation_input_tokens=self.cache_creation_input_tokens,
+            cache_read_reported=self.cache_read_reported,
+        )
+
+    def mark_done(self) -> None:
+        """Record an explicit ``[DONE]`` sentinel."""
+        self.saw_end = True
+
+    def handle_event(
+        self,
+        event: dict[str, Any],
+        *,
+        slot: Any,
+        headers: Mapping[str, str],
+    ) -> StreamEventResult:
+        """Process one decoded Claude SSE event and update stream counters/signals."""
+        # Before the handler keeps a tool call's JSON back: a router waiting on
+        # a first token must hear it now.
+        if not self.saw_output and is_output_event(event):
+            self.saw_output = True
+            report_first_token(slot)
+
+        result = handle_stream_event(event, self.accumulator, headers)
+
+        if result.hidden_reasoning:
+            report_hidden_reasoning(self.output_cap)
+        if result.input_tokens:
+            self.input_tokens = result.input_tokens
+        if result.output_tokens:
+            self.output_tokens = result.output_tokens
+        if result.cache_read_tokens:
+            self.cache_read_input_tokens = result.cache_read_tokens
+        if result.cache_read_reported:
+            self.cache_read_reported = True
+        if result.cache_write_tokens:
+            self.cache_creation_input_tokens = result.cache_write_tokens
+        if event.get("type") in USAGE_EVENTS:
+            if event.get("usage") or (event.get("message") or {}).get("usage"):
+                self.saw_usage = True
+            report_usage_so_far(event, self.usage_so_far())
+        elif not self.saw_usage:
+            part = event.get("delta") or event.get("content_block") or {}
+            for key in ("name", "text", "thinking", "partial_json"):
+                if isinstance(part.get(key), str):
+                    self._uncounted.append(part[key])
+
+        if result.finish_reason:
+            self.finish_reason = result.finish_reason
+        if result.finish_reason or result.is_done:
+            self.saw_end = True
+        return result
+
+    def ensure_finished(self, incomplete_error: str) -> None:
+        """Raise ``aiohttp.ClientError`` if the upstream closed without ending the stream."""
+        if not self.saw_end:
+            # A clean close is no proof the generation finished: report it,
+            # as openai_compat does, rather than end a cut-off answer as stop.
+            raise aiohttp.ClientError(incomplete_error)
+
+    def final_chunks(
+        self,
+        adapter: Any,
+        *,
+        completion_id: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        routing: dict[str, Any] | None = None,
+    ) -> list[StreamChunk]:
+        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel.
+
+        *messages* and *tools*, those of the request, are what the prompt is
+        estimated from when the upstream reported no usage.
+        """
+        chunks: list[StreamChunk] = []
+        finish_reason = self.finish_reason
+        completed_tools = self.accumulator.get_completed(finish_reason)
+        if completed_tools:
+            chunks.append(
+                adapter.format_tool_chunk(
+                    completed_tools, adapter.config.id, completion_id=completion_id
+                )
+            )
+            # Do NOT override a "length" finish: a tool call truncated at
+            # max_tokens must stay "length" so the client sees max_tokens
+            # (truncated/unparseable arguments) rather than a spuriously
+            # complete tool call (same policy as openai_compat).
+            if finish_reason in (None, "", "stop"):
+                finish_reason = "tool_calls"
+
+        final_chunk: dict[str, Any] = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": adapter.config.id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            "usage": (
+                self.usage_so_far()
+                if self.saw_usage
+                else estimate_usage(messages, tools, "".join(self._uncounted)).to_dict()
+            ),
+        }
+        if routing is not None:
+            final_chunk["_routing"] = routing
+        chunks.append(final_chunk)
+        chunks.append(done_sentinel())
+        return chunks

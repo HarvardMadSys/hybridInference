@@ -47,9 +47,9 @@ Each entry of `deploy/public-paths.json` has four fields:
 
 A gateway path missing from the manifest must never be reachable from the
 internet: FastAPI's `/docs`, `/redoc` and `/openapi.json`, `/health/deep`,
-`/health/ready`, `/health/model-activity`, and every unlisted `/internal`
-route. The console forwards none of them, and an entry that splits off a prefix
-must keep them out too (rules E1 and E7 in the deployment guide).
+`/health/ready`, and every unlisted `/internal` route. The console forwards
+none of them, and an entry that splits off a prefix must keep them out too
+(rules E1 and E7 in the deployment guide).
 
 The console's routing can't read the manifest (route handlers are files,
 `rewrites()` and `redirects()` compile at build time, the middleware's
@@ -122,8 +122,8 @@ configuration; the private targets don't.
 
 - `/agents/api/:path*` is matched before `/agents/:path*`. In the other order,
   every API call would get the web app's HTML.
-- Request and response bodies stream, SSE included, but WebSocket upgrades
-  would need an upgrade-aware proxy in front of Next.js.
+- Request and response bodies stream, SSE included, but a WebSocket gets `404`:
+  it would need an upgrade-aware proxy in front of Next.js.
 - Hop-by-hop headers are removed. A redirect naming either internal service
   folds back under the public prefix or, outside it, becomes a path on the
   console's origin, as for pgAdmin (below). A relative redirect that leaves the
@@ -153,7 +153,7 @@ the body and keeps none of it.
 | `/auth/:path*` | `src/app/auth/[[...path]]/route.ts` | authentication routes |
 | `/user/:path*` | `src/app/user/[[...path]]/route.ts` | the user dashboard API, batch input file uploads and downloads included |
 | `/admin/:path*` | `src/app/admin/[[...path]]/route.ts` | the admin API |
-| `/internal/playground/:path*` | `src/app/internal/playground/[[...path]]/route.ts` | the admin-only model playground the console's dashboard calls |
+| `/internal/playground/:path*` | `src/app/internal/playground/[[...path]]/route.ts` | the model playground the console's dashboard calls |
 | `/internal/verify-admin` | `src/app/internal/verify-admin/route.ts` | cookie-session admin check (used by the pgAdmin handler) |
 | `/internal/model-catalog` | `src/app/internal/model-catalog/route.ts` | model catalog read |
 | `/internal/users/:userId/status` | `src/app/internal/users/[userId]/status/route.ts` | single-user status read |

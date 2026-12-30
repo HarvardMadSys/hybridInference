@@ -319,10 +319,8 @@ async def resolve_browser_session(op_store: Any, request: Request) -> BrowserSes
 SESSION_CHANGED = "Session has changed. Please login again."
 
 
-async def rotate_cookie(
-    op_store: Any, response: Response, browser: BrowserSession, *, extend: bool = False
-) -> None:
-    """Replace the browser's cookie value, as every refresh does.
+async def rotate_cookie(op_store: Any, response: Response, browser: BrowserSession) -> None:
+    """Replace the browser's cookie value, as every refresh does; its expiry stays.
 
     A sign-in rotates it as it adds the account (:func:`complete_sign_in`).
 
@@ -332,14 +330,10 @@ async def rotate_cookie(
     """
     secret = create_refresh_token()
     secret_hash = hash_refresh_token(secret)
-    expires_at = (
-        datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()) if extend else None
-    )
     rotated = await op_store.rotate_browser_session(
         browser.id,
         current_secret_hash=browser.secret_hash,
         new_secret_hash=secret_hash,
-        expires_at=expires_at,
     )
     if not rotated:
         raise HTTPException(status_code=401, detail=SESSION_CHANGED)
@@ -463,20 +457,14 @@ async def issue_account_token(op_store: Any, account: dict[str, Any]) -> tuple[s
         email_verified=account.get("email_verified"),
         trigger="token",
     )
-    access_token, jti = create_access_token(
+    access_token = create_access_token(
         user_id=account["user_id"],
         email=account["email"],
         session_id=account["sid"],
         is_admin=user_role == "admin",
         role=user_role,
     )
-    # Its refresh_token_hash is never sent to a browser any more; rotating it
-    # keeps last_used_at and the jti current, as a refresh always has.
-    await op_store.rotate_session(
-        account["auth_session_id"],
-        new_refresh_token_hash=hash_refresh_token(create_refresh_token()),
-        new_jti=jti,
-    )
+    await op_store.touch_session(account["auth_session_id"])
     return access_token, user_role
 
 

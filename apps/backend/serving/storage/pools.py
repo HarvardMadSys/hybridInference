@@ -37,8 +37,10 @@ batch work and rollups always keep the rest of the pool. One waits at most
 with :class:`DatabaseBusyError` like a request-path lookup. The Responses store's
 loads and saves, made while a request is served, wait at most
 :data:`GENERAL_ACQUIRE_TIMEOUT_SEC` for a general-pool connection the same way
-(:func:`request_connection` with that timeout). Neither opens a connection of
-its own: the budget above is unchanged.
+(:func:`request_connection` with that timeout). The histories of the OpenInfra
+page, which anyone may read once it is published, are computed at most
+:data:`OPENINFRA_HISTORIES_MAX` at a time (:func:`openinfra_history_turn`). None
+of them opens a connection of its own: the budget above is unchanged.
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
 
@@ -97,8 +100,14 @@ GENERAL_ACQUIRE_TIMEOUT_SEC = 5.0
 #: most of it whatever users ask for.
 HISTORY_READS_MAX = 4
 
-#: How long one such read waits for its turn and its connection together.
+#: How long one such read waits for its turn and its connection together, and an
+#: OpenInfra history for its turn.
 HISTORY_READ_WAIT_SEC = 5.0
+
+#: How many OpenInfra histories are computed at once, per process. One over a
+#: day keeps its general-pool connection for seconds; with the reads above, two
+#: leave four of the ten to sign-in, the health check and the log writers.
+OPENINFRA_HISTORIES_MAX = 2
 
 #: The ``Retry-After`` a refused request is given, in seconds.
 DATABASE_BUSY_RETRY_AFTER_SEC = 1
@@ -107,6 +116,37 @@ DATABASE_BUSY_RETRY_AFTER_SEC = 1
 DATABASE_BUSY_DETAIL = (
     "The service is busy and could not check this request in time. Retry shortly."
 )
+
+
+class _RequestPoolConnection(asyncpg.Connection):
+    """Request-pool connection with zero-RTT clean release.
+
+    Invariant (enforced statically by ``test_request_pool_callers_never_mutate_session_state``
+    in ``tests/unit/serving/storage/test_request_pool.py`` and verified against real
+    PostgreSQL in ``tests/integration/serving/storage/test_request_pool_postgres.py``):
+
+    - Every caller of ``request_pool`` (audited across ``postgres_operational.py``,
+      ``organizations.py``, ``two_factor.py``, and ``shared_spend/ledger.py`` ->
+      ``shared_spend/store.py:admit_on`` / ``erasure_fence.py:lock_fence_keys_shared``)
+      must perform ONLY single-statement reads or transaction-scoped operations
+      (``BEGIN``, ``SET LOCAL``, ``pg_advisory_xact_lock*``, ``COMMIT``/``ROLLBACK``).
+    - Session-level state mutations are strictly forbidden on ``request_pool``:
+      no ``SET`` without ``LOCAL`` (including ``SET SESSION`` / ``SET TIME ZONE`` /
+      ``SET ROLE``), no session-level ``pg_advisory_lock*`` (without ``_xact_``),
+      no ``LISTEN``/``UNLISTEN``, no ``PREPARE``/``DEALLOCATE``, no ``CREATE TEMP``
+      / ``CREATE TEMPORARY``, and no ``DECLARE ... WITH HOLD`` cursors.
+
+    Returning ``""`` from :meth:`get_reset_query` skips asyncpg's default
+    ``SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;``
+    round-trip on clean release while preserving :meth:`Connection._reset`
+    (which still rolls back any open or aborted transaction and clears client
+    listeners) and :func:`_cleanup_before_release` (which terminates/cleans
+    cancelled or broken connections before returning pool capacity).
+    """
+
+    def get_reset_query(self) -> str:
+        """Return an empty reset query for clean request-pool releases."""
+        return ""
 
 
 class DatabasePools:
@@ -155,6 +195,7 @@ class DatabasePools:
                 min_size=REQUEST_POOL_MIN_SIZE,
                 max_size=REQUEST_POOL_MAX_SIZE,
                 command_timeout=REQUEST_COMMAND_TIMEOUT_SEC,
+                connection_class=_RequestPoolConnection,
             )
             if self.fence_secret:
                 async with self.pool.acquire() as conn:
@@ -200,8 +241,66 @@ class DatabaseBusyError(RuntimeError):
     """
 
 
-@contextlib.asynccontextmanager
-async def request_connection(pool: Any, *, timeout: float | None = None) -> AsyncIterator[Any]:
+class _RequestConnection(contextlib.AbstractAsyncContextManager[Any]):
+    """Slotted async context manager backing :func:`request_connection`.
+
+    Replaces the ``@asynccontextmanager`` generator, ``AsyncExitStack``, and
+    outer ``asyncio.timeout`` wrapper on every request-path checkout when *pool*
+    supports native ``acquire(timeout=...)`` (``asyncpg.Pool`` and
+    :class:`SingleConnectionPool`), while preserving the ``asyncio.timeout``
+    fallback for fake/mock pools whose ``acquire()`` does not enforce ``timeout``.
+    """
+
+    __slots__ = ("_cm", "_conn", "_pool", "_timeout")
+
+    def __init__(self, pool: Any, timeout: float) -> None:
+        self._pool = pool
+        self._timeout = timeout
+        self._cm: Any = None
+        self._conn: Any = None
+
+    async def __aenter__(self) -> Any:
+        pool = self._pool
+        timeout = self._timeout
+        if isinstance(pool, _NATIVE_TIMEOUT_POOLS):
+            cm = pool.acquire(timeout=timeout)
+            try:
+                conn = await cm.__aenter__()
+            except TimeoutError as exc:
+                raise DatabaseBusyError(
+                    f"no request-path database connection within {timeout:g}s"
+                ) from exc
+        else:
+            cm = pool.acquire()
+            try:
+                async with asyncio.timeout(timeout):
+                    conn = await cm.__aenter__()
+            except TimeoutError as exc:
+                raise DatabaseBusyError(
+                    f"no request-path database connection within {timeout:g}s"
+                ) from exc
+        self._cm = cm
+        self._conn = conn
+        return conn
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        cm = self._cm
+        conn = self._conn
+        self._cm = None
+        self._conn = None
+        if cm is None:
+            return False
+        cancelled = exc_type is not None and issubclass(exc_type, asyncio.CancelledError)
+        try:
+            _cleanup_before_release(conn, pool=self._pool, cancelled=cancelled)
+        finally:
+            result = await cm.__aexit__(exc_type, exc, tb)
+        return bool(result)
+
+
+def request_connection(
+    pool: Any, *, timeout: float | None = None
+) -> AbstractAsyncContextManager[Any]:
     """A connection from *pool* for a request-path lookup, waited for at most *timeout*.
 
     *timeout* defaults to :data:`REQUEST_ACQUIRE_TIMEOUT_SEC`. Only the wait for
@@ -212,20 +311,43 @@ async def request_connection(pool: Any, *, timeout: float | None = None) -> Asyn
     Raises:
         DatabaseBusyError: No connection came free in time.
     """
-    if timeout is None:
-        timeout = REQUEST_ACQUIRE_TIMEOUT_SEC
-    async with contextlib.AsyncExitStack() as stack:
-        try:
-            async with asyncio.timeout(timeout):
-                conn = await stack.enter_async_context(pool.acquire())
-        except TimeoutError as exc:
-            raise DatabaseBusyError(
-                f"no request-path database connection within {timeout:g}s"
-            ) from exc
-        try:
-            yield conn
-        finally:
-            free_if_closed(conn)
+    return _RequestConnection(pool, REQUEST_ACQUIRE_TIMEOUT_SEC if timeout is None else timeout)
+
+
+def _is_cancelling(conn: Any) -> bool:
+    """Return whether an asyncpg connection still has a query cancellation in flight."""
+    with contextlib.suppress(Exception):
+        protocol = getattr(conn, "_protocol", None)
+        check = getattr(protocol, "_is_cancelling", None)
+        return callable(check) and check() is True
+    return False
+
+
+def _cleanup_before_release(conn: Any, *, pool: Any, cancelled: bool) -> None:
+    """Terminate a pooled connection before release if it is closed or cancelling.
+
+    Closed connections need :func:`free_if_closed` so asyncpg frees their pool
+    slot. Cancelled or still-cancelling connections also need synchronous
+    termination before ``Pool.release()`` runs: in asyncpg,
+    ``PoolConnectionHolder.release()`` awaits ``_wait_for_cancellation()`` and
+    then calls ``self._con.reset()`` without re-checking whether the server
+    closed the session meanwhile (for example via
+    ``idle_in_transaction_session_timeout`` under shared-spend overload). When
+    ``ReadyForQuery`` and the server's ``FATAL``/EOF arrive together during
+    that wait, ``_release_on_close()`` returns the holder to the pool and sets
+    ``self._con = None``, causing ``release()`` to fail with
+    ``AttributeError: 'NoneType' object has no attribute 'reset'`` (or hang
+    indefinitely with no release timeout if EOF arrives before
+    ``ReadyForQuery``). Terminating synchronously aborts the socket, detaches
+    the proxy, cancels the background cancel task, and returns the holder to
+    the pool immediately so ``Pool.release()`` becomes a no-op and the original
+    cancellation or timeout propagates intact.
+    """
+    if not isinstance(pool, SingleConnectionPool) and (cancelled or _is_cancelling(conn)):
+        with contextlib.suppress(Exception):
+            conn.terminate()
+        return
+    free_if_closed(conn)
 
 
 def free_if_closed(conn: Any) -> None:
@@ -267,6 +389,7 @@ class _LoopSemaphore:
 
 
 _HISTORY_READS = _LoopSemaphore(HISTORY_READS_MAX)
+_OPENINFRA_HISTORIES = _LoopSemaphore(OPENINFRA_HISTORIES_MAX)
 
 
 @contextlib.asynccontextmanager
@@ -293,7 +416,38 @@ async def history_read_connection(pool: Any, *, timeout: float | None = None) ->
             raise DatabaseBusyError(
                 f"no database connection for a history read within {timeout:g}s"
             ) from exc
-        yield conn
+        cancelled = False
+        try:
+            yield conn
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            _cleanup_before_release(conn, pool=pool, cancelled=cancelled)
+
+
+@contextlib.asynccontextmanager
+async def openinfra_history_turn() -> AsyncIterator[None]:
+    """A turn to compute an OpenInfra history: at most :data:`OPENINFRA_HISTORIES_MAX` at once.
+
+    The caller takes its connection within the turn, so a history that waits
+    for one, at most :data:`HISTORY_READ_WAIT_SEC`, holds no connection.
+
+    Raises:
+        DatabaseBusyError: No turn came free in time.
+    """
+    semaphore = _OPENINFRA_HISTORIES.get()
+    try:
+        async with asyncio.timeout(HISTORY_READ_WAIT_SEC):
+            await semaphore.acquire()
+    except TimeoutError as exc:
+        raise DatabaseBusyError(
+            f"no turn for an OpenInfra history within {HISTORY_READ_WAIT_SEC:g}s"
+        ) from exc
+    try:
+        yield
+    finally:
+        semaphore.release()
 
 
 class SingleConnectionPool:
@@ -313,3 +467,6 @@ class SingleConnectionPool:
     async def acquire(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
         """Yield the one connection; *timeout* is accepted for the pool's signature."""
         yield self._connection
+
+
+_NATIVE_TIMEOUT_POOLS = (asyncpg.Pool, SingleConnectionPool)

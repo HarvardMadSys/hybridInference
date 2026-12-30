@@ -23,6 +23,8 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from serving.analytics.site_reports import site_reports
+from serving.auth import research_consent
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     admit_admin_session,
@@ -33,13 +35,15 @@ from serving.servers.deps import (
     get_operational_store,
 )
 from serving.servers.routers.admin._common import (
-    _escape_ilike_substring_term,
+    accounts_named,
+    planned_reads,
     require_audited_pool,
     require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
 )
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
+from serving.storage.utils import like_escape
 from serving.utils.jwt import get_jwt_secret
 from serving.utils.logging import get_logger
 
@@ -48,6 +52,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
+    from serving.analytics.site_reports import ResearchExport
     from serving.audit import AuditActor
     from serving.storage.base import OperationalStore
 
@@ -68,45 +73,6 @@ _FIELD_SLICE_CHARS = 256 * 1024
 _TEXT_FIELDS = ("prompt", "response")
 #: Its JSONB fields, written decoded.
 _JSONB_FIELDS = ("tools", "metadata", "request_payload")
-
-#: The ``metadata`` a research export keeps: how the request was served and what
-#: was wrong with its output. An allowlist, because the rest names the caller
-#: (IP addresses, session, key, project) or the deployment (endpoints), and a key
-#: added later must not reach a research dataset unnoticed.
-_RESEARCH_METADATA = frozenset(
-    {
-        "surface",
-        "request_type",
-        "synthetic_probe",
-        "terminal_state",
-        "empty_completion",
-        "output_flags",
-        "payload_truncated",
-        "ttft_from_entry_ms",
-        "usage_estimated",
-        "usage_output_floor",
-        "usage_output_floor_bound",
-        "offload",
-        "reasoning_effort",
-    }
-)
-#: The ``request_payload`` fields a research export drops: those in which a
-#: client names its end user, account, device or session, and the MCP servers,
-#: whose entries carry credentials.
-_RESEARCH_PAYLOAD_DROPPED = frozenset(
-    {
-        "user",
-        "user_id",
-        "metadata",
-        "client_metadata",
-        "safety_identifier",
-        "prompt_cache_key",
-        "session_id",
-        "conversation_id",
-        "conversation",
-        "mcp_servers",
-    }
-)
 
 #: How long a download link lasts. It only has to reach the browser's request
 #: for it, issued the moment the console receives it; a download that has
@@ -130,22 +96,6 @@ def _decode_jsonish(value: Any) -> Any:
         return value
 
 
-def _research_value(name: str, value: Any) -> Any:
-    """What a research export writes for the JSONB field *name*.
-
-    ``tools`` goes out whole, like the prompt and the response. A ``metadata``
-    or ``request_payload`` that is not an object cannot be filtered, so it is
-    left out.
-    """
-    if name == "tools":
-        return value
-    if not isinstance(value, dict):
-        return None
-    if name == "metadata":
-        return {key: item for key, item in value.items() if key in _RESEARCH_METADATA}
-    return {key: item for key, item in value.items() if key not in _RESEARCH_PAYLOAD_DROPPED}
-
-
 def _json_pieces(value: Any) -> Iterator[str]:
     """``json.dumps(value)`` in pieces: a long string is escaped one slice at a time.
 
@@ -162,15 +112,14 @@ def _json_pieces(value: Any) -> Iterator[str]:
 
 
 def _record_pieces(
-    row: Mapping[str, Any], *, include_content: bool, research: bool = False
+    row: Mapping[str, Any], *, include_content: bool, research: ResearchExport | None = None
 ) -> Iterator[str]:
     """One JSONL line for *row*, in pieces that join to its record's ``json.dumps`` and a newline.
 
     The line is the record the export has always written, field for field and
     byte for byte; only the work of writing it is split, so that no step of it
-    is bigger than one slice of a text field or one JSONB value. With
-    *research*, the fields that identify the caller are left out of
-    ``metadata`` and ``request_payload`` (:func:`_research_value`).
+    is bigger than one slice of a text field or one JSONB value. The
+    installed policy selects the research fields before serialization.
     """
     record: dict[str, Any] = {
         "request_id": row["request_id"],
@@ -194,19 +143,22 @@ def _record_pieces(
         # The batch whose worker ran it; None for a direct request.
         "batch_job_id": row.get("batch_job_id"),
     }
+    if research is not None:
+        record = research.project("record", record)
     if not include_content:
         yield json.dumps(record) + "\n"
         return
-    # The content fields follow the others, as json.dumps writes a dict: each
-    # after ", ", its key, then ": ".
+    # The projection may remove every metadata field. In that case the first
+    # content field opens the object without a leading comma.
     yield json.dumps(record)[:-1]
-    for name in _TEXT_FIELDS:
-        yield f', "{name}": '
-        yield from _json_pieces(row[name])
-    for name in _JSONB_FIELDS:
-        yield f', "{name}": '
-        value = _decode_jsonish(row[name])
-        yield json.dumps(_research_value(name, value) if research else value)
+    separator = ", " if record else ""
+    for name in _TEXT_FIELDS + _JSONB_FIELDS:
+        yield f'{separator}"{name}": '
+        separator = ", "
+        value = _decode_jsonish(row[name]) if name in _JSONB_FIELDS else row[name]
+        if research is not None:
+            value = research.project(name, value)
+        yield from _json_pieces(value)
     yield "}\n"
 
 
@@ -272,7 +224,8 @@ def export_filters(
 
     Query Parameters:
     - start_time: ISO8601 datetime, inclusive lower bound (required)
-    - end_time: ISO8601 datetime, inclusive upper bound (defaults to now)
+    - end_time: ISO8601 datetime, inclusive upper bound (defaults to now); one
+      before ``start_time`` is a 422
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID (substring match)
@@ -291,9 +244,9 @@ def export_filters(
       after their account's research consent (``users.research_consent_at``).
       Requests of an account that never consented, and those it sent before
       it did, are left out, and accounts are named by ``user_id`` alone
-      (``user_name`` and ``user_email`` are null). With ``include_content``,
-      ``metadata`` and ``request_payload`` go without the fields that identify
-      the caller; the prompt, response, tools and error text are not sanitised.
+      (``user_name`` and ``user_email`` are null). The site selects the
+      export fields. Raw text can still identify a caller. Both optional flags
+      require explicit site permission.
     """
     if start_time.tzinfo is None:
         raise HTTPException(422, "start_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
@@ -301,6 +254,8 @@ def export_filters(
         end_time = datetime.now(UTC)
     elif end_time.tzinfo is None:
         raise HTTPException(422, "end_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
+    if end_time < start_time:
+        raise HTTPException(422, "end_time (now, when omitted) must not be before start_time")
     filters = ExportFilters(
         start_time=start_time,
         end_time=end_time,
@@ -320,8 +275,12 @@ def export_filters(
     return filters
 
 
-def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
+def _where(
+    filters: ExportFilters, user_ids: tuple[str, ...] | None = None
+) -> tuple[list[str], list[Any]]:
     """The WHERE clauses and bind parameters that select *filters*' rows.
+
+    *user_ids* is their user search, resolved by :func:`accounts_named`.
 
     Raises:
         HTTPException: 422 for a ``source`` the list view does not know.
@@ -329,21 +288,14 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     where_clauses: list[str] = ["l.timestamp >= $1", "l.timestamp <= $2"]
     params: list[Any] = [filters.start_time, filters.end_time]
 
-    # Filters mirror /admin/recent-requests so the JSONL export matches exactly
-    # what the admin sees in the Requests tab (which reuses the same filter
-    # values): a substring match across user id/name/email/login name, and a
-    # substring match on model id, or an exact one under ``model_exact``. The
-    # SELECT below already joins users.
-    if filters.user_id:
-        params.append(_escape_ilike_substring_term(filters.user_id))
-        idx = len(params)
-        login_name = "u.login_name"
-        where_clauses.append(
-            f"(l.user_id ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.user_name ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR u.email ILIKE '%' || ${idx} || '%' ESCAPE '\\' "
-            f"OR {login_name} ILIKE '%' || ${idx} || '%' ESCAPE '\\')"
-        )
+    # Beside the time range, whose end is inclusive here and exclusive in the
+    # list, the filters mirror /admin/recent-requests, so the JSONL export takes
+    # what the admin filtered in the Requests tab: the accounts the user search
+    # names, and a substring match on model id, or an exact one under
+    # ``model_exact``.
+    if user_ids is not None:
+        params.append(user_ids)
+        where_clauses.append(f"l.user_id = ANY(${len(params)}::text[])")
 
     if filters.session_id:
         # Exact, and on the indexed column — same predicate as the list view, so
@@ -356,7 +308,7 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
         params.append(filters.model_id)
         where_clauses.append(f"l.model_id = ${len(params)}")
     elif filters.model_id:
-        params.append(_escape_ilike_substring_term(filters.model_id))
+        params.append(like_escape(filters.model_id))
         where_clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     # Same outcome vocabulary as the list view, so exporting the rows an admin
@@ -396,6 +348,18 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     return where_clauses, params
 
 
+def _export_policy(filters: ExportFilters) -> ResearchExport | None:
+    """Check both capabilities on issuance and again before reading any rows."""
+    reports = site_reports()
+    if filters.include_content and not reports.content_export:
+        raise HTTPException(403, "Content export is disabled")
+    if filters.research_consent:
+        if reports.research_export is None:
+            raise HTTPException(403, "Research export is disabled")
+        return reports.research_export
+    return None
+
+
 async def _export_response(
     request: Request,
     filters: ExportFilters,
@@ -411,9 +375,10 @@ async def _export_response(
     ``GET /admin/export/requests``, ``"download_link"`` for a link the console
     had issued.
     """
+    research = _export_policy(filters)
     pool = require_audited_pool(pool, op_store)
 
-    where_clauses, params = _where(filters)
+    where_clauses, params = _where(filters, await accounts_named(pool, filters.user_id))
     include_content = filters.include_content
     content_cols = (
         ", l.prompt, l.response, l.tools, l.metadata, l.request_payload" if include_content else ""
@@ -422,11 +387,14 @@ async def _export_response(
     # and email are direct identifiers, which a dataset that may be shared
     # should not carry. The record keeps both fields, empty.
     identity_cols = (
-        "NULL::text AS user_name, NULL::text AS user_email"
+        "NULL::text AS user_name, NULL::text AS user_email, u.research_consent_at"
         if filters.research_consent
         else "u.user_name, u.email AS user_email"
     )
-    batch_size = 500
+    # A page is held in memory whole, and with content one row can be megabytes
+    # of conversation: 20 are few enough for that, and enough that an export of
+    # small requests does not spend its time on queries.
+    batch_size = 20 if include_content else 500
 
     start_str = filters.start_time.strftime("%Y%m%d")
     end_str = filters.end_time.strftime("%Y%m%d")
@@ -480,7 +448,7 @@ async def _export_response(
                 local_params.append(cursor_id)
             limit_idx = len(local_params) + 1
             local_where = "WHERE " + " AND ".join(local_clauses)
-            async with pool.acquire() as conn:
+            async with planned_reads(pool) as conn:
                 rows = await conn.fetch(
                     f"""
                     SELECT
@@ -508,8 +476,14 @@ async def _export_response(
             pieces: list[str] = []
             gathered = 0
             for row in rows:
+                # The SQL cutoff avoids fetching ineligible content. Apply the
+                # same distribution policy as live experiments before encoding.
+                if filters.research_consent and not research_consent.eligible(
+                    row.get("research_consent_at"), row["timestamp"]
+                ):
+                    continue
                 for piece in _record_pieces(
-                    row, include_content=include_content, research=filters.research_consent
+                    row, include_content=include_content, research=research
                 ):
                     pieces.append(piece)
                     gathered += len(piece)
@@ -523,6 +497,8 @@ async def _export_response(
                 break
             cursor_ts = rows[-1]["timestamp"]
             cursor_id = rows[-1]["request_id"]
+            # Freed before the next page is read, not once it has arrived.
+            rows = row = None
 
     # Marked as the long-lived stream it is. ``TimeoutMiddleware`` ends a
     # response at ``REQUEST_TIMEOUT_SECONDS`` (120 s by default) even after its
@@ -598,6 +574,7 @@ async def admin_export_request_link(
             "A download link is issued to a signed-in admin account. "
             "With ADMIN_TOKEN, request GET /admin/export/requests directly.",
         )
+    _export_policy(filters)
     require_db_pool(pool)
     try:
         token = mint_export_link(user_id=user_id, session_id=session_id, filters=filters)

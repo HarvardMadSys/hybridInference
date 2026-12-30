@@ -21,7 +21,7 @@ from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 from tests.fixtures.migrations import prepare_current_schema
 
-pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
+pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio(loop_scope="module")]
 
 PHONE = "+8613800138000"
 IP = "192.0.2.10"
@@ -36,9 +36,23 @@ LIMITS = {
 }
 
 
-@pytest_asyncio.fixture
-async def phone_store():
-    """Use a disposable schema, never another test's or deployment's rows."""
+from migrations import COMPAT_TABLE, VERSION_TABLE
+
+_PRESERVED_TABLES = frozenset(
+    {
+        "alembic_version",
+        VERSION_TABLE,
+        COMPAT_TABLE,
+        "admin_view_state",
+        "spend_accounting",
+        "config_source_revisions",
+    }
+)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def _phone_schema():
+    """Create and migrate one disposable schema per module instead of per test."""
     admin = await postgres.connect(timeout=2)
     schema = f"phone_auth_test_{uuid.uuid4().hex}"
     pool = None
@@ -49,13 +63,32 @@ async def phone_store():
         )
         async with pool.acquire() as conn:
             await prepare_current_schema(conn)
-        store = PostgresOperationalStore(pool)
-        yield store
+            rows = await conn.fetch(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+            )
+        tables = sorted(
+            row["tablename"] for row in rows if row["tablename"] not in _PRESERVED_TABLES
+        )
+        truncate_sql = (
+            "TRUNCATE TABLE "
+            + ", ".join(f'"{name}"' for name in tables)
+            + " RESTART IDENTITY CASCADE"
+        )
+        yield pool, truncate_sql
     finally:
         if pool is not None:
             await pool.close()
         await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await admin.close()
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def phone_store(_phone_schema):
+    """Give each test a clean private schema via fast TRUNCATE instead of re-running Alembic."""
+    pool, truncate_sql = _phone_schema
+    async with pool.acquire() as conn:
+        await conn.execute(truncate_sql)
+    yield PostgresOperationalStore(pool)
 
 
 async def _reserve(store, *, phone=PHONE, purpose="login", user_id=None, **overrides):
@@ -107,6 +140,43 @@ async def test_shared_ip_send_limit_is_atomic_across_phone_numbers(phone_store):
         *(_reserve(phone_store, phone=f"+86138001380{i:02d}", ip_hour=3) for i in range(20))
     )
     assert sum(retry == 0 for retry, _challenge in results) == 3
+
+
+@pytest.mark.parametrize(
+    ("asked", "same_kind", "other_kinds"),
+    [
+        ("login", "login", ("signup", "set_password")),
+        ("signup", "bind", ("login", "delete_account")),
+        ("bind_email", "set_password", ("login", "bind")),
+    ],
+)
+async def test_a_number_has_an_allowance_for_each_kind_of_code(
+    phone_store, asked, same_kind, other_kinds
+):
+    """Signing in, registering a number, and the owner's confirmations are counted apart."""
+
+    async def ask(purpose, **limits):
+        retry, _ = await _reserve(phone_store, purpose=purpose, **limits)
+        return retry
+
+    assert await ask(asked) == 0
+    assert 0 < await ask(same_kind) <= 61
+    assert await ask(same_kind, cooldown=0, phone_hour=1) == 3600
+    assert await ask(same_kind, cooldown=0, phone_day=1) == 86400
+    assert [await ask(kind, phone_hour=1, phone_day=1) for kind in other_kinds] == [0, 0]
+    # The client's address is counted for all three together.
+    assert await ask(asked, cooldown=0, ip_hour=3) == 3600
+
+
+async def test_a_send_recorded_without_a_purpose_counts_for_every_kind(phone_store):
+    """An earlier release records none, before an upgrade and while both releases run."""
+    async with phone_store._pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO phone_auth_attempts(phone, ip, kind) VALUES ($1, $2, 'send')", PHONE, IP
+        )
+    for purpose in ("login", "signup", "set_password"):
+        retry, _ = await _reserve(phone_store, purpose=purpose, cooldown=0, phone_day=1)
+        assert retry == 86400
 
 
 async def test_concurrent_consumes_from_separate_stores_have_one_winner(phone_store):
@@ -552,8 +622,6 @@ async def _create_phone_session(store, user_id, *, phone=PHONE):
         session_id=session_id,
         user_id=user_id,
         phone=phone,
-        refresh_token_hash=f"refresh-{session_id}",
-        jti=f"jti-{session_id}",
         sid=f"sid-{session_id}",
         expires_at=datetime.now(UTC) + timedelta(days=1),
         ip=IP,

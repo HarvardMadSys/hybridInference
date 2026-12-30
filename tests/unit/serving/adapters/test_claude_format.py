@@ -17,6 +17,8 @@ from typing import Any
 import pytest
 
 from serving.adapters import claude_format as fmt
+from serving.adapters.base import ModelConfig
+from serving.protocols.structured_output import requested_format, with_instruction
 
 
 def _tool_call(call_id: str, name: str, args: str = "{}") -> dict[str, Any]:
@@ -279,4 +281,143 @@ def test_a_cut_off_call_keeps_the_fragments_it_got():
     assert call["function"]["arguments"] == '{"path": "a'
 
 
+def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncated_tool():
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    adapter = SimpleNamespace(
+        config=SimpleNamespace(id="claude-sonnet"),
+        format_tool_chunk=lambda tools, model, *, completion_id=None: {
+            "id": completion_id,
+            "tool_calls": tools,
+            "model": model,
+        },
+    )
+    state = fmt.ClaudeChatStreamState(output_cap=2048)
+
+    with pytest.raises(aiohttp.ClientError, match="incomplete"):
+        state.ensure_finished("incomplete")
+
+    state.handle_event(
+        {
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 5}},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "lookup"},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"q": "hi'},
+        },
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {"type": "content_block_stop", "index": 1},
+        slot=None,
+        headers={},
+    )
+    state.handle_event(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 12},
+        },
+        slot=None,
+        headers={},
+    )
+    state.ensure_finished("incomplete")
+
+    routing = {"provider": "vertex", "base_url": "https://v.example", "endpoint_id": "v:1"}
+    tool_chunk, final_chunk, sentinel = state.final_chunks(
+        adapter, completion_id="chatcmpl-shared-id", messages=[], tools=None, routing=routing
+    )
+    assert tool_chunk["id"] == "chatcmpl-shared-id"
+    assert tool_chunk["tool_calls"][0]["function"]["arguments"] == '{"q": "hi'
+    assert final_chunk["id"] == "chatcmpl-shared-id"
+    assert final_chunk["choices"][0]["finish_reason"] == "length"
+    assert final_chunk["usage"] == {
+        "prompt_tokens": 15,
+        "completion_tokens": 12,
+        "total_tokens": 27,
+        "cache_read_tokens": 5,
+    }
+    assert final_chunk["_routing"] == routing
+    assert sentinel == "data: [DONE]\n\n"
+
+
 # --- data URLs ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", " \n", [], [{"type": "text", "text": ""}]],
+    ids=["empty", "blank", "none", "part"],
+)
+def test_an_empty_tool_result_has_no_text_block(content):
+    """Anthropic rejects an empty text block, but takes a result without content."""
+    converted = fmt.convert_messages(
+        [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [_tool_call("c1", "t")]},
+            _tool("c1", content),
+        ]
+    )
+
+    _claude_rules_hold(converted)
+    assert converted[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "c1", "is_error": False}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("messages", "params", "before"),
+    [
+        ([{"role": "user", "content": "hi"}], {}, ""),
+        ([{"role": "system", "content": "be brief"}], {}, "be brief\n\n"),
+        ([], {"system": [{"type": "text", "text": "be brief"}]}, None),
+    ],
+    ids=["no-system", "system-message", "system-blocks"],
+)
+def test_a_json_schema_is_described_in_the_system_prompt(messages, params, before):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    params = {
+        **params,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "c", "schema": schema}},
+    }
+    config = ModelConfig(id="c", name="c", provider="claude", base_url="https://mock")
+
+    system = fmt.chat_fields(config, messages, params, {})["system"]
+
+    if before is None:
+        assert system[0] == {"type": "text", "text": "be brief"}
+        system = system[1]["text"]
+    else:
+        assert system.startswith(before + "Respond with")
+    assert json.dumps(schema, separators=(",", ":")) in system
+
+
+def test_a_retry_that_describes_the_format_is_not_told_it_again():
+    params = {"response_format": {"type": "json_object"}}
+    messages = with_instruction([{"role": "user", "content": "hi"}], requested_format(params))
+    config = ModelConfig(id="c", name="c", provider="claude", base_url="https://mock")
+
+    assert "system" not in fmt.chat_fields(config, messages, params, {})

@@ -42,8 +42,6 @@ async def _session(op_store, user_id: str) -> str:
     await op_store.create_session(
         session_id=f"s-{secrets.token_hex(6)}",
         user_id=user_id,
-        refresh_token_hash=secrets.token_hex(16),
-        jti=secrets.token_hex(8),
         sid=sid,
         expires_at=datetime.now(UTC) + timedelta(hours=1),
     )

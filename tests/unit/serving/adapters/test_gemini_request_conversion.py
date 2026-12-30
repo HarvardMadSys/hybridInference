@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.gemini import GeminiAdapter
+from serving.protocols.request_limits import MAX_BODY_VALUES
 
 
 @pytest.fixture
@@ -55,7 +56,14 @@ def test_text_is_flattened_and_empty_parts_are_dropped(adapter):
     )
 
     assert body["contents"] == [
-        {"role": "user", "parts": [{"text": "look\nand this"}]},
+        {
+            "role": "user",
+            "parts": [
+                {"text": "look"},
+                {"inlineData": {"mimeType": "image/png", "data": "AA"}},
+                {"text": "and this"},
+            ],
+        },
         {"role": "user", "parts": [{"text": "a mapping"}]},
         {"role": "user", "parts": [{"text": '{"no": "text field"}'}]},
     ]
@@ -126,6 +134,21 @@ def test_a_tool_result_becomes_a_function_response(adapter, content, response):
         "role": "user",
         "parts": [{"functionResponse": {"name": "weather", "response": response}}],
     }
+
+
+def test_tool_results_of_too_many_values_stay_text(adapter):
+    """Together the results decode into no more values than a request body may hold.
+
+    What is past that is sent as its text, like a result that is not JSON.
+    """
+    rows = [0] * (MAX_BODY_VALUES // 5)  # each counts two: two fifths of the bound
+    results = [json.dumps({"rows": rows})] * 3 + ['{"temp": 18}']
+    body = adapter._convert_messages_to_gemini(
+        [{"role": "tool", "name": "read", "content": text} for text in results]
+    )
+
+    sent = [part["functionResponse"]["response"] for part in body["contents"][0]["parts"]]
+    assert sent == [{"rows": rows}, {"rows": rows}, {"output": results[2]}, {"temp": 18}]
 
 
 def test_the_results_of_parallel_calls_answer_their_turn_together(adapter):
@@ -318,7 +341,7 @@ def test_a_schema_that_refers_to_itself_stops_there(adapter):
         "type": "object",
         "properties": {
             "name": {"type": "string"},
-            "children": {"type": "array", "items": {"type": "object", "properties": {}}},
+            "children": {"type": "array", "items": {"type": "string"}},
         },
     }
     assert loop["properties"] == {"a": {"type": "string"}}
@@ -334,12 +357,18 @@ def test_nested_refs_cannot_multiply_a_small_request(adapter, depth, width):
         }
         for n in range(depth)
     }
-    defs[f"D{depth}"] = {"type": "object", "description": "x" * 1_000}
+    defs[f"D{depth}"] = {
+        "type": "object",
+        "description": "x" * 1_000,
+        "properties": {"value": {"type": "string"}},
+    }
 
     declared = _declared(adapter, {"$ref": "#/$defs/D0", "$defs": defs})
 
     assert declared["properties"]["p0"]["type"] == "object"
-    assert len(json.dumps(declared)) < 5_000_000
+    sent = json.dumps(declared)
+    assert len(sent) < 5_000_000
+    assert '"properties": {}' not in sent
 
 
 def test_keywords_gemini_has_no_field_for_are_left_out(adapter):
@@ -420,3 +449,86 @@ def test_tool_choice_maps_to_tool_config(adapter, choice, config):
     params: dict[str, Any] = {"tool_choice": choice} if choice is not None else {}
 
     assert adapter._apply_tool_config(params) == config
+
+
+# --- structured output ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"])
+async def test_a_json_schema_is_described_in_the_prompt(adapter, stream):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    wanted = {"type": "json_schema", "json_schema": {"name": "c", "schema": schema}}
+    reply = {"candidates": [{"content": {"parts": [{"text": "{}"}]}, "finishReason": "STOP"}]}
+    adapter.http.json_post = AsyncMock(return_value=reply)
+    sent: dict[str, Any] = {}
+
+    async def stream_post(url, **kw):
+        sent.update(kw["json"])
+        yield f"data: {json.dumps(reply)}"
+
+    adapter.http.stream_post = stream_post
+    messages = [{"role": "user", "content": "where?"}]
+
+    if stream:
+        async for _ in adapter.stream_chat_completion(messages, response_format=wanted):
+            pass
+    else:
+        await adapter.chat_completion(messages, response_format=wanted)
+        sent.update(adapter.http.json_post.call_args.kwargs["json"])
+
+    text = sent["contents"][-1]["parts"][0]["text"]
+    assert text.startswith("where?")
+    assert json.dumps(schema, separators=(",", ":")) in text
+
+
+# --- images -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "part"),
+    [
+        (
+            "data:image/png;base64,AAAA",
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+        ),
+        (
+            "data:image/png;base64,iVBO%2BA%3D%3D",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
+        (
+            "data:image/png;base64,iVBO+A==",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
+        ("data:image/jpg,%01%02", {"inlineData": {"mimeType": "image/jpeg", "data": "AQI="}}),
+        (
+            "https://example.com/cat.png",
+            {"text": "[Image not attached: only a data: URL can be sent to this model]"},
+        ),
+    ],
+    ids=["base64", "encoded-base64", "base64-with-plus", "percent-encoded", "remote"],
+)
+def test_an_image_stays_where_it_stands_in_the_user_turn(adapter, url, part):
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": "after"},
+    ]
+
+    body = adapter._convert_messages_to_gemini([{"role": "user", "content": content}])
+
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "before"}, part, {"text": "after"}]}
+    ]
+
+
+@pytest.mark.parametrize("url", ["", "data:image/png;base64,", "data:image/png,"])
+def test_an_image_without_data_is_left_out(adapter, url):
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
+
+    body = adapter._convert_messages_to_gemini([{"role": "user", "content": content}])
+
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "before"}]}]

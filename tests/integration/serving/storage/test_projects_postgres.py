@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
@@ -22,6 +23,7 @@ from serving.servers.routers import projects as projects_api
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.project_backfill import default_project_id, ensure_default_project
 from tests.fixtures import postgres
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -95,7 +97,7 @@ async def test_a_named_project_can_be_created_updated_and_lists_its_spend(store)
     updated = await store.update_project(_USER, project_id, {"budget_daily_usd": 10})
     assert float(updated["budget_daily_usd"]) == 10.0
 
-    await store.increment_user_cost(_USER, 1.25, project_id=project_id)
+    await add_cost(store, _USER, 1.25, project_id=project_id)
     today, month = await store.get_project_spend(project_id)
     assert today == pytest.approx(1.25)
     assert month == pytest.approx(1.25)
@@ -195,7 +197,7 @@ async def test_api_logs_carry_the_project_and_key(store):
 
 async def test_hard_delete_erases_personal_projects_and_their_counters(store):
     await store.create_key(key_hash="h-projects-erase", key_prefix="hyi-era", user_id=_USER)
-    await store.increment_user_cost(_USER, 1, project_id=default_project_id(_USER))
+    await add_cost(store, _USER, 1, project_id=default_project_id(_USER))
     await store.create_project(project_id="proj_eval_test", user_id=_USER, name="Named")
     await store.delete_user(_USER)
     claim = await store.begin_hard_delete_user(_USER)
@@ -226,7 +228,7 @@ async def test_grant_context_uses_default_project_even_with_a_named_project_key(
             "budget_daily_usd": 2,
         },
     )
-    await store.increment_user_cost(_USER, 0.5, project_id=default_id)
+    await add_cost(store, _USER, 0.5, project_id=default_id)
     context = (await store.get_quota_context_for_user(_USER))[0]
     assert context["project_id"] == default_id
     assert context["project_allowed_models"] == ["m-1"]
@@ -455,6 +457,30 @@ async def test_the_console_refuses_a_name_in_use_on_create_and_rename(store, con
     assert renamed.json()["detail"] == "A project with that name already exists."
     # Another account may use the name.
     assert elsewhere.status_code == 201
+
+
+async def test_creates_at_the_same_moment_keep_the_project_limit(store, console, monkeypatch):
+    http, _ = console
+    # The Default project is one of the three; an archived one is not.
+    monkeypatch.setattr(projects_api, "_MAX_PROJECTS", 3)
+    await store.create_project(project_id="proj_archive_test", user_id=_USER, name="Archived")
+    await store.archive_project(_USER, "proj_archive_test")
+    all_listed = asyncio.Barrier(4)
+    check_budgets = projects_api._check_budgets
+
+    async def once_all_listed(*args, **kwargs):
+        # Each request has read the list of projects before any of them writes.
+        await all_listed.wait()
+        await check_budgets(*args, **kwargs)
+
+    monkeypatch.setattr(projects_api, "_check_budgets", once_all_listed)
+
+    created = await asyncio.gather(
+        *(http.post("/user/projects", json={"name": f"Project {n}"}) for n in range(4))
+    )
+
+    assert sorted(answer.status_code for answer in created) == [201, 201, 409, 409]
+    assert len(await store.list_projects(_USER)) == 3
 
 
 async def test_revoking_keys_never_brings_back_a_quota_an_admin_replaced(store):

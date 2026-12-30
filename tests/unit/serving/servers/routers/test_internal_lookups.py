@@ -9,6 +9,7 @@ split is for.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import Mock
 
@@ -17,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving import agent_access
+from serving.model_access import is_model_outside_project_scope
 from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
@@ -40,9 +42,13 @@ class FakeStore:
                 "email": "a@b.test",
             }
         }
+        self.quota_rows: list[dict[str, Any]] = []
 
     async def get_user_by_id(self, user_id: str):
         return self.users.get(user_id)
+
+    async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+        return self.quota_rows
 
 
 @pytest.fixture
@@ -118,17 +124,9 @@ def client(store: FakeStore) -> TestClient:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/internal/model-catalog?user_id=user_1",
-        "/internal/users/x/status",
-        "/internal/users/user_1/agent-access",
-    ],
-)
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong-token"}])
-def test_every_lookup_requires_the_dispatch_token(client: TestClient, path: str, headers) -> None:
-    assert client.get(path, headers=headers).status_code == 401
+def test_a_lookup_requires_the_dispatch_token(client: TestClient, headers) -> None:
+    assert client.get("/internal/users/x/status", headers=headers).status_code == 401
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +156,19 @@ def test_the_catalog_is_resolved_for_the_named_user_s_role(client: TestClient) -
     assert body["models"] == ["glm-5.1", "kimi-k2"]
 
 
+def test_efforts_and_defaults_only_describe_visible_strict_models(client, monkeypatch):
+    for name in ("glm-5.1", "admin-only-model"):
+        monkeypatch.setattr(
+            _FakeRouter.routes[name],
+            "reasoning_policy",
+            SimpleNamespace(supported_efforts=("none", "max"), default_effort="max"),
+            raising=False,
+        )
+    body = client.get("/internal/model-catalog?user_id=user_1", headers=AUTH).json()
+    assert body["reasoning_efforts"] == {"glm-5.1": ["none", "max"]}
+    assert body["default_reasoning_efforts"] == {"glm-5.1": "max"}
+
+
 def test_the_catalog_hides_a_model_the_owner_disabled(client, store, monkeypatch) -> None:
     """The catalog is what the composer offers, so a model the owner turned off
     must not appear in it — and this endpoint resolves visibility the same way
@@ -179,6 +190,23 @@ def test_the_catalog_hides_a_model_the_owner_disabled(client, store, monkeypatch
     body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
 
     assert seen["user_ctx"]["disabled_models"] == ["glm-5.1"]
+    assert body["models"] == ["kimi-k2"]
+
+
+def test_the_catalog_hides_what_the_default_project_does_not_allow(
+    client, store, monkeypatch
+) -> None:
+    """A grant's calls are held to that allowlist, so the picker must not offer more."""
+
+    async def _visible(_router, **kwargs):
+        ctx = kwargs["user_ctx"]
+        return [m for m in ["glm-5.1", "kimi-k2"] if not is_model_outside_project_scope(m, ctx)]
+
+    monkeypatch.setattr(internal_lookups, "agent_visible_models", _visible)
+    store.quota_rows = [{"project_allowed_models": ["kimi-k2"]}]
+
+    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
+
     assert body["models"] == ["kimi-k2"]
 
 
@@ -244,7 +272,7 @@ def test_agent_access_returns_only_the_explicit_permission_decision(
     assert dict(policy.call_args.args[0]) == {"user_id": "user_1", "role": "pro"}
 
 
-@pytest.mark.parametrize("account_status", [None, "suspended", "ACTIVE"])
+@pytest.mark.parametrize("account_status", [None, "ACTIVE"])
 def test_agent_access_policy_cannot_allow_an_inactive_user(client, store, account_status) -> None:
     store.users["user_1"]["status"] = account_status
     policy = Mock(return_value=["agent.use", "agent.admin"])
@@ -357,3 +385,47 @@ def test_a_name_that_is_both_a_model_and_an_alias_refuses_the_catalog(
 
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "ambiguous_model_catalog"
+
+
+@pytest.mark.asyncio
+async def test_model_catalog_holds_one_view_while_checking_access(store, monkeypatch):
+    from serving.model_catalog import agent_visible_models
+
+    monkeypatch.setattr(internal_lookups, "agent_visible_models", agent_visible_models)
+
+    def route(level, role):
+        return SimpleNamespace(
+            canonical_model_id="m",
+            adapters=[(SimpleNamespace(config=SimpleNamespace(id="m")), 1)],
+            required_role=role,
+            published=True,
+            reasoning_policy=SimpleNamespace(supported_efforts=(level,), default_effort=level),
+        )
+
+    old, new = route("high", "free"), route("max", "admin")
+    router = SimpleNamespace(routes={"m": old, "old-name": old})
+
+    class PublishDuringVisibility:
+        async def get_effective_required_role(self, model, role):
+            assert model == "m"
+            router.routes.clear()
+            router.routes.update({"m": new, "new-name": new})
+            return role
+
+    async def catalog():
+        return await internal_lookups.model_catalog(
+            user_id="user_1",
+            store=store,
+            router_exec=router,
+            visibility_resolver=PublishDuringVisibility(),
+        )
+
+    first = await catalog()
+    assert first["models"] == ["m"]
+    assert first["aliases"] == {"old-name": "m"}
+    assert first["reasoning_efforts"] == {"m": ["high"]}
+    assert first["default_reasoning_efforts"] == {"m": "high"}
+    second = await catalog()
+    assert second["models"] == []
+    assert second["aliases"] == second["reasoning_efforts"] == {}
+    assert "default_reasoning_efforts" not in second

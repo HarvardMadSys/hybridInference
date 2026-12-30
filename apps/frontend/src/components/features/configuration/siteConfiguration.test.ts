@@ -62,6 +62,34 @@ describe('siteFromForm', () => {
     expect(off).toEqual({ schema_version: 1, distribution: { id: 'neutral' } });
   });
 
+  it('turns experiments on only with an explicit true: they are off by default', () => {
+    expect(formOf('').features.experiments).toBe(false);
+    expect(formOf('{"features": {"experiments": null}}').features.experiments).toBe(false);
+    expect(formOf('{"features": {"experiments": true}}').features.experiments).toBe(true);
+    const on = apply('', withFeature('experiments', true)).document;
+    expect(on.features).toEqual({ experiments: true });
+    const off = apply(JSON.stringify(on), withFeature('experiments', false)).document;
+    expect(off).toEqual({ schema_version: 1, distribution: { id: 'neutral' } });
+    expect(off.features).toBeUndefined();
+  });
+
+  it('toggling experiments from true back to false omits the key alongside other features', () => {
+    const text = JSON.stringify({
+      schema_version: 1,
+      distribution: { id: 'team' },
+      features: { routers: ['fixed'], rag: false, experiments: true },
+    });
+    const { document } = apply(text, withFeature('experiments', false));
+    expect(document).toEqual({
+      schema_version: 1,
+      distribution: { id: 'team' },
+      features: { routers: ['fixed'], rag: false },
+    });
+    const features = document.features as Record<string, unknown>;
+    expect('experiments' in features).toBe(false);
+    expect(features.experiments).toBeUndefined();
+  });
+
   it('keeps the keys the form does not edit', () => {
     const text = JSON.stringify({
       schema_version: 1,
@@ -117,8 +145,8 @@ describe('the public address check', () => {
 describe('siteSummary', () => {
   it('says which features are on and off', () => {
     expect(siteSummary(formOf('{"features": {"organizations": false}}'))).toEqual([
-      'On: Public sign-up, Documentation search (RAG).',
-      'Off: Organizations, Public usage statistics, OpenInfra fleet page.',
+      'On: Public sign-up, Join codes, Documentation search (RAG).',
+      'Off: Organizations, Docs assistant for visitors, Public usage statistics, OpenInfra fleet page, Experiments.',
       'The ledger is kept in USD.',
     ]);
   });

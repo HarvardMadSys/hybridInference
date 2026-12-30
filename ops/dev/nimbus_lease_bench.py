@@ -1,6 +1,6 @@
 """Compare direct Fixed routing with Nimbus leases on the same local workload.
 
-    uv run --locked --with 'llm-nimbus[server]==0.3.0' --with psutil \
+    uv run --locked --with 'llm-nimbus[server]>=0.4.0,<0.5' --with psutil \
         python ops/dev/nimbus_lease_bench.py --concurrency 16 --prompt 1024
 
 Both arms send every measured request directly to a paced mock SGLang in a
@@ -184,12 +184,11 @@ async def request(router, i, args, offload=None):
     messages = [{"role": "user", "content": prompt}]
     times, content, routing, usage = [], [], {}, {}
     start = time.monotonic()
-    async for frame in router.stream_chat_completion(
+    async for chunk in router.stream_chat_completion(
         MODEL, messages, request_id=str(i), max_tokens=args.tokens
     ):
-        if frame.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        chunk = json.loads(frame.removeprefix("data: "))
         routing.update(chunk.get("_routing") or {})
         usage.update(chunk.get("usage") or {})
         for choice in chunk.get("choices", []):

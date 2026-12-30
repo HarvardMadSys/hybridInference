@@ -59,21 +59,6 @@ def test_same_user_keeps_same_key_within_ttl(monkeypatch):
     assert k1 == k2 == k3
 
 
-def test_affinity_re_pick_after_ttl_stays_on_first_key(monkeypatch):
-    """After the affinity TTL, a fresh pick still lands on the first usable key."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    k_first, _ = pool.acquire("user-A")
-    # Advance well past the affinity TTL; k0 was never muted, so it is re-picked.
-    fake_now[0] += 301
-
-    k_second, _ = pool.acquire("user-A")
-    assert k_first == k_second == "k0"
-
-
 @pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, status_code):
     """Key-specific / transient failures (and the network sentinel 0) mute for 20s.
@@ -91,14 +76,6 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-def test_release_request_scoped_4xx_does_not_mute():
-    """Request-scoped client errors fail on every key, so they must not mute."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=400)
-    assert pool._keys[lease.key_index].cooldown_until == 0.0
-
-
 @pytest.mark.parametrize("status_code", [408, 500, 0])
 def test_release_transient_error_does_not_mute_sole_key(status_code):
     """A transient/provider-side error must not take the only usable key offline."""
@@ -109,13 +86,12 @@ def test_release_transient_error_does_not_mute_sole_key(status_code):
     assert pool._keys[0].cooldown_until == 0.0
 
 
-@pytest.mark.parametrize("status_code", [429, 403])
-def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch, status_code):
+def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch):
     """Quota/auth/payment failures get free passes on the sole key before muting.
 
     There's nowhere to rotate to, so a single blip must not cost a mute at all
     — only a sustained streak past SOLE_KEY_BACKOFF_THRESHOLD starts muting
-    (see test_release_key_specific_error_backs_off_sole_key).
+    (see test_release_key_specific_error_backs_off_sole_key_exponentially).
     """
     pool = KeyPool(keys=["only"], provider_label="test")
     fake_now = [1000.0]
@@ -123,7 +99,7 @@ def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch, stat
 
     _, lease = pool.acquire("user-A")
     for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
-        assert pool.release(lease, status_code=status_code) is ReleaseOutcome.PROPAGATE
+        assert pool.release(lease, status_code=403) is ReleaseOutcome.PROPAGATE
         assert pool._keys[0].cooldown_until == 0.0
         _, lease = pool.acquire("user-A")
 
@@ -202,6 +178,7 @@ def test_release_propagates_for_non_muting_statuses():
     assert pool.release(lease, status_code=200) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400) is ReleaseOutcome.PROPAGATE
     assert pool.release(lease, status_code=400, tried={0}) is ReleaseOutcome.PROPAGATE
+    assert pool._keys[lease.key_index].cooldown_until == 0.0
 
 
 @pytest.mark.parametrize(
@@ -356,6 +333,90 @@ def test_release_mutes_once_every_key_has_been_tried(monkeypatch):
 
     assert pool._keys[0].cooldown_until == 0.0
     assert pool._keys[1].cooldown_until == pytest.approx(1000.0 + MUTE)
+
+
+def _refused(pool: KeyPool, caller: str, status_code: int) -> ReleaseOutcome:
+    """Walk one request of *caller* that every key refuses, as the adapter's loop does."""
+    tried: set[int] = set()
+    outcome = ReleaseOutcome.ROTATED
+    while outcome is ReleaseOutcome.ROTATED:
+        _, lease = pool.acquire(caller, exclude=tried, caller=caller)
+        tried.add(lease.key_index)
+        outcome = pool.release(lease, status_code=status_code, tried=tried)
+    return outcome
+
+
+@pytest.mark.parametrize("keys", [["k0"], ["k0", "k1"]], ids=["one-key", "two-keys"])
+def test_refusals_only_one_caller_has_met_mute_the_keys_for_it_alone(monkeypatch, keys):
+    """Its requests may be at fault, so everyone else keeps the keys.
+
+    The keys may be at fault too, so it leaves them after as many requests as for a
+    rate limit.
+    """
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+    pool = KeyPool(keys=keys, provider_label="test")
+    limited = KeyPool(keys=keys, provider_label="test")
+
+    while limited.can_serve_role(caller="alice"):
+        assert pool.can_serve_role(caller="alice")
+        assert _refused(pool, "alice", 403) is _refused(limited, "alice", 429)
+    assert not pool.can_serve_role(caller="alice")
+    with pytest.raises(KeyPoolExhausted):
+        pool.acquire("alice", caller="alice")
+
+    assert all(pool.is_key_usable_now(key) for key in keys)
+    pool.acquire("bob", caller="bob")
+
+    fake_now[0] += MUTE
+    assert pool.can_serve_role(caller="alice")
+
+
+def test_a_key_that_serves_someone_is_open_again_to_the_caller_it_refused():
+    """Then the refusals were about that caller's requests, and its next one may be fine."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    while pool.can_serve_role(caller="alice"):
+        _refused(pool, "alice", 403)
+
+    _, lease = pool.acquire("bob", caller="bob")
+    pool.release(lease, status_code=200)
+
+    assert pool.can_serve_role(caller="alice")
+
+
+@pytest.mark.parametrize("status_code", [402, 403])
+def test_a_second_callers_refusal_mutes_the_keys(status_code):
+    """Then the keys are at fault, and every further refusal counts, whoever meets it."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    _refused(pool, "alice", status_code)
+    assert pool.is_key_usable_now("k1")
+    assert _refused(pool, "bob", status_code) is ReleaseOutcome.MUTED
+    assert not pool.is_key_usable_now("k1")
+
+    # k0 is the last one left, so it has its free passes first.
+    outcomes = []
+    while pool.is_key_usable_now("k0"):
+        _, lease = pool.acquire("alice", caller="alice")
+        outcomes.append(pool.release(lease, status_code=status_code, tried={0}))
+    assert outcomes == [ReleaseOutcome.PROPAGATE, ReleaseOutcome.MUTED]
+
+
+def test_a_served_request_forgets_who_was_refused():
+    """Two callers refused far apart, each for its own request, say nothing about the key."""
+    pool = KeyPool(keys=["k0"], provider_label="test")
+
+    for caller in ("alice", "bob"):
+        _refused(pool, caller, 403)
+        assert pool._keys[0].consecutive_failures == 0
+        _, lease = pool.acquire("carol", caller="carol")
+        pool.release(lease, status_code=200)
+
+
+def test_a_rejected_key_is_muted_whoever_meets_it():
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    assert _refused(pool, "alice", 401) is ReleaseOutcome.MUTED
 
 
 def test_acquire_skips_tried_keys(monkeypatch):

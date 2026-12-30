@@ -10,7 +10,6 @@ rather than passing beside it.
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -53,7 +52,7 @@ class _ComposeAdapter(BaseAdapter):
         config: ModelConfig,
         *,
         chat_error: BaseException | None = None,
-        stream_chunks: tuple[str, ...] = (),
+        stream_chunks: tuple[dict[str, Any] | str, ...] = (),
         stream_error: BaseException | None = None,
     ) -> None:
         super().__init__(config)
@@ -78,7 +77,7 @@ class _ComposeAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.stream_calls += 1
         try:
             for chunk in self.stream_chunks:
@@ -96,7 +95,7 @@ def _adapter(
     base_url: str,
     deployment_type: DeploymentType = "auto",
     chat_error: BaseException | None = None,
-    stream_chunks: tuple[str, ...] = (),
+    stream_chunks: tuple[dict[str, Any] | str, ...] = (),
     stream_error: BaseException | None = None,
 ) -> _ComposeAdapter:
     config = ModelConfig(
@@ -363,8 +362,8 @@ async def test_composed_router_reaches_both_domains_through_the_policy() -> None
 # ----------------------------------------------------------------------
 
 
-def _frame(text: str) -> str:
-    return "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+def _frame(text: str) -> dict[str, Any]:
+    return {"choices": [{"delta": {"content": text}}]}
 
 
 @pytest.fixture
@@ -401,14 +400,19 @@ async def test_stream_failure_after_a_forwarded_chunk_does_not_restart_elsewhere
     router = _registry(_shared_router(local, remote)).get_router(_MODEL_ID)
     assert isinstance(router, HybridRouter)
 
-    received: list[str] = []
+    received: list[Any] = []
     with pytest.raises(ConnectionError):
         async for chunk in router.stream_chat_completion(
             _MODEL_ID, _MESSAGES, request_id="stream-committed"
         ):
             received.append(chunk)
 
-    delivered = "".join(received)
+    delivered = "".join(
+        (choice.get("delta") or {}).get("content") or ""
+        for chunk in received
+        if isinstance(chunk, dict)
+        for choice in chunk.get("choices") or []
+    )
     assert "LOCAL-PARTIAL" in delivered
     assert remote.stream_calls == 0, "a committed stream must not be restarted"
     assert "CLOUD-RESTART" not in delivered
@@ -460,7 +464,13 @@ async def test_a_domain_only_policy_can_still_fall_back(streaming: bool) -> None
 
     if streaming:
         chunks = [chunk async for chunk in router.stream_chat_completion(_MODEL_ID, _MESSAGES)]
-        assert any('"content"' in chunk for chunk in chunks)
+        assert any(
+            isinstance(chunk, dict)
+            and any(
+                "content" in (choice.get("delta") or {}) for choice in chunk.get("choices") or []
+            )
+            for chunk in chunks
+        )
     else:
         await router.chat_completion(_MODEL_ID, _MESSAGES)
 
@@ -571,8 +581,6 @@ async def test_affinity_cannot_override_a_planned_target(
     Letting affinity win sends the retry back to the replica that just failed and
     skips the planned candidate entirely.
     """
-    from serving.utils import context as req_ctx
-
     first_local = _adapter(
         _LOCAL_ENDPOINT,
         provider="local",
@@ -589,8 +597,12 @@ async def test_affinity_cannot_override_a_planned_target(
     router = _registry(shared).get_router(_MODEL_ID)
     assert isinstance(router, HybridRouter)
 
-    with req_ctx.push(affinity_key="conversation"):
-        response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="affinity")
+    response = await router.chat_completion(
+        _MODEL_ID,
+        _MESSAGES,
+        routing_options=RoutingRequestOptions(affinity_key="conversation"),
+        request_id="affinity",
+    )
 
     assert response["_routing"]["endpoint_id"] == f"{_MODEL_ID}:local-11500"
     assert first_local.chat_calls == 1
@@ -1023,3 +1035,37 @@ async def test_a_pin_reaches_a_cloud_route_whose_circuit_is_open(composed: bool,
 
     assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
     assert (local.chat_calls, cloud.chat_calls) == (0, 1)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("allowed", [_CLOUD_ENDPOINT, _LOCAL_ENDPOINT])
+async def test_composed_open_circuit_respects_the_only_allowed_endpoint(allowed, stream):
+    """A strict effort's sole endpoint is open. The other domain cannot serve it."""
+    from routing.route_scope import CanonicalEndpointIds
+
+    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
+    remote = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
+    shared = _shared_router(local, remote)
+    composed = _registry(shared).get_router(_MODEL_ID)
+    assert isinstance(composed, HybridRouter)
+    health = shared.endpoint_health_registry
+    for _ in range(20):
+        health.record_failure(allowed, reason="test")
+    scope = CanonicalEndpointIds({allowed})
+    options = RoutingRequestOptions(endpoint_scope=scope)
+    assert not shared.eligible_adapters(_MODEL_ID, endpoint_scope=scope)
+    assert len(shared.eligible_adapters(_MODEL_ID)) == 1
+    before = health.snapshot()
+
+    with pytest.raises(AllCircuitsOpenError):
+        if stream:
+            async for _ in composed.stream_chat_completion(
+                _MODEL_ID, _MESSAGES, routing_options=options
+            ):
+                pytest.fail("No admitted endpoint may start a stream")
+        else:
+            await composed.chat_completion(_MODEL_ID, _MESSAGES, routing_options=options)
+    assert not (local.chat_calls or remote.chat_calls or local.stream_calls or remote.stream_calls)
+    assert health.snapshot() == before

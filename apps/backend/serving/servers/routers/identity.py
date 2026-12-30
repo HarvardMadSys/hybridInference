@@ -19,7 +19,7 @@ Design notes live in :mod:`serving.utils.identity_tokens`.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
@@ -165,6 +165,8 @@ class AuthorizationCodeRequest(BaseModel):
     redirect_uri: str = Field(max_length=2048)
     code_challenge: str = Field(min_length=43, max_length=128)
     code_challenge_method: str = Field(default="S256", max_length=16)
+    #: What the consent page asked for beside the sign-in, and the user allowed.
+    scope: Literal["api_key"] | None = None
 
 
 class TokenExchangeRequest(BaseModel):
@@ -237,6 +239,7 @@ async def create_authorization_code(
         redirect_uri=body.redirect_uri,
         code_challenge=body.code_challenge,
         expires_at=expires_at(seconds=CODE_TTL_SECONDS),
+        scope=body.scope,
     )
     return {"code": code, "expires_in": CODE_TTL_SECONDS}
 
@@ -326,6 +329,8 @@ async def exchange_authorization_code(
             user_id=user["id"],
             client_id=claim["client_id"],
             email=user.get("email") if user.get("email_verified") else None,
+            scope=claim["scope"],
+            redirect_uri=claim["redirect_uri"],
         )
     except (IdentityNotConfigured, IdentityKeyUnavailable) as exc:
         _log_identity_fault("token", exc)

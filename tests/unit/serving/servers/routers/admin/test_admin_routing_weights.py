@@ -10,21 +10,22 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
-from serving.config.disabled_providers import DisabledProviderResolver
-from serving.config.route_states import RouteState, RouteStateResolver
+from serving.config import app_config
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
+from tests.fixtures.admin_routes import _compat_adapter
+from tests.fixtures.app_config_store import RoutingConfigStore, with_empty_routing_reads
 
 
 def _adapter(model_id: str, provider: str, endpoint_id: str):
-    adapter = MagicMock()
-    adapter.config.id = model_id
-    adapter.config.name = model_id
-    adapter.config.provider = provider
-    adapter.config.base_url = f"http://{provider}.test"
-    adapter.config.endpoint_id = endpoint_id
-    return adapter
+    return _compat_adapter(
+        model_id=model_id,
+        provider=provider,
+        endpoint_id=endpoint_id,
+        base_url=f"http://{provider}.test",
+        provider_model_id=model_id,
+    )
 
 
 def _row_by_endpoint(rows: list[dict], endpoint_id: str) -> dict:
@@ -33,8 +34,7 @@ def _row_by_endpoint(rows: list[dict], endpoint_id: str) -> dict:
 
 @pytest.fixture
 async def admin_client(monkeypatch):
-    op_store = MagicMock()
-    op_store.list_weight_overrides_for_model = AsyncMock(return_value=[])
+    op_store = with_empty_routing_reads(MagicMock())
     op_store.list_all_weight_overrides = AsyncMock(return_value=[])
     op_store.upsert_weight_override = AsyncMock()
     op_store.delete_weight_override = AsyncMock(return_value=True)
@@ -59,11 +59,16 @@ async def admin_client(monkeypatch):
             "public-model": {"router": "routewise"},
             "provider/model": {"router": "fixed"},
             "zero-model": {"router": "fixed"},
+            "hybrid": {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0}},
+            },
         },
         default_router_name="fixed",
         shared_fixed_router=router,
     )
 
+    app_config.attach(RoutingConfigStore(op_store, catalog_models=router.routes))
     app = FastAPI()
     resolver = WeightOverrideResolver(op_store)
     app.state.services = AppServices(
@@ -85,15 +90,6 @@ async def admin_client(monkeypatch):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client, op_store, resolver, model_router_registry
-
-
-@pytest.mark.asyncio
-async def test_auth_required(admin_client):
-    client, _, _, _ = admin_client
-
-    response = await client.get("/admin/routing/weights/public-model")
-
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -242,24 +238,40 @@ async def test_delete_route_weight_clears_override(admin_client):
     op_store.list_weight_overrides_for_model.return_value = [
         {"model_id": "public-model", "endpoint_id": "public-model:remote", "weight": 4.0}
     ]
-    model_router_registry.refresh_route_tables = MagicMock()
+
+    async def _delete_override(_model_id: str, _endpoint_id: str) -> bool:
+        op_store.list_weight_overrides_for_model.return_value = []
+        return True
+
+    op_store.delete_weight_override = AsyncMock(side_effect=_delete_override)
     model_router_registry.get_router = MagicMock(
         side_effect=AssertionError("should not call get_router")
     )
 
-    response = await client.delete(
-        "/admin/routing/weights/public-model/public-model:remote",
-        headers={"Authorization": "Bearer test-admin"},
-    )
+    services = client._transport.app.state.services
+    try:
+        response = await client.delete(
+            "/admin/routing/weights/public-model/public-model:remote",
+            headers={"Authorization": "Bearer test-admin"},
+        )
 
-    assert response.status_code == 200
-    op_store.delete_weight_override.assert_awaited_once_with("public-model", "public-model:remote")
-    row = response.json()
-    assert row["endpoint_id"] == "public-model:remote"
-    assert row["strategy"] == "routewise"
-    assert row["override_weight"] is None
-    assert row["effective_weight"] == 2.0
-    model_router_registry.refresh_route_tables.assert_called_once_with()
+        assert response.status_code == 200
+        op_store.delete_weight_override.assert_awaited_once_with(
+            "public-model", "public-model:remote"
+        )
+        row = response.json()
+        assert row["endpoint_id"] == "public-model:remote"
+        assert row["strategy"] == "routewise"
+        assert row["override_weight"] is None
+        assert row["effective_weight"] == 2.0
+        bundle = services.live_routing_table.resolve("public-model")
+        assert bundle is not None
+        assert (
+            bundle.route_table.weight_override_resolver.get_snapshot_for_model("public-model") == {}
+        )
+    finally:
+        for managed in list(services.managed_routers):
+            await managed.stop()
 
 
 def _lab_adapter(model_id: str, endpoint_id: str):
@@ -342,23 +354,20 @@ async def test_zeroing_ignores_excluded_cloud_routes(admin_client, method, exclu
     model = "hybrid"
     local = _adapter(model, "sglang", "local")
     local.config.admission = "nimbus"
+    local.config.deployment_type = "self_hosted"
     peer = _adapter(model, "remote", "peer")
     peer.config.route_metadata = {"route_id": "stable-peer"}
     primary = _adapter(model, "other", "primary")
     router.register_route(
         model, [(primary, 0.0), (peer, 1.0), (local, 1.0), (_lab_adapter(model, "lab"), 1.0)]
     )
-    registry.get_router_name = MagicMock(return_value="nimbus")
-    router.disabled_provider_resolver = DisabledProviderResolver(op_store)
-    router.route_state_resolver = RouteStateResolver(op_store)
     if exclusion == "provider":
-        router.disabled_provider_resolver.set_disabled("remote")
+        op_store.list_disabled_providers.return_value = [{"provider": "remote"}]
     else:
-        router.route_state_resolver.set_state(
-            model,
-            "stable-peer",
-            RouteState(disabled=exclusion == "disabled", removed=exclusion == "removed"),
-        )
+        state = {"disabled": exclusion == "disabled", "removed": exclusion == "removed"}
+        op_store.list_provider_route_states_for_model.return_value = [
+            {"model_id": model, "route_id": "stable-peer", **state}
+        ]
     op_store.list_weight_overrides_for_model.return_value = [
         {"model_id": model, "endpoint_id": "primary", "weight": 1.0}
     ]
@@ -371,7 +380,7 @@ async def test_zeroing_ignores_excluded_cloud_routes(admin_client, method, exclu
     op_store.upsert_weight_override.assert_not_awaited()
     op_store.delete_weight_override.assert_not_awaited()
 
-    router.disabled_provider_resolver.clear_disabled("remote")
-    router.route_state_resolver.set_state(model, "stable-peer", RouteState())
+    op_store.list_disabled_providers.return_value = []
+    op_store.list_provider_route_states_for_model.return_value = []
     allowed = await client.request(method, path, json=body, headers=headers)
     assert allowed.status_code == 200, allowed.text

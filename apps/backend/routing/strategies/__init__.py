@@ -82,19 +82,24 @@ def register_strategy(name: str):
     return deco
 
 
-def _accepts_health_registry(router_cls: type) -> bool:
-    """Return whether a registered router constructor accepts health injection."""
+def _accepts_parameter(router_cls: type, param_name: str) -> bool:
+    """Return whether a registered router constructor accepts ``param_name``."""
     try:
         parameters = inspect.signature(router_cls).parameters
     except (TypeError, ValueError):
         return False
-    health_parameter = parameters.get("health_registry")
-    if health_parameter is not None and health_parameter.kind in {
+    parameter = parameters.get(param_name)
+    if parameter is not None and parameter.kind in {
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     }:
         return True
-    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
+def _accepts_health_registry(router_cls: type) -> bool:
+    """Return whether a registered router constructor accepts health injection."""
+    return _accepts_parameter(router_cls, "health_registry")
 
 
 def strategy_name_problem(name: str) -> str | None:
@@ -187,10 +192,23 @@ def build_router(
         dependencies=dependencies,
     )
     if dependencies is not None:
-        return router_cls(
-            params=validated,
-            health_registry=dependencies.health_registry,
-        )
+        kwargs: dict[str, Any] = {
+            "params": validated,
+            "health_registry": dependencies.health_registry,
+        }
+        if dependencies.dispatch_gate is not None and _accepts_parameter(
+            router_cls, "dispatch_gate"
+        ):
+            kwargs["dispatch_gate"] = dependencies.dispatch_gate
+        if dependencies.quota_fetcher_resolver is not None and _accepts_parameter(
+            router_cls, "quota_fetcher_resolver"
+        ):
+            kwargs["quota_fetcher_resolver"] = dependencies.quota_fetcher_resolver
+        if _accepts_parameter(router_cls, "task_tracker"):
+            kwargs["task_tracker"] = dependencies.task_tracker
+        if dependencies.worker_count is not None and _accepts_parameter(router_cls, "worker_count"):
+            kwargs["worker_count"] = dependencies.worker_count
+        return router_cls(**kwargs)
     return router_cls(params=validated)
 
 
