@@ -306,3 +306,23 @@ async def test_a_setting_that_gates_access_or_is_copied_to_keys_still_fails_clos
 
     with pytest.raises(OSError, match="down"):
         await getattr(runtime, read)(key)
+
+
+@pytest.mark.asyncio
+async def test_listing_reads_every_setting_with_one_query() -> None:
+    store = _store(
+        [
+            _row("user_concurrency_free", "7", "int"),
+            _row("user_concurrency_pro", "five", "int"),
+        ]
+    )
+    runtime = RuntimeSettings(store)
+
+    values = {item["key"]: item["value"] for item in await runtime.list_all()}
+
+    assert values.keys() == RUNTIME_SETTINGS_REGISTRY.keys()
+    assert values["user_concurrency_free"] == 7
+    assert values["user_concurrency_pro"] == "five"  # Unreadable: shown as stored.
+    assert values["user_concurrency_admin"] == 0
+    assert store.list_settings.await_count == 1
+    store.get_setting.assert_not_awaited()

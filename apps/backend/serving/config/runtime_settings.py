@@ -412,8 +412,11 @@ class RuntimeSettings:
 
     async def stored_value(self, key: str) -> Any:
         """What *key* holds now, uncached: its row (as text if unreadable), else the fallback."""
+        return self._row_value(key, await self._store.get_setting(key))
+
+    def _row_value(self, key: str, row: dict[str, Any] | None) -> Any:
+        """What *row* holds for *key*: its text if unreadable, the fallback without one."""
         entry = RUNTIME_SETTINGS_REGISTRY[key]
-        row = await self._store.get_setting(key)
         if row is None or row.get("value") is None:
             return self._fallback(key, entry)
         try:
@@ -567,12 +570,13 @@ class RuntimeSettings:
 
     async def list_all(self) -> list[dict[str, Any]]:
         """Return metadata for every registered setting."""
+        rows = {row.get("key"): row for row in await self._store.list_settings()}
         results: list[dict[str, Any]] = []
         for key, entry in RUNTIME_SETTINGS_REGISTRY.items():
             results.append(
                 {
                     "key": key,
-                    "value": await self.stored_value(key),
+                    "value": self._row_value(key, rows.get(key)),
                     "value_type": entry["type"],
                     "default_value": entry["default"],
                     "description": entry["description"],
