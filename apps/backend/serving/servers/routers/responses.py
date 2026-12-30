@@ -562,7 +562,7 @@ async def _response_events(
         # was being stored is saved again as it ended.
         if not persisted and store and response_store is not None and not translator.failed:
             if translator.final_response is None:
-                for _ in translator.finalize():
+                for _ in translator.finalize(interrupted=True):
                     pass
             if translator.final_response is not None:
                 final = translator.final_response

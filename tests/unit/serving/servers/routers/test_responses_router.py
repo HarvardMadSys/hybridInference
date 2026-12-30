@@ -706,6 +706,54 @@ async def test_a_stream_the_client_leaves_is_kept_as_interrupted(monkeypatch, re
     ]
 
 
+def _tool_chunk(arguments: str, *, index: int = 0, finish: str | None = None) -> dict[str, Any]:
+    chunk = _chunk(finish=finish)
+    call = {
+        "index": index,
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "write", "arguments": arguments},
+    }
+    chunk["choices"][0]["delta"] = {"tool_calls": [call]}
+    return chunk
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_cut_off_by_the_client_is_not_stored(monkeypatch, responses_store):
+    """Its arguments end mid-JSON: the next turn would replay a call no provider accepts."""
+    events = await _open_stream(
+        monkeypatch,
+        responses_store,
+        [_chunk("Hello"), _tool_chunk('{"a":1}'), _tool_chunk('{"path":"/t', index=1)],
+    )
+
+    await _read_until(events, "/t")
+    await events.aclose()
+    await _drain_background()
+
+    row = responses_store.data["resp_walked_away"]
+    assert row["response"]["status"] == "incomplete"
+    assert [item["type"] for item in row["response"]["output"]] == ["message", "function_call"]
+    assert [call["id"] for call in row["messages"][-1]["tool_calls"]] == ["call_0"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_the_model_finished_is_stored_when_the_client_leaves(
+    monkeypatch, responses_store
+):
+    """A call of a tool with no parameters may carry no arguments at all."""
+    events = await _open_stream(
+        monkeypatch, responses_store, [_tool_chunk("", finish="tool_calls"), _chunk("x")]
+    )
+
+    await _read_until(events, '"x"')
+    await events.aclose()
+    await _drain_background()
+
+    message = responses_store.data["resp_walked_away"]["messages"][-1]
+    assert [call["id"] for call in message["tool_calls"]] == ["call_0"]
+
+
 @pytest.mark.asyncio
 async def test_a_finished_stream_cut_off_while_it_is_stored_stays_completed(
     monkeypatch, responses_store
