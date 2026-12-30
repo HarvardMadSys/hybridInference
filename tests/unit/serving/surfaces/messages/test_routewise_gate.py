@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from serving.adapters.anthropic_translator import UntranslatableRequest
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols.reasoning import parse_reasoning
+from serving.surfaces.messages import routewise_gate
 from serving.surfaces.messages.routewise_gate import (
     MIXED_POOL_SELECTION_SETTING,
     NESTED_TOO_DEEPLY,
+    copy_messages_body,
     validate_and_narrow_for_routewise,
 )
 
@@ -104,6 +108,76 @@ def _base_body(**extra: Any) -> dict[str, Any]:
 def test_validate_and_narrow_has_zero_closure_captures() -> None:
     """The extracted RouteWise pre-reservation gate must capture zero outer locals."""
     assert validate_and_narrow_for_routewise.__code__.co_freevars == ()
+
+
+def test_copy_messages_body_container_isolation_depth_limit_and_gc_restoration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """copy_messages_body is the single canonical container copier and preserves GC state."""
+    from serving.servers.routers import anthropic_messages
+
+    assert anthropic_messages._copy_of is copy_messages_body
+
+    # 1. Container isolation with scalar sharing.
+    long_text = "x" * 1024
+    original: dict[str, Any] = {
+        "model": "claude-sonnet-4-6",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": long_text, "cache_control": {"type": "ephemeral"}}
+                ],
+            }
+        ],
+    }
+    copied = copy_messages_body(original)
+    assert copied is not None
+    assert copied == original
+    assert copied is not original
+    assert copied["messages"] is not original["messages"]
+    assert copied["messages"][0]["content"] is not original["messages"][0]["content"]
+    assert copied["messages"][0]["content"][0]["text"] is long_text
+    copied["messages"][0]["content"][0].pop("cache_control")
+    assert "cache_control" in original["messages"][0]["content"][0]
+
+    # 2. Exact MAX_JSON_DEPTH boundary (root is depth 1).
+    def _nested_dict(levels: int) -> dict[str, Any]:
+        node: dict[str, Any] = {"leaf": 1}
+        for _ in range(levels - 1):
+            node = {"child": node}
+        return node
+
+    at_limit = _nested_dict(MAX_JSON_DEPTH)
+    assert copy_messages_body(at_limit) == at_limit
+    past_limit = _nested_dict(MAX_JSON_DEPTH + 1)
+    assert copy_messages_body(past_limit) is None
+
+    # 3. GC paused during walk and restored accurately afterward (both enabled and disabled).
+    observed_gc_during_walk: list[bool] = []
+    real_walk = routewise_gate.copied_containers
+
+    def _spying_walk(payload: dict[str, Any]) -> dict[str, Any] | None:
+        observed_gc_during_walk.append(gc.isenabled())
+        return real_walk(payload)
+
+    monkeypatch.setattr(routewise_gate, "copied_containers", _spying_walk)
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        assert copy_messages_body({"a": [1, 2]}) == {"a": [1, 2]}
+        assert observed_gc_during_walk[-1] is False
+        assert gc.isenabled() is True
+
+        gc.disable()
+        assert copy_messages_body({"a": [1, 2]}) == {"a": [1, 2]}
+        assert observed_gc_during_walk[-1] is False
+        assert gc.isenabled() is False
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 def test_mapped_effort_narrows_heterogeneous_pool_and_handles_all_refused() -> None:
