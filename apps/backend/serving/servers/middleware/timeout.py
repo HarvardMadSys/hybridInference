@@ -86,18 +86,6 @@ def longest_request_seconds() -> float | None:
     return _parse_timeout_env() + stream_timeout_s
 
 
-def _parse_positive_timeout_env(name: str, default: float) -> float:
-    """Read a strictly-positive timeout value with a safe default."""
-    raw = config_value(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 class TimeoutMiddleware:
     """Cancel requests that exceed ``REQUEST_TIMEOUT_SECONDS`` and return 504.
 
