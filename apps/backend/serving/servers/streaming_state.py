@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-STREAMING_RESPONSE_MARKER_HEADER = b"x-hybridinference-streaming-response"
 STREAMING_RESPONSE_SCOPE_STATE_KEY = "hybridinference_streaming_response"
 
 # TimeoutMiddleware stashes its per-request ``anyio.CancelScope`` here so
