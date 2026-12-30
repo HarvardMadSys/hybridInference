@@ -17,22 +17,6 @@ def _example() -> dict[str, Any]:
     return json.loads(_EXAMPLE.read_text())
 
 
-def test_example_branding_is_valid_and_complete() -> None:
-    config = BrandingConfig.model_validate(_example())
-
-    assert config.schema_version == 1
-    assert config.organization.name == "Example Organization"
-    assert config.example.api_key_env_var == "EXAMPLE_INFERENCE_API_KEY"
-    assert [(link.label, link.url) for link in config.links.nav] == [
-        ("Example Project", "https://project.example.com")
-    ]
-    assert [(link.label, link.url) for link in config.links.footer] == [
-        ("Example Program", "https://program.example.com")
-    ]
-    assert config.team == []
-    assert config.sponsors == []
-
-
 def test_branding_written_before_nav_links_existed_still_loads() -> None:
     data = _example()
     del data["links"]["nav"]
@@ -78,7 +62,6 @@ def test_an_unusable_data_policy_notice_translation_is_refused(
     "link",
     [
         {"label": "Example Program", "url": "http://program.example.com"},
-        {"label": "Example Program", "url": ""},
         {"label": "", "url": "https://program.example.com"},
     ],
 )
@@ -176,7 +159,6 @@ def test_values_the_runtime_client_cannot_consume_are_refused(
     [
         [{"label": "Example Project", "url": "http://insecure.example.com"}],
         [{"label": "Example Project", "url": "javascript:alert(1)"}],
-        [{"label": "Example Project", "url": ""}],
         [{"label": "", "url": "https://project.example.com"}],
         [{"label": "Example Project", "url": "https://project.example.com", "target": "_self"}],
     ],

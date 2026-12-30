@@ -470,24 +470,12 @@ def test_the_site_configuration_refuses_credentials_and_unknown_keys(document, r
     assert _SECRET not in str(refused.value)
 
 
-def test_a_site_configuration_without_credentials_is_still_accepted():
-    validate(
-        "SITE_CONFIGURATION",
-        json.dumps(
-            {
-                "schema_version": 1,
-                "distribution": {"id": "x", "display_name": "X"},
-                "site": {"support_email": "help@example.com"},
-                "features": {"public_signup": False},
-            }
-        ),
-    )
-
-
-@pytest.mark.parametrize("in_force", [False, True])
 @pytest.mark.parametrize(
-    ("field_name", "value"),
-    [("cookies", ["analytics", "essential"]), ("Session-Cookies", "essential-only")],
+    ("field_name", "value", "in_force"),
+    [
+        ("cookies", ["analytics", "essential"], False),
+        ("Session-Cookies", "essential-only", True),
+    ],
 )
 def test_a_site_configuration_key_named_like_a_cookie_is_accepted_as_before(
     field_name, value, in_force

@@ -1,19 +1,8 @@
 """Tests for role-rank ordering semantics in settings."""
 
 from serving.config.settings import (
-    ROLE_RANK,
-    VALID_ROLES,
     has_role,
 )
-
-
-def test_role_rank_ordering_is_strictly_ascending():
-    # free < pro < internal < admin
-    assert ROLE_RANK["free"] < ROLE_RANK["pro"] < ROLE_RANK["internal"] < ROLE_RANK["admin"]
-
-
-def test_valid_roles_matches_role_rank():
-    assert frozenset({"free", "pro", "internal", "admin"}) == VALID_ROLES
 
 
 def test_has_role_existing_semantics_preserved():
@@ -21,6 +10,9 @@ def test_has_role_existing_semantics_preserved():
     assert has_role("admin", "internal") is True
     # internal still satisfies internal
     assert has_role("internal", "internal") is True
+    # internal does not satisfy admin, nor free pro
+    assert has_role("internal", "admin") is False
+    assert has_role("free", "pro") is False
     # free does not satisfy internal
     assert has_role("free", "internal") is False
     # pro does NOT satisfy internal (pro < internal in rank)

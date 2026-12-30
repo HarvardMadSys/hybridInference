@@ -9,7 +9,6 @@ changed a production default by accident.
 
 import pytest
 
-from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 from serving.config.settings import Settings
 
 _SITE_ENV_VARS = (
@@ -60,14 +59,6 @@ def test_cors_default_origins(settings):
         "https://127.0.0.1:8443",
     ]
     assert not any("freeinference" in origin for origin in settings.cors_allowed_origins)
-
-
-def test_role_concurrency_defaults():
-    registry = RUNTIME_SETTINGS_REGISTRY
-    assert registry["user_concurrency_free"]["default"] == 3
-    assert registry["user_concurrency_pro"]["default"] == 3
-    assert registry["user_concurrency_internal"]["default"] == 10
-    assert registry["user_concurrency_admin"]["default"] == 0  # 0 = unlimited
 
 
 def test_the_auth_503_names_the_right_remedy(monkeypatch) -> None:

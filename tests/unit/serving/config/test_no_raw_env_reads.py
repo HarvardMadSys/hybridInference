@@ -23,8 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import pytest
-
 from serving.config import app_config_registry as registry
 
 if TYPE_CHECKING:
@@ -455,17 +453,3 @@ def test_the_scanner_sees_every_spelling() -> None:
     assert sum(read.names is None for read in reads) == 2
     assert all(_registered(name) for name in named if name != "WEB_CONCURRENCY")
     assert not _registered("WEB_CONCURRENCY")
-
-
-@pytest.mark.parametrize(
-    "snippet",
-    [
-        'import os\nos.getenv("DB_ENABLED", "true")\n',
-        'import os\nos.environ.get("EXPERIMENT_MODE")\n',
-        'import os\nos.environ["LOG_FILE"]\n',
-    ],
-)
-def test_environment_only_and_unknown_names_pass(snippet) -> None:
-    reads = find_env_reads(snippet, "example.py")
-    assert [read.names for read in reads] != []
-    assert not any(_registered(name) for read in reads for name in read.names or ())

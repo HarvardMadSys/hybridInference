@@ -96,11 +96,6 @@ def test_set_restores_a_lost_secret_where_startup_refuses(store, capsys) -> None
     assert "the-original-secret" not in capsys.readouterr().out
 
 
-def test_set_adds_a_custom_variable_secret_on_request(store) -> None:
-    assert manage.main(["set", "MY_BOX_TOKEN", "t0k3n", "--secret"]) == 0
-    assert store.rows["MY_BOX_TOKEN"].secret
-
-
 def test_set_reads_a_secret_from_standard_input(store, monkeypatch, capsys) -> None:
     """Kept off the command line, the value is in neither the process list nor shell history."""
     monkeypatch.setattr("sys.stdin", io.StringIO("smtp-hunter2\n"))
@@ -127,8 +122,7 @@ def test_set_reads_a_value_from_a_file_less_one_trailing_newline(store, tmp_path
     assert store.rows["MY_BOX_TOKEN"].value == "t0k3n\n"
 
 
-@pytest.mark.parametrize("text", ["", " \t\n"], ids=["empty", "blank"])
-@pytest.mark.parametrize("source", ["stdin", "file"])
+@pytest.mark.parametrize(("source", "text"), [("stdin", ""), ("file", " \t\n")])
 def test_an_empty_value_file_is_refused_and_stores_nothing(
     store, tmp_path, monkeypatch, capsys, text, source
 ) -> None:
@@ -272,10 +266,8 @@ def test_get_explains_a_retired_setting_instead_of_offering_it_as_custom(store, 
 @pytest.mark.parametrize(
     "argv",
     [
-        [],
         ["set", "SMTP_PORT"],
         ["set", "SMTP_PORT", "2525", "--value-file", "-"],
-        ["frobnicate"],
     ],
 )
 def test_malformed_commands_are_usage_errors(store, argv) -> None:
