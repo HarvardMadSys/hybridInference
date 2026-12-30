@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import time
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +25,7 @@ from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR, UpstreamStreamError
 from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.auto_mode import AnthropicStreamModelRenamer
+from serving.config.app_config import config_value, on_change
 from serving.exceptions import operator_safe_error, scrub_error_for_user
 from serving.http import UpstreamPayloadTooLarge
 from serving.protocols.anthropic.accumulator import (
@@ -39,10 +39,12 @@ from serving.protocols.anthropic.accumulator import (
     _with_reported_usage,
 )
 from serving.protocols.anthropic.sse_parser import _MessagesSSEParser
+from serving.servers import sse as sse_mod
 from serving.servers.routers.routing_refusal import no_route_refusal, unsupported_modality_refusal
-from serving.servers.sse import MAX_FRAME_CHARS, WholeEvents
+from serving.servers.sse import WholeEvents
 from serving.servers.streaming_response import await_cancelled_reader
 from serving.stream import ReusableTimeout, StreamQueue, pump_stream
+from serving.surfaces.messages import settlement as _settlement_mod
 from serving.surfaces.messages.settlement import (
     _ERROR_TYPE_BY_STATUS,
     MessagesSettlementContext,
@@ -51,7 +53,6 @@ from serving.surfaces.messages.settlement import (
     _map_upstream_status,
     _record_messages_routewise_observation,
     _resolve_messages_log_routing,
-    _schedule_log_store_task,
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -59,11 +60,41 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
 
-    from serving.adapters.reasoning_effort import ResolvedReasoning
     from serving.auto_mode import AutoSelection
     from serving.routing_runtime.checkout import BoundRequestExecution
+    from serving.surfaces.messages.dispatch import MessagesDispatchBinding
+    from serving.surfaces.messages.models import PreparedMessagesRequest
 
 logger = get_logger("serving.servers.routers.anthropic_messages")
+
+# Streaming keepalive and frame-level idle ceilings.
+# Before the first upstream frame the upstream is prefilling (_MAX_FIRST_FRAME_IDLE,
+# default 300s); after the first frame it is decoding (_MAX_STREAM_IDLE, default
+# 240s). Both are reloaded live via on_change(_load_stream_limits) and read
+# dynamically inside the stream wait loop so operator runtime changes take
+# effect immediately on in-flight streams.
+_KEEPALIVE_INTERVAL: float = 15
+_MAX_STREAM_IDLE: float = 240
+_MAX_FIRST_FRAME_IDLE: float = 300
+
+
+def _load_stream_limits() -> None:
+    """Read ``STREAM_MAX_IDLE_S`` and ``STREAM_MAX_FIRST_FRAME_IDLE_S``."""
+    global _MAX_STREAM_IDLE, _MAX_FIRST_FRAME_IDLE
+    try:
+        max_stream_idle = int(config_value("STREAM_MAX_IDLE_S", "240") or "")
+    except (TypeError, ValueError):
+        max_stream_idle = 240
+    try:
+        max_first_frame_idle = int(config_value("STREAM_MAX_FIRST_FRAME_IDLE_S", "300") or "")
+    except (TypeError, ValueError):
+        max_first_frame_idle = 300
+    _MAX_STREAM_IDLE = max_stream_idle
+    _MAX_FIRST_FRAME_IDLE = max(max_first_frame_idle, max_stream_idle)
+
+
+_load_stream_limits()
+on_change(_load_stream_limits)
 
 _STREAM_SENTINEL: Any = object()
 
@@ -75,10 +106,14 @@ SSE_RESPONSE_HEADERS: dict[str, str] = {
 
 __all__ = [
     "SSE_RESPONSE_HEADERS",
+    "_KEEPALIVE_INTERVAL",
+    "_MAX_FIRST_FRAME_IDLE",
+    "_MAX_STREAM_IDLE",
     "MessagesCloudSpillRunner",
+    "MessagesStreamHandle",
     "MessagesStreamLedger",
     "MessagesStreamRequest",
-    "MessagesStreamRuntimeHooks",
+    "_load_stream_limits",
     "account_messages_sse_events",
     "build_dispatch_unavailable_error",
     "build_messages_stream",
@@ -110,56 +145,46 @@ def build_dispatch_unavailable_error(
 class MessagesCloudSpillRunner:
     """Closure-free callable executing Nimbus cloud spillover on local admission decline."""
 
-    canonical: str
+    prepared: PreparedMessagesRequest
+    binding: MessagesDispatchBinding
     model_id: str
-    served_model_id: str | None
-    request_id: str
-    start: float
-    nimbus: Any
-    locked_body: dict[str, Any] | None
-    request_payload_for_log: dict[str, Any] | None
-    messages_for_log: Any
-    params_for_log: dict[str, Any]
     metadata: dict[str, Any]
     auto_selection: AutoSelection | None
-    reroute_info: dict[str, Any] | None
     carry: Any | None
     ctx: Any
     services: Any
     constraints: Any
-    intent: Any
     execute_fn: Callable[..., Awaitable[Any]]
-    settlement: MessagesSettlementContext
-    copy_body: Callable[[dict[str, Any]], dict[str, Any] | None]
 
     async def __call__(self, spill: Any, fork_source: Any) -> Any:
         """Execute the declined request's cloud second pass."""
         from serving.surfaces.messages.dispatch import serve_messages_spill_on_cloud
 
+        prep = self.prepared
+        bind = self.binding
         return await serve_messages_spill_on_cloud(
             spill,
             fork_source=fork_source,
-            canonical=self.canonical,
+            canonical=prep.canonical,
             model_id=self.model_id,
-            served_model_id=self.served_model_id,
-            request_id=self.request_id,
-            start=self.start,
-            nimbus=self.nimbus,
-            locked_body=self.locked_body,
-            request_payload_for_log=self.request_payload_for_log,
-            messages_for_log=self.messages_for_log,
-            params_for_log=self.params_for_log,
+            served_model_id=prep.served_model_id,
+            request_id=prep.request_id,
+            start=prep.start,
+            nimbus=bind.nimbus,
+            locked_body=bind.locked_body,
+            request_payload_for_log=prep.request_payload_for_log,
+            messages_for_log=prep.messages_for_log,
+            params_for_log=prep.params_for_log,
             metadata=self.metadata,
             auto_selection=self.auto_selection,
-            reroute_info=self.reroute_info,
+            reroute_info=prep.reroute_info,
             carry=self.carry,
             ctx=self.ctx,
             services=self.services,
             constraints=self.constraints,
-            intent=self.intent,
+            intent=prep.intent,
             execute_fn=self.execute_fn,
-            schedule_log_fn=self.settlement.resolve_schedule_log_fn(),
-            copy_body=self.copy_body,
+            schedule_log_fn=_settlement_mod._schedule_log_store_task,
         )
 
 
@@ -194,177 +219,57 @@ class MessagesStreamLedger:
 
 
 @dataclass(slots=True, frozen=True)
-class MessagesStreamRuntimeHooks:
-    """Runtime-tunable timeouts and factories resolved at stream start."""
-
-    keepalive_interval: float = 15
-    max_stream_idle: float = 240
-    max_first_frame_idle: float = 300
-    max_frame_chars: int = MAX_FRAME_CHARS
-    sse_parser_factory: Callable[[], Any] = _MessagesSSEParser
-    dispatch_record_factory: Callable[[], DispatchRecord] = DispatchRecord
-    schedule_log_fn: Callable[..., None] = _schedule_log_store_task
-
-    @classmethod
-    def from_module(cls, host_module: Any | None) -> MessagesStreamRuntimeHooks:
-        """Read current timeouts and patched factories from *host_module* globals."""
-        if host_module is None:
-            return cls()
-        return cls(
-            keepalive_interval=getattr(host_module, "_KEEPALIVE_INTERVAL", 15),
-            max_stream_idle=getattr(host_module, "_MAX_STREAM_IDLE", 240),
-            max_first_frame_idle=getattr(host_module, "_MAX_FIRST_FRAME_IDLE", 300),
-            max_frame_chars=getattr(host_module, "MAX_FRAME_CHARS", MAX_FRAME_CHARS),
-            sse_parser_factory=getattr(host_module, "_MessagesSSEParser", _MessagesSSEParser),
-            dispatch_record_factory=getattr(host_module, "DispatchRecord", DispatchRecord),
-            schedule_log_fn=getattr(
-                host_module, "_schedule_log_store_task", _schedule_log_store_task
-            ),
-        )
-
-
-@dataclass(slots=True, frozen=True)
 class MessagesStreamRequest:
-    """Immutable per-request inputs required by the streaming state machine."""
+    """Immutable per-request inputs composing ``prepared`` and ``binding``."""
 
-    request_id: str
-    start: float
-    canonical: str
-    asked_model: str
-    dispatch_body: dict[str, Any]
-    dispatch_target: Any
-    dispatch_endpoint_id: str
-    dispatch_claim: Any
-    adapter: Any
-    dispatcher: Any | None
-    owns_endpoint_lifecycle: bool
-    health_registry: Any
-    prefill_load: Any
-    prefill_messages: list[dict[str, Any]]
-    prefill_tools: Any
-    prefill_tokens: int
-    begin_prefill_fn: Callable[[], Any]
-    record_failure_fn: Callable[..., None]
-    forwarded_headers: dict[str, str]
+    prepared: PreparedMessagesRequest
+    binding: MessagesDispatchBinding
     auto_selection: AutoSelection | None
-    all_served_names: frozenset[str]
-    resolved: ResolvedReasoning | None
     carry: Any | None
-    admission_spill: Any | None
-    admission_terms: dict[str, Any]
-    security_gate: Any | None
-    gate_model_id: str
-    caller_role_for_gate: str
-    model_role_exempt: bool
-    is_shadow_dispatch: bool
     timeout_probe: Callable[[], bool] | None
     settlement: MessagesSettlementContext
     error_factory: Callable[..., Any]
     serve_on_cloud_fn: Callable[[Any, Any], Awaitable[Any]] | None = None
-    host_module: Any | None = None
-    hooks: MessagesStreamRuntimeHooks | None = None
-
-    def resolve_hooks(self) -> MessagesStreamRuntimeHooks:
-        """Resolve runtime hooks, reading *host_module* globals when unpinned."""
-        if self.hooks is not None:
-            return self.hooks
-        return MessagesStreamRuntimeHooks.from_module(self.host_module)
 
     def build_unavailable_error(self) -> Any:
         """Build the 503 ``overloaded_error`` value for circuit/capacity exhaustion."""
         return build_dispatch_unavailable_error(
-            self.asked_model,
-            self.request_id,
-            resolved=self.resolved,
+            self.prepared.asked_model,
+            self.prepared.request_id,
+            resolved=self.prepared.resolved_reasoning,
             error_factory=self.error_factory,
-        )
-
-    @classmethod
-    def from_binding(
-        cls,
-        binding: Any,
-        *,
-        request_id: str,
-        start: float,
-        canonical: str,
-        asked_model: str,
-        forwarded_headers: dict[str, str],
-        auto_selection: AutoSelection | None,
-        all_served_names: frozenset[str],
-        resolved: ResolvedReasoning | None,
-        carry: Any | None,
-        timeout_probe: Callable[[], bool] | None,
-        settlement: MessagesSettlementContext,
-        error_factory: Callable[..., Any],
-        serve_on_cloud_fn: Callable[[Any, Any], Awaitable[Any]] | None = None,
-        host_module: Any | None = None,
-    ) -> MessagesStreamRequest:
-        """Construct a :class:`MessagesStreamRequest` from a :class:`MessagesDispatchBinding`."""
-        return cls(
-            request_id=request_id,
-            start=start,
-            canonical=canonical,
-            asked_model=asked_model,
-            dispatch_body=binding.dispatch_body,
-            dispatch_target=binding.dispatch_target,
-            dispatch_endpoint_id=binding.dispatch_endpoint_id,
-            dispatch_claim=binding.dispatch_claim,
-            adapter=binding.adapter,
-            dispatcher=binding.dispatcher,
-            owns_endpoint_lifecycle=binding.owns_endpoint_lifecycle,
-            health_registry=binding.health_registry,
-            prefill_load=binding.prefill_load,
-            prefill_messages=binding.prefill_messages,
-            prefill_tools=binding.prefill_tools,
-            prefill_tokens=binding.prefill_tokens,
-            begin_prefill_fn=binding.begin_prefill,
-            record_failure_fn=binding.record_dispatch_failure,
-            forwarded_headers=forwarded_headers,
-            auto_selection=auto_selection,
-            all_served_names=all_served_names,
-            resolved=resolved,
-            carry=carry,
-            admission_spill=binding.admission_spill,
-            admission_terms=binding.admission_terms,
-            security_gate=binding.security_gate,
-            gate_model_id=binding.gate_model_id,
-            caller_role_for_gate=binding.caller_role_for_gate,
-            model_role_exempt=binding.model_role_exempt,
-            is_shadow_dispatch=binding.is_shadow_dispatch,
-            timeout_probe=timeout_probe,
-            settlement=settlement,
-            error_factory=error_factory,
-            serve_on_cloud_fn=serve_on_cloud_fn,
-            host_module=host_module,
         )
 
 
 @dataclass(slots=True)
-class _MessagesStreamHandle:
-    """Cycle-free lifecycle bridge between :class:`MessagesStream` and the outer stream generator."""
+class MessagesStreamHandle:
+    """Prompt-free, cycle-free owner of stream bundle-lease and admission lifecycle.
 
-    req: MessagesStreamRequest | None
-    owns_endpoint_lifecycle: bool
-    health_registry: Any
-    dispatch_claim: Any
+    Held strongly by both :class:`MessagesStream` and the outer ``frames``
+    generator (with zero back-reference to either), so a caller that keeps only
+    ``stream.frames`` and drops the ``MessagesStream`` wrapper preserves full
+    bundle-lease protection, clean drain on completion or early ``aclose()``,
+    and Nimbus cloud spillover support without creating any reference cycle.
+    """
+
+    req: MessagesStreamRequest | None = None
+    owns_endpoint_lifecycle: bool = False
+    health_registry: Any = None
+    dispatch_claim: Any = None
     gen_started: bool = False
-    messages_stream_ref: weakref.ReferenceType[Any] | None = None
-
-    @property
-    def messages_stream(self) -> Any | None:
-        """Dereference the weak reference to the owning :class:`MessagesStream`."""
-        return self.messages_stream_ref() if self.messages_stream_ref is not None else None
+    wait_for_admission: bool = False
+    admission_error: Any | None = None
+    _stream_lease: Any | None = None
 
     def is_started(self) -> bool:
         """Return whether the outer stream generator has started iterating."""
         return self.gen_started
 
     def clear(self) -> None:
-        """Drop per-request references immediately upon stream completion or teardown."""
+        """Drop per-request dispatch references immediately upon stream start or teardown."""
         self.req = None
         self.health_registry = None
         self.dispatch_claim = None
-        self.messages_stream_ref = None
 
     def release_unstarted(self) -> None:
         """Release the health dispatch claim when the stream is closed before starting."""
@@ -373,6 +278,69 @@ class _MessagesStreamHandle:
                 self.health_registry.end_dispatch(self.dispatch_claim)
         finally:
             self.clear()
+
+    def bind_stream_lease(self, owner: Any) -> None:
+        """Attach the handed-off stream lease owner."""
+        self._stream_lease = owner
+
+    def bind_current_task(self) -> None:
+        """Record the task iterating this stream on its handed-off bundle lease."""
+        owner = self._stream_lease
+        if owner is not None:
+            bind = getattr(owner, "bind_current_task", None)
+            if callable(bind):
+                bind()
+
+    def wrap_upstream(self, upstream: Any) -> Any:
+        """Wrap *upstream* with the handed-off bundle lease when active."""
+        owner = self._stream_lease
+        if owner is not None:
+            wrap = getattr(owner, "wrap_stream", None)
+            if callable(wrap):
+                return wrap(upstream)
+        return upstream
+
+    def shutdown_force_close_event(self) -> asyncio.Event | None:
+        """Return the handed-off lease's Stage-3 shutdown force-close event, if active."""
+        owner = self._stream_lease
+        if owner is not None:
+            fn = getattr(owner, "shutdown_force_close_event", None)
+            if callable(fn):
+                ev = fn()
+                return ev if isinstance(ev, asyncio.Event) else None
+        return None
+
+    def enter_reader_close(self) -> None:
+        """Notify the handed-off stream lease that cancelled reader teardown is active."""
+        owner = self._stream_lease
+        if owner is not None:
+            fn = getattr(owner, "enter_reader_close", None)
+            if callable(fn):
+                fn()
+
+    def exit_reader_close(self) -> None:
+        """Notify the handed-off stream lease that cancelled reader teardown finished."""
+        owner = self._stream_lease
+        if owner is not None:
+            fn = getattr(owner, "exit_reader_close", None)
+            if callable(fn):
+                fn()
+
+    def release_stream_lease(self) -> None:
+        """Idempotently release the handed-off stream lease owner."""
+        owner = self._stream_lease
+        self._stream_lease = None
+        if owner is not None:
+            owner.release()
+
+    def fork_spill_execution(self) -> BoundRequestExecution:
+        """Fork a same-bundle child execution for Nimbus cloud spillover before release."""
+        if self._stream_lease is None:
+            raise RuntimeError("Cannot fork spillover execution without an active stream lease")
+        return self._stream_lease.fork_child_execution()
+
+
+_MessagesStreamHandle = MessagesStreamHandle
 
 
 @dataclass(slots=True, frozen=True)
@@ -413,6 +381,8 @@ def account_messages_sse_events(
     Returns whether at least one event was extracted and every event was
     well-formed JSON.
     """
+    prep = req.prepared
+    bind = req.binding
     well_formed = bool(events)
     for event_type, data in events:
         try:
@@ -433,11 +403,11 @@ def account_messages_sse_events(
         if not ledger.health_success_recorded and _is_content_delta(event_type, payload):
             ledger.health_success_recorded = True
             ledger.send_gate_state.committed = True
-            if req.owns_endpoint_lifecycle:
-                req.health_registry.record_success(
-                    req.dispatch_endpoint_id, caller_id=req_ctx.caller()
+            if bind.owns_endpoint_lifecycle:
+                bind.health_registry.record_success(
+                    bind.dispatch_endpoint_id, caller_id=req_ctx.caller()
                 )
-                req.prefill_load.release(ledger.prefill_lease, prefill_confirmed=True)
+                bind.prefill_load.release(ledger.prefill_lease, prefill_confirmed=True)
         if (
             not ledger.stream_failed
             and isinstance(payload, dict)
@@ -448,16 +418,16 @@ def account_messages_sse_events(
             ledger.stream_status_code, _ = _map_upstream_status(exc.status)
             ledger.stream_error_message = scrub_error_for_user(
                 exc if ledger.stream_status_code == exc.status else None,
-                req.request_id,
+                prep.request_id,
                 ledger.stream_status_code,
             )
             ledger.stream_error_operator = operator_safe_error(exc)
             logger.warning(
-                f"[{req.request_id}] Upstream reported an error inside the "
+                f"[{prep.request_id}] Upstream reported an error inside the "
                 f"stream, status {exc.status}"
             )
-            req.record_failure_fn(
-                req.dispatch_endpoint_id,
+            bind.record_dispatch_failure(
+                bind.dispatch_endpoint_id,
                 reason="messages_stream_error_event",
                 detail=ledger.stream_error_operator,
                 exc=exc,
@@ -490,11 +460,12 @@ def settle_messages_stream_finally(
     upstream_dispatch: DispatchRecord,
     stream_cancelled: bool,
     ttft_ms: int | None,
-    schedule_log_fn: Callable[..., None],
 ) -> None:
     """Settle usage recovery, log row scheduling, billing, and RouteWise observation on teardown."""
     settlement = req.settlement
-    latency_ms = int((time.time() - req.start) * 1000)
+    prep = settlement.prepared
+    bind = settlement.binding
+    latency_ms = int((time.time() - prep.start) * 1000)
     final_acc = _finalize_response_acc(ledger.response_acc)
     raw_routing = request_usage.get(ROUTING_SINK_KEY)
     (
@@ -506,11 +477,11 @@ def settle_messages_stream_finally(
     ) = _resolve_messages_log_routing(
         base_metadata=settlement.metadata,
         raw_routing=raw_routing,
-        fallback_adapter=settlement.adapter,
-        router_exec=settlement.effective_router_exec,
-        canonical=settlement.canonical,
-        request_id=settlement.request_id,
-        router_dispatched=settlement.router_dispatched,
+        fallback_adapter=bind.adapter,
+        router_exec=bind.execution.effective_router_exec,
+        canonical=prep.canonical,
+        request_id=prep.request_id,
+        router_dispatched=bind.dispatcher is not None,
     )
     output_floor = NO_FLOOR
     reported_usage = reported_prompt = None
@@ -527,7 +498,7 @@ def settle_messages_stream_finally(
             output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
         except Exception:
             logger.warning(
-                f"[{req.request_id}] hidden-reasoning floor failed, billed without it",
+                f"[{prep.request_id}] hidden-reasoning floor failed, billed without it",
                 exc_info=True,
             )
     try:
@@ -546,14 +517,14 @@ def settle_messages_stream_finally(
             resolved_usage, usage_estimated = _resolve_stream_usage(
                 billed_usage,
                 final_acc,
-                settlement.request_payload_for_log,
+                prep.request_payload_for_log,
                 output_floor=output_floor.tokens,
                 withheld_text=withheld_text,
                 reported_prompt=reported_prompt,
             )
             usage_estimated = usage_estimated or relayed_estimate_billed
     except Exception:
-        logger.debug(f"[{req.request_id}] stream usage resolution failed", exc_info=True)
+        logger.debug(f"[{prep.request_id}] stream usage resolution failed", exc_info=True)
         resolved_usage, usage_estimated = request_usage, False
 
     is_empty_completion = (
@@ -575,20 +546,20 @@ def settle_messages_stream_finally(
             }
         if is_empty_completion:
             log_metadata = {**log_metadata, "empty_completion": True}
-        schedule_log_fn(
-            request_id=settlement.request_id,
-            model_id=settlement.canonical,
-            served_model_id=settlement.served_model_id,
+        _settlement_mod._schedule_log_store_task(
+            request_id=prep.request_id,
+            model_id=prep.canonical,
+            served_model_id=prep.served_model_id,
             provider=served_provider,
             usage=resolved_usage,
             latency_ms=latency_ms,
             status_code=ledger.stream_status_code,
             pricing=served_pricing,
             metadata=log_metadata,
-            params=settlement.params_for_log,
-            prompt=settlement.messages_for_log,
+            params=prep.params_for_log,
+            prompt=prep.messages_for_log,
             response=final_acc,
-            request_payload=settlement.request_payload_for_log,
+            request_payload=prep.request_payload_for_log,
             ttft_ms=ttft_ms,
             upstream_cost_usd=None if ledger.stream_failed else upstream_cost_usd,
             error=ledger.stream_error_message if ledger.stream_failed else None,
@@ -599,9 +570,9 @@ def settle_messages_stream_finally(
             charge=not ledger.stream_failed,
         )
     if (
-        settlement.observation_router is not None
+        bind.observation_router is not None
         and not stream_cancelled
-        and not settlement.is_synthetic_probe
+        and not prep.is_synthetic_probe
         and not settlement.is_shadow
         and not isinstance(
             ledger.stream_exception,
@@ -614,12 +585,12 @@ def settle_messages_stream_finally(
     ):
         _record_messages_routewise_observation(
             completions_logger=settlement.completions_logger,
-            routewise_router=settlement.observation_router,
-            canonical=settlement.canonical,
+            routewise_router=bind.observation_router,
+            canonical=prep.canonical,
             routing=routing_info if routing_info is not None else raw_routing,
-            request_id=settlement.request_id,
+            request_id=prep.request_id,
             ttft_ms=ttft_ms,
-            total_latency_ms=(time.time() - req.start) * 1000,
+            total_latency_ms=(time.time() - prep.start) * 1000,
             usage_source=None if ledger.stream_failed else resolved_usage,
             success=not ledger.stream_failed and not is_empty_completion,
             exc=ledger.stream_exception if ledger.stream_failed else None,
@@ -628,102 +599,80 @@ def settle_messages_stream_finally(
 
 async def run_messages_stream_gen(
     req: MessagesStreamRequest,
-    handle: _MessagesStreamHandle,
+    handle: MessagesStreamHandle,
 ) -> AsyncGenerator[bytes, None]:
     """Closure-free streaming state machine for Anthropic ``/v1/messages``."""
-    hooks = req.resolve_hooks()
-    keepalive_interval = hooks.keepalive_interval
-    max_stream_idle = hooks.max_stream_idle
-    max_first_frame_idle = hooks.max_first_frame_idle
+    prep = req.prepared
+    bind = req.binding
 
     if req.auto_selection is not None:
         req_ctx.update(
-            {req_ctx.CONCEALED_MODEL: (req.auto_selection.requested, req.all_served_names)}
+            {req_ctx.CONCEALED_MODEL: (req.auto_selection.requested, prep.all_served_names)}
         )
 
     renamer = (
         AnthropicStreamModelRenamer(
             req.auto_selection.requested,
-            served_names=req.all_served_names,
+            served_names=prep.all_served_names,
         )
         if req.auto_selection is not None
         else None
     )
     initial_whole_events = (
-        WholeEvents(opening_limit=hooks.max_frame_chars)
+        WholeEvents(opening_limit=sse_mod.MAX_FRAME_CHARS)
         if (
-            req.owns_endpoint_lifecycle
-            and getattr(req.adapter, "native_format", None) == "anthropic"
+            bind.owns_endpoint_lifecycle
+            and getattr(bind.adapter, "native_format", None) == "anthropic"
         )
         or renamer is not None
         else WholeEvents()
     )
     ledger = MessagesStreamLedger(
         whole_events=initial_whole_events,
-        prefill_lease=req.begin_prefill_fn(),
+        prefill_lease=bind.begin_prefill(),
     )
     request_usage: dict[str, Any] = {
         "input_tokens": 0,
         "output_tokens": 0,
     }
-    upstream_dispatch = hooks.dispatch_record_factory()
+    upstream_dispatch = DispatchRecord()
     spilled = False
     stream_cancelled = False
     ttft_ms: int | None = None
     ttft_buffer = b""
-    sse_parser = hooks.sse_parser_factory()
+    sse_parser = _MessagesSSEParser()
     last_sent = time.monotonic()
 
     try:
-        if (
-            req.owns_endpoint_lifecycle
-            and req.security_gate is not None
-            and not req.is_shadow_dispatch
-        ):
-            req.security_gate.check_attempt(
-                model_id=req.gate_model_id,
-                endpoint_id=req.dispatch_endpoint_id,
-                adapter=req.adapter,
-                messages=req.prefill_messages,
-                params={
-                    "tools": req.prefill_tools,
-                    "_estimated_input_tokens": req.prefill_tokens,
-                },
-                caller_role=req.caller_role_for_gate,
-                model_role_exempt=req.model_role_exempt,
-            )
-        upstream = req.dispatch_target.stream_messages(
-            req.dispatch_body,
-            request_id=req.request_id,
+        bind.check_initial_security_gate()
+        upstream = bind.dispatch_target.stream_messages(
+            bind.dispatch_body,
+            request_id=prep.request_id,
             usage_sink=request_usage,
-            extra_headers=req.forwarded_headers,
+            extra_headers=prep.forwarded_headers,
         )
-        if req.dispatcher is None and handle.messages_stream is not None:
-            upstream = handle.messages_stream.wrap_upstream(upstream)
+        if bind.dispatcher is None:
+            upstream = handle.wrap_upstream(upstream)
 
         chunk_queue = StreamQueue()
         stream_ctx_entries: dict[str, Any] = {
             req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch,
-            **req.admission_terms,
+            **bind.admission_terms,
         }
         if req.auto_selection is not None:
             stream_ctx_entries[req_ctx.CONCEALED_MODEL] = (
                 req.auto_selection.requested,
-                req.all_served_names,
+                prep.all_served_names,
             )
-        if (
-            req.owns_endpoint_lifecycle
-            and req.security_gate is not None
-            and not req.is_shadow_dispatch
-        ):
+        if bind.enforces_security_gate:
             stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = _StreamSendValidator(
                 state=ledger.send_gate_state,
-                security_gate=req.security_gate,
-                gate_model_id=req.gate_model_id,
-                dispatch_endpoint_id=req.dispatch_endpoint_id,
-                prefill_tokens=req.prefill_tokens,
-                caller_role_for_gate=req.caller_role_for_gate,
-                model_role_exempt=req.model_role_exempt,
+                security_gate=bind.security_gate,
+                gate_model_id=bind.gate_model_id,
+                dispatch_endpoint_id=bind.dispatch_endpoint_id,
+                prefill_tokens=bind.prefill_tokens,
+                caller_role_for_gate=bind.caller_role_for_gate,
+                model_role_exempt=bind.model_role_exempt,
             )
         with req_ctx.push(**stream_ctx_entries):
             reader_task = asyncio.create_task(
@@ -737,13 +686,14 @@ async def run_messages_stream_gen(
                 if not chunk_queue.empty():
                     item = chunk_queue.get_nowait()
                 else:
+                    interval = _KEEPALIVE_INTERVAL
                     try:
-                        with keepalive_timer.arm(keepalive_interval):
+                        with keepalive_timer.arm(interval):
                             item = await chunk_queue.get()
                     except TimeoutError:
-                        idle_seconds += keepalive_interval
+                        idle_seconds += interval
                         idle_ceiling = (
-                            max_stream_idle if saw_upstream_frame else max_first_frame_idle
+                            _MAX_STREAM_IDLE if saw_upstream_frame else _MAX_FIRST_FRAME_IDLE
                         )
                         if idle_seconds >= idle_ceiling:
                             pending_ready = drain_completed_before_error(
@@ -760,13 +710,13 @@ async def run_messages_stream_gen(
                             )
                             ledger.stream_error_operator = ledger.stream_error_message
                             logger.warning(
-                                f"[{req.request_id}] Stream idle timeout after "
+                                f"[{prep.request_id}] Stream idle timeout after "
                                 f"{idle_ceiling}s "
                                 f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
                                 "; aborting"
                             )
-                            req.record_failure_fn(
-                                req.dispatch_endpoint_id,
+                            bind.record_dispatch_failure(
+                                bind.dispatch_endpoint_id,
                                 reason="messages_stream_idle",
                                 detail=ledger.stream_error_operator,
                             )
@@ -799,11 +749,11 @@ async def run_messages_stream_gen(
                     break
                 if isinstance(item, Exception):
                     if (
-                        req.admission_spill is not None
+                        bind.admission_spill is not None
                         and isinstance(item, EngineDeclined)
                         and not ledger.sent_frames
                     ):
-                        req.admission_spill.offload = item.decision
+                        bind.admission_spill.offload = item.decision
                         spilled = True
                         break
                     raise item
@@ -817,7 +767,7 @@ async def run_messages_stream_gen(
                         head = ttft_buffer[: nl + 1]
                         ttft_buffer = ttft_buffer[nl + 1 :]
                         if b"event: content_block_delta" in head:
-                            attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, req.start)
+                            attempt_start = request_usage.get(ATTEMPT_START_SINK_KEY, prep.start)
                             ttft_ms = int(max(0.0, time.time() - attempt_start) * 1000)
                             ttft_buffer = b""
                     elif len(ttft_buffer) > 16384:
@@ -833,7 +783,7 @@ async def run_messages_stream_gen(
                     ledger.send_gate_state.committed = True
                     yield chunk
                     last_sent = time.monotonic()
-                elif time.monotonic() - last_sent >= keepalive_interval:
+                elif time.monotonic() - last_sent >= _KEEPALIVE_INTERVAL:
                     yield b": keepalive\n\n"
                     last_sent = time.monotonic()
                 if ledger.stream_failed:
@@ -841,10 +791,7 @@ async def run_messages_stream_gen(
         finally:
             keepalive_timer.close()
             reader_task.cancel()
-            await await_cancelled_reader(
-                reader_task,
-                handle.messages_stream if handle.messages_stream is not None else upstream,
-            )
+            await await_cancelled_reader(reader_task, handle)
     except (aiohttp.ClientResponseError, UpstreamStreamError) as exc:
         pending_ready = drain_completed_before_error(ledger, sse_parser, renamer, req)
         if ledger.stream_failed:
@@ -857,12 +804,12 @@ async def run_messages_stream_gen(
             ledger.stream_status_code = client_status
             scrub_exc = exc if client_status == exc.status else None
             ledger.stream_error_message = scrub_error_for_user(
-                scrub_exc, req.request_id, client_status
+                scrub_exc, prep.request_id, client_status
             )
             ledger.stream_error_operator = operator_safe_error(exc)
-            _log_upstream_status_error(req.request_id, "Streaming dispatch", exc)
-            req.record_failure_fn(
-                req.dispatch_endpoint_id,
+            _log_upstream_status_error(prep.request_id, "Streaming dispatch", exc)
+            bind.record_dispatch_failure(
+                bind.dispatch_endpoint_id,
                 reason="messages_stream_exception",
                 detail=ledger.stream_error_operator,
                 exc=exc,
@@ -876,15 +823,15 @@ async def run_messages_stream_gen(
         ledger.stream_exception = exc
         ledger.stream_status_code = 503 if no_key else 429
         ledger.stream_error_message = scrub_error_for_user(
-            None, req.request_id, ledger.stream_status_code
+            None, prep.request_id, ledger.stream_status_code
         )
         ledger.stream_error_operator = operator_safe_error(exc)
         logger.warning(
-            f"[{req.request_id}] Streaming dispatch failed: "
+            f"[{prep.request_id}] Streaming dispatch failed: "
             + ("no API key configured" if no_key else "key pool exhausted")
         )
-        req.record_failure_fn(
-            req.dispatch_endpoint_id,
+        bind.record_dispatch_failure(
+            bind.dispatch_endpoint_id,
             reason="messages_stream_exception",
             detail=ledger.stream_error_operator,
             exc=exc,
@@ -903,15 +850,15 @@ async def run_messages_stream_gen(
             ledger.stream_exception = exc
             ledger.stream_status_code = 503 if declined else 429
             ledger.stream_error_message = scrub_error_for_user(
-                None, req.request_id, ledger.stream_status_code
+                None, prep.request_id, ledger.stream_status_code
             )
             ledger.stream_error_operator = operator_safe_error(exc)
             logger.warning(
-                f"[{req.request_id}] Streaming dispatch failed: "
+                f"[{prep.request_id}] Streaming dispatch failed: "
                 + ("its engine declined it" if declined else "upstream concurrency saturated")
             )
-            req.record_failure_fn(
-                req.dispatch_endpoint_id,
+            bind.record_dispatch_failure(
+                bind.dispatch_endpoint_id,
                 reason="messages_stream_exception",
                 detail=ledger.stream_error_operator,
                 exc=exc,
@@ -927,11 +874,11 @@ async def run_messages_stream_gen(
         ledger.stream_exception = exc
         ledger.stream_status_code = 400
         ledger.stream_error_message = unsupported_modality_refusal(
-            req.asked_model, exc.modalities, req.request_id
+            prep.asked_model, exc.modalities, prep.request_id
         ).message
         ledger.stream_error_operator = operator_safe_error(exc)
         logger.warning(
-            f"[{req.request_id}] Streaming dispatch refused: {ledger.stream_error_operator}"
+            f"[{prep.request_id}] Streaming dispatch refused: {ledger.stream_error_operator}"
         )
         yield _error_frame("invalid_request_error", ledger.stream_error_message)
     except (AllCircuitsOpenError, TargetUnavailableError) as exc:
@@ -940,12 +887,11 @@ async def run_messages_stream_gen(
         ledger.stream_status_code = 503
         refusal = req.build_unavailable_error()
         ledger.stream_error_message = refusal.message
-        if req.carry is not None and req.resolved is not None and not ledger.sent_frames:
-            assert handle.messages_stream is not None
-            handle.messages_stream.admission_error = refusal
+        if req.carry is not None and prep.resolved_reasoning is not None and not ledger.sent_frames:
+            handle.admission_error = refusal
         ledger.stream_error_operator = operator_safe_error(exc)
         logger.warning(
-            f"[{req.request_id}] Streaming dispatch unavailable: {ledger.stream_error_operator}"
+            f"[{prep.request_id}] Streaming dispatch unavailable: {ledger.stream_error_operator}"
         )
         yield _error_frame("overloaded_error", ledger.stream_error_message)
     except Exception as exc:
@@ -957,11 +903,11 @@ async def run_messages_stream_gen(
             ledger.stream_failed = True
             ledger.stream_exception = exc
             ledger.stream_status_code = 502
-            ledger.stream_error_message = scrub_error_for_user(exc, req.request_id, 502)
+            ledger.stream_error_message = scrub_error_for_user(exc, prep.request_id, 502)
             ledger.stream_error_operator = operator_safe_error(exc)
-            logger.exception(f"[{req.request_id}] Streaming dispatch failed")
-            req.record_failure_fn(
-                req.dispatch_endpoint_id,
+            logger.exception(f"[{prep.request_id}] Streaming dispatch failed")
+            bind.record_dispatch_failure(
+                bind.dispatch_endpoint_id,
                 reason="messages_stream_exception",
                 detail=ledger.stream_error_operator,
                 exc=exc,
@@ -980,15 +926,10 @@ async def run_messages_stream_gen(
         ledger.stream_status_code = 504 if timed_out else 499
         raise
     finally:
-        if req.owns_endpoint_lifecycle:
-            req.prefill_load.release(ledger.prefill_lease)
-            req.health_registry.end_dispatch(req.dispatch_claim)
+        if bind.owns_endpoint_lifecycle:
+            bind.prefill_load.release(ledger.prefill_lease)
+            bind.health_registry.end_dispatch(bind.dispatch_claim)
         if not spilled:
-            schedule_log_fn = (
-                getattr(req.host_module, "_schedule_log_store_task", hooks.schedule_log_fn)
-                if req.host_module is not None
-                else hooks.schedule_log_fn
-            )
             settle_messages_stream_finally(
                 req=req,
                 ledger=ledger,
@@ -996,34 +937,30 @@ async def run_messages_stream_gen(
                 upstream_dispatch=upstream_dispatch,
                 stream_cancelled=stream_cancelled,
                 ttft_ms=ttft_ms,
-                schedule_log_fn=schedule_log_fn,
             )
         drop_tracebacks([ledger.stream_exception])
 
-    if spilled and req.admission_spill is not None:
-        assert handle.messages_stream is not None
+    if spilled and bind.admission_spill is not None:
         assert req.serve_on_cloud_fn is not None
-        outcome = await req.serve_on_cloud_fn(req.admission_spill, handle.messages_stream)
+        outcome = await req.serve_on_cloud_fn(bind.admission_spill, handle)
         if hasattr(outcome, "frames") and hasattr(outcome, "aclose"):
             try:
                 async for frame in outcome.frames:
                     if getattr(outcome, "admission_error", None) is not None:
-                        handle.messages_stream.admission_error = outcome.admission_error
+                        handle.admission_error = outcome.admission_error
                     yield frame
             finally:
                 await outcome.aclose()
         elif hasattr(outcome, "error_type") and hasattr(outcome, "message"):
-            if req.resolved is not None:
-                handle.messages_stream.admission_error = outcome
+            if prep.resolved_reasoning is not None:
+                handle.admission_error = outcome
             yield _error_frame(outcome.error_type, outcome.message)
 
 
-async def _stream_outer_gen(handle: _MessagesStreamHandle) -> AsyncGenerator[bytes, None]:
+async def _stream_outer_gen(handle: MessagesStreamHandle) -> AsyncGenerator[bytes, None]:
     """Bind task ownership, iterate the inner stream state machine, and release stream lease."""
     handle.gen_started = True
-    ms = handle.messages_stream
-    if ms is not None:
-        ms.bind_current_task()
+    handle.bind_current_task()
     req = handle.req
     handle.req = None
     assert req is not None
@@ -1033,10 +970,8 @@ async def _stream_outer_gen(handle: _MessagesStreamHandle) -> AsyncGenerator[byt
             async for frame in inner_frames:
                 yield frame
     finally:
-        ms = handle.messages_stream
         handle.clear()
-        if ms is not None:
-            ms.release_stream_lease()
+        handle.release_stream_lease()
 
 
 def build_messages_stream(
@@ -1046,20 +981,22 @@ def build_messages_stream(
     stream_cls: type[Any],
 ) -> Any:
     """Create and hand off a :class:`MessagesStream` backed by the closure-free generator."""
-    handle = _MessagesStreamHandle(
+    prep = req.prepared
+    bind = req.binding
+    handle = MessagesStreamHandle(
         req=req,
-        owns_endpoint_lifecycle=req.owns_endpoint_lifecycle,
-        health_registry=req.health_registry,
-        dispatch_claim=req.dispatch_claim,
+        owns_endpoint_lifecycle=bind.owns_endpoint_lifecycle,
+        health_registry=bind.health_registry,
+        dispatch_claim=bind.dispatch_claim,
+        wait_for_admission=(
+            prep.resolved_reasoning is not None and bind.admission_spill is not None
+        ),
     )
     messages_stream = stream_cls(
         _stream_outer_gen(handle),
         headers=dict(SSE_RESPONSE_HEADERS),
         started=handle.is_started,
         release_unstarted=handle.release_unstarted,
-    )
-    handle.messages_stream_ref = weakref.ref(messages_stream)
-    messages_stream.wait_for_admission = (
-        req.resolved is not None and req.admission_spill is not None
+        handle=handle,
     )
     return execution.handoff(messages_stream)

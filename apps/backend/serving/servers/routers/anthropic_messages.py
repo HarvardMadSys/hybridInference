@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -39,13 +38,12 @@ from routing.routers import (
 )
 from serving import spend_ledger  # noqa: F401
 from serving.accounting import get_accounting_policy
-from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.adapters.anthropic_aliases import resolve_anthropic_alias  # noqa: F401
 from serving.adapters.anthropic_translator import (
     OPENAI_USAGE_SINK_KEY,  # noqa: F401
     has_unreadable_document,
     normalize_inline_system,
 )
-from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -64,8 +62,6 @@ from serving.batch.attempts import (
     observe_billing,  # noqa: F401
 )
 from serving.batch.targets import AdapterRequirement
-from serving.config.app_config import config_value, on_change
-from serving.config.batch_routes import batch_endpoint_scope  # noqa: F401
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -80,6 +76,7 @@ from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
+from serving.protocols.anthropic import token_count as _anthropic_token_count
 from serving.protocols.anthropic.accumulator import (
     _MAX_CONTENT_BLOCKS,  # noqa: F401
     _PROMPT_COUNTS,  # noqa: F401
@@ -106,11 +103,11 @@ from serving.protocols.anthropic.sse_parser import (
 )
 from serving.protocols.anthropic.token_count import (
     _ESTIMATE_CHAR_CAP,  # noqa: F401
-    COUNT_TOKENS_MAX_CHARS,
+    COUNT_TOKENS_MAX_CHARS,  # noqa: F401
     _bounded_text_tokens,  # noqa: F401
-    _count_request_tokens as _protocol_count_request_tokens,
+    _count_request_tokens,  # noqa: F401
     _estimate_request_input_tokens,  # noqa: F401
-    _shape_error,
+    _shape_error,  # noqa: F401
     _text_block_problem,  # noqa: F401
     _unreadable_document_message,
 )
@@ -143,7 +140,6 @@ from serving.servers.deps import (
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_refusal import unsupported_modality_refusal
-from serving.servers.sse import MAX_FRAME_CHARS
 from serving.servers.streaming_response import close_body
 from serving.servers.surface_http import (
     ClientDisconnectedError,
@@ -152,7 +148,10 @@ from serving.servers.surface_http import (
     timeout_probe,
 )
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
-from serving.surfaces.messages import preparation as _messages_preparation
+from serving.surfaces.messages import (
+    preparation as _messages_preparation,
+    streaming as _messages_streaming,
+)
 from serving.surfaces.messages.dispatch import (
     _CAPABILITY_GATE,  # noqa: F401
     _MESSAGES_RESPONSE_KEY,  # noqa: F401
@@ -181,10 +180,6 @@ from serving.surfaces.messages.models import (
     snapshot_locked_body,  # noqa: F401
 )
 from serving.surfaces.messages.preparation import (
-    _FORWARDED_HEADERS,  # noqa: F401
-    _REASONING_PARAMS,  # noqa: F401
-    _REROUTE_SETTING_KEY,  # noqa: F401
-    _TOOL_SAFETY_SIGNATURES,  # noqa: F401
     _extract_forwarded_headers,  # noqa: F401
     _is_reasoning_model,  # noqa: F401
     _is_tool_safety_check,
@@ -199,7 +194,7 @@ from serving.surfaces.messages.preparation import (
     _resolve,
     _small_reasoning_call,  # noqa: F401
     may_reroute_small_call,  # noqa: F401
-    prefill_inputs,
+    prefill_inputs,  # noqa: F401
     prepare_messages_request,
 )
 from serving.surfaces.messages.routewise_gate import (
@@ -233,9 +228,9 @@ from serving.surfaces.messages.settlement import (
 from serving.surfaces.messages.streaming import (
     SSE_RESPONSE_HEADERS,  # noqa: F401
     MessagesCloudSpillRunner,
+    MessagesStreamHandle,
     MessagesStreamLedger,  # noqa: F401
     MessagesStreamRequest,
-    MessagesStreamRuntimeHooks,  # noqa: F401
     build_dispatch_unavailable_error,
     build_messages_stream,
 )
@@ -245,7 +240,6 @@ from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
 from serving.utils.synthetic_probe import probe_marker_in
 from serving.utils.tokens import (
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,  # noqa: F401
     run_tokenization,
 )
@@ -266,66 +260,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-_SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
-_SMALL_MAXTOK_THRESHOLD = _messages_preparation._SMALL_MAXTOK_THRESHOLD
-_SMALL_MAXTOK_FLOOR = _messages_preparation._SMALL_MAXTOK_FLOOR
-
-# Streaming keepalive. Anthropic clients (e.g. Claude Code) drop a streaming
-# request after ~30s of silence, but slow upstream backends can take longer to
-# emit a first token. During idle gaps the stream emits an SSE comment heartbeat
-# every _KEEPALIVE_INTERVAL seconds to keep the connection alive, giving the
-# upstream a bounded number of seconds to produce the next FORWARDED frame before
-# we give up. _STREAM_SENTINEL marks end-of-upstream on the internal queue.
-#
-# Two ceilings, not one, because the two waits are not the same budget. Before
-# the first forwarded frame the upstream is prefilling, and prefill is
-# legitimately slow -- a full 1M-token prompt measures 138s on the local sglang
-# replicas -- so _MAX_FIRST_FRAME_IDLE stays at the historical 300s. After the
-# first frame the upstream is decoding, and _MAX_STREAM_IDLE applies instead.
-# Both are re-read whenever the configuration changes (_load_stream_limits).
-#
-# The idle timer only resets on a frame the adapter actually yields, but a
-# provider can be actively streaming while producing no forwardable frame for a
-# while -- e.g. GLM/Qwen processors buffer a whole XML tool call before emitting
-# it, and a large tool call (a big Write) can buffer for a minute-plus. A 60s
-# ceiling false-aborts those healthy generations, so the ceiling is generous and
-# env-tunable. The client still gets a heartbeat every _KEEPALIVE_INTERVAL, so a
-# higher ceiling only delays detection of a genuinely dead upstream.
-#
-# 240s rather than the 300s it used to be, because 300s is also the deployment
-# proxy's byte-anchored read timeout: the two clocks expired together, so this
-# surface never got an early warning and the two failures were indistinguishable
-# after the fact. The three now fire in order -- the adapter's byte-level
-# detector at 180s (STREAM_IDLE_TIMEOUT_SECONDS, and the only one that sees a
-# stall on a still-open connection), this frame-level ceiling at 240s, the proxy
-# at 300s -- so whichever layer actually lost the upstream is the one that says so.
-_KEEPALIVE_INTERVAL = 15
-_MAX_STREAM_IDLE = 240
-_MAX_FIRST_FRAME_IDLE = 300
-
-
-def _load_stream_limits() -> None:
-    """Read ``STREAM_MAX_IDLE_S`` and ``STREAM_MAX_FIRST_FRAME_IDLE_S``."""
-    global _MAX_STREAM_IDLE, _MAX_FIRST_FRAME_IDLE
-    try:
-        max_stream_idle = int(config_value("STREAM_MAX_IDLE_S", "240") or "")
-    except (TypeError, ValueError):
-        max_stream_idle = 240
-    try:
-        max_first_frame_idle = int(config_value("STREAM_MAX_FIRST_FRAME_IDLE_S", "300") or "")
-    except (TypeError, ValueError):
-        max_first_frame_idle = 300
-    _MAX_STREAM_IDLE = max_stream_idle
-    # An operator who raised STREAM_MAX_IDLE_S did so to stop a slow model being
-    # cut off, and before the split that value covered prefill too. Never give
-    # them less head room for the first frame than they asked for overall.
-    _MAX_FIRST_FRAME_IDLE = max(max_first_frame_idle, max_stream_idle)
-
-
-_load_stream_limits()
-on_change(_load_stream_limits)
-_STREAM_SENTINEL: Any = object()
 
 
 # --- Anthropic-format error envelope ---------------------------------------
@@ -832,13 +766,11 @@ class MessagesStream:
 
     __slots__ = (
         "__weakref__",
+        "_handle",
         "_release_unstarted",
         "_started",
-        "_stream_lease",
-        "admission_error",
         "frames",
         "headers",
-        "wait_for_admission",
     )
 
     def __init__(
@@ -848,75 +780,72 @@ class MessagesStream:
         headers: dict[str, str],
         started: Callable[[], bool],
         release_unstarted: Callable[[], None],
+        handle: MessagesStreamHandle | None = None,
     ) -> None:
-        """Hold *frames* and how to release what an unstarted stream holds."""
-        self.wait_for_admission = False
-        self.admission_error: MessagesError | None = None
+        """Hold *frames* and delegate bundle-lease lifecycle to *handle*."""
+        self._handle = handle if handle is not None else MessagesStreamHandle()
         self.frames = frames
         self.headers = headers
         self._started = started
         self._release_unstarted = release_unstarted
-        self._stream_lease: Any | None = None
+
+    @property
+    def wait_for_admission(self) -> bool:
+        """Return whether HTTP status should wait for local admission before 200."""
+        return self._handle.wait_for_admission
+
+    @wait_for_admission.setter
+    def wait_for_admission(self, value: bool) -> None:
+        self._handle.wait_for_admission = value
+
+    @property
+    def admission_error(self) -> MessagesError | None:
+        """Return any pre-frame admission/spill error surfaced before HTTP 200."""
+        return self._handle.admission_error
+
+    @admission_error.setter
+    def admission_error(self, value: MessagesError | None) -> None:
+        self._handle.admission_error = value
+
+    @property
+    def _stream_lease(self) -> Any | None:
+        return self._handle._stream_lease
+
+    @_stream_lease.setter
+    def _stream_lease(self, owner: Any | None) -> None:
+        self._handle._stream_lease = owner
 
     def bind_stream_lease(self, owner: Any) -> None:
-        """Attach the handed-off stream lease owner to this stream."""
-        self._stream_lease = owner
+        """Attach the handed-off stream lease owner to the shared stream handle."""
+        self._handle.bind_stream_lease(owner)
 
     def bind_current_task(self) -> None:
         """Record the task iterating this stream on its handed-off bundle lease."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            bind = getattr(owner, "bind_current_task", None)
-            if callable(bind):
-                bind()
+        self._handle.bind_current_task()
 
     def wrap_upstream(self, upstream: Any) -> Any:
         """Wrap *upstream* with the handed-off bundle lease when active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            wrap = getattr(owner, "wrap_stream", None)
-            if callable(wrap):
-                return wrap(upstream)
-        return upstream
+        return self._handle.wrap_upstream(upstream)
 
     def shutdown_force_close_event(self) -> asyncio.Event | None:
         """Return the handed-off lease's Stage-3 shutdown force-close event, if active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "shutdown_force_close_event", None)
-            if callable(fn):
-                ev = fn()
-                return ev if isinstance(ev, asyncio.Event) else None
-        return None
+        return self._handle.shutdown_force_close_event()
 
     def enter_reader_close(self) -> None:
         """Notify the handed-off stream lease that cancelled reader teardown is active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "enter_reader_close", None)
-            if callable(fn):
-                fn()
+        self._handle.enter_reader_close()
 
     def exit_reader_close(self) -> None:
         """Notify the handed-off stream lease that cancelled reader teardown finished."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "exit_reader_close", None)
-            if callable(fn):
-                fn()
+        self._handle.exit_reader_close()
 
     def release_stream_lease(self) -> None:
         """Idempotently release the handed-off stream lease owner."""
-        owner = getattr(self, "_stream_lease", None)
-        self._stream_lease = None
-        if owner is not None:
-            owner.release()
+        self._handle.release_stream_lease()
 
     def fork_spill_execution(self) -> BoundRequestExecution:
         """Fork a same-bundle child execution for Nimbus cloud spillover before release."""
-        if self._stream_lease is None:
-            raise RuntimeError("Cannot fork spillover execution without an active stream lease")
-        return self._stream_lease.fork_child_execution()
+        return self._handle.fork_spill_execution()
 
     def release_if_unstarted(self) -> None:
         """Release the claim of a stream that never started; leave a started one alone.
@@ -1220,14 +1149,14 @@ async def _execute_messages_entry(
         return _messages_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
     except InvalidReasoning as exc:
-        return _messages_error(400, f"invalid_reasoning: {exc}")
+        return _messages_error(400, exc.messages_detail)
 
     if intent.is_explicit:
         # The fast model for tiny requests need not implement these controls.
@@ -1288,7 +1217,7 @@ async def _execute_messages_entry(
 
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prompt_messages, prompt_tools = prefill_inputs(body)
+        prompt_messages, prompt_tools = _messages_preparation.prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
@@ -1311,7 +1240,7 @@ async def _execute_messages_entry(
             )
             del prompt_messages, prompt_tools, features
         except ReasoningRefusal as exc:
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         except AutoModelUnavailable as exc:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -1330,7 +1259,7 @@ async def _execute_messages_entry(
                 prompt=body.get("messages") or "",
             )
             if exc.reasoning is not None:
-                return _messages_error(exc.status_code, f"{exc.reasoning.code}: {exc.reasoning}")
+                return _messages_error(exc.status_code, exc.reasoning.messages_detail)
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
@@ -1340,7 +1269,7 @@ async def _execute_messages_entry(
             model_id,
             router_exec=router_exec,
             app_services=services.app_services,
-            alias_normalizer=resolve_anthropic_alias,
+            alias_normalizer=_messages_preparation.resolve_anthropic_alias,
         )
 
     async with execution:
@@ -1392,7 +1321,6 @@ async def _execute_messages_bound(
     log_store = services.log_store
     op_store = services.op_store
     completions_logger = services.completions_logger
-    this_module = sys.modules[__name__]
 
     prepared_outcome = await prepare_messages_request(
         execution,
@@ -1410,25 +1338,18 @@ async def _execute_messages_bound(
         error_factory=_messages_error,
         log_rejection_fn=_log_rejection,
         copy_body=_copy_of,
-        host_module=this_module,
     )
     if not isinstance(prepared_outcome, tuple):
         return prepared_outcome
     prepared, _route, adapter = prepared_outcome
-    effective_router_exec = execution.effective_router_exec
 
     canonical = prepared.canonical
     resolved = prepared.resolved_reasoning
-    served_model_id = prepared.served_model_id
-    request_payload_for_log = prepared.request_payload_for_log
-    messages_for_log = prepared.messages_for_log
-    params_for_log = prepared.params_for_log
     declared_session = prepared.declared_session
     forwarded_headers = prepared.forwarded_headers
     asked_model = prepared.asked_model
     is_synthetic_probe = prepared.is_synthetic_probe
     reroute_info = prepared.reroute_info
-    all_served_names = prepared.all_served_names
 
     dispatch_outcome = bind_messages_dispatch(
         execution,
@@ -1443,9 +1364,7 @@ async def _execute_messages_bound(
         carry=carry,
         auto_selection=auto_selection,
         affinity_key=affinity_key,
-        prefill_inputs_fn=prefill_inputs,
         copy_body=_copy_of,
-        max_frame_chars=MAX_FRAME_CHARS,
     )
     if isinstance(dispatch_outcome, RouteWiseGateRefusal):
         if dispatch_outcome.rejection_error_code is not None and carry is None:
@@ -1462,21 +1381,17 @@ async def _execute_messages_bound(
         return _messages_error(dispatch_outcome.status, dispatch_outcome.detail)
 
     dispatch_binding = dispatch_outcome
-    adapter = dispatch_binding.adapter
-    dispatcher = dispatch_binding.dispatcher
     dispatch_body = dispatch_binding.dispatch_body
     dispatch_endpoint_id = dispatch_binding.dispatch_endpoint_id
     dispatch_target = dispatch_binding.dispatch_target
     dispatch_claim = dispatch_binding.dispatch_claim
     owns_endpoint_lifecycle = dispatch_binding.owns_endpoint_lifecycle
-    observation_router = dispatch_binding.observation_router
     health_registry = dispatch_binding.health_registry
     prefill_load = dispatch_binding.prefill_load
     admission_spill = dispatch_binding.admission_spill
     admission_terms = dispatch_binding.admission_terms
     nimbus = dispatch_binding.nimbus
     offload_reason = dispatch_binding.offload_reason
-    locked_body = dispatch_binding.locked_body
     lowered_effort = dispatch_binding.lowered_effort
 
     metadata = {
@@ -1544,49 +1459,27 @@ async def _execute_messages_bound(
     metadata.update(ledger_attribution(user_ctx, started_at=start))
 
     settlement = MessagesSettlementContext(
-        request_id=request_id,
-        canonical=canonical,
-        served_model_id=served_model_id,
-        start=start,
+        prepared=prepared,
+        binding=dispatch_binding,
         metadata=metadata,
-        params_for_log=params_for_log,
-        messages_for_log=messages_for_log,
-        request_payload_for_log=request_payload_for_log,
-        adapter=adapter,
-        effective_router_exec=effective_router_exec,
-        router_dispatched=dispatcher is not None,
-        observation_router=observation_router,
-        is_synthetic_probe=is_synthetic_probe,
         is_shadow=ctx.shadow is not None,
         log_store=log_store,
         op_store=op_store,
         user_id=user_ctx.get("user_id"),
         completions_logger=completions_logger,
-        host_module=this_module,
     )
     spill_runner = (
         MessagesCloudSpillRunner(
-            canonical=canonical,
+            prepared=prepared,
+            binding=dispatch_binding,
             model_id=model_id,
-            served_model_id=served_model_id,
-            request_id=request_id,
-            start=start,
-            nimbus=nimbus,
-            locked_body=locked_body,
-            request_payload_for_log=request_payload_for_log,
-            messages_for_log=messages_for_log,
-            params_for_log=params_for_log,
             metadata=metadata,
             auto_selection=auto_selection,
-            reroute_info=reroute_info,
             carry=carry,
             ctx=ctx,
             services=services,
             constraints=constraints,
-            intent=intent,
             execute_fn=execute_messages,
-            settlement=settlement,
-            copy_body=_copy_of,
         )
         if admission_spill is not None
         else None
@@ -1594,22 +1487,15 @@ async def _execute_messages_bound(
 
     is_streaming = bool(body.get("stream"))
     if is_streaming:
-        stream_req = MessagesStreamRequest.from_binding(
-            dispatch_binding,
-            request_id=request_id,
-            start=start,
-            canonical=canonical,
-            asked_model=asked_model,
-            forwarded_headers=forwarded_headers,
+        stream_req = MessagesStreamRequest(
+            prepared=prepared,
+            binding=dispatch_binding,
             auto_selection=auto_selection,
-            all_served_names=all_served_names,
-            resolved=resolved,
             carry=carry,
             timeout_probe=ctx.timeout_probe,
             settlement=settlement,
             error_factory=_messages_error,
             serve_on_cloud_fn=spill_runner,
-            host_module=this_module,
         )
         return build_messages_stream(
             stream_req,
@@ -1622,7 +1508,7 @@ async def _execute_messages_bound(
     # kept out of the response the client receives.
     request_usage: dict[str, Any] = {}
     # Marked when the request leaves the gateway, for billing a cancellation.
-    dispatch = DispatchRecord()
+    dispatch = _messages_streaming.DispatchRecord()
 
     try:
         ns_ctx_entries: dict[str, Any] = {
@@ -1867,7 +1753,7 @@ async def anthropic_count_tokens(
         return _anthropic_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _anthropic_error(400, shape_error)
 
@@ -1896,7 +1782,7 @@ async def anthropic_count_tokens(
                 model_id,
                 router_exec=router_exec,
                 app_services=app_services,
-                alias_normalizer=resolve_anthropic_alias,
+                alias_normalizer=_messages_preparation.resolve_anthropic_alias,
             ) as count_execution:
                 _canonical, route, _adapter = await _resolve(
                     model_id,
@@ -1906,7 +1792,6 @@ async def anthropic_count_tokens(
                     for_dispatch=False,
                     effective_required_role=count_execution.effective_required_role,
                     execution=count_execution,
-                    host_module=sys.modules[__name__],
                 )
                 # /v1/messages refuses this body on every route of the model, so no
                 # count of it would be right. A native route reads the document.
@@ -1920,21 +1805,12 @@ async def anthropic_count_tokens(
         return _anthropic_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
 
     try:
-        input_tokens = await run_tokenization(_count_request_tokens, body)
+        input_tokens = await run_tokenization(_anthropic_token_count._count_request_tokens, body)
     except Exception:
         logger.exception("count_tokens estimation failed")
         return _anthropic_error(500, "Failed to count tokens")
 
     return JSONResponse(content={"input_tokens": int(input_tokens)})
-
-
-def _count_request_tokens(body: dict[str, Any]) -> int:
-    """Delegate ``count_tokens`` estimation while honouring router-level monkeypatches."""
-    return _protocol_count_request_tokens(
-        body,
-        estimate_bounded=estimate_prompt_tokens_bounded,
-        max_chars=COUNT_TOKENS_MAX_CHARS,
-    )
 
 
 def _ledger_value(user_ctx: dict[str, Any], name: str) -> Any:

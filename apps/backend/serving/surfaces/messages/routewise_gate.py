@@ -36,7 +36,7 @@ from serving.adapters.reasoning_effort import (
 )
 from serving.batch.admission import MAX_JSON_DEPTH
 from serving.config.app_config import config_value
-from serving.exceptions import safe_detail_text
+from serving.exceptions import safe_detail_text, scrub_error_for_user
 from serving.model_effort_capabilities import model_effort_domain
 from serving.pricing import require_source_pricing
 from serving.utils.logging import get_logger
@@ -543,7 +543,8 @@ def validate_and_narrow_for_routewise(
     except HTTPException as exc:
         return _refused_plan(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
     except ValueError as exc:
-        return _refused_plan(400, str(exc))
+        logger.warning(f"[{request_id}] RouteWise pricing validation failed: {exc}")
+        return _refused_plan(400, scrub_error_for_user(exc, request_id, 400))
 
     final_scope = narrowed_scope if narrowed else base_scope
 

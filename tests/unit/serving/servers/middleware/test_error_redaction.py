@@ -783,15 +783,28 @@ _RESPONSE_BUILDERS = {
     "_anthropic_error",
     "_build_error_response",
     "_error",
+    "_messages_error",
+    "MessagesError",
+    "RouteWiseGateRefusal",
+    "_refused_plan",
 }
 _QUALIFIED_BUILDERS = {("internal_auth", "error"), ("quota", "exceeded_payload")}
 
-#: Builders where only some arguments become the response body. A
-#: ``JSONResponse``'s body is its ``content`` -- first positional per Starlette's
-#: signature, or the keyword -- and nothing else: ``headers=`` is not prose a
-#: client renders, and ``status_code=`` is a number. Any builder not listed here
-#: is checked on every argument.
-_BODY_ARGS = {"JSONResponse": ("content",)}
+#: Builders where only some arguments become the response body:
+#: ``(positional_indices, keyword_names)``. A ``JSONResponse``'s body is its
+#: ``content`` (first positional or keyword), while Messages error/refusal
+#: builders take ``status`` first and ``message``/``detail`` second (or by
+#: keyword) alongside metadata keywords (``headers``, ``queued``,
+#: ``upstream_status``, ``only_refused``, ``rejection_error_code``). Any
+#: builder not listed here is checked on every argument.
+_BODY_ARGS: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {
+    "JSONResponse": ((0,), ("content",)),
+    "_anthropic_error": ((1,), ("message",)),
+    "_messages_error": ((1,), ("message",)),
+    "MessagesError": ((1,), ("message",)),
+    "RouteWiseGateRefusal": ((1,), ("detail",)),
+    "_refused_plan": ((1,), ("detail",)),
+}
 
 #: Attributes of an exception that carry a *typed value* rather than message
 #: text, and so may be rendered into a client-facing string. Deny by default:
@@ -902,14 +915,13 @@ def _builder_leak(node: ast.Call) -> bool:
     else:
         return False
 
-    body_args = _BODY_ARGS.get(name)
-    if body_args is None:
+    body_spec = _BODY_ARGS.get(name)
+    if body_spec is None:
         checked = [*node.args, *(kw.value for kw in node.keywords)]
     else:
-        # Starlette puts ``content`` first, so a positional call is the body
-        # too; every other argument of such a builder is metadata.
-        checked = list(node.args[:1])
-        checked += [kw.value for kw in node.keywords if kw.arg in body_args]
+        pos_indices, kw_names = body_spec
+        checked = [node.args[idx] for idx in pos_indices if idx < len(node.args)]
+        checked += [kw.value for kw in node.keywords if kw.arg in kw_names]
     return any(_exception_derived(arg) for arg in checked)
 
 
@@ -985,6 +997,14 @@ def test_no_public_response_builder_is_handed_exception_text() -> None:
         'JSONResponse(content={"message": str(exc)})',
         'JSONResponse({"message": str(exc)}, status_code=500)',
         "_build_error_response(str(exc.errors()))",
+        # Surface-level Messages error and RouteWise gate refusal builders.
+        "_messages_error(400, str(exc))",
+        '_messages_error(502, message=f"upstream failed: {exc}")',
+        'MessagesError(status=502, message=str(exc), error_type="api_error")',
+        "RouteWiseGateRefusal(400, str(exc))",
+        'RouteWiseGateRefusal(status=400, detail=f"bad pricing: {exc}")',
+        "_refused_plan(400, str(exc))",
+        '_refused_plan(400, detail=f"bad pricing: {exc}")',
     ],
 )
 def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
@@ -1000,8 +1020,12 @@ def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
         'JSONResponse(content={"message": f"Account is {exc.status}"})',
         # Redacted at the raise site: the prescribed fix, which must stay legal.
         "HTTPException(429, scrub_error_for_user(exc, request_id, 429))",
+        "_messages_error(exc.status_code, scrub_error_for_user(exc, request_id, 502), queued=model_queued_cause(exc))",
+        "_refused_plan(exc.status_code, safe_detail_text(exc.detail, exc.status_code))",
         # A non-body argument of a body-only builder.
         "JSONResponse(content={}, headers=str(exc.headers))",
+        '_messages_error(429, "Rate limited", headers={"retry-after": str(exc.status)})',
+        '_refused_plan(400, "Bad request", rejection_error_code=str(exc.status))',
         # Server-side logging, which this change deliberately keeps intact.
         'logger.warning("http_error", extra={"detail": str(exc)})',
     ],

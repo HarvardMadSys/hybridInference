@@ -11,7 +11,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from serving.adapters.anthropic_translator import OPENAI_USAGE_SINK_KEY, ROUTING_SINK_KEY
+from serving.protocols.reasoning import ReasoningIntent
 from serving.surfaces.messages import settlement
+from serving.surfaces.messages.dispatch import MessagesDispatchBinding
+from serving.surfaces.messages.models import PreparedMessagesRequest
 from serving.surfaces.messages.settlement import (
     MessagesSettlementContext,
     _error_frame,
@@ -40,8 +43,13 @@ def _collect_freevars(source_path: Path) -> dict[str, tuple[str, ...]]:
     return found
 
 
-def test_settlement_module_is_closure_free() -> None:
-    freevars = _collect_freevars(Path(settlement.__file__))
+def test_settlement_module_is_closure_free_and_has_no_reverse_host_callbacks() -> None:
+    source_path = Path(settlement.__file__)
+    text = source_path.read_text(encoding="utf-8")
+    assert "host_module" not in text
+    assert "sys.modules" not in text
+
+    freevars = _collect_freevars(source_path)
     offenders = {k: v for k, v in freevars.items() if not k.endswith(".<dictcomp>")}
     assert offenders == {}
 
@@ -105,7 +113,7 @@ def test_schedule_log_store_task_preserves_three_state_cache_and_charges(monkeyp
     assert len(charges) == 1
 
 
-def test_resolve_routing_and_unary_failure_respect_host_module_monkeypatch(monkeypatch) -> None:
+def test_resolve_routing_and_unary_failure_compose_prepared_and_binding(monkeypatch) -> None:
     adapter = SimpleNamespace(
         config=SimpleNamespace(
             id="m1",
@@ -137,34 +145,81 @@ def test_resolve_routing_and_unary_failure_respect_host_module_monkeypatch(monke
 
     captured_rows: list[dict[str, Any]] = []
     observations: list[dict[str, Any]] = []
-    host_mod = SimpleNamespace(
-        _schedule_log_store_task=lambda **kw: captured_rows.append(kw),
+    monkeypatch.setattr(
+        settlement,
+        "_schedule_log_store_task",
+        lambda **kw: captured_rows.append(kw),
     )
     comp_logger = SimpleNamespace(
         record_routing_observation=lambda rw, canon, routing, **kw: observations.append(kw)
     )
     rw_router = MagicMock()
 
-    ctx = MessagesSettlementContext(
+    prepared = PreparedMessagesRequest(
         request_id="req-err",
-        canonical="m1",
-        served_model_id="m1",
         start=time.time() - 0.05,
-        metadata={"surface": "anthropic_messages"},
-        params_for_log={"surface": "anthropic_messages"},
-        messages_for_log=[{"role": "user", "content": "hi"}],
+        asked_model="m1",
+        asked_model_for_gate="m1",
+        canonical="m1",
+        route_model="m1",
+        served_model_id="m1",
+        intent=ReasoningIntent(),
+        resolved_reasoning=None,
+        reasoning_scope=None,
+        declared_session=None,
+        forwarded_headers={},
         request_payload_for_log={"model": "m1", "messages": [{"role": "user", "content": "hi"}]},
-        adapter=adapter,
-        effective_router_exec=router_exec,
-        router_dispatched=True,
-        observation_router=rw_router,
+        messages_for_log=[{"role": "user", "content": "hi"}],
+        params_for_log={"surface": "anthropic_messages"},
+        foreign_thinking_stripped=False,
         is_synthetic_probe=False,
+        caller_role_for_gate="free",
+        model_role_exempt=False,
+        reroute_info=None,
+        all_served_names=frozenset(),
+        orig_reasoning_effort=None,
+        had_reasoning_effort=False,
+    )
+    binding = MessagesDispatchBinding(
+        execution=SimpleNamespace(effective_router_exec=router_exec),  # type: ignore[arg-type]
+        adapter=adapter,
+        dispatcher=object(),  # type: ignore[arg-type]
+        dispatch_body={"model": "m1"},
+        dispatch_endpoint_id="m1:local",
+        dispatch_target=adapter,
+        dispatch_claim=None,
+        owns_endpoint_lifecycle=False,
+        observation_router=rw_router,
+        health_registry=MagicMock(),
+        prefill_load=MagicMock(),
+        prefill_tokens=8,
+        prefill_messages=[{"role": "user", "content": "hi"}],
+        prefill_tools=None,
+        prefill_affinity="_anon",
+        prefill_fingerprint="fp-1",
+        prefill_anchor=None,
+        schedules_by_priority=False,
+        admission_spill=None,
+        admission_terms={},
+        security_gate=None,
+        caller_role_for_gate="free",
+        model_role_exempt=False,
+        gate_model_id="m1",
+        is_shadow_dispatch=False,
+        nimbus=None,
+        offload_reason=None,
+        locked_body=None,
+        lowered_effort=None,
+    )
+    ctx = MessagesSettlementContext(
+        prepared=prepared,
+        binding=binding,
+        metadata={"surface": "anthropic_messages"},
         is_shadow=False,
         log_store=object(),
         op_store=object(),
         user_id="u-1",
         completions_logger=comp_logger,
-        host_module=host_mod,
     )
 
     err = RuntimeError("boom")
@@ -182,8 +237,7 @@ def test_resolve_routing_and_unary_failure_respect_host_module_monkeypatch(monke
     assert len(observations) == 1
     assert observations[0]["success"] is False
 
-    # Direct function call also works standalone
-    direct_rows: list[dict[str, Any]] = []
+    captured_rows.clear()
     log_and_observe_unary_failure(
         err,
         status_code=503,
@@ -207,11 +261,10 @@ def test_resolve_routing_and_unary_failure_respect_host_module_monkeypatch(monke
         request_payload_for_log=None,
         served_model_id="m1",
         observe=False,
-        schedule_log_fn=lambda **kw: direct_rows.append(kw),
     )
-    assert len(direct_rows) == 1
-    assert direct_rows[0]["provider"] == "router"
-    assert "endpoint_id" not in direct_rows[0]["metadata"]
+    assert len(captured_rows) == 1
+    assert captured_rows[0]["provider"] == "router"
+    assert "endpoint_id" not in captured_rows[0]["metadata"]
 
 
 def test_finalize_cancelled_message_and_routewise_observation(monkeypatch) -> None:
@@ -221,6 +274,11 @@ def test_finalize_cancelled_message_and_routewise_observation(monkeypatch) -> No
         settlement.spend_ledger,
         "charge",
         lambda op_store, user_id, usage, pricing, **kw: charged.append(usage),
+    )
+    monkeypatch.setattr(
+        settlement,
+        "_schedule_log_store_task",
+        lambda **kw: logged.append(kw),
     )
     adapter = SimpleNamespace(
         config=SimpleNamespace(provider="anthropic", pricing={"prompt": "3", "completion": "15"})
@@ -239,7 +297,7 @@ def test_finalize_cancelled_message_and_routewise_observation(monkeypatch) -> No
         log_store=object(),
         op_store=object(),
         user_id="u-2",
-        schedule_log_fn=lambda **kw: logged.append(kw),
+        completions_logger=SimpleNamespace(schedule_log=lambda *_: None),
     )
     assert len(charged) == 1
     assert charged[0]["prompt_tokens"] > 0
