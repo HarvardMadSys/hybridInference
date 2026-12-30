@@ -771,6 +771,21 @@ async def test_equivalence_400_validation_and_malformed_json(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("file_id", [None, "file-private"])
+async def test_equivalence_file_in_tool_result(monkeypatch: pytest.MonkeyPatch, file_id) -> None:
+    file = {"type": "file", "file": {"file_data": "data:,hello", "file_id": file_id}}
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": [file]}
+    fast_resp, native_resp = await _run_dual(
+        monkeypatch,
+        *_build_app_pair(),
+        headers={"Authorization": f"Bearer {_VALID_KEY}"},
+        json_body={"model": "demo-model", "messages": [{"role": "user", "content": [result]}]},
+    )
+    _assert_equivalent(fast_resp, native_resp)
+    assert fast_resp.status_code == (200 if file_id is None else 400)
+
+
+@pytest.mark.asyncio
 async def test_equivalence_401_403_auth_revoked_x_api_key_and_model_denial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
