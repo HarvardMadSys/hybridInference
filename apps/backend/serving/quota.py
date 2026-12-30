@@ -1,7 +1,7 @@
 """The account's cost quotas, in one place, for every door into inference.
 
 There are two now. A user's API key comes through ``verify_api_key``; a cloud
-agent's inference grant comes through ``model_auth``. Both spend the same
+agent's inference grant comes through ``grant_auth``. Both spend the same
 account's money against the same limit, so both must answer identically when it
 runs out — a client that could tell which door it came through would be reading
 a difference that is not supposed to exist.

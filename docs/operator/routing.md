@@ -65,7 +65,9 @@ The `fixed` router narrows a model's routes in this order:
    administrator enables such a route. `routewise` and `nimbus` models answer
    the same way. Inside a dispatch scope (a pool, a batch item's range, an exact
    dispatch) it's `AllCircuitsOpenError` instead, so the caller can look
-   elsewhere.
+   elsewhere. On `/v1/messages`, a `fixed` model's Anthropic-format route that
+   doesn't declare the media still gets the request when no other route can take
+   it, because it forwards the media.
 3. An administrator's `X-Route-Pin: <provider-or-endpoint-id>` on
    `/v1/chat/completions` selects that route with no fallback; a pin that
    matches nothing raises `ProviderPinError`.

@@ -784,7 +784,9 @@ _CLOSE_ATTEMPT_SQL = """
 """
 
 # What the open items of a batch in each of these statuses become when it
-# settles: the item status, and the error recorded (None keeps the item's own).
+# settles: the item status, and the error recorded. It replaces the one an item
+# keeps from an attempt before the retry it waited for, which is not why the item
+# ended; a cancelled item has none, and its export line says it was cancelled.
 _ITEM_VERDICTS: dict[str, tuple[str, dict[str, str] | None]] = {
     "cancelling": ("cancelled", None),
     "failed": (
@@ -812,7 +814,7 @@ _EXPIRED_RUNNING_SQL = """
 # longer be claimed from, nothing would ever pick those up again.
 _SETTLE_ITEMS_SQL = """
     UPDATE batch_items
-    SET status = $2, error = COALESCE($3::jsonb, error), completed_at = now(),
+    SET status = $2, error = $3::jsonb, completed_at = now(),
         next_attempt_at = NULL, lease_expires_at = NULL
     WHERE batch_id = $1
       AND (status = 'queued' OR (status = 'running' AND lease_expires_at <= now()))
@@ -3043,12 +3045,14 @@ class BatchStore:
         already running finish normally.
 
         Returns:
-            True when the batch was failed, False when absent or in another
-            status (a cancel in progress wins, and so does sealing).
+            True when the batch was failed, False when absent, being deleted or
+            in another status (a cancel in progress wins, and so does sealing).
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT status, phase FROM batch_jobs WHERE id = $1 FOR NO KEY UPDATE", batch_id
+                "SELECT status, phase FROM batch_jobs "
+                "WHERE id = $1 AND delete_requested_at IS NULL FOR NO KEY UPDATE",
+                batch_id,
             )
             if row is None or row["status"] not in ("validating", "in_progress"):
                 return False
@@ -4191,13 +4195,16 @@ class BatchStore:
 
         Must run inside the caller's transaction, holding the batch row's lock.
         A batch still validating is never touched here: its items are staged,
-        not open, and its validator decides.
+        not open, and its validator decides. Nor is one being deleted: nothing
+        reads it again, and its owner is not told of its end.
 
         Returns:
             The final status the batch moved to, or None when it did not move.
         """
         phase_row = await conn.fetchrow(
-            "SELECT phase, schema_version FROM batch_jobs WHERE id = $1", batch_id
+            "SELECT phase, schema_version FROM batch_jobs "
+            "WHERE id = $1 AND delete_requested_at IS NULL",
+            batch_id,
         )
         if phase_row is None or phase_row["phase"] != PHASE_RUNNABLE:
             return None

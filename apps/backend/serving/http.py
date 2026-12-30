@@ -433,8 +433,10 @@ def _may_be_an_error(answer: Any) -> bool:
 async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None) -> Any:
     """Decode a body read with :func:`read_body` as ``resp.json()`` would have.
 
-    The same content-type check (an ``aiohttp.ContentTypeError`` for anything
-    but JSON), ``None`` for an empty body, and the declared charset. A large
+    The same content-type check, ``None`` for an empty body, and the declared
+    charset. Anything but JSON is an ``aiohttp.ContentTypeError``, with status
+    502 rather than the 2xx it arrived with: whoever reads an error's status
+    must see an upstream fault, as for a refused redirect. A large
     body is decoded with :func:`loads_yielding`, so the event loop keeps
     running while it is.
 
@@ -447,8 +449,10 @@ async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None
         raise aiohttp.ContentTypeError(
             resp.request_info,
             resp.history,
-            status=resp.status,
-            message=f"Attempt to decode JSON with unexpected mimetype: {content_type}",
+            status=502,
+            message=(
+                f"upstream answered HTTP {resp.status} with unexpected mimetype: {content_type}"
+            ),
             headers=resp.headers,
         )
     stripped = body.strip()

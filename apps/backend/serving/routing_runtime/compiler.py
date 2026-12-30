@@ -36,6 +36,7 @@ from .bundle import (
     close_exclusive_adapter,
 )
 from .credentials import (
+    ProviderKeyRows,
     ResolvedCredentials,
     adapter_sends_no_key,
     load_unsynced_provider,
@@ -413,6 +414,7 @@ class _CompileContext:
     adapter_factory: Callable[[str, dict[str, Any]], Any]
     load_provider_fn: Callable[[Any, str], Awaitable[None]]
     resolve_credentials_fn: Callable[..., Awaitable[ResolvedCredentials]]
+    key_rows: dict[str, ProviderKeyRows] = field(default_factory=dict)
     newly_created: list[tuple[Any, str]] = field(default_factory=list)
     unresolved: list[tuple[str, Any]] = field(default_factory=list)
     staged_creds: list[ResolvedCredentials] = field(default_factory=list)
@@ -682,6 +684,7 @@ async def _compile_runtime_candidate_entries(
                     api_key_id=args["api_key_id"],
                     restoring=not route_strict,
                     bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                    key_rows=ctx.key_rows,
                 )
             except (RoutingValidationError, RoutingBadRequestError):
                 prior = ctx.live_by_route.get(cand_rid) if not route_strict else None
@@ -913,6 +916,7 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
                     api_key_id=row.get("api_key_id"),
                     restoring=not route_strict,
                     bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                    key_rows=ctx.key_rows,
                 )
             except (RoutingValidationError, RoutingBadRequestError):
                 prior = ctx.live_by_route.get(route_id) if not route_strict else None
@@ -1059,6 +1063,7 @@ async def _compile_nimbus_engine_entries(
                 restoring=not ctx.strict,
                 nimbus_keyless=True,
                 bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                key_rows=ctx.key_rows,
             )
             if engine.get("api_key_id") is not None:
                 ctx.staged_creds.append(creds)
@@ -1673,7 +1678,7 @@ async def compile_candidate_bundle_with_creds(
                 else:
                     catalog_np = {}
             else:
-                get_cat_np = getattr(registry, "get_catalog_nimbus_params", None)
+                get_cat_np = getattr(registry, "get_nimbus_params", None)
                 catalog_np = (get_cat_np(model_id) if callable(get_cat_np) else None) or {}
             if isinstance(catalog_np, Mapping):
                 remote_routewise = catalog_np.get("routewise") is not None

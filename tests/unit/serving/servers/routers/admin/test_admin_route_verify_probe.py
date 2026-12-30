@@ -67,6 +67,9 @@ class Upstream:
             {"error": {"message": f"Incorrect API key provided: {key}"}}, status=401
         )
 
+    async def web_page(self, request: web.Request) -> web.StreamResponse:
+        return web.Response(text="<html>docs</html>", content_type="text/html")
+
     async def internal(self, request: web.Request) -> web.StreamResponse:
         self.internal_hits += 1
         return web.json_response(COMPLETION)
@@ -78,6 +81,7 @@ async def upstream() -> AsyncIterator[Upstream]:
     app = web.Application()
     app.router.add_post("/v1/chat/completions", fake.chat)
     app.router.add_post("/revoked/v1/chat/completions", fake.refuse_key)
+    app.router.add_post("/site/v1/chat/completions", fake.web_page)
     app.router.add_route("*", "/internal/chat/completions", fake.internal)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -167,6 +171,13 @@ async def test_a_name_that_rebinds_to_cloud_metadata_is_refused_by_default(
     refused = await _refused(_update("http://rebind.example:8080/v1"))
 
     assert "does not allow connections" in refused.detail
+
+
+async def test_a_web_page_is_named_as_one(upstream, http_client):
+    """A Base URL that serves a page answers 200; the detail says what is wrong, not a status."""
+    refused = await _refused(_update(f"http://127.0.0.1:{upstream.port}/site"))
+
+    assert refused.detail.startswith("Provider answered with something other than JSON")
 
 
 async def test_a_redirect_into_the_network_is_never_followed(upstream, http_client):

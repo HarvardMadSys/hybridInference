@@ -369,12 +369,6 @@ async def add_provider_key(
     if not api_key:
         raise HTTPException(422, "api_key must not be blank")
 
-    # Adding a credential states that it should serve traffic, and
-    # ``add_key_to_provider`` below puts it straight into the pools — so a
-    # tombstone left over from an earlier env-key disable has to go, or the key
-    # runs live while a disabled record still exists for it.
-    await _clear_env_tombstone_for_key(op_store, payload.provider, api_key, actor)
-
     key_id = await op_store.add_provider_key(
         provider=payload.provider,
         api_key=api_key,
@@ -391,6 +385,12 @@ async def add_provider_key(
         payload.provider,
         fallback=(api_key, payload.min_role),
     )
+    # Adding a credential states that it should serve traffic, and
+    # ``add_key_to_provider`` below puts it straight into the pools — so a
+    # tombstone left over from an earlier env-key disable has to go, or the key
+    # runs live while a disabled record still exists for it. Only once the row is
+    # stored: clearing it puts the env copy back in service.
+    await _clear_env_tombstone_for_key(op_store, payload.provider, api_key, actor)
     pools_updated = dynamic_keys.add_key_to_provider(payload.provider, api_key)
     if pools_updated == 0:
         # The key is persisted but no live adapter accepted it, so it will not
@@ -1014,26 +1014,24 @@ async def _clear_env_tombstone_for_key(
     audit entry — when the key was never disabled, so it is safe to call on
     every add. An env copy that was removed stays removed: the added row serves
     the value on its own, and nothing serves it once that row is gone. A store
-    failure is logged and treated as "no tombstone": the add itself must not
-    fail because the tombstone table was unreadable.
+    failure is logged and leaves the env copy disabled: the row is already
+    stored and serves the value, so the add must not fail.
     """
     key_hash = dynamic_keys.env_key_hash(raw_key)
     try:
         tombstones = await op_store.list_disabled_provider_env_keys(provider)
         removed = await _is_removed_env_key(op_store, provider, key_hash)
+        tombstoned = any(key_hash == existing for existing, _prefix in tombstones)
+        if removed or (not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash)):
+            return False
+        await _clear_env_tombstone(op_store, provider, key_hash, actor)
     except Exception as exc:
         logger.warning(
-            "failed to check disabled env keys for provider=%r while adding a key: %s",
+            "failed to clear the disabled env copy of a key added for provider=%r: %s",
             provider,
             exc,
         )
         return False
-
-    tombstoned = any(key_hash == existing for existing, _prefix in tombstones)
-    if removed or (not tombstoned and not dynamic_keys.is_env_key_disabled(provider, key_hash)):
-        return False
-
-    await _clear_env_tombstone(op_store, provider, key_hash, actor)
     return True
 
 
@@ -1475,7 +1473,25 @@ async def set_provider_key_min_role(
         provider,
         fallback=(raw_key, payload.min_role),
     )
-    if enforced is not None and enforced != payload.min_role:
+    not_applied = enforced is not None and enforced != payload.min_role
+    pools_updated = dynamic_keys.pools_holding_key(provider, raw_key)
+
+    # The row is written either way, so the change is audited either way.
+    await log_admin_action(
+        op_store,
+        action="set_provider_key_min_role",
+        actor=actor,
+        target=AuditTarget("provider_key", key_id),
+        details={
+            "id": key_id,
+            "provider": provider,
+            "key_prefix": mask_provider_key(raw_key),
+            "min_role": payload.min_role,
+            "pools_updated": 0 if not_applied else pools_updated,
+            **({"enforced_min_role": enforced} if not_applied else {}),
+        },
+    )
+    if not_applied:
         # The row is written, but the authoritative re-read failed and the fallback
         # refuses to relax a tier on a partial picture (another row may declare
         # something stricter for this same credential). Reporting success here would
@@ -1493,21 +1509,6 @@ async def set_provider_key_min_role(
                 "retry to apply it now."
             ),
         )
-    pools_updated = dynamic_keys.pools_holding_key(provider, raw_key)
-
-    await log_admin_action(
-        op_store,
-        action="set_provider_key_min_role",
-        actor=actor,
-        target=AuditTarget("provider_key", key_id),
-        details={
-            "id": key_id,
-            "provider": provider,
-            "key_prefix": mask_provider_key(raw_key),
-            "min_role": payload.min_role,
-            "pools_updated": pools_updated,
-        },
-    )
 
     return SetProviderApiKeyMinRoleResponse(
         id=key_id,
