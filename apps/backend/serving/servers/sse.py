@@ -21,7 +21,8 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 _MAX_OPENING_BYTES = 64 * 1024
 
 _SSE_STANDARD_LINE_RE = re.compile(rb"(?:\A(?:\xef\xbb\xbf)?|[\r\n])(?:event:|data:|id:|retry:|:)")
-_SSE_EXT_OPENING_RE = re.compile(rb"\A(?:\xef\xbb\xbf)?[\r\n]*[^\r\n:\s\{\[\"<']{1,1024}:(?!//)")
+_SSE_EXT_HEAD_RE = re.compile(rb"\A(?:\xef\xbb\xbf)?[\r\n]*[^\r\n:\s\{\[\"<']{1,1024}:")
+_SSE_EXT_LINE_RE = re.compile(rb"(?:\A(?:\xef\xbb\xbf)?|[\r\n])[^\r\n:\s\{\[\"<']{1,1024}:(?!//)")
 
 
 def _is_sse_opening(buf: bytearray) -> bool:
@@ -30,11 +31,12 @@ def _is_sse_opening(buf: bytearray) -> bool:
     Once any line begins with a standard SSE field (``event:``, ``data:``,
     ``id:``, ``retry:``) or comment (``:``), unknown sibling extension fields
     of any character set or length never revoke SSE buffering. Also accepts
-    an opening >64 KiB extension ``field: value`` line while preserving
-    64 KiB passthrough for JSON, HTML, prose, URLs, and unstructured raw bytes.
+    opening extension ``field: value`` lines (including a leading ``field://``
+    line followed by a non-URL extension field) while preserving 64 KiB
+    passthrough for single-line URLs, JSON, HTML, prose, and raw bytes.
     """
-    return (
-        _SSE_STANDARD_LINE_RE.search(buf) is not None or _SSE_EXT_OPENING_RE.match(buf) is not None
+    return _SSE_STANDARD_LINE_RE.search(buf) is not None or (
+        _SSE_EXT_HEAD_RE.match(buf) is not None and _SSE_EXT_LINE_RE.search(buf) is not None
     )
 
 
@@ -366,6 +368,11 @@ class WholeEvents:
         self._limit = opening_limit
         # How much of what is held has been handed on already.
         self._sent = 0
+
+    @property
+    def in_passthrough(self) -> bool:
+        """Whether the buffer passed its limit and is handing bytes on as they come."""
+        return self._limit == 0
 
     def feed(self, chunk: bytes) -> bytes:
         """Return what has come up to the last blank line, and hold the rest."""

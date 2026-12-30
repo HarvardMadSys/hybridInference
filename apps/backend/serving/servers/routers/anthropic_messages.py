@@ -56,7 +56,7 @@ from routing.telemetry import http_status_of, is_uncharged_failure
 from serving import spend_ledger
 from serving.accounting import get_accounting_policy
 from serving.adapters import dispatch_watch
-from serving.adapters.anthropic import unbilled_work_refusal
+from serving.adapters.anthropic import UnconfirmedStreamStart, unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
@@ -126,6 +126,7 @@ from serving.exceptions import (
 )
 from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
+from serving.http import UpstreamPayloadTooLarge
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.model_effort_capabilities import model_effort_domain
 from serving.observability import detached_tasks
@@ -5491,10 +5492,6 @@ async def _execute_messages_bound(
             ttft_buffer = b""
             response_acc: dict | None = None
             sse_parser = _MessagesSSEParser()
-            # The client is sent whole events, so that a heartbeat, or the error
-            # that ends the stream, always stands between two of them.
-            whole_events = WholeEvents()
-            last_sent = time.monotonic()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
                 AnthropicStreamModelRenamer(
@@ -5504,6 +5501,18 @@ async def _execute_messages_bound(
                 if auto_selection is not None
                 else None
             )
+            # The client is sent whole events, so that a heartbeat, or the error
+            # that ends the stream, always stands between two of them.
+            whole_events = (
+                WholeEvents(opening_limit=MAX_FRAME_CHARS)
+                if (
+                    owns_endpoint_lifecycle
+                    and getattr(adapter, "native_format", None) == "anthropic"
+                )
+                or renamer is not None
+                else WholeEvents()
+            )
+            last_sent = time.monotonic()
             gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
 
             def _account_events(events: list[tuple[str, str]]) -> bool:
@@ -5731,6 +5740,12 @@ async def _execute_messages_bound(
                                 last_sent = time.monotonic()
                                 continue
                         idle_seconds = 0.0
+                        if (
+                            not saw_upstream_frame
+                            and isinstance(item, UnconfirmedStreamStart)
+                            and renamer is None
+                        ):
+                            whole_events = WholeEvents()
                         # Anything off the queue -- a frame, the sentinel, an
                         # upstream exception -- proves the upstream got past
                         # prefill, so the tighter mid-stream ceiling applies from
@@ -5811,6 +5826,10 @@ async def _execute_messages_bound(
                         _account_events(sse_parser.feed(chunk))
                         chunk = whole_events.feed(chunk)
                         if renamer is not None:
+                            if whole_events.in_passthrough:
+                                raise UpstreamPayloadTooLarge(
+                                    "Upstream SSE frame exceeded maximum size"
+                                )
                             chunk = renamer.feed(chunk)
                         if chunk:
                             sent_frames = True
