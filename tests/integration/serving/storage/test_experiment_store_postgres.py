@@ -400,6 +400,51 @@ async def test_the_summary_compares_the_arms(world):
     assert bucket["primary_latency_p50"] == 150
 
 
+async def test_throughput_compares_only_streams_measurable_in_both_arms(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+
+    def arms(user: tuple[int, int, int], shadow: tuple[int, int, int], *, stream: bool = True):
+        """A sample of two OK arms, each given as (latency, time to first token, tokens)."""
+        return {
+            "stream": stream,
+            "primary": _ok(user[0], ttft_ms=user[1], completion_tokens=user[2]),
+            "shadow": _shadow(latency=shadow[0], ttft_ms=shadow[1], completion_tokens=shadow[2]),
+        }
+
+    samples = {
+        # 200 tokens over 2 s, and 200 over 4 s, after the first token of each.
+        "counted": arms((2100, 100, 201), (4100, 100, 201)),
+        # The first tokens are not the output's speed: 100 tok/s in both arms.
+        "slow-start": arms((2100, 100, 201), (7000, 5000, 201)),
+        # The shadow decoded for under 2 s, so neither arm counts.
+        "short-shadow": arms((2100, 100, 201), (2099, 100, 201)),
+        "few-tokens": arms((2100, 100, 7), (2100, 100, 201)),
+        "not-a-stream": arms((2100, 100, 201), (4100, 100, 201), stream=False),
+        "shadow-failed": {
+            **arms((2100, 100, 201), (4100, 100, 201)),
+            "shadow": _shadow("error", latency=4100, ttft_ms=100, completion_tokens=201),
+        },
+    }
+    for shadow_request_id, fields in samples.items():
+        assert await store.record(_sample(experiment_id, shadow_request_id, **fields))
+        await _stamp(pool, experiment_id, shadow_request_id, HOUR + timedelta(minutes=30))
+
+    summary = await store.summary(
+        experiment_id, since=HOUR, until=HOUR + timedelta(hours=1), bucket_seconds=3600
+    )
+
+    speed = summary["metrics"]["decode_tps"]
+    assert (speed["primary"]["n"], speed["primary"]["p50"]) == (2, 100)
+    assert (speed["shadow"]["n"], speed["shadow"]["p50"]) == (2, 75)
+    assert (speed["delta"]["n"], speed["delta"]["mean"]) == (2, -25)
+    streams = {row["key"]: row["decode_tps_delta"] for row in summary["breakdowns"]["stream"]}
+    assert streams == {"stream": -25, "non_stream": None}
+    (bucket,) = summary["buckets"]
+    assert (bucket["primary_decode_tps_p50"], bucket["shadow_decode_tps_p50"]) == (100, 75)
+
+
 async def test_an_empty_window_summarizes_to_zeros(world):
     pool, tag, _ = world
     store = ExperimentStore(pool, fence_secret=SECRET)

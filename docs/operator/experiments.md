@@ -402,12 +402,19 @@ the experiment's creation at the earliest), for every version or one:
 
 - a 2×2 table of outcomes and each arm's success rate, with the paired
   difference and its 95% confidence interval;
-- for latency, time to first token, completion tokens, answer length and cost:
-  each arm's mean, median, 90th and 99th percentiles, over the samples both
-  arms answered, and the paired difference with its 95% confidence interval;
+- for latency, time to first token, throughput, completion tokens, answer
+  length and cost: each arm's mean, median, 90th and 99th percentiles, over the
+  samples both arms answered, and the paired difference with its 95% confidence
+  interval;
 - identical answers, the shadows' cost, declines by reason, shadow statuses,
   breakdowns by API, stream mode and endpoint, and a time series;
 - the versions with results in the window, and their counts.
+
+Throughput (`decode_tps`) is the output speed once an answer has begun: the
+tokens after the first, over the time after the first token. As on the Requests
+page, it covers streamed requests with at least 2 seconds of output and 8
+tokens, since shorter ones give implausible speeds. A sample counts only when
+both arms qualify, so throughput has fewer pairs than the other measurements.
 
 A summary is cached for 20 seconds, each process computes one at a time, and
 one whose query runs past 15 seconds returns `503`.
