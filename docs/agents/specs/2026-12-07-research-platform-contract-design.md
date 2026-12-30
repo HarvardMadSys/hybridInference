@@ -73,11 +73,12 @@ code request is checked against its own client's callbacks only, and the code
 is bound to the client, so the exchange refuses a code issued for another
 client and burns it. `mint_identity_token(client_id=)` sets `aud` to the
 client, so a token for one is never accepted by the other. A client in
-`EMAIL_CLIENTS`, openEval alone, also gets the account's email in its token,
-once verified, as an OpenID Connect ID token's `email` claim: its reviewers
-need to know who applied, and it learns an address only at that account's own
-sign-in. `assert_issuance_configured(client_id)` checks the named client's
-callbacks; the cloud agent behaves as before, its tokens without an email.
+`EMAIL_CLIENTS` (openEval, and the cloud agent only where an extension calls
+`grant_email`) also gets the account's email in its token, once verified, as an
+OpenID Connect ID token's `email` claim: its reviewers need to know who applied,
+and it learns an address only at that account's own sign-in. `assert_issuance_configured(client_id)` checks the named client's
+callbacks. The `/authorize` page tells the user about the email before they
+continue.
 
 The console's `/authorize` page uses the registered application name. It used to apply the
 Cloud Agent's access policy to every client, which would have refused openEval

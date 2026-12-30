@@ -156,6 +156,31 @@ describe('the consent step', () => {
     expect(navigateToMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['cloud-agent', 'Cloud Agent'],
+    ['example', 'Example App'],
+  ])('says that %s receives the email exactly when the gateway sends it', (clientId, label) => {
+    validQuery({ client_id: clientId });
+    const page = (identityEmailClients?: string[]) => (
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          identityClients: { example: 'Example App' },
+          identityEmailClients,
+        }}
+      >
+        <AuthorizePage />
+      </SiteConfigProvider>
+    );
+    const notice = `${label} will receive this account's email address if it is verified.`;
+
+    const { unmount } = render(page([clientId]));
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    unmount();
+    render(page(['another']));
+    expect(screen.queryByText(/will receive this account/)).not.toBeInTheDocument();
+  });
+
   it('says when the application asks for a key, and allows it with the code', async () => {
     const notice = 'Cloud Agent will create an API key on this account and use its quota.';
     validQuery();

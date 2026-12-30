@@ -94,7 +94,7 @@ function parseRequest(
 function AuthorizeContent() {
   const t = useT();
   const branding = useBranding();
-  const { identityClients } = useSiteConfig();
+  const { identityClients, identityEmailClients } = useSiteConfig();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -254,6 +254,18 @@ function AuthorizeContent() {
             >
               {error}
             </div>
+          )}
+
+          {identityEmailClients?.includes(request.clientId) && (
+            <p className="text-center text-sm text-gray-600">
+              {fill(
+                t(
+                  'auth.authorize.shares_email',
+                  "{client} will receive this account's email address if it is verified.",
+                ),
+                { client: request.clientLabel },
+              )}
+            </p>
           )}
 
           {request.wantsKey && (

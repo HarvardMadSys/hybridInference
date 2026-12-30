@@ -18,6 +18,8 @@ export interface RuntimeSiteConfig {
     >
   >;
   identityClients?: Readonly<Record<string, string>>;
+  /** The identity clients whose tokens carry the account's verified email. */
+  identityEmailClients?: readonly string[];
   accounting?: { currency: 'USD' | 'CNY'; usd_to_currency_rate?: string };
   branding: Branding;
   agentsUrl: string;

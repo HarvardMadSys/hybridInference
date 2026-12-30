@@ -287,6 +287,7 @@ const versionedSiteConfigDocumentSchema = z
       .optional()
       .catch(undefined),
     identity_clients: z.record(z.string(), text).optional(),
+    identity_email_clients: z.array(text).optional(),
   })
   // Unknown *top-level* keys are ignored rather than refused, and the asymmetry
   // with the branding object below is deliberate. This envelope is what a
@@ -379,6 +380,9 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
       : {}),
     ...(document.report_panels ? { reportPanels: document.report_panels } : {}),
     ...(document.identity_clients ? { identityClients: document.identity_clients } : {}),
+    ...(document.identity_email_clients
+      ? { identityEmailClients: document.identity_email_clients }
+      : {}),
     agentsUrl: '',
     openinfraUrl: '',
     distribution: {
