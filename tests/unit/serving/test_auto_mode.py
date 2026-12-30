@@ -346,3 +346,34 @@ def test_renamer_handles_multiline_cr_event_only_and_long_frames():
         {"type": "content_block_delta", "delta": {"text": "glm-5.3-flash"}},
     )
     assert renamer_long.feed(delta) == delta
+
+
+def test_renamer_handles_json_escaped_types_and_preserves_escaped_deltas():
+    """JSON unicode escapes in type/error are renamed while escaped content deltas stay untouched."""
+    from serving.servers.sse import SSEParser
+
+    renamer = AnthropicStreamModelRenamer("auto-intelligence", served_names=("glm-5.3-flash",))
+    escaped_start = (
+        b'data: {"type":"message\\u005fstart","message":{"id":"m_esc","model":"glm-5.3-flash"}}\n\n'
+    )
+    out_start = renamer.feed(escaped_start)
+    parsed_start = [json.loads(m.data) for m in SSEParser().feed(out_start) if m.data]
+    assert parsed_start[0]["message"]["model"] == "auto-intelligence"
+
+    # content_block_delta carrying both "error" and \uXXXX escapes stays byte-for-byte identical.
+    escaped_delta = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"input_json_delta","partial_json":"{\\"error\\":\\"glm\\u002d5.3-flash\\"}"}}\n\n'
+    )
+    assert renamer.feed(escaped_delta) == escaped_delta
+
+    # Escaped error type and escaped served model name in error.message are concealed.
+    escaped_err = (
+        b'data: {"type":"\\u0065rror","error":{"type":"api_error",'
+        b'"message":"Model glm\\u002d5.3-flash failed"}}\n\n'
+    )
+    out_err = renamer.feed(escaped_err)
+    parsed_err = [json.loads(m.data) for m in SSEParser().feed(out_err) if m.data]
+    assert "glm-5.3-flash" not in parsed_err[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_err[0]["error"]["message"]

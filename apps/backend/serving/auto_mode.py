@@ -1190,7 +1190,7 @@ class AnthropicStreamModelRenamer:
 
     def feed(self, events: bytes) -> bytes:
         """Return ``events``, the next whole events of the stream, renamed."""
-        if (self._started_renamed or b"message_start" not in events) and b"error" not in events:
+        if self._started_renamed and b"error" not in events and b"\\u" not in events:
             return events
         out_parts: list[bytes] = []
         block: list[tuple[bytes, bytes]] = []
