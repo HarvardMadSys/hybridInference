@@ -364,7 +364,9 @@ def test_copy_body_depth_limit_and_billing_guards_refuse_without_rejection_log()
     assert depth_plan.refusal.detail == NESTED_TOO_DEEPLY
     assert depth_plan.refusal.rejection_error_code is None
 
-    rw = _StubRouteWiseRouter(exc=ValueError("reference pricing missing"))
+    from serving.exceptions import scrub_error_for_user
+
+    rw = _StubRouteWiseRouter(exc=ValueError("secret-endpoint.pricing missing"))
     pricing_plan = validate_and_narrow_for_routewise(
         pool_enabled=[oai],
         pool_eligible=[oai],
@@ -382,7 +384,10 @@ def test_copy_body_depth_limit_and_billing_guards_refuse_without_rejection_log()
     )
     assert pricing_plan.refusal is not None
     assert pricing_plan.refusal.status == 400
-    assert pricing_plan.refusal.detail == "reference pricing missing"
+    assert pricing_plan.refusal.detail == scrub_error_for_user(
+        ValueError("secret-endpoint.pricing missing"), "req-ref-price", 400
+    )
+    assert "secret-endpoint" not in pricing_plan.refusal.detail
     assert pricing_plan.refusal.rejection_error_code is None
     assert rw.checked_scopes == [("claude-sonnet-4-6", frozenset({"claude-sonnet-4-6:oai-api"}))]
 
