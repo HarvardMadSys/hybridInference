@@ -53,6 +53,26 @@ EXPERIMENT_ID = "candidate-check"
 CANDIDATE = f"{MODEL}:candidate"
 
 
+def offer_experiments(monkeypatch: Any, on: bool | None = True) -> None:
+    """Set the deployment's ``features.experiments`` to *on*; None leaves the key out.
+
+    Experiments are opt-in, so a test of the runner, the copy point or their
+    routes turns them on first, as a deployment does in ``SITE_CONFIGURATION``.
+    The parsed site configuration is cached, so the cache is cleared here; the
+    shared ``_reset_settings_cache`` fixture clears it again after each test.
+    """
+    from serving.config.distribution import get_distribution_config
+
+    features: dict[str, Any] = {} if on is None else {"experiments": on}
+    monkeypatch.setenv(
+        "SITE_CONFIGURATION",
+        json.dumps(
+            {"schema_version": 1, "distribution": {"id": "experiments"}, "features": features}
+        ),
+    )
+    get_distribution_config.cache_clear()
+
+
 def engine_variant(
     mode: str = "route", model: str = MODEL, route_id: str | None = "candidate"
 ) -> EngineVariant:

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.adapters.reasoning_effort import ResolvedReasoning
-from serving.protocols.json_codec import dumps_json_bytes
+from serving.protocols.json_codec import format_sse_event_bytes
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
 from serving.stream import ContentSSEBytes, FramingSSEBytes
@@ -1695,7 +1695,7 @@ class OpenAIToAnthropicStreamTranslator:
             "error",
         ):
             has_content = True
-        raw = b"event: " + event.encode("utf-8") + b"\ndata: " + dumps_json_bytes(payload) + b"\n\n"
+        raw = format_sse_event_bytes(event, payload)
         return ContentSSEBytes(raw) if has_content else FramingSSEBytes(raw)
 
 

@@ -1604,9 +1604,11 @@ async def test_strict_messages_rebind_owns_its_effort_and_lease(gateway, monkeyp
             assert _publish_low_only(gw) is target
         return await check(execution, *args, **kwargs)
 
+    from serving.surfaces.messages import preparation as messages_preparation
+
     monkeypatch.setattr(BoundRequestExecution, "check_access", during_validation)
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", "overlap")
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", enabled)
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", "overlap")
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", enabled)
     path, body = _request(
         "messages", "mapped", "high" if stage == "explicit" else None, stream=False
     )
