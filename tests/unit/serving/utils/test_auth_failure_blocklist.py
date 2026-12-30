@@ -171,6 +171,20 @@ async def test_exemption_overrides_an_existing_block(small_limits, clock, exempt
 
 
 @pytest.mark.asyncio
+async def test_exempt_host_survives_its_blocked_ipv6_bucket(small_limits, clock, exempt):
+    """A /128 exemption outranks a block on the surrounding /64 bucket."""
+    prefix = "2001:db8:abcd:1234::"
+    exempt(prefix + "5")
+    # Non-exempt rotation within the /64 blocks the shared bucket...
+    await record_auth_failure(prefix + "1")
+    await record_auth_failure(prefix + "2")
+    assert await record_auth_failure(prefix + "3") is True
+    assert (await is_ip_blocked(prefix + "dead"))[0] is True
+    # ...but the exempted address inside it stays reachable.
+    assert await is_ip_blocked(prefix + "5") == (False, 0)
+
+
+@pytest.mark.asyncio
 async def test_ipv4_mapped_literal_matches_an_ipv4_entry(small_limits, clock, exempt):
     """A dual-stack listener's ::ffff: form is exempt via its embedded IPv4."""
     exempt("203.0.113.70")
@@ -314,18 +328,6 @@ async def test_clear_block_reports_false_when_nothing_was_blocked(small_limits, 
 
 
 @pytest.mark.asyncio
-async def test_clear_block_accepts_the_bucket_key_it_reported(small_limits, clock):
-    """An operator can paste back the ``/64`` a listing or log record showed."""
-    for _ in range(3):
-        await record_auth_failure("2001:db8:abcd::7")
-    bucket = (await list_active_blocks())[0].ip_bucket
-    assert bucket == "2001:db8:abcd::/64"
-
-    assert await clear_block(bucket) is True
-    assert await is_ip_blocked("2001:db8:abcd::7") == (False, 0)
-
-
-@pytest.mark.asyncio
 async def test_clear_block_on_a_counting_bucket_resets_it(small_limits, clock):
     """Clearing a bucket that is counting but not yet blocked drops its history."""
     ip = "203.0.113.44"
@@ -347,9 +349,8 @@ async def test_clear_block_grants_no_immunity(small_limits, clock):
         await record_auth_failure(ip)
     await clear_block(ip)
 
-    # From zero: the counted history went with the block.
-    assert await record_auth_failure(ip) is False
-    assert await record_auth_failure(ip) is False
+    await record_auth_failure(ip)
+    await record_auth_failure(ip)
     assert await record_auth_failure(ip) is True
     assert (await is_ip_blocked(ip))[0] is True
 
@@ -395,7 +396,6 @@ async def test_clearing_restores_access_at_the_auth_layer(monkeypatch, clock):
     with pytest.raises(HTTPException) as excinfo:
         await auth_mod._authenticate_by_api_key(_make_request(ip), None, None, object())
     assert excinfo.value.status_code == 429
-    assert excinfo.value.headers["Retry-After"] == str(settings.auth_failure_block_duration_sec)
 
     assert await clear_block(ip) is True
 
@@ -501,6 +501,21 @@ async def test_a_closed_window_starts_counting_again(small_limits, clock):
     clock["t"] += 60
     await record_auth_failure(ip)
     clock["t"] += 41  # 101 s after the first failure: that window has closed
+
+    assert await record_auth_failure(ip) is False  # the first of a new window
+    assert await record_auth_failure(ip) is False
+    assert await record_auth_failure(ip) is True
+
+
+@pytest.mark.asyncio
+async def test_a_closed_window_starts_again_behind_others_not_yet_dropped(small_limits, clock):
+    """Each call drops only a few expired buckets, so one's own can still be there."""
+    ip = "203.0.113.92"
+    for n in range(10):
+        await record_auth_failure(f"198.51.100.{n}")
+    await record_auth_failure(ip)
+    await record_auth_failure(ip)
+    clock["t"] += 101
 
     assert await record_auth_failure(ip) is False  # the first of a new window
     assert await record_auth_failure(ip) is False

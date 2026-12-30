@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from serving.config.app_config_registry import static_entry
 from serving.servers.middleware.body_limit import (
     MAX_BODY_SETTING,
@@ -12,11 +10,15 @@ from serving.servers.middleware.body_limit import (
 )
 
 
-@pytest.mark.parametrize("raw", ["256", "257"])
-def test_the_maximum_is_accepted_and_a_value_past_it_is_held_to_it(monkeypatch, raw: str) -> None:
+def test_a_value_past_the_maximum_is_held_to_it(monkeypatch) -> None:
     # An environment value is not bounded by the registry, so the middleware
     # holds it: no setting reopens an unbounded body.
-    monkeypatch.setenv(MAX_BODY_SETTING, raw)
+    monkeypatch.setenv(MAX_BODY_SETTING, "257")
+    assert configured_max_body_bytes() == MAXIMUM_MAX_BODY_MB * 1024 * 1024
+
+
+def test_the_maximum_itself_is_accepted(monkeypatch) -> None:
+    monkeypatch.setenv(MAX_BODY_SETTING, str(MAXIMUM_MAX_BODY_MB))
     assert configured_max_body_bytes() == MAXIMUM_MAX_BODY_MB * 1024 * 1024
 
 

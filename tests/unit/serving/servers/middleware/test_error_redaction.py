@@ -259,6 +259,10 @@ class TestStatusCodesSurvive:
         assert client.get(f"{prefix}/redacted").status_code == 429
         assert client.get(f"{prefix}/dict").status_code == 500
 
+    def test_domain_envelope_statuses(self, client: TestClient) -> None:
+        assert client.get("/probe/domain/user-not-found").status_code == 404
+        assert client.get("/probe/domain/suspended").status_code == 403
+
 
 # ---------------------------------------------------------------------------
 # (0) The obvious patch point is dead code
@@ -326,7 +330,6 @@ class TestEnvelope2OpenRouterShape:
         resp = client.get("/probe/redacted")
         assert_no_secret(resp.text)
         assert resp.json()["error"]["code"] == 429
-        assert "req-abc" in resp.json()["error"]["message"]
 
 
 class TestEnvelope3DictShortCircuit:
@@ -403,7 +406,6 @@ class TestEnvelope4DomainExceptions:
     def test_suspension_message_survives(self, client: TestClient) -> None:
         # Admin-authored, written for this user. Not internal detail.
         resp = client.get("/probe/domain/suspended")
-        assert resp.status_code == 403
         assert resp.json()["suspension_message"] == "Contact billing to restore access."
         assert resp.json()["status"] == "suspended"
 
@@ -749,6 +751,10 @@ class TestContractMessagesSurvive:
         method = client.post if path.endswith("/validate") else client.get
         resp = method(path, headers={"X-Request-ID": "req-support-1234"})
         assert resp.headers["x-request-id"] == "req-support-1234"
+
+    def test_request_id_in_a_redacted_body_is_kept(self, client: TestClient) -> None:
+        resp = client.get("/probe/redacted")
+        assert "req-abc" in resp.json()["error"]["message"]
 
 
 # ---------------------------------------------------------------------------

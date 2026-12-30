@@ -268,6 +268,7 @@ _TEXT_ELSEWHERE = {
 
 @pytest.mark.parametrize("place", list(_TEXT_ELSEWHERE))
 def test_text_outside_the_content_is_counted_once(place: str) -> None:
+    # Not ASCII: escaped where it is serialized, it would count several times over.
     text = "解析器一次读一个词。" * 300
     message = _TEXT_ELSEWHERE[place](text)
     estimate = estimate_prompt_tokens_bounded(

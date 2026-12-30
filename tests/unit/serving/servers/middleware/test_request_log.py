@@ -261,13 +261,17 @@ class TestRequestLogMiddleware:
         assert payload["peer_ip"] == record.peer_ip
 
     @pytest.mark.asyncio
-    async def test_unauthorized_path_is_silent_at_info(self, app_with_middleware, caplog):
-        """401 auth challenges do not emit INFO request logs."""
-        with caplog.at_level(logging.INFO, logger="serving.servers.middleware.request_log"):
+    async def test_gateway_401_without_provider_stays_demoted(self, app_with_middleware, caplog):
+        """The demotion still applies to the gateway's own challenges only."""
+        with caplog.at_level(logging.DEBUG, logger="serving.servers.middleware.request_log"):
             await _get(app_with_middleware, "/user/me")
 
         records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert not records, "Expected no INFO http_request log for 401 auth challenge"
+        assert records
+        record = records[-1]
+        assert record.levelno == logging.DEBUG
+        assert record.status_code == 401
+        assert record.provider is None
 
     @pytest.mark.asyncio
     async def test_gateway_401_after_upstream_failure_is_not_an_upstream_failure(

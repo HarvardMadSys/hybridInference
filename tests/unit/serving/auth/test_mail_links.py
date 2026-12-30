@@ -14,4 +14,9 @@ def test_a_new_link_token_comes_with_the_hash_to_store():
     assert re.fullmatch(r"[A-Za-z0-9_-]{43}", token)
     assert token_hash == hash_link_token(token) == hashlib.sha256(token.encode()).hexdigest()
     assert token_hash != token
-    assert new_link_token()[0] != token
+
+
+def test_every_link_token_is_new():
+    tokens = {new_link_token()[0] for _ in range(100)}
+
+    assert len(tokens) == 100

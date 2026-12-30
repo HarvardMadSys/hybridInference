@@ -112,6 +112,14 @@ class TestResetPassword:
         assert password_utils.verify_password(STRONG, new_hash)
         store.delete_user_sessions.assert_awaited_once_with("u-admin")
 
+    async def test_by_email(self):
+        store = _store({"id": "u1", "email": "a@example.com", "status": "active"})
+
+        await cli.reset_password(store, "A@Example.com", STRONG)
+
+        store.get_user_by_email.assert_awaited_once_with("A@Example.com")
+        store.get_user_by_login_name.assert_not_awaited()
+
     async def test_unknown_account_changes_nothing(self):
         store = _store(None)
 

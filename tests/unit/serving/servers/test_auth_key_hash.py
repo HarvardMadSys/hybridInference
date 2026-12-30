@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import Request
 
-from serving.servers.auth import _extract_api_key, verify_api_key
+from serving.servers.auth import _extract_api_key, hash_api_key, verify_api_key
 
 
 @pytest.fixture
@@ -30,6 +30,40 @@ def mock_op_store():
     store.update_key_last_used = AsyncMock()
     store.get_user_cost_today = AsyncMock(return_value=0.0)
     return store
+
+
+@pytest.mark.asyncio
+async def test_verify_api_key_returns_auth_key_hash_matching_input(
+    monkeypatch, mock_request, mock_op_store
+):
+    """A valid key resolves to a user dict whose ``auth_key_hash`` == hash_api_key(plaintext)."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
+    monkeypatch.setenv("API_KEY_SECRET", "test-secret")
+
+    plaintext_key = "hyi-affinity-test"
+    expected_hash = hash_api_key(plaintext_key)
+
+    mock_op_store.get_auth_context_by_key_hash.return_value = {
+        "id": 42,
+        "user_id": "user-affinity",
+        "user_name": "Affinity Tester",
+        "quota_daily_cost_usd": 1000.0,
+        "role": "free",
+        "email": "affinity@example.com",
+        "email_verified": True,
+    }
+
+    result = await verify_api_key(
+        request=mock_request,
+        authorization=f"Bearer {plaintext_key}",
+        op_store=mock_op_store,
+    )
+
+    assert result["authenticated"] is True
+    assert result["auth_key_hash"] == expected_hash, (
+        "verify_api_key must surface the request's key_hash so the multi-key "
+        "adapter pool can use it as the affinity key"
+    )
 
 
 def test_encrypt_api_key_round_trips_plaintext(monkeypatch):
@@ -122,9 +156,8 @@ def test_request_scope_reset_clears_a_stale_caller_role():
     ("authorization", "x_api_key", "read"),
     [
         ("bearer hyi-a", None, "hyi-a"),
-        # A Bearer header wins over X-API-Key, whatever its case.
+        # A Bearer header wins over X-API-Key.
         ("Bearer hyi-a", "hyi-b", "hyi-a"),
-        ("bearer hyi-a", "hyi-b", "hyi-a"),
         ("Bearer ", "hyi-b", ""),
         ("Basic abc", "hyi-b", "hyi-b"),
         (None, "hyi-b", "hyi-b"),

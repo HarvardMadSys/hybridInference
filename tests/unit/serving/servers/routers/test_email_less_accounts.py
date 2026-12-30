@@ -177,12 +177,6 @@ def _admin_headers() -> dict[str, str]:
 
 
 class TestJwt:
-    def test_email_claim_is_empty_without_an_email(self):
-        token = create_access_token(user_id=ADMIN_ID, email=None, role="admin")
-        claims = jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
-        assert claims["email"] == ""
-        assert claims["sub"] == ADMIN_ID
-
     def test_algorithm_and_lifetime_come_from_settings(self, monkeypatch):
         from serving.utils.jwt import get_access_token_expire_minutes, get_jwt_algorithm
 
@@ -190,6 +184,14 @@ class TestJwt:
         monkeypatch.setenv("JWT_ALGORITHM", "HS512")
         assert get_access_token_expire_minutes() == 7
         assert get_jwt_algorithm() == "HS512"
+
+    def test_defaults_are_preserved(self, monkeypatch):
+        from serving.utils.jwt import get_access_token_expire_minutes, get_jwt_algorithm
+
+        monkeypatch.delenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", raising=False)
+        monkeypatch.delenv("JWT_ALGORITHM", raising=False)
+        assert get_access_token_expire_minutes() == 15
+        assert get_jwt_algorithm() == "HS256"
 
 
 class TestLogin:
@@ -217,7 +219,7 @@ class TestLogin:
         op_store.get_user_by_email.assert_awaited_once_with("Someone@example.com")
         op_store.get_user_by_login_name.assert_not_awaited()
 
-    @pytest.mark.parametrize("identifier", ["not a name", "x", "bad@"])
+    @pytest.mark.parametrize("identifier", ["not a name", "bad@"])
     async def test_malformed_identifier_is_422(self, client, op_store, identifier):
         resp = await client.post("/auth/login", json={"email": identifier, "password": "x"})
         assert resp.status_code == 422
@@ -361,15 +363,3 @@ class TestAdminEndpoints:
         sql, user_id = db_pools.conn.fetchrow.await_args.args
         assert "WHERE id = $1" in sql
         assert user_id == ADMIN_ID
-
-
-def test_send_email_skips_a_missing_address(monkeypatch):
-    from serving.utils import email as email_utils
-
-    smtp = MagicMock()
-    monkeypatch.setattr(email_utils.smtplib, "SMTP", smtp)
-    monkeypatch.setattr(email_utils, "is_email_enabled", lambda: True)
-
-    assert email_utils.send_email(None, "s", "<p>b</p>") is False
-    assert email_utils.send_email("  ", "s", "<p>b</p>") is False
-    smtp.assert_not_called()

@@ -324,6 +324,39 @@ async def test_delete_account_code_requires_a_signed_in_account(setup):
     store.reserve_phone_code.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "sent"),
+    [
+        (phone_account(), True),
+        (phone_account(phone_verified=False), False),
+    ],
+)
+async def test_delete_account_code_goes_only_to_the_accounts_own_number(
+    setup, monkeypatch, owner, sent
+):
+    from serving.utils.jwt import create_access_token
+
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(phone_auth_routes, "run_in_threadpool", sender)
+    store = Store(phone_account())
+    store.get_user_by_phone.return_value = owner
+    store.session_is_live = AsyncMock(return_value=True)
+    token = create_access_token(user_id="owner", email=None)
+    await phone_auth_routes.send_phone_code(
+        request(authorization=f"Bearer {token}"),
+        PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
+        BackgroundTasks(),
+        store,
+    )
+    # Any other number is sent nothing, and nothing is counted against it.
+    reserved = [call.kwargs for call in store.reserve_phone_code.await_args_list]
+    assert [(code["user_id"], code["purpose"]) for code in reserved] == (
+        [("owner", "delete_account")] if sent else []
+    )
+    assert sender.await_count == (1 if sent else 0)
+
+
 # -- races ---------------------------------------------------------------------
 
 

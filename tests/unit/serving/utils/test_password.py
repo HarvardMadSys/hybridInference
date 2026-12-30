@@ -76,6 +76,18 @@ async def _until(condition, timeout: float = 5.0) -> None:
 class TestHashingOffTheEventLoop:
     """Request handlers hash and verify on worker threads, a few at a time."""
 
+    async def test_hashing_runs_on_a_worker_thread(self, monkeypatch):
+        threads = []
+
+        def recording_hash(password):
+            threads.append(threading.get_ident())
+            return f"hashed:{password}"
+
+        monkeypatch.setattr(password_module, "hash_password", recording_hash)
+
+        assert await hash_password_async("pw") == "hashed:pw"
+        assert threads and threads[0] != threading.get_ident()
+
     async def test_the_loop_keeps_serving_while_a_hash_runs(self, monkeypatch):
         started, release = threading.Event(), threading.Event()
 

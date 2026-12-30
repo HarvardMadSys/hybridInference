@@ -379,8 +379,6 @@ def _unresolved_records(caplog) -> list:
         pytest.param(
             _PEER, {"cf_headers": True, "cf_nets": (f"{_PEER}/32",)}, id="trusted-cloudflare-peer"
         ),
-        # A trusted proxy on a public address does not become the client either.
-        pytest.param("8.8.8.8", {"proxy_nets": ("8.8.8.0/24",)}, id="public-trusted-proxy"),
     ],
 )
 def test_an_internal_callers_own_request_is_unresolved_at_debug(caplog, peer, trust):
@@ -744,7 +742,6 @@ def test_cf_requires_global_proxy_flag():
         info = get_client_ip_info(request)
         assert info.client_ip == "unknown"
         assert info.source == "unknown"
-        assert info.trusted_proxy_headers is False
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +769,17 @@ def test_provenance_always_includes_raw_headers():
 # ---------------------------------------------------------------------------
 # trusted_proxy_headers provenance semantics
 # ---------------------------------------------------------------------------
+
+
+def test_trusted_proxy_headers_false_when_global_disabled():
+    """trusted_proxy_headers is False when TRUST_PROXY_HEADERS=0."""
+    with _settings_env(proxy_headers=False, cf_headers=False):
+        request = _request(
+            {"x-forwarded-for": "8.8.8.8, 172.19.0.1"},
+            peer_ip="172.19.0.1",
+        )
+        info = get_client_ip_info(request)
+        assert info.trusted_proxy_headers is False
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +829,19 @@ def test_cf_forged_by_generic_proxy():
         info = get_client_ip_info(request)
         assert info.client_ip == "unknown"
         assert info.source == "unknown"
+
+
+def test_public_trusted_proxy_without_identity_header_stays_unresolved():
+    """A public proxy address must not become the client without a header."""
+    with _settings_env(
+        proxy_headers=True,
+        cf_headers=False,
+        proxy_nets=_networks("8.8.8.0/24"),
+    ):
+        info = get_client_ip_info(_request({}, peer_ip="8.8.8.8"))
+        assert info.client_ip == "unknown"
+        assert info.source == "unknown"
+        assert info.resolved is False
 
 
 # ---------------------------------------------------------------------------

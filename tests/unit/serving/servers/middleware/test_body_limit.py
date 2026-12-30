@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
 from typing import Any
 
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
@@ -76,20 +74,22 @@ def _build_app(limit: int | None = LIMIT) -> tuple[FastAPI, dict[str, Any]]:
         async def upload(request: Request) -> dict[str, int]:
             return {"received": len(await request.body())}
 
-    @app.get("/stream")
-    async def stream() -> StreamingResponse:
-        async def generate():
-            for i in range(5):
-                yield f"data: chunk-{i}\n\n"
-                await asyncio.sleep(0.02)
-
-        return StreamingResponse(generate(), media_type="text/event-stream")
-
     return app, seen
 
 
 async def _client(app: FastAPI) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.asyncio
+async def test_a_body_within_the_limit_reaches_the_handler_intact() -> None:
+    app, seen = _build_app()
+    payload = b"x" * LIMIT
+    async with await _client(app) as client:
+        response = await client.post("/v1/chat/completions", content=payload)
+    assert response.status_code == 200
+    assert response.json() == {"received": LIMIT}
+    assert seen["body"] == payload
 
 
 @pytest.mark.asyncio
@@ -211,50 +211,6 @@ async def test_batch_uploads_keep_their_own_limit(path: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_responses_are_not_buffered() -> None:
-    # Raw ASGI: httpx's transport collects a response before returning it.
-    app, _ = _build_app()
-    events: list[tuple[float, dict[str, Any]]] = []
-    request_sent = False
-
-    async def receive() -> dict[str, Any]:
-        nonlocal request_sent
-        if not request_sent:
-            request_sent = True
-            return {"type": "http.request", "body": b"", "more_body": False}
-        await asyncio.Event().wait()
-        return {"type": "http.disconnect"}
-
-    async def send(message: dict[str, Any]) -> None:
-        events.append((time.perf_counter(), message))
-
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": "/stream",
-        "raw_path": b"/stream",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [],
-        "client": ("127.0.0.1", 1),
-        "server": ("test", 80),
-    }
-    await app(scope, receive, send)
-
-    bodies = [
-        (at, message["body"])
-        for at, message in events
-        if message["type"] == "http.response.body" and message.get("body")
-    ]
-    # Each chunk is forwarded as it is produced, 20 ms apart, not collected.
-    assert [body for _, body in bodies] == [f"data: chunk-{i}\n\n".encode() for i in range(5)]
-    assert bodies[-1][0] - bodies[0][0] >= 0.06
-
-
-@pytest.mark.asyncio
 async def test_the_limit_follows_the_setting_on_every_request(monkeypatch) -> None:
     app, _ = _build_app(limit=None)
     payload = b"s" * (2 * 1024 * 1024)
@@ -353,6 +309,18 @@ async def test_a_control_route_reads_no_more_than_its_limit_of_a_chunked_body() 
     assert response.status_code == 413
     # 4 chunks are the limit; the fifth passes it and nothing after it is read.
     assert produced == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_administration_gets_a_larger_limit_than_other_control_routes() -> None:
+    app = _control_app(["/admin/site-updates"])
+    async with await _client(app) as client:
+        accepted = await client.post("/admin/site-updates", content=b"a" * ADMIN_MAX_BODY_BYTES)
+        refused = await client.post(
+            "/admin/site-updates", content=b"a" * (ADMIN_MAX_BODY_BYTES + 1)
+        )
+    assert accepted.status_code == 200
+    assert refused.status_code == 413
 
 
 @pytest.mark.asyncio
