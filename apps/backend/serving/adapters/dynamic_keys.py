@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from serving.adapters.key_pool import KeyPool
-    from serving.storage.base import OperationalStore
+    from serving.storage.base import OperationalStore, ProviderKeyState
 
 logger = get_logger(__name__)
 
@@ -83,11 +83,18 @@ _keyless_registrations = 0
 # used to fence offline route builds so an older snapshot can never resurrect a
 # concurrently revoked key or overwrite newer tiers.
 _credential_mutation_seq = 0
+# Administrators' key changes made in this process, counted by provider: a key
+# added, removed, disabled or enabled, or given a tier. Refreshes do not move it,
+# unlike ``_credential_mutation_seq``, so a refresh can tell that its database
+# snapshot is older than a change made here (``commit_db_keys_snapshot``).
+_admin_key_changes: dict[str, int] = {}
 # Latest committed (epoch, provider_revision) from a database snapshot so an
 # out-of-order stale refresh can never re-activate a revoked credential.
 _provider_commit_stamp: tuple[str, int] | None = None
 _retired_credential_epochs: set[str] = set()
 _MAX_NUMBERED_ENV_KEYS = 20
+# How often ``reconcile_db_keys`` reads keys that keep changing here.
+_RECONCILE_READS = 3
 _PROVIDER_ENV_KEY_VARS: dict[str, tuple[str, str]] = {
     "chutes": ("CHUTES_API_KEY", "CHUTES_API_KEY"),
     "deepseek": ("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
@@ -116,6 +123,7 @@ def reset() -> None:
         _db_key_min_roles.clear()
         _adapter_key_sources.clear()
         _keyless_adapter_ids.clear()
+        _admin_key_changes.clear()
         _provider_commit_stamp = None
         _retired_credential_epochs.clear()
 
@@ -124,6 +132,34 @@ def credential_mutation_mark() -> int:
     """Return the current in-process credential/tier mutation counter."""
     with _lock:
         return _credential_mutation_seq
+
+
+def _count_admin_key_change_locked(provider: str) -> None:
+    """Count one administrator's change to *provider*'s keys or their tiers."""
+    global _credential_mutation_seq
+    _credential_mutation_seq += 1
+    _admin_key_changes[provider] = _admin_key_changes.get(provider, 0) + 1
+
+
+def count_admin_key_change(provider: str) -> None:
+    """Count an administrator's change to *provider*'s stored keys that no function here made."""
+    with _lock:
+        _count_admin_key_change_locked(provider)
+
+
+def _admin_changed_since_locked(snapshot: DbKeysSnapshot, provider: str) -> bool:
+    """Whether an administrator changed *provider*'s keys here since *snapshot* was taken."""
+    return _admin_key_changes.get(provider, 0) != snapshot.admin_key_changes.get(provider, 0)
+
+
+def admin_key_change_marks() -> dict[str, int]:
+    """The administrators' key changes counted so far, to pass to ``read_db_keys_snapshot``.
+
+    Taken before a database snapshot's first read: a change counted later may
+    not be in that snapshot.
+    """
+    with _lock:
+        return dict(_admin_key_changes)
 
 
 def register_adapter_for_provider(
@@ -280,7 +316,8 @@ def unregister_known_provider(provider: str) -> bool:
 
     Providers with live adapters are left registered because model routes still
     depend on them. Returns True when the provider was removed from the known
-    provider set.
+    provider set. Not counted as an administrator's key change, since refreshes
+    call this too; deleting the provider's keys is (:func:`count_admin_key_change`).
     """
     global _credential_mutation_seq
     with _lock:
@@ -485,9 +522,8 @@ def set_env_key_min_role(provider: str, key_hash: str, min_role: str) -> int:
     Returns the number of live pools holding that key — 0 is normal for a key that
     is currently disabled or served by an adapter that has no pool yet.
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         _record_declaration_locked(_env_key_min_roles, provider, key_hash, min_role)
         _apply_min_roles_locked(provider)
         return _pools_holding_hash_locked(provider, key_hash)
@@ -507,10 +543,9 @@ def declare_db_key_min_role_no_relax(provider: str, raw_key: str, min_role: str)
 
     Returns the tier now cached for *raw_key*.
     """
-    global _credential_mutation_seq
     requested = normalize_min_role(min_role)
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         cached = _db_key_min_roles.get(provider, {}).get(raw_key, DEFAULT_MIN_ROLE)
         effective = max((cached, requested), key=lambda role: ROLE_RANK.get(role, 0))
         _record_declaration_locked(_db_key_min_roles, provider, raw_key, effective)
@@ -544,9 +579,8 @@ def _record_declaration_locked(
 
 def load_env_key_min_roles(provider: str, roles: dict[str, str]) -> None:
     """Seed the in-memory env reservations for *provider* from persisted rows."""
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         if roles:
             _env_key_min_roles[provider] = dict(roles)
         else:
@@ -568,9 +602,8 @@ def load_db_key_min_roles(provider: str, roles: dict[str, str]) -> None:
     stopped existing) has to disappear from the cache, or its reservation would
     outlive it.
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         declared = {k: v for k, v in roles.items() if v and v != DEFAULT_MIN_ROLE}
         if declared:
             _db_key_min_roles[provider] = declared
@@ -1003,9 +1036,8 @@ def disable_env_key_for_provider(provider: str, key: str, key_hash: str) -> int:
     otherwise the legacy single-key request path would keep serving the
     disabled key. Returns the number of pools the key was removed from.
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         _disabled_env_key_hashes.setdefault(provider, set()).add(key_hash)
         updated = 0
         for adapter in _adapters_by_provider.get(provider, []):
@@ -1075,9 +1107,8 @@ def remove_key_from_pools(provider: str, key: str) -> int:
     truth for whether the key is enabled, so (unlike the env-key path) no hash
     tombstone is recorded here. Returns the number of pools the key left.
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         # Or the next added key would keep its disabled env copy (``add_key_to_provider``).
         _db_injected_keys.get(provider, set()).discard(key)
         pools = _pools_for_provider_locked(provider)
@@ -1170,9 +1201,8 @@ def enable_env_key_for_provider(provider: str, key_hash: str) -> int:
     pools updated; 0 when the raw key can no longer be recovered (e.g. the env
     var was removed since it was disabled).
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         disabled = _disabled_env_key_hashes.get(provider)
         if disabled is not None:
             disabled.discard(key_hash)
@@ -1224,9 +1254,8 @@ def add_key_to_provider(provider: str, key: str, min_role: str | None = None) ->
     to restores the route at once, as disabling took the key out of it at once,
     instead of at the next routing refresh (``reconcile_db_keys``).
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         if min_role is not None:
             _record_declaration_locked(_db_key_min_roles, provider, key, min_role)
         adapters = _adapters_by_provider.get(provider, [])
@@ -1272,9 +1301,8 @@ def remove_key_from_provider(provider: str, key: str) -> int:
 
     Returns the number of pools that actually held the key.
     """
-    global _credential_mutation_seq
     with _lock:
-        _credential_mutation_seq += 1
+        _count_admin_key_change_locked(provider)
         injected = _db_injected_keys.get(provider, set())
         if key not in injected:
             return 0
@@ -1531,11 +1559,18 @@ def _refuse_without_key_locked(adapter: object) -> bool:
     return True
 
 
+class ProviderKeysChangedError(RuntimeError):
+    """An administrator changed a provider's keys here after the snapshot's reads began.
+
+    That provider keeps its keys; every other one in the snapshot was applied.
+    """
+
+
 @dataclass(frozen=True)
 class DbKeysSnapshot:
     """Consistent provider credential snapshot split into fast tightening and full commit."""
 
-    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]]
+    snapshots: dict[str, ProviderKeyState]
     judge_keyless: bool
     serving_without_key: set[str]
     unread: Exception | None
@@ -1544,6 +1579,8 @@ class DbKeysSnapshot:
     provider_revision: int | None = None
     emptied_adapter_ids: set[int] = field(default_factory=set)
     bound_key_ids: frozenset[str] = frozenset()
+    # ``admin_key_change_marks`` before the first read.
+    admin_key_changes: dict[str, int] = field(default_factory=dict)
 
 
 def _is_stale_provider_snapshot_locked(snapshot: DbKeysSnapshot) -> bool:
@@ -1556,20 +1593,18 @@ async def read_db_keys_snapshot(
     keyless_registered_by: int | None = None,
     epoch: str | None = None,
     provider_revision: int | None = None,
+    admin_key_changes: dict[str, int] | None = None,
 ) -> DbKeysSnapshot:
-    """Read every known provider's credential state from one consistent store view."""
+    """Read every known provider's credential state from one consistent store view.
+
+    *admin_key_changes* (:func:`admin_key_change_marks`) must be given when
+    *operational_store* reads a transaction whose snapshot is already taken.
+    """
+    if admin_key_changes is None:
+        admin_key_changes = admin_key_change_marks()
     providers = sorted(get_known_providers())
     bound_ids = await _list_route_bound_db_key_ids(operational_store)
-    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]] = {}
-    for provider in providers:
-        active = set(await operational_store.list_provider_keys_full(provider))
-        shared = set(
-            await operational_store.list_provider_keys_full(provider, exclude_ids=bound_ids)
-        )
-        disabled = set(await operational_store.list_disabled_provider_env_key_hashes(provider))
-        env_roles = await operational_store.list_provider_env_key_min_roles(provider)
-        db_roles = await operational_store.list_provider_key_min_roles(provider)
-        snapshots[provider] = (active, shared, disabled, env_roles, db_roles)
+    snapshots = await operational_store.list_provider_key_states(providers, bound_ids=bound_ids)
     # Read last: a failed read can leave the store's transaction unusable.
     with _lock:
         judge_keyless = bool(_judged_keyless_locked(keyless_registered_by))
@@ -1589,6 +1624,7 @@ async def read_db_keys_snapshot(
         epoch=epoch,
         provider_revision=provider_revision,
         bound_key_ids=frozenset(bound_ids),
+        admin_key_changes=admin_key_changes,
     )
 
 
@@ -1597,6 +1633,8 @@ def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
 
     Never adds new or re-enabled keys, lowers a min-role tier, or releases an
     empty pool back to keyless mode; relaxations wait for :func:`commit_db_keys_snapshot`.
+    A provider whose keys an administrator changed here since the snapshot was
+    taken is left as it is: the commit reports it, and the next read applies it.
     """
     global _credential_mutation_seq
     with _lock:
@@ -1607,6 +1645,8 @@ def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
             _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
         )
         for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
+            if _admin_changed_since_locked(snapshot, provider):
+                continue
             if disabled:
                 _disabled_env_key_hashes.setdefault(provider, set()).update(disabled)
             if env_roles:
@@ -1658,9 +1698,18 @@ def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
 
 
 def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
-    """Publish the full credential snapshot (including additions and relaxations) after builds."""
+    """Publish the full credential snapshot (including additions and relaxations) after builds.
+
+    A provider whose keys an administrator changed here since the snapshot was
+    taken is left as it is: publishing the older state would undo the change.
+
+    Raises:
+        ProviderKeysChangedError: There was such a provider. The snapshot must be
+            read again, even if no database revision moves after it.
+    """
     global _credential_mutation_seq
     unstopped: set[str] = set()
+    changed: list[str] = []
     unrevoked: set[str] = set()
     with _lock:
         if _is_stale_provider_snapshot_locked(snapshot):
@@ -1669,6 +1718,9 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
             _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
         )
         for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
+            if _admin_changed_since_locked(snapshot, provider):
+                changed.append(provider)
+                continue
             _disabled_env_key_hashes[provider] = set(disabled)
             _env_key_min_roles[provider] = dict(env_roles)
             _db_key_min_roles[provider] = {
@@ -1741,6 +1793,10 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
             "Could not read which providers serve without a key; their routes refuse "
             "requests until it can be read"
         ) from snapshot.unread
+    if changed:
+        raise ProviderKeysChangedError(
+            "Provider keys changed while their snapshot was applied: " + ", ".join(changed)
+        )
 
 
 async def reconcile_db_keys(
@@ -1752,10 +1808,20 @@ async def reconcile_db_keys(
     routing synchronizer so an incomplete read is never acknowledged. Only
     provider-wide DB keys enter unbound adapters; pinned DB keys stay with their
     owning adapters, and environment keys stay with their configured owners.
+    Keys an administrator changes here meanwhile are read again.
+
+    Raises:
+        ProviderKeysChangedError: They changed during every read.
     """
-    snapshot = await read_db_keys_snapshot(
-        operational_store,
-        keyless_registered_by=keyless_registered_by,
-    )
-    apply_db_keys_tightening(snapshot)
-    commit_db_keys_snapshot(snapshot)
+    for attempt in range(_RECONCILE_READS):
+        snapshot = await read_db_keys_snapshot(
+            operational_store,
+            keyless_registered_by=keyless_registered_by,
+        )
+        apply_db_keys_tightening(snapshot)
+        try:
+            commit_db_keys_snapshot(snapshot)
+            return
+        except ProviderKeysChangedError:
+            if attempt == _RECONCILE_READS - 1:
+                raise

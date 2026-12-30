@@ -379,6 +379,8 @@ async def model_access_denial(
             an anonymous caller.
         visibility_resolver: Source of runtime required-role overrides, if the
             deployment has one.
+        effective_required_role: The role the model requires, when the caller
+            has resolved it already; *visibility_resolver* is not asked then.
         grant_scope: Whether to apply an inference grant's model list. The
             inference surfaces do; the model listings and the agent catalog do
             not.

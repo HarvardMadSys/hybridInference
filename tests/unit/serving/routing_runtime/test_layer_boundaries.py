@@ -382,6 +382,7 @@ async def _main():
         list_removed_provider_env_key_hashes=AsyncMock(return_value=set()),
         list_provider_env_key_min_roles=AsyncMock(return_value={}),
         list_provider_key_min_roles=AsyncMock(return_value={}),
+        list_provider_key_states=AsyncMock(return_value={}),
         list_all_provider_route_configs=AsyncMock(return_value=[]),
         list_all_provider_route_candidates=AsyncMock(return_value=[]),
     )

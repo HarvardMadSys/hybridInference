@@ -9,9 +9,10 @@ import pytest
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 
-class Store:
+class Store(ProviderKeyStates):
     def __init__(self):
         self.keys = {}
         self.bound_ids = set()
@@ -452,6 +453,141 @@ async def test_a_keyless_route_that_cannot_be_stopped_fails_the_refresh_after_th
 
     assert stuck._key_pool is None
     assert other._key_pool.snapshot_keys() == ["own-env"]
+
+
+async def test_a_refresh_older_than_a_local_key_change_leaves_that_provider_for_the_next_one():
+    """The snapshot was read first; the other providers it holds are applied all the same."""
+    store = Store()
+    store.keys = {"row": ("db-secret", True)}
+    changed = adapter("env-secret", "other-env")
+    other = keyless_route()
+    dynamic_keys.register_adapter_for_provider(GPU_BOX, other)
+    await dynamic_keys.reconcile_db_keys(store)
+    store.keys["new"] = ("new-secret", True)
+    snapshot = await dynamic_keys.read_db_keys_snapshot(store, epoch="e", provider_revision=1)
+    dynamic_keys.apply_db_keys_tightening(snapshot)
+
+    # An administrator disables both of the provider's kinds of key here.
+    dynamic_keys.remove_key_from_pools("sync", "db-secret")
+    env_hash = dynamic_keys.env_key_hash("env-secret")
+    dynamic_keys.disable_env_key_for_provider("sync", "env-secret", env_hash)
+
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError, match="sync"):
+        dynamic_keys.commit_db_keys_snapshot(snapshot)
+
+    assert changed._key_pool.snapshot_keys() == ["other-env"]
+    assert set(other._key_pool.snapshot_keys()) == {"db-secret", "new-secret"}
+
+
+@pytest.mark.parametrize("overtaken", [False, True], ids=["alone", "newer-refresh-applied"])
+async def test_a_key_disabled_while_the_keys_are_read_stays_out_of_the_pool(overtaken):
+    """``reconcile_db_keys`` reads again, though a newer refresh has already applied the change."""
+    store = Store()
+    store.keys = {"row": ("db-secret", True)}
+    instance = adapter("env-secret")
+    await dynamic_keys.reconcile_db_keys(store)
+    reads = 0
+
+    async def last_read(provider):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            store.keys["row"] = ("db-secret", False)
+            dynamic_keys.remove_key_from_pools("sync", "db-secret")
+            if overtaken:
+                newer = await dynamic_keys.read_db_keys_snapshot(
+                    store, epoch="e", provider_revision=2
+                )
+                dynamic_keys.commit_db_keys_snapshot(newer)
+        return {}
+
+    store.list_provider_key_min_roles = last_read
+
+    await dynamic_keys.reconcile_db_keys(store)
+
+    assert instance._key_pool.snapshot_keys() == ["env-secret"]
+
+
+async def test_keys_that_change_during_every_read_are_reported():
+    store = Store()
+    adapter("env-secret")
+
+    async def last_read(provider):
+        dynamic_keys.set_env_key_min_role("sync", "some-hash", "free")
+        return {}
+
+    store.list_provider_key_min_roles = last_read
+
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+        await dynamic_keys.reconcile_db_keys(store)
+
+
+@pytest.mark.parametrize("providers", [1, 10])
+async def test_the_number_of_store_reads_does_not_grow_with_the_providers(providers):
+    reads = []
+
+    class CountingStore(Store):
+        def __getattribute__(self, name):
+            if name.startswith("list_"):
+                reads.append(name)
+            return super().__getattribute__(name)
+
+        async def list_provider_key_states(self, providers, *, bound_ids):
+            return {}
+
+    for number in range(providers):
+        dynamic_keys.register_known_provider(f"p{number}")
+
+    await dynamic_keys.read_db_keys_snapshot(CountingStore())
+
+    assert reads == [
+        "list_all_provider_route_configs",
+        "list_all_provider_route_candidates",
+        "list_provider_key_states",
+    ]
+
+
+async def test_a_key_given_back_before_a_stale_snapshot_tightens_stays_in_the_pool():
+    store = Store()
+    env_hash = dynamic_keys.env_key_hash("env-secret")
+    store.disabled = {env_hash}
+    instance = adapter("env-secret", "other-env")
+    await dynamic_keys.reconcile_db_keys(store)
+    assert instance._key_pool.snapshot_keys() == ["other-env"]
+    snapshot = await dynamic_keys.read_db_keys_snapshot(store, epoch="e", provider_revision=1)
+
+    dynamic_keys.add_key_to_provider("sync", "new-secret")
+    dynamic_keys.enable_env_key_for_provider("sync", env_hash)
+    dynamic_keys.apply_db_keys_tightening(snapshot)
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+        dynamic_keys.commit_db_keys_snapshot(snapshot)
+
+    assert set(instance._key_pool.snapshot_keys()) == {"env-secret", "other-env", "new-secret"}
+
+
+@pytest.mark.parametrize(
+    ("change", "args"),
+    [
+        (dynamic_keys.add_key_to_provider, ("secret",)),
+        (dynamic_keys.remove_key_from_provider, ("secret",)),
+        (dynamic_keys.remove_key_from_pools, ("secret",)),
+        (dynamic_keys.disable_env_key_for_provider, ("secret", "hash")),
+        (dynamic_keys.enable_env_key_for_provider, ("hash",)),
+        (dynamic_keys.set_env_key_min_role, ("hash", "pro")),
+        (dynamic_keys.declare_db_key_min_role_no_relax, ("secret", "pro")),
+        (dynamic_keys.load_env_key_min_roles, ({"hash": "pro"},)),
+        (dynamic_keys.load_db_key_min_roles, ({"secret": "pro"},)),
+    ],
+    ids=lambda value: getattr(value, "__name__", ""),
+)
+async def test_every_administrators_change_makes_an_older_snapshot_stale(change, args):
+    adapter("env-secret")
+    snapshot = await dynamic_keys.read_db_keys_snapshot(Store())
+
+    change("sync", *args)
+
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+        dynamic_keys.commit_db_keys_snapshot(snapshot)
 
 
 # --- an adapter kind that holds its one key itself, without a key pool ---------------

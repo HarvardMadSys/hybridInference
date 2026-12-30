@@ -38,6 +38,7 @@ from serving.servers.routewise_compat import EnvelopeNotCalibratedError
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.model_catalog import register_models_file
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 PROVIDERS = "@providers"
 
@@ -346,7 +347,7 @@ class Database:
         self.bump(model_id)
 
 
-class Store:
+class Store(ProviderKeyStates):
     """An operational store over :class:`Database`, as a refresh's snapshot connection."""
 
     def __init__(self, db: Database) -> None:
@@ -1110,6 +1111,55 @@ async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(
 
     assert _adapters(world, "rt-model") == serving
     assert sync.state == "applying" and "rt-model" not in sync.failed
+
+
+@pytest.mark.parametrize("when", ["at-the-snapshot", "during-the-builds"])
+async def test_a_key_disabled_here_during_a_refresh_is_left_to_the_next_one(
+    world, monkeypatch, when
+):
+    """The refresh read the key as active, and must neither restore it nor call that applied."""
+    db = world.db
+    key = "chutes-shared-key-1234567890"
+    db.keys["k1"] = ("chutes", key, "active")
+    sync = await _boot(world)
+    route = _adapters(world, "rw-config")[0]
+    assert key in _keys(route)
+    shown = dict(db.keys)
+
+    def disable() -> None:
+        if db.keys["k1"][2] == "disabled":
+            return  # Only the first time: a later change would hide a mark taken too late.
+        db.keys["k1"] = ("chutes", key, "disabled")
+        dynamic_keys.remove_key_from_pools("chutes", key)
+
+    # The refresh's snapshot connection goes on showing the key as it was.
+    snapshot = Store(SimpleNamespace(**{**vars(db), "keys": shown, "on_read": None}))
+    fetchrow = Connection.fetchrow
+    build = world.services.routing_reconciler.reconcile_model
+
+    async def first_read(self, *args):
+        row = await fetchrow(self, *args)
+        disable()
+        return row
+
+    async def building(*args, **kwargs):
+        disable()
+        return await build(*args, **kwargs)
+
+    db.bump(PROVIDERS)
+    with monkeypatch.context() as patched:
+        patched.setattr(world.services.operational_store, "on_connection", lambda _conn: snapshot)
+        if when == "at-the-snapshot":
+            patched.setattr(Connection, "fetchrow", first_read)
+        else:
+            patched.setattr(world.services.routing_reconciler, "reconcile_model", building)
+        assert not await sync.refresh()
+
+    assert key not in _keys(route)
+    assert PROVIDERS in sync.deferred and sync.state == "applying"
+
+    assert await sync.refresh()
+    assert sync.state == "applied" and key not in _keys(route)
 
 
 async def test_deletions_and_resets_made_elsewhere_are_applied(world):
