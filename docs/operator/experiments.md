@@ -411,10 +411,11 @@ the experiment's creation at the earliest), for every version or one:
 - the versions with results in the window, and their counts.
 
 Throughput (`decode_tps`) is the output speed once an answer has begun: the
-tokens after the first, over the time after the first token. As on the Requests
-page, it covers streamed requests with at least 2 seconds of output and 8
-tokens, since shorter ones give implausible speeds. A sample counts only when
-both arms qualify, so throughput has fewer pairs than the other measurements.
+tokens after the first, over the time after the first token. Like the Decode
+column under **Admin → Requests**, it covers streamed requests with at least 2
+seconds of output and 8 tokens, since shorter ones give implausible speeds. A
+sample counts only when both arms qualify, so throughput has fewer pairs than
+the other measurements.
 
 A summary is cached for 20 seconds, each process computes one at a time, and
 one whose query runs past 15 seconds returns `503`.

@@ -273,7 +273,7 @@ export const METRIC_TEXT: ReadonlyArray<{
 }> = [
   { key: 'latency_ms', label: 'Latency', format: formatMs },
   { key: 'ttft_ms', label: 'Time to first token', format: formatMs },
-  { key: 'decode_tps', label: 'Throughput', format: formatTps },
+  { key: 'decode_tps', label: 'Throughput (streams of 2 s or more)', format: formatTps },
   { key: 'completion_tokens', label: 'Completion tokens', format: formatCount },
   { key: 'response_chars', label: 'Answer length (chars)', format: formatCount },
   { key: 'cost_usd', label: 'Cost', format: formatUsd },

@@ -405,7 +405,9 @@ async def test_throughput_compares_only_streams_measurable_in_both_arms(world):
     store = ExperimentStore(pool, fence_secret=SECRET)
     experiment_id = f"t-{tag}"
 
-    def arms(user: tuple[int, int, int], shadow: tuple[int, int, int], *, stream: bool = True):
+    Arm = tuple[int, int | None, int | None]
+
+    def arms(user: Arm, shadow: Arm, *, stream: bool = True):
         """A sample of two OK arms, each given as (latency, time to first token, tokens)."""
         return {
             "stream": stream,
@@ -420,7 +422,12 @@ async def test_throughput_compares_only_streams_measurable_in_both_arms(world):
         "slow-start": arms((2100, 100, 201), (7000, 5000, 201)),
         # The shadow decoded for under 2 s, so neither arm counts.
         "short-shadow": arms((2100, 100, 201), (2099, 100, 201)),
-        "few-tokens": arms((2100, 100, 7), (2100, 100, 201)),
+        "short-user": arms((2099, 100, 201), (2100, 100, 201)),
+        "few-user-tokens": arms((2100, 100, 7), (2100, 100, 201)),
+        "few-shadow-tokens": arms((2100, 100, 201), (2100, 100, 7)),
+        "no-first-token-time": arms((2100, 100, 201), (2100, None, 201)),
+        "zero-first-token-time": arms((2100, 0, 201), (2100, 100, 201)),
+        "no-token-count": arms((2100, 100, None), (2100, 100, 201)),
         "not-a-stream": arms((2100, 100, 201), (4100, 100, 201), stream=False),
         "shadow-failed": {
             **arms((2100, 100, 201), (4100, 100, 201)),
