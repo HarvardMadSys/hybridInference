@@ -657,6 +657,14 @@ msgid ""
 msgstr "响应超过了单个请求的上限，或批次已达到存储上限（此后剩余的请求不运行，直接失败）"
 
 #: ../user/batches.md:23
+msgid "`batch_route_unavailable`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Not run: batches may no longer use any endpoint of the model (`400`)"
+msgstr "未运行：批次已不能再使用该模型的任何端点（`400`）"
+
+#: ../user/batches.md:23
 msgid "`batch_failed`"
 msgstr ""
 

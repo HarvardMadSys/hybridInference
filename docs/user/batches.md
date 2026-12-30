@@ -222,6 +222,7 @@ A finished request is `completed`, with the endpoint's response in `response.bod
 | `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
 | `upstream_error` | Another server error after every retry, such as the provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response exceeded the per-request limit, or the batch reached its storage limit (remaining requests then fail without running) |
+| `batch_route_unavailable` | Not run: batches may no longer use any endpoint of the model (`400`) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the window closed |
 
