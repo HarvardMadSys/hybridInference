@@ -955,6 +955,25 @@ describe('ProviderRoutesTab', () => {
         expect(screen.getByText(/older-model/)).toBeInTheDocument();
       });
 
+      it('recovers routes when the newer full load failed before Disable', async () => {
+        const { reads, editEngine } = await holdRouteReads();
+        await editEngine();
+        await editEngine();
+        await act(async () => reads[1].fail(new Error('gateway down')));
+
+        vi.mocked(updateProviderRouteState).mockResolvedValue({ ...fixedRemote, disabled: true });
+        vi.mocked(listRouteWeights).mockResolvedValue(weights(5));
+        fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+        await waitFor(() => expect(weightInput()).toHaveValue(5));
+        await act(async () => reads[0].answer(routeList('stale-model')));
+
+        expect(reads).toHaveLength(3);
+        expect(screen.queryByText(/stale-model/)).not.toBeInTheDocument();
+        await act(async () => reads[2].answer(routeList('fresh-model', true)));
+        expect(screen.getByText(/fresh-model/)).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Enable' })).toBeEnabled();
+      });
+
       async function disableDuringTwoLoads() {
         const { reads, editEngine } = await holdRouteReads();
         await editEngine();
