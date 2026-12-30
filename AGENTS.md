@@ -73,6 +73,8 @@ switching to an older branch, run `make test-db-local-reset`.
 - Every PR gets one or more agent reviews before it merges, and one that
   changes the architecture also gets another core developer's review. Address each finding; see
   [development-process.md](docs/developer/development-process.md).
+- Label every issue an agent files `agent`, in addition to any other label that
+  applies.
 - Name branches `<user>/<scope>/<feature-name>`, for example
   `jason/claude/add-x`.
 - Always work in a git worktree in `/tmp/claude/worktree/<feature-name>`, never
@@ -150,9 +152,11 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
 - `LiveRoutingTable` ([routing_runtime/](apps/backend/serving/routing_runtime/))
   is the sole runtime routing source of truth. Startup and live Admin/sync
   updates compile and publish immutable `PublishedModelBundle` snapshots (each
-  carrying its own router, `pin_router`, `FixedRouter` `route_table`, and
-  compiled reasoning policy). Requests, shadow replays, and read-only lookups
-  check out a bundle under a reference-counted lease
+  carrying its own router, `FixedRouter` `route_table`, and compiled reasoning
+  policy). An administrator's `X-Route-Pin` on the chat path runs on the
+  `route_table`, whatever the model's router; other callers' pins are ignored.
+  Requests, shadow replays, and read-only lookups check out a bundle under a
+  reference-counted lease
   ([checkout.py](apps/backend/serving/routing_runtime/checkout.py)) or read
   published views ([view.py](apps/backend/serving/routing_runtime/view.py)); do
   not reintroduce mutable per-model route mirrors. In-flight streams and
@@ -250,6 +254,14 @@ kept). To run anything else against that database, first run
 
 - SSE streaming lives in `apps/backend/serving/servers/`. Middleware order
   matters; middleware that buffers responses breaks streaming.
+- `POST /v1/chat/completions` normally skips FastAPI's dependency solver:
+  `_FastChatRoute.handle`
+  ([completions.py](apps/backend/serving/servers/routers/completions.py))
+  resolves the dependencies and calls `chat_completions` itself. When you
+  change that handler's parameters or dependencies, change both paths;
+  `test_fast_chat_route_equivalence.py` compares them. Setting
+  `app.dependency_overrides` in a test selects the native path, so such a test
+  does not cover the fast one.
 - Storage is PostgreSQL (asyncpg) in `apps/backend/serving/storage/`, with one
   SQL dialect: write Postgres. `DB_BACKEND` and `DB_DUAL_WRITE` are read by no
   code.
@@ -293,7 +305,10 @@ gateway's side of its contracts (backend paths relative to
   `/v1/auth/application-accounts`, rules in `utils/application_accounts.py`):
   with its secret and a random handle per user it gets a key on the account
   that handle is bound to (`application_accounts`), made the first time and
-  never matched by email. See
+  never matched by email. A user can instead link an account they already have
+  (`/link`, `application_account_links`), which needs, as well as the secret,
+  the identity token of a sign-in where they allowed the application a key
+  (`scope=api_key`), or take over the one made for them (`/open`). See
   [docs/operator/api-key-authorization.md](docs/operator/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the

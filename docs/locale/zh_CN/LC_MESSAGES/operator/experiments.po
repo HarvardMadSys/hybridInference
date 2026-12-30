@@ -1336,12 +1336,12 @@ msgstr "结果的 2×2 表格和每一侧的成功率，以及配对差值和它
 #: ../operator/experiments.md:398
 #, no-python-format
 msgid ""
-"for latency, time to first token, completion tokens, answer length and "
-"cost: each arm's mean, median, 90th and 99th percentiles, over the "
-"samples both arms answered, and the paired difference with its 95% "
+"for latency, time to first token, throughput, completion tokens, answer "
+"length and cost: each arm's mean, median, 90th and 99th percentiles, over"
+" the samples both arms answered, and the paired difference with its 95% "
 "confidence interval;"
 msgstr ""
-"延迟、首 token 时间、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
+"延迟、首 token 时间、吞吐量、补全 token 数、回答长度和费用：基于两侧都作答的样本，给出每一侧的均值、中位数、第 90 和第 99 "
 "百分位数，以及配对差值和它的 95% 置信区间；"
 
 #: ../operator/experiments.md:401
@@ -1353,6 +1353,18 @@ msgstr "完全相同的回答、影子请求的费用、按原因统计的拒绝
 #: ../operator/experiments.md:403
 msgid "the versions with results in the window, and their counts."
 msgstr "窗口内有结果的版本及其数量。"
+
+#: ../operator/experiments.md:413
+msgid ""
+"Throughput (`decode_tps`) is the output speed once an answer has begun: "
+"the tokens after the first, over the time after the first token. Like the "
+"Decode column under **Admin → Requests**, it covers streamed requests with "
+"at least 2 seconds of output and 8 tokens, since shorter ones give "
+"implausible speeds. A sample counts only when both arms qualify, so "
+"throughput has fewer pairs than the other measurements."
+msgstr ""
+"吞吐量（`decode_tps`）是回答开始之后的输出速度：首个 token 之后的 token 数，除以首个 token 之后的时间。与 **Admin → "
+"Requests** 中的 Decode 列一样，它只统计输出至少持续 2 秒且至少有 8 个 token 的流式请求，因为更短的请求会得出不合理的速度。只有两侧都符合条件时样本才计入，因此吞吐量的配对数少于其他指标。"
 
 #: ../operator/experiments.md:405
 msgid ""

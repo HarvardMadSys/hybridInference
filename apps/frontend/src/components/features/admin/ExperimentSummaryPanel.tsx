@@ -37,6 +37,7 @@ import {
   formatPercent,
   formatPoints,
   formatSigned,
+  formatTps,
   formatUsd,
   labelOf,
 } from './experimentText';
@@ -274,6 +275,7 @@ function BreakdownTable({ rows, label }: { rows: ExperimentBreakdownRow[]; label
             <th className={`${TABLE_HEAD_CELL} text-right`}>Declined</th>
             <th className={`${TABLE_HEAD_CELL} text-right`}>Latency difference</th>
             <th className={`${TABLE_HEAD_CELL} text-right`}>TTFT difference</th>
+            <th className={`${TABLE_HEAD_CELL} text-right`}>Throughput difference</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
@@ -301,6 +303,9 @@ function BreakdownTable({ rows, label }: { rows: ExperimentBreakdownRow[]; label
               <td className={`${TABLE_CELL} text-right tabular-nums`}>
                 {formatSigned(row.ttft_delta_ms, formatMs)}
               </td>
+              <td className={`${TABLE_CELL} text-right tabular-nums`}>
+                {formatSigned(row.decode_tps_delta, formatTps)}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -322,6 +327,8 @@ function emptyBucket(start: string): ExperimentBucket {
     shadow_latency_p50: null,
     primary_ttft_p50: null,
     shadow_ttft_p50: null,
+    primary_decode_tps_p50: null,
+    shadow_decode_tps_p50: null,
   };
 }
 
@@ -381,6 +388,8 @@ export function trendPoints(summary: ExperimentSummary) {
     shadow_latency: bucket.shadow_latency_p50,
     primary_ttft: bucket.primary_ttft_p50,
     shadow_ttft: bucket.shadow_ttft_p50,
+    primary_tps: bucket.primary_decode_tps_p50 ?? null,
+    shadow_tps: bucket.shadow_decode_tps_p50 ?? null,
     shadow_ok: bucket.shadow_ok,
     shadow_failed: bucket.shadow_failed,
     shadow_other: Math.max(
@@ -395,11 +404,14 @@ export function trendPoints(summary: ExperimentSummary) {
 function TrendCharts({ summary }: { summary: ExperimentSummary }) {
   if (summary.buckets.length === 0) return null;
   const points = trendPoints(summary);
-  const msTooltip = (value: unknown) =>
-    typeof value === 'number' ? formatMs(value) : String(value ?? '—');
   const whenLabel = (label: unknown, payload: ReadonlyArray<{ payload?: { when?: string } }>) =>
     payload?.[0]?.payload?.when ?? String(label);
-  const lineChart = (title: string, primaryKey: string, shadowKey: string) => (
+  const lineChart = (
+    title: string,
+    primaryKey: string,
+    shadowKey: string,
+    format: (value: number) => string,
+  ) => (
     <figure className={`${PANEL} p-3`}>
       <figcaption className="mb-1 text-[12px] font-semibold text-gray-900">{title}</figcaption>
       <div className="h-48">
@@ -409,7 +421,9 @@ function TrendCharts({ summary }: { summary: ExperimentSummary }) {
             <XAxis dataKey="label" minTickGap={28} tick={{ fontSize: 10 }} stroke="#94a3b8" />
             <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" width={52} />
             <Tooltip
-              formatter={msTooltip}
+              formatter={(value: unknown) =>
+                typeof value === 'number' ? format(value) : String(value ?? '—')
+              }
               labelFormatter={whenLabel}
               contentStyle={{ fontSize: 11 }}
             />
@@ -439,9 +453,10 @@ function TrendCharts({ summary }: { summary: ExperimentSummary }) {
     </figure>
   );
   return (
-    <div className="grid gap-3 lg:grid-cols-3">
-      {lineChart('Median latency', 'primary_latency', 'shadow_latency')}
-      {lineChart('Median time to first token', 'primary_ttft', 'shadow_ttft')}
+    <div className="grid gap-3 lg:grid-cols-2">
+      {lineChart('Median latency', 'primary_latency', 'shadow_latency', formatMs)}
+      {lineChart('Median time to first token', 'primary_ttft', 'shadow_ttft', formatMs)}
+      {lineChart('Median throughput (tok/s)', 'primary_tps', 'shadow_tps', formatTps)}
       <figure className={`${PANEL} p-3`}>
         <figcaption className="mb-1 text-[12px] font-semibold text-gray-900">Samples</figcaption>
         <div className="h-48">

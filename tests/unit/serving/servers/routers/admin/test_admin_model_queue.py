@@ -308,3 +308,29 @@ def test_origin_matching_normalizes_trailing_dot_and_ignores_invalid_status_url(
     )
     assert matched == {"served/m1": ({"m1"}, {"m1"})}
     assert model_queue.gateway_models_by_served_name(services, "http://[bad/status") == {}
+
+
+def test_the_published_models_are_matched_by_every_name_they_are_queued_under():
+    """A running gateway's shared router holds no routes: its models are published."""
+
+    def bundle(model_id: str, model_type: str = "chat") -> SimpleNamespace:
+        route = _route(model_id, "http://cluster.local:8000/v1", "served/m1")
+        return SimpleNamespace(
+            model_id=model_id, model_type=model_type, aliases=("alias",), route=route
+        )
+
+    bundles = {
+        "m1": bundle("m1"),
+        "retired": bundle("retired"),
+        "embedder": bundle("embedder", "embedding"),
+    }
+    services = AppServices(router=SimpleNamespace(routes={}))
+    services.live_routing_table = SimpleNamespace(
+        initial_seed_completed=True,
+        all_bundles=lambda: bundles,
+        is_model_retired=lambda model_id: model_id == "retired",
+    )
+
+    matched = model_queue.gateway_models_by_served_name(services, "http://cluster.local:8000/x")
+
+    assert matched == {"served/m1": ({"m1"}, {"m1", "alias"})}

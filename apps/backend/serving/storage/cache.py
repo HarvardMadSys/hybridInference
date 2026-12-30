@@ -1298,14 +1298,13 @@ class CachedOperationalStore(OperationalStore):
     unopened_application_account = _forward(OperationalStore.unopened_application_account)
     link_application_account = _forward(OperationalStore.link_application_account)
     unlink_application_account = _forward(OperationalStore.unlink_application_account)
-    disconnect_application_account = _forward(OperationalStore.disconnect_application_account)
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
         """Delegate then invalidate auth caches: a revoked key must stop at once."""
         revoked = await self._store.revoke_older_application_keys(
-            user_id=user_id, application=application, newer_than=newer_than
+            user_id=user_id, application=application, newer_than=newer_than, oldest=oldest
         )
         if revoked:
             await self.invalidate_user_auth_caches(user_id)

@@ -12,6 +12,7 @@ import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 import pytest_asyncio
@@ -91,6 +92,15 @@ async def _key(
             json.dumps(metadata) if metadata is not None else None,
             f"hyi-{uuid.uuid4().hex[:8]}",
         )
+
+
+async def _revoke(store: PostgresOperationalStore, user_id: str, key_id: int) -> bool:
+    """Revoke the key as its owner does; whether that disconnected an application."""
+    async with store._pool.acquire() as conn:
+        prefix = await conn.fetchval("SELECT key_prefix FROM api_keys WHERE id = $1", key_id)
+    result = await store.delete_account_key(user_id, prefix, new_key_daily_quota_usd=Decimal(5))
+    assert result.status == "revoked"
+    return result.disconnected_application
 
 
 async def test_a_made_account_is_active_and_nobody_signs_in_to_it(store) -> None:
@@ -278,17 +288,37 @@ async def test_revoking_an_applications_key_disconnects_it(store) -> None:
     mine = await _key(store, made, None)
     theirs = await _key(store, made, application_key_metadata(APP))
 
+    other = await _key(store, made, application_key_metadata(APP))
+
     async def disconnect(key_id: int) -> bool:
-        async with store._pool.acquire() as conn:
-            prefix = await conn.fetchval("SELECT key_prefix FROM api_keys WHERE id = $1", key_id)
-        return await store.disconnect_application_account(user_id=made, key_prefix=prefix)
+        return await _revoke(store, made, key_id)
 
     assert await disconnect(mine) is False
     assert await store.application_account_user(application=APP, handle_hash=HANDLE) == made
     assert await disconnect(theirs) is True
     assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    # Nor does a key it was given meanwhile outlive the binding.
+    async with store._pool.acquire() as conn:
+        assert await conn.fetchval("SELECT status FROM api_keys WHERE id = $1", other) == "revoked"
     # Another application's binding is its own.
     assert await store.application_account_user(application=OTHER_APP, handle_hash=HANDLE) == made
+
+
+async def test_revoking_a_key_gives_no_account_of_the_hour_back(store) -> None:
+    """A user could otherwise open, disconnect and be made another account without end."""
+    made, _ = await _make(store, HANDLE, per_hour=1)
+    key = await _key(store, made, application_key_metadata(APP))
+    assert await _revoke(store, made, key) is True
+
+    with pytest.raises(ApplicationAccountLimitReachedError):
+        await _make(store, HANDLE, per_hour=1)
+
+    # It is disconnected once: a later key for the application ends nothing more.
+    again = await _key(store, made, application_key_metadata(APP))
+    assert await _revoke(store, made, again) is False
+    # With room in the hour, the handle gets another account.
+    another, created = await _make(store, HANDLE, per_hour=2)
+    assert created and another != made
 
 
 async def test_concurrent_links_leave_one_binding(store) -> None:
