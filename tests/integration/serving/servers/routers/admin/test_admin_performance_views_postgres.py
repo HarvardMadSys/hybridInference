@@ -600,6 +600,26 @@ async def test_a_result_held_in_memory_is_not_served_after_a_delete(db):
 
 
 @pytest.mark.asyncio
+async def test_a_series_lists_each_request_newest_first(db):
+    requests = [(1, 11, 101, None), (3, 13, 103, 0), (2, 12, 102, 5)]
+    async with db.acquire() as conn:
+        for minutes, prompt, ttft, cache_read in requests:
+            ago = timedelta(minutes=minutes)
+            await _log(conn, ago=ago, prompt=prompt, ttft=ttft, cache_read=cache_read)
+        times = await conn.fetch("SELECT timestamp FROM api_logs ORDER BY timestamp DESC")
+
+    (series,) = (await metrics._load_ttft_scatter(db)).models
+
+    assert (series.model_id, series.provider) == ("m", "p")
+    assert [(p.prompt_tokens, p.ttft_ms, p.cache_hit) for p in series.points] == [
+        (11, 101, None),
+        (12, 102, True),
+        (13, 103, False),
+    ]
+    assert [p.timestamp for p in series.points] == [row["timestamp"] for row in times]
+
+
+@pytest.mark.asyncio
 async def test_a_restarted_process_serves_the_stored_views_without_computing(db, monkeypatch):
     await _seed(db)
     first = await metrics._get_cached_performance_metrics(db)
