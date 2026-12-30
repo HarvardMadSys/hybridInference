@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import ResponseValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
@@ -404,6 +404,41 @@ class _FastChatRoute(APIRoute):
     dependency overrides or extra router-level dependencies are present.
     """
 
+    def get_route_handler(self) -> Any:
+        """Normalize bodyless statuses and custom ``Content-Type`` on FastAPI's native path."""
+        orig_handler = super().get_route_handler()
+
+        async def _normalized_handler(request: Request) -> Response:
+            response = await orig_handler(request)
+            if (
+                self.endpoint is chat_completions
+                and isinstance(response, Response)
+                and not isinstance(response, StreamingResponse)
+            ):
+                if _is_bodyless_status(response.status_code):
+                    response.body = b""
+                    response.raw_headers[:] = [
+                        (k, v)
+                        for k, v in response.raw_headers
+                        if k.lower() not in (b"content-length", b"content-type")
+                    ]
+                else:
+                    ct_indices = [
+                        idx
+                        for idx, (k, _v) in enumerate(response.raw_headers)
+                        if k.lower() == b"content-type"
+                    ]
+                    if len(ct_indices) > 1:
+                        keep_idx = ct_indices[-1]
+                        response.raw_headers[:] = [
+                            hdr
+                            for idx, hdr in enumerate(response.raw_headers)
+                            if idx == keep_idx or hdr[0].lower() != b"content-type"
+                        ]
+            return response
+
+        return _normalized_handler
+
     async def handle(self, scope: Any, receive: Any, send: Any) -> None:
         if self.endpoint is not chat_completions or scope.get("method") != "POST":
             await super().handle(scope, receive, send)
@@ -495,6 +530,7 @@ class _FastChatRoute(APIRoute):
                         if getattr(services, "cost_tracker", None) is not None
                         else await get_cost_tracker(services)
                     )
+                    scope["_fast_chat_route"] = True
                     result = await chat_completions(
                         request,
                         http_response,
@@ -521,16 +557,24 @@ class _FastChatRoute(APIRoute):
                             validated = ChatCompletionResponse.model_validate(result)
                         except ValidationError as exc:
                             raise ResponseValidationError(errors=exc.errors(), body=result) from exc
-                        extra_headers = {
-                            k: v
-                            for k, v in http_response.headers.items()
-                            if k.lower() != "content-length"
-                        }
-                        response = JSONResponse(
-                            content=validated.model_dump(exclude_none=True, mode="json"),
-                            status_code=http_response.status_code or 200,
-                            headers=extra_headers or None,
-                        )
+                        status_code = http_response.status_code or 200
+                        if _is_bodyless_status(status_code):
+                            response = _make_bodyless_response(http_response, status_code)
+                        else:
+                            response = JSONResponse(
+                                content=validated.model_dump(exclude_none=True, mode="json"),
+                                status_code=status_code,
+                            )
+                            has_custom_ct = _has_content_type_header(http_response)
+                            if has_custom_ct:
+                                response.raw_headers[:] = [
+                                    (k, v)
+                                    for k, v in response.raw_headers
+                                    if k.lower() != b"content-type"
+                                ]
+                            _copy_http_response_headers(
+                                http_response, response, drop_content_headers=not has_custom_ct
+                            )
                     await response(scope, receive, send)
                 except Exception as exc:
                     if fork is not None and runner is not None:
@@ -1602,6 +1646,40 @@ def _fast_encode_chat_completion(body: Any) -> bytes | None:
         return None
 
 
+def _is_bodyless_status(status_code: int) -> bool:
+    """Return True for HTTP status codes that forbid a response body (1xx, 204, 205, 304)."""
+    return status_code in (204, 205, 304) or 100 <= status_code < 200
+
+
+def _has_content_type_header(response: Response) -> bool:
+    """Return True when *response* explicitly declares a ``Content-Type`` header."""
+    return any(raw_name.lower() == b"content-type" for raw_name, _ in response.raw_headers)
+
+
+def _copy_http_response_headers(
+    src: Response,
+    dst: Response,
+    *,
+    drop_content_headers: bool,
+) -> None:
+    """Copy raw headers from *src* to *dst*, preserving repeated headers (e.g. ``Set-Cookie``)."""
+    skip = (b"content-length", b"content-type") if drop_content_headers else (b"content-length",)
+    for raw_name, raw_value in src.raw_headers:
+        if raw_name.lower() in skip:
+            continue
+        dst.raw_headers.append((raw_name, raw_value))
+
+
+def _make_bodyless_response(src: Response, status_code: int) -> Response:
+    """Build a 0-byte response for 1xx/204/205/304 with no Content-Type/Content-Length."""
+    resp = Response(status_code=status_code)
+    resp.raw_headers[:] = [
+        (k, v) for k, v in resp.raw_headers if k.lower() not in (b"content-length", b"content-type")
+    ]
+    _copy_http_response_headers(src, resp, drop_content_headers=True)
+    return resp
+
+
 async def render_chat_http(
     outcome: ChatOutcome,
     request: Request,
@@ -1621,21 +1699,19 @@ async def render_chat_http(
         if fast_chat_response:
             encoded = _fast_encode_chat_completion(outcome.body)
             if encoded is not None:
-                extra_headers = (
-                    {
-                        k: v
-                        for k, v in http_response.headers.items()
-                        if k.lower() != "content-length"
-                    }
-                    if http_response.headers
-                    else None
-                )
-                return Response(
+                status_code = http_response.status_code or 200
+                if _is_bodyless_status(status_code):
+                    return _make_bodyless_response(http_response, status_code)
+                has_custom_ct = _has_content_type_header(http_response)
+                resp = Response(
                     content=encoded,
-                    status_code=http_response.status_code or 200,
-                    headers=extra_headers or None,
-                    media_type="application/json",
+                    status_code=status_code,
+                    media_type=None if has_custom_ct else "application/json",
                 )
+                _copy_http_response_headers(
+                    http_response, resp, drop_content_headers=not has_custom_ct
+                )
+                return resp
         return outcome.body
     return await _render_chat_stream(outcome, request, http_response)
 
@@ -1791,7 +1867,7 @@ async def chat_completions(
             app_services=getattr(request.app.state, "services", None),
         ),
         runtime_settings=runtime_settings,
-        fast_chat_response=True,
+        fast_chat_response=bool(request.scope.get("_fast_chat_route")),
     )
     # The body is the call's now, and the call lets it go once it has built
     # what it serves the request from (execute_chat): this frame keeps none of

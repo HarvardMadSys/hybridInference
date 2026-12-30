@@ -685,9 +685,31 @@ def _extract_sql_strings(node: ast.AST, module_constants: dict[str, str]) -> lis
     return found
 
 
-def _collect_module_string_constants(tree: ast.Module) -> dict[str, str]:
-    """Resolve top-level string/f-string/concatenated SQL constants in *tree*."""
-    constants: dict[str, str] = {}
+def _collect_module_string_constants(
+    tree: ast.Module,
+    *,
+    known_constants: dict[str, str] | None = None,
+    audited_builders: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Resolve top-level string/f-string/concatenated SQL constants in *tree*.
+
+    Fails closed: if any operand of ``+`` or any interpolated expression in an
+    f-string cannot be statically resolved (or invokes an unaudited helper),
+    the assignment is NOT registered as a resolved constant so downstream SQL
+    calls referencing it are flagged as unresolvable dynamic SQL.
+    """
+    constants: dict[str, str] = dict(known_constants or {})
+    builders = audited_builders or {}
+
+    def _resolve_arg(expr: ast.AST) -> Any:
+        val = _resolve(expr)
+        if val is not None:
+            return val
+        if isinstance(expr, ast.Tuple):
+            items = [_resolve_arg(elt) for elt in expr.elts]
+            if all(item is not None for item in items):
+                return tuple(items)
+        return None
 
     def _resolve(expr: ast.AST) -> str | None:
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
@@ -700,13 +722,48 @@ def _collect_module_string_constants(tree: ast.Module) -> dict[str, str]:
                 if isinstance(val, ast.Constant) and isinstance(val.value, str):
                     parts.append(val.value)
                 elif isinstance(val, ast.FormattedValue):
-                    parts.append(_resolve(val.value) or " <expr> ")
+                    resolved = _resolve(val.value)
+                    if resolved is None:
+                        return None
+                    parts.append(resolved)
+                else:
+                    return None
             return "".join(parts)
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
             left = _resolve(expr.left)
             right = _resolve(expr.right)
-            if left is not None or right is not None:
-                return (left or "") + (right or "")
+            if left is not None and right is not None:
+                return left + right
+            return None
+        if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "replace"
+                and len(expr.args) == 2
+                and not expr.keywords
+            ):
+                base_str = _resolve(expr.func.value)
+                old_str = _resolve(expr.args[0])
+                new_str = _resolve(expr.args[1])
+                if base_str is not None and old_str is not None and new_str is not None:
+                    return base_str.replace(old_str, new_str)
+            elif isinstance(expr.func, ast.Attribute) and expr.func.attr == "format":
+                base_str = _resolve(expr.func.value)
+                if base_str is not None and not expr.args and all(kw.arg for kw in expr.keywords):
+                    kw_vals = {kw.arg: _resolve(kw.value) for kw in expr.keywords if kw.arg}
+                    if all(v is not None for v in kw_vals.values()):
+                        return base_str.format(**kw_vals)
+            elif isinstance(expr.func, ast.Name) and expr.func.id in builders:
+                pos_args = [_resolve_arg(arg) for arg in expr.args]
+                kw_args = {kw.arg: _resolve_arg(kw.value) for kw in expr.keywords if kw.arg}
+                if (
+                    all(a is not None for a in pos_args)
+                    and len(kw_args) == len(expr.keywords)
+                    and all(v is not None for v in kw_args.values())
+                ):
+                    result = builders[expr.func.id](*pos_args, **kw_args)
+                    if isinstance(result, str):
+                        return result
         return None
 
     for stmt in tree.body:
@@ -894,6 +951,21 @@ def test_request_pool_callers_never_mutate_session_state():
     backend_root = Path(__file__).resolve().parents[4] / "apps" / "backend"
     assert backend_root.is_dir(), backend_root
 
+    from serving.storage.erasure_fence import ERASURE_FENCE_TABLE
+    from serving.storage.organizations import member_quota_join, suspended_for
+    from serving.storage.postgres_operational import _preferences_subset
+    from serving.storage.user_tags import user_tags_join
+
+    known_module_constants: dict[str, str] = {
+        "ERASURE_FENCE_TABLE": ERASURE_FENCE_TABLE,
+    }
+    audited_sql_builders: dict[str, Any] = {
+        "user_tags_join": user_tags_join,
+        "member_quota_join": member_quota_join,
+        "suspended_for": suspended_for,
+        "_preferences_subset": _preferences_subset,
+    }
+
     # Audited helpers invoked with a ``request_pool`` connection inside a checkout block.
     audited_helpers: dict[str, tuple[str, tuple[str, ...]]] = {
         "admit_on": (
@@ -906,26 +978,45 @@ def test_request_pool_callers_never_mutate_session_state():
         ),
     }
 
-    # Callsite-pinned allowlist for audited dynamic SQL sites whose interpolated SQL
+    # Expression-pinned allowlist for audited dynamic SQL sites whose interpolated SQL
     # fragment helpers/constants are themselves statically scanned below (keyed strictly
-    # by (relpath, qualname) with explicit reason; zero wildcard exemptions).
-    audited_dynamic_sql: dict[tuple[str, str], str] = {
+    # by (relpath, qualname, expr_src) with zero wildcard or function-wide exemptions).
+    audited_dynamic_sql: dict[tuple[str, str, str], str] = {
         (
             "serving/shared_spend/store.py",
             "SharedSpendStore.admit_on",
+            "_timeouts_sql(budget_ms)",
         ): "Calls _timeouts_sql(budget_ms) (BEGIN + SET LOCAL timeouts only; scanned statically).",
         (
             "serving/storage/organizations.py",
             "PostgresOrganizationsMixin.get_suspended_organization",
+            'f"SELECT o.id AS organization_id, o.name AS organization_name '
+            "FROM org_memberships om JOIN orgs o ON o.id = om.organization_id "
+            "JOIN users u ON u.id = om.user_id "
+            "WHERE om.user_id = $1 AND {suspended_for('o', 'u')}\"",
         ): "Pure SELECT interpolating suspended_for('o', 'u') predicate (scanned statically).",
         (
             "serving/storage/organizations.py",
             "PostgresOrganizationsMixin.get_organization_spend_scope",
+            'f"SELECT o.id AS organization_id, o.name AS organization_name, '
+            "o.monthly_limit_usd AS organization_limit_usd, "
+            "o.monthly_limit_amount AS organization_limit_amount, "
+            "mq.usd AS quota_monthly_cost_usd, mq.amount AS quota_monthly_cost_amount, "
+            "COALESCE(oc.cost_usd, 0) AS organization_spent_month_usd, "
+            "COALESCE(oc.cost_amount, 0) AS organization_spent_month_amount, "
+            "{suspended_for('o', 'u')} AS organization_suspended "
+            "FROM org_memberships om JOIN orgs o ON o.id = om.organization_id "
+            "JOIN users u ON u.id = om.user_id "
+            "{_own_quota_join('om.user_id')}{_MEMBER_QUOTA_JOIN}"
+            "LEFT JOIN spend_counters oc ON oc.scope_id = 'o:' || o.id  "
+            "AND oc.period = 'm:' || to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM') "
+            'WHERE om.user_id = $1"',
         ): "Pure SELECT interpolating suspended_for and _own_quota_join (both scanned statically).",
         (
             "serving/storage/postgres_operational.py",
             "PostgresOperationalStore.get_user_by_id",
-        ): "Pure SELECT interpolating _USER_SELECT and imported _USER_TAGS_JOIN constant (scanned statically).",
+            "f'SELECT {_USER_SELECT}, ut.tag_policies FROM users {_USER_TAGS_JOIN} WHERE id = $1'",
+        ): "Pure SELECT interpolating _USER_SELECT and audited _USER_TAGS_JOIN constant (scanned statically).",
     }
 
     discovered_sites: list[str] = []
@@ -934,7 +1025,11 @@ def test_request_pool_callers_never_mutate_session_state():
     def _scan_function_in_file(rel_file: str, func_names: tuple[str, ...]) -> None:
         src_path = backend_root / rel_file
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-        consts = _collect_module_string_constants(tree)
+        consts = _collect_module_string_constants(
+            tree,
+            known_constants=known_module_constants,
+            audited_builders=audited_sql_builders,
+        )
         for qualname, fn in _iter_enclosing_functions(tree):
             if fn.name not in func_names:
                 continue
@@ -944,7 +1039,7 @@ def test_request_pool_callers_never_mutate_session_state():
                 if hits:
                     violations.append(f"{rel_file}:{fn.lineno} ({qualname}): {hits} in {sql!r}")
             for lineno, expr_src in unresolved:
-                if (rel_file, qualname) not in audited_dynamic_sql:
+                if (rel_file, qualname, expr_src) not in audited_dynamic_sql:
                     violations.append(
                         f"{rel_file}:{lineno} ({qualname}): unresolvable dynamic SQL {expr_src!r} "
                         "on request_pool connection"
@@ -956,7 +1051,11 @@ def test_request_pool_callers_never_mutate_session_state():
         if "request_pool" not in src and "_request_connection" not in src:
             continue
         tree = ast.parse(src, filename=str(py_file))
-        consts = _collect_module_string_constants(tree)
+        consts = _collect_module_string_constants(
+            tree,
+            known_constants=known_module_constants,
+            audited_builders=audited_sql_builders,
+        )
         for qualname, fn in _iter_enclosing_functions(tree):
             fn_locals = _collect_local_string_bindings(fn, consts)
             for node in ast.walk(fn):
@@ -977,7 +1076,7 @@ def test_request_pool_callers_never_mutate_session_state():
                                 f"{rel}:{node.lineno} ({qualname}): {hits} in {sql!r}"
                             )
                     for lineno, expr_src in unresolved:
-                        if (rel, qualname) not in audited_dynamic_sql:
+                        if (rel, qualname, expr_src) not in audited_dynamic_sql:
                             violations.append(
                                 f"{rel}:{lineno} ({qualname}): unresolvable dynamic SQL "
                                 f"{expr_src!r} on request_pool connection"
@@ -1012,8 +1111,12 @@ def test_request_pool_callers_never_mutate_session_state():
 
     # Also scan transitive/interpolated SQL helpers and imported SQL constants directly.
     _scan_function_in_file("serving/storage/erasure_fence.py", ("lock_fence_keys_shared",))
-    _scan_function_in_file("serving/organizations.py", ("suspended_for",))
-    _scan_function_in_file("serving/storage/organizations.py", ("_own_quota_join",))
+    _scan_function_in_file(
+        "serving/storage/organizations.py",
+        ("_own_quota_join", "member_quota_join", "suspended_for"),
+    )
+    _scan_function_in_file("serving/storage/postgres_operational.py", ("_preferences_subset",))
+    _scan_function_in_file("serving/storage/user_tags.py", ("user_tags_join",))
     user_tags_tree = ast.parse(
         (backend_root / "serving/storage/user_tags.py").read_text(encoding="utf-8"),
         filename="serving/storage/user_tags.py",
@@ -1034,4 +1137,56 @@ def test_request_pool_callers_never_mutate_session_state():
     assert any("serving/storage/two_factor.py:" in s for s in discovered_sites)
     assert violations == [], "Session-state mutation risk on request_pool:\n" + "\n".join(
         violations
+    )
+
+
+def test_request_pool_static_guard_rejects_injected_dynamic_sql_and_constants(monkeypatch):
+    """Negative self-test: dynamic SQL inside audited helpers or module constants is rejected."""
+    backend_serving = Path(__file__).resolve().parents[4] / "apps" / "backend" / "serving"
+    orig_read_text = Path.read_text
+
+    def _assert_rejected(rel_file: str, before: str, after: str) -> None:
+        target = backend_serving / rel_file
+        assert orig_read_text(target, encoding="utf-8").count(before) == 1
+
+        def _injected(self: Path, *args: Any, **kwargs: Any) -> str:
+            text = orig_read_text(self, *args, **kwargs)
+            return text.replace(before, after) if self == target else text
+
+        monkeypatch.setattr(Path, "read_text", _injected)
+        try:
+            with pytest.raises(AssertionError, match="unresolvable dynamic SQL"):
+                test_request_pool_callers_never_mutate_session_state()
+        finally:
+            monkeypatch.setattr(Path, "read_text", orig_read_text)
+
+    # 1. Control: unknown dynamic SQL in a standard request-path lookup.
+    orig_call = "row = await conn.fetchrow(_AUTH_CONTEXT_WITH_SPEND_SQL, key_hash, rate)"
+    injected_call = "await conn.fetchval(build_unknown_sql())"
+    _assert_rejected(
+        "storage/postgres_operational.py",
+        orig_call,
+        f"{orig_call}\n            {injected_call}",
+    )
+
+    # 2. Audited helper: extra dynamic SQL inside SharedSpendStore.admit_on must NOT ride
+    #    on _timeouts_sql(budget_ms)'s expression-pinned exemption.
+    _assert_rejected(
+        "shared_spend/store.py",
+        "await conn.execute(_timeouts_sql(budget_ms))",
+        f"await conn.execute(_timeouts_sql(budget_ms))\n        {injected_call}",
+    )
+
+    # 3. Dynamic concatenation in a module SQL constant must fail closed (BinOp Add).
+    _assert_rejected(
+        "storage/postgres_operational.py",
+        "_AUTH_CONTEXT_WITH_SPEND_SQL = (",
+        "_AUTH_CONTEXT_WITH_SPEND_SQL = build_unknown_sql() + (",
+    )
+
+    # 4. Dynamic f-string interpolation in a module SQL constant must fail closed (JoinedStr).
+    _assert_rejected(
+        "storage/postgres_operational.py",
+        '"LEFT JOIN user_daily_cost s "',
+        'f"LEFT JOIN user_daily_cost s {build_unknown_sql()} "',
     )

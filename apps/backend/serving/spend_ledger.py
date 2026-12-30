@@ -72,6 +72,8 @@ from serving.utils.token_utils import normalize_usage
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from serving.accounting import AccountingPolicy
+
 logger = get_logger(__name__)
 
 #: Where an authenticated caller's context carries the :class:`SpendCheck` its
@@ -176,6 +178,9 @@ class _Amount:
         self.requests += requests
 
 
+_UNSET_COUNTED: Any = object()
+
+
 @dataclass(slots=True)
 class _Unconfirmed:
     """A user's costs not known to be in the counters, for one key and day."""
@@ -185,6 +190,11 @@ class _Unconfirmed:
     cost: Money = field(default_factory=lambda: get_accounting_policy().zero)
     requests: int = 0
     project_id: str | None = None
+    counted: Decimal = _UNSET_COUNTED
+
+    def __post_init__(self) -> None:
+        if self.counted is _UNSET_COUNTED:
+            self.counted = counted_amount(self.cost) if self.cost else Decimal(0)
 
 
 @dataclass(slots=True)
@@ -339,12 +349,42 @@ class SpendCheck:
         return self.admit(amount)
 
 
+_ZERO_COUNTED_4: tuple[Decimal, Decimal, Decimal, Decimal] = (
+    Decimal(0),
+    Decimal(0),
+    Decimal(0),
+    Decimal(0),
+)
+_ZERO_COUNTED_2: tuple[Decimal, Decimal] = (Decimal(0), Decimal(0))
+
+
+def _combine_counter(
+    policy: AccountingPolicy,
+    base: Money,
+    counted: Decimal,
+) -> Money:
+    """Combine a counter read *base* with exact *counted* deltas in the ledger's arithmetic.
+
+    When *counted* is zero, keeps ``policy.number(base)`` unchanged. When *counted* is
+    non-zero, sums ``policy.quantize(base)`` and *counted* in exact :class:`~decimal.Decimal`
+    before converting with ``policy.number`` so pre-flush and post-flush USD gates agree to
+    the counter's six decimal places.
+    """
+    if counted == 0:
+        return policy.number(base)
+    return policy.number(policy.quantize(base) + counted)
+
+
 def decide_admission(
     check: SpendCheck,
     amount: Money | None,
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> tuple[Money | None, quota.BudgetRefusal | None]:
     """The admission policy: refuse, or what to reserve, given *extra* on top of *check*.
 
@@ -354,14 +394,30 @@ def decide_admission(
     never less than that minimum. Both ledgers apply exactly this, in the
     ledger's arithmetic (:meth:`~serving.accounting.AccountingPolicy.number`).
     """
-    refusal = _refusal(check, extra, project_extra, organization_extra)
+    refusal = _refusal(
+        check,
+        extra,
+        project_extra,
+        organization_extra,
+        extra_counted=extra_counted,
+        project_counted=project_counted,
+        organization_counted=organization_counted,
+    )
     if refusal is not None:
         return None, refusal
     number = get_accounting_policy().number
     minimum = quota.estimated_request_cost()
     if amount is None or number(amount) <= minimum:
         return minimum, None
-    headroom = _headroom(check, extra, project_extra, organization_extra)
+    headroom = _headroom(
+        check,
+        extra,
+        project_extra,
+        organization_extra,
+        extra_counted=extra_counted,
+        project_counted=project_counted,
+        organization_counted=organization_counted,
+    )
     return max(minimum, min(number(amount), headroom)), None
 
 
@@ -370,38 +426,55 @@ def _refusal(
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> quota.BudgetRefusal | None:
     """Apply *check*'s limits to what it read plus *extra* (day, month, key day, key month).
 
     *project_extra* is the project's day and month on top of what was read;
     *organization_extra* the organization's month.
     """
-    number = get_accounting_policy().number
-    day, month, key_day, key_month = (number(value) for value in extra)
-    project_day, project_month = (number(value) for value in project_extra)
-
-    def spent(value: Money) -> Money:
-        return number(value)
+    policy = get_accounting_policy()
+    number = policy.number
+    day, month, key_day, key_month = extra
+    project_day, project_month = project_extra
+    c_day, c_month, c_key_day, c_key_month = extra_counted
+    c_project_day, c_project_month = project_counted
 
     return quota.first_refusal(
         account_quota_usd=check.account_quota_usd,
-        account_spent_usd=spent(check.account_spent_usd) + day,
+        account_spent_usd=_combine_counter(policy, check.account_spent_usd, c_day) + number(day),
         account_quota_monthly_usd=check.account_quota_monthly_usd,
-        account_spent_month_usd=spent(check.account_spent_month_usd) + month,
+        account_spent_month_usd=(
+            _combine_counter(policy, check.account_spent_month_usd, c_month) + number(month)
+        ),
         key_budget_daily_usd=check.key_budget_daily_usd,
         key_budget_monthly_usd=check.key_budget_monthly_usd,
-        key_spent_today_usd=spent(check.key_spent_today_usd) + key_day,
-        key_spent_month_usd=spent(check.key_spent_month_usd) + key_month,
+        key_spent_today_usd=(
+            _combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day)
+        ),
+        key_spent_month_usd=(
+            _combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month)
+        ),
         key_prefix=check.key_prefix,
         key_label=check.key_label,
         project_budget_daily_usd=check.project_budget_daily_usd,
         project_budget_monthly_usd=check.project_budget_monthly_usd,
-        project_spent_today_usd=spent(check.project_spent_today_usd) + project_day,
-        project_spent_month_usd=spent(check.project_spent_month_usd) + project_month,
+        project_spent_today_usd=(
+            _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            + number(project_day)
+        ),
+        project_spent_month_usd=(
+            _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            + number(project_month)
+        ),
         project_name=check.project_name,
         organization_limit_usd=check.organization_limit_usd,
         organization_spent_month_usd=(
-            spent(check.organization_spent_month_usd) + number(organization_extra)
+            _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
+            + number(organization_extra)
         ),
         organization_name=check.organization_name,
     )
@@ -412,41 +485,59 @@ def _headroom(
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> Money:
     """What the tightest of *check*'s limits has left, counting *extra* (see :func:`_refusal`)."""
-    number = get_accounting_policy().number
-    day, month, key_day, key_month = (number(value) for value in extra)
-    project_day, project_month = (number(value) for value in project_extra)
-    left = [number(check.account_quota_usd) - (number(check.account_spent_usd) + day)]
+    policy = get_accounting_policy()
+    number = policy.number
+    day, month, key_day, key_month = extra
+    project_day, project_month = project_extra
+    c_day, c_month, c_key_day, c_key_month = extra_counted
+    c_project_day, c_project_month = project_counted
+    left = [
+        number(check.account_quota_usd)
+        - (_combine_counter(policy, check.account_spent_usd, c_day) + number(day))
+    ]
     if check.account_quota_monthly_usd is not None:
         left.append(
             number(check.account_quota_monthly_usd)
-            - (number(check.account_spent_month_usd) + month)
+            - (_combine_counter(policy, check.account_spent_month_usd, c_month) + number(month))
         )
     if check.key_budget_daily_usd is not None:
         left.append(
-            number(check.key_budget_daily_usd) - (number(check.key_spent_today_usd) + key_day)
+            number(check.key_budget_daily_usd)
+            - (_combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day))
         )
     if check.key_budget_monthly_usd is not None:
         left.append(
-            number(check.key_budget_monthly_usd) - (number(check.key_spent_month_usd) + key_month)
+            number(check.key_budget_monthly_usd)
+            - (_combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month))
         )
     if check.project_budget_daily_usd is not None:
         left.append(
-            number(check.project_budget_daily_usd)
-            - number(check.project_spent_today_usd)
-            - project_day
+            (
+                number(check.project_budget_daily_usd)
+                - _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            )
+            - number(project_day)
         )
     if check.project_budget_monthly_usd is not None:
         left.append(
-            number(check.project_budget_monthly_usd)
-            - number(check.project_spent_month_usd)
-            - project_month
+            (
+                number(check.project_budget_monthly_usd)
+                - _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            )
+            - number(project_month)
         )
     if check.organization_limit_usd is not None:
         left.append(
-            number(check.organization_limit_usd)
-            - number(check.organization_spent_month_usd)
+            (
+                number(check.organization_limit_usd)
+                - _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
+            )
             - number(organization_extra)
         )
     return min(left)
@@ -482,9 +573,9 @@ class SpendLedger:
         # Per user, everything recorded and not yet confirmed written: pending,
         # being written, written with an outcome nobody could tell, or refused.
         self._unconfirmed: dict[str, dict[tuple[int | None, str, str | None], _Unconfirmed]] = {}
-        # Writes confirmed: (when, {user: [(key, day, cost), ...]}).
+        # Writes confirmed: (when, {user: [(key, day, counted, project), ...]}).
         self._landed: deque[
-            tuple[float, dict[str, list[tuple[int | None, str, Money, str | None]]]]
+            tuple[float, dict[str, list[tuple[int | None, str, Decimal, str | None]]]]
         ] = deque()
         self._unknown: list[tuple[_Key, _Amount]] = []
         # Entries the counters refused for their own values, set aside.
@@ -502,17 +593,23 @@ class SpendLedger:
 
     def refusal(self, check: SpendCheck) -> quota.BudgetRefusal | None:
         """Apply the gate's limits to what it read plus what only this ledger knows."""
-        project_extra = (0.0, 0.0)
+        counted, reserved = self._extra_parts(check.user_id, check.key_id, check.read_at)
         if check.project_id is not None:
-            values = self._extra(
+            proj_c, proj_r = self._extra_parts(
                 check.user_id, check.key_id, check.read_at, project_id=check.project_id
             )
-            project_extra = values[:2]
+            project_counted, project_reserved = proj_c[:2], proj_r[:2]
+        else:
+            project_counted, project_reserved = _ZERO_COUNTED_2, (0.0, 0.0)
+        org_counted, org_reserved = self._organization_extra_parts(check)
         return _refusal(
             check,
-            self._extra(check.user_id, check.key_id, check.read_at),
-            project_extra,
-            self._organization_extra(check),
+            reserved,
+            project_reserved,
+            org_reserved,
+            extra_counted=counted,
+            project_counted=project_counted,
+            organization_counted=org_counted,
         )
 
     def recorded_costs(self, check: SpendCheck) -> tuple[Money, Money, Money, Money, Money, Money]:
@@ -556,14 +653,24 @@ class SpendLedger:
         it runs it holds what is left, so the requests admitted alongside it
         cannot overshoot the limit together.
         """
-        extra = self._extra(check.user_id, check.key_id, check.read_at)
-        project_extra = (
-            self._extra(check.user_id, check.key_id, check.read_at, project_id=check.project_id)[:2]
-            if check.project_id
-            else (0.0, 0.0)
-        )
+        counted, reserved = self._extra_parts(check.user_id, check.key_id, check.read_at)
+        if check.project_id:
+            proj_c, proj_r = self._extra_parts(
+                check.user_id, check.key_id, check.read_at, project_id=check.project_id
+            )
+            project_counted, project_reserved = proj_c[:2], proj_r[:2]
+        else:
+            project_counted, project_reserved = _ZERO_COUNTED_2, (0.0, 0.0)
+        org_counted, org_reserved = self._organization_extra_parts(check)
         decided, refusal = decide_admission(
-            check, amount, extra, project_extra, self._organization_extra(check)
+            check,
+            amount,
+            reserved,
+            project_reserved,
+            org_reserved,
+            extra_counted=counted,
+            project_counted=project_counted,
+            organization_counted=org_counted,
         )
         if refusal is not None or decided is None:
             return None, refusal
@@ -591,6 +698,64 @@ class SpendLedger:
         if reservation.key_id is not None:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
 
+    def _extra_parts(
+        self,
+        user_id: str,
+        key_id: int | None,
+        read_at: float,
+        *,
+        project_id: str | None = None,
+        reservations: bool = True,
+    ) -> tuple[tuple[Decimal, Decimal, Decimal, Decimal], tuple[Money, Money, Money, Money]]:
+        """Exact ``Decimal`` counted costs and in-flight reservations for this gate."""
+        today = utc_day()
+        month = today[:7]
+        zero = get_accounting_policy().zero
+        counted = [Decimal(0), Decimal(0), Decimal(0), Decimal(0)]
+
+        def count(cost_key: int | None, day: str, cost: Decimal, cost_project: str | None) -> None:
+            if project_id is not None and cost_project != project_id:
+                return
+            if day.startswith(month):
+                counted[1] += cost
+                if day == today:
+                    counted[0] += cost
+                if key_id is not None and cost_key == key_id:
+                    counted[3] += cost
+                    if day == today:
+                        counted[2] += cost
+
+        for (cost_key, day, _project), amount in self._unconfirmed.get(user_id, {}).items():
+            count(cost_key, day, amount.counted, amount.project_id)
+        now = time.monotonic()
+        self._forget_landed(now)
+        stale = read_at < now - LANDED_WINDOW_SECONDS
+        for confirmed_at, by_user in reversed(self._landed):
+            if confirmed_at < read_at and not stale:
+                break
+            for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
+                count(cost_key, day, cost, cost_project)
+
+        res = [zero, zero, zero, zero]
+        if reservations:
+            reserved = (
+                self._reserved_projects.get(project_id)
+                if project_id is not None
+                else self._reserved_users.get(user_id)
+            )
+            if reserved is not None:
+                res[0] += reserved[0]
+                res[1] += reserved[0]
+            if key_id is not None and (reserved := self._reserved_keys.get(key_id)) is not None:
+                res[2] += reserved[0]
+                res[3] += reserved[0]
+        return (counted[0], counted[1], counted[2], counted[3]), (
+            res[0],
+            res[1],
+            res[2],
+            res[3],
+        )
+
     def _extra(
         self,
         user_id: str,
@@ -604,48 +769,54 @@ class SpendLedger:
 
         Without *reservations*, only the costs: not what requests in flight reserve.
         """
-        today = utc_day()
-        month = today[:7]
+        counted, res = self._extra_parts(
+            user_id, key_id, read_at, project_id=project_id, reservations=reservations
+        )
+        number = get_accounting_policy().number
+        if not reservations:
+            return (
+                number(counted[0]),
+                number(counted[1]),
+                number(counted[2]),
+                number(counted[3]),
+            )
+        return (
+            number(counted[0]) + res[0],
+            number(counted[1]) + res[1],
+            number(counted[2]) + res[2],
+            number(counted[3]) + res[3],
+        )
+
+    def _organization_extra_parts(self, check: SpendCheck) -> tuple[Decimal, Money]:
+        """Exact ``Decimal`` counted costs and in-flight reservations for *check*'s organization."""
         zero = get_accounting_policy().zero
-        totals = [zero, zero, zero, zero]
-
-        def count(cost_key: int | None, day: str, cost: Money, cost_project: str | None) -> None:
-            if project_id is not None and cost_project != project_id:
-                return
-            if day.startswith(month):
-                totals[1] += cost
-                if day == today:
-                    totals[0] += cost
-                if key_id is not None and cost_key == key_id:
-                    totals[3] += cost
-                    if day == today:
-                        totals[2] += cost
-
-        for (cost_key, day, _project), amount in self._unconfirmed.get(user_id, {}).items():
-            count(cost_key, day, amount.cost, amount.project_id)
+        organization_id = check.organization_id
+        if organization_id is None:
+            return Decimal(0), zero
+        members = self._organization_users.setdefault(organization_id, set())
+        members.add(check.user_id)
+        if check.organization_limit_usd is None:
+            return Decimal(0), zero
+        month = utc_day()[:7]
+        counted = Decimal(0)
+        for user_id, entries in self._unconfirmed.items():
+            if user_id in members:
+                for (_key, day, _project), amount in entries.items():
+                    if day.startswith(month):
+                        counted += amount.counted
         now = time.monotonic()
         self._forget_landed(now)
-        stale = read_at < now - LANDED_WINDOW_SECONDS
+        stale = check.read_at < now - LANDED_WINDOW_SECONDS
         for confirmed_at, by_user in reversed(self._landed):
-            if confirmed_at < read_at and not stale:
+            if confirmed_at < check.read_at and not stale:
                 break
-            for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
-                count(cost_key, day, cost, cost_project)
-        if not reservations:
-            return totals[0], totals[1], totals[2], totals[3]
-
-        reserved = (
-            self._reserved_projects.get(project_id)
-            if project_id is not None
-            else self._reserved_users.get(user_id)
-        )
-        if reserved is not None:
-            totals[0] += reserved[0]
-            totals[1] += reserved[0]
-        if key_id is not None and (reserved := self._reserved_keys.get(key_id)) is not None:
-            totals[2] += reserved[0]
-            totals[3] += reserved[0]
-        return totals[0], totals[1], totals[2], totals[3]
+            for user_id, costs in by_user.items():
+                if user_id in members:
+                    for _key, day, cost, _project in costs:
+                        if day.startswith(month):
+                            counted += cost
+        reserved = self._reserved_organizations.get(organization_id)
+        return counted, (reserved[0] if reserved is not None else zero)
 
     def _organization_extra(self, check: SpendCheck) -> Money:
         """What to add to the month of *check*'s organization, for this gate.
@@ -658,36 +829,8 @@ class SpendLedger:
         summed for the members a gate here has seen: one pass over what is
         unwritten and what has just landed, however many members there are.
         """
-        zero = get_accounting_policy().zero
-        organization_id = check.organization_id
-        if organization_id is None:
-            return zero
-        members = self._organization_users.setdefault(organization_id, set())
-        members.add(check.user_id)
-        if check.organization_limit_usd is None:
-            return zero
-        month = utc_day()[:7]
-        total = zero
-        for user_id, entries in self._unconfirmed.items():
-            if user_id in members:
-                for (_key, day, _project), amount in entries.items():
-                    if day.startswith(month):
-                        total += amount.cost
-        now = time.monotonic()
-        self._forget_landed(now)
-        stale = check.read_at < now - LANDED_WINDOW_SECONDS
-        for confirmed_at, by_user in reversed(self._landed):
-            if confirmed_at < check.read_at and not stale:
-                break
-            for user_id, costs in by_user.items():
-                if user_id in members:
-                    for _key, day, cost, _project in costs:
-                        if day.startswith(month):
-                            total += cost
-        reserved = self._reserved_organizations.get(organization_id)
-        if reserved is not None:
-            total += reserved[0]
-        return total
+        counted, reserved = self._organization_extra_parts(check)
+        return get_accounting_policy().number(counted) + reserved
 
     def _forget_landed(self, now: float) -> None:
         while self._landed and self._landed[0][0] < now - LANDED_WINDOW_SECONDS:
@@ -722,13 +865,16 @@ class SpendLedger:
         context = req_ctx.get() or {}
         project_id = context.get(req_ctx.PROJECT_ID) or None
         key: _Key = (user_id, api_key_id, day, project_id)
+        counted = counted_amount(cost_usd)
         self._pending.setdefault(key, _Amount(cost=policy.zero, project_id=project_id)).add(
-            cost_usd, counted_amount(cost_usd), 1
+            cost_usd, counted, 1
         )
         unconfirmed = self._unconfirmed.setdefault(user_id, {}).setdefault(
-            (api_key_id, day, project_id), _Unconfirmed(cost=policy.zero, project_id=project_id)
+            (api_key_id, day, project_id),
+            _Unconfirmed(cost=policy.zero, project_id=project_id, counted=Decimal(0)),
         )
         unconfirmed.cost += cost_usd
+        unconfirmed.counted += counted
         unconfirmed.requests += 1
         self._pending_requests += 1
         return self._start_write()
@@ -872,11 +1018,13 @@ class SpendLedger:
             raise outcome.error
 
     def _land(self, keys: list[_Key], batch: dict[_Key, _Amount]) -> None:
-        by_user: dict[str, list[tuple[int | None, str, float, str | None]]] = {}
+        by_user: dict[str, list[tuple[int | None, str, Decimal, str | None]]] = {}
         for key in keys:
             amount = batch[key]
             self._unconfirm(key, amount)
-            by_user.setdefault(key[0], []).append((key[1], key[2], amount.cost, amount.project_id))
+            by_user.setdefault(key[0], []).append(
+                (key[1], key[2], amount.counted, amount.project_id)
+            )
         now = time.monotonic()
         self._landed.append((now, by_user))
         self._forget_landed(now)
@@ -889,6 +1037,7 @@ class SpendLedger:
             return
         entry.requests -= amount.requests
         entry.cost -= amount.cost
+        entry.counted -= amount.counted
         if entry.requests <= 0:
             del per_user[(key_id, day, project_id)]
             if not per_user:
@@ -985,9 +1134,6 @@ class SpendLedger:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         self._flush_waiters += 1
-        if self._coalesce_timer is not None:
-            self._coalesce_timer.cancel()
-            self._coalesce_timer = None
         try:
             while True:
                 remaining = deadline - loop.time()
@@ -1000,6 +1146,9 @@ class SpendLedger:
                     return True
                 store = self._store()
                 if store is None:
+                    if self._coalesce_timer is not None:
+                        self._coalesce_timer.cancel()
+                        self._coalesce_timer = None
                     if self._retry is not None:
                         self._retry.cancel()
                         self._retry = None
@@ -1011,8 +1160,12 @@ class SpendLedger:
                 if self._pool_closed or _store_pool_closed(store):
                     self._mark_pool_closed()
                     return False
+                if self._coalesce_timer is not None and self._retry is None:
+                    self._start_write()
                 if remaining <= 0:
                     return False
+                if self._writer is not None:
+                    continue
                 if self._retry is not None:
                     self._retry.cancel()
                     self._retry = None

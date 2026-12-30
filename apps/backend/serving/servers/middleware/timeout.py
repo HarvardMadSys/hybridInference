@@ -149,6 +149,9 @@ class TimeoutMiddleware:
                 if message["type"] == "http.response.start":
                     response_started = True
                     raw_headers = message.get("headers") or ()
+                    headers_materialized = not isinstance(raw_headers, list | tuple)
+                    if headers_materialized:
+                        raw_headers = list(raw_headers)
                     state = scope.get("state") or {}
                     is_streaming = bool(state.get(STREAMING_RESPONSE_SCOPE_STATE_KEY))
                     strip_marker = False
@@ -181,6 +184,8 @@ class TimeoutMiddleware:
                             if name.lower() != STREAMING_RESPONSE_MARKER_HEADER
                         ]
                         message = {**message, "headers": headers}
+                    elif headers_materialized:
+                        message = {**message, "headers": raw_headers}
                 return send(message)
 
             await self.app(scope, receive, send_wrapper)

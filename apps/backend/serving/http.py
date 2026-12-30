@@ -455,10 +455,10 @@ async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None
     if not stripped:
         return None
     charset = _response_charset(resp)
-    if len(stripped) < YIELDING_DECODE_MIN_CHARS and charset.lower().replace("_", "-") in (
-        "utf-8",
-        "utf8",
-        "ascii",
+    charset_norm = charset.lower().replace("_", "-")
+    if len(stripped) < YIELDING_DECODE_MIN_CHARS and (
+        charset_norm in ("utf-8", "utf8")
+        or (charset_norm in ("ascii", "us-ascii") and stripped.isascii())
     ):
         try:
             answer = msgspec.json.decode(stripped)

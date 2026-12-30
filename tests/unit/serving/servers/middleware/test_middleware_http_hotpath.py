@@ -177,3 +177,72 @@ async def test_settings_cors_middleware_no_origin_fast_path() -> None:
     await mw(scope, _receive, _send)
     assert called_app == 1
     assert called_current == 0
+
+
+@pytest.mark.asyncio
+async def test_timeout_and_nosniff_middlewares_preserve_one_shot_header_iterators() -> None:
+    """Single-pass header iterators are materialized once and forwarded intact."""
+    from serving.servers.middleware.security_headers import NoSniffMiddleware
+    from serving.servers.middleware.timeout import TimeoutMiddleware
+
+    base_headers = [
+        (b"content-type", b"text/event-stream"),
+        (b"cache-control", b"no-cache"),
+        (b"x-example", b"1"),
+    ]
+    with_nosniff = [*base_headers, (b"x-content-type-options", b"nosniff")]
+
+    async def _app(scope: Any, _receive: Any, send: Any) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": iter(scope["src_headers"]),
+            }
+        )
+        await send({"type": "http.response.body", "body": b"OK"})
+
+    async def _recv() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    for mw_cls, src, expected in (
+        (TimeoutMiddleware, base_headers, base_headers),
+        (NoSniffMiddleware, base_headers, [*base_headers, (b"x-content-type-options", b"nosniff")]),
+        (NoSniffMiddleware, with_nosniff, with_nosniff),
+    ):
+        captured: list[list[tuple[bytes, bytes]]] = []
+
+        async def _send(msg: dict[str, Any], _cap: list[Any] = captured) -> None:
+            if msg["type"] == "http.response.start":
+                _cap.append(list(msg["headers"]))
+
+        await mw_cls(_app)({"type": "http", "src_headers": src}, _recv, _send)
+        assert captured == [expected]
+
+
+@pytest.mark.asyncio
+async def test_json_from_body_enforces_declared_ascii_charset() -> None:
+    """Non-ASCII bytes with declared ASCII charset raise UnicodeDecodeError like stdlib decode."""
+    from types import SimpleNamespace
+
+    from serving import http
+
+    utf8_payload = '{"choices":[{"text":"巴黎"}]}'.encode()
+    ascii_payload = b'{"choices":[{"text":"paris"}]}'
+
+    utf8_resp = SimpleNamespace(headers={"Content-Type": "application/json"}, charset="utf-8")
+    assert await http._json_from_body(utf8_resp, utf8_payload, None) == {
+        "choices": [{"text": "巴黎"}]
+    }
+
+    ascii_ok_resp = SimpleNamespace(headers={"Content-Type": "application/json"}, charset="ascii")
+    assert await http._json_from_body(ascii_ok_resp, ascii_payload, None) == {
+        "choices": [{"text": "paris"}]
+    }
+
+    for bad_charset in ("ascii", "us-ascii", "US_ASCII"):
+        ascii_bad_resp = SimpleNamespace(
+            headers={"Content-Type": "application/json"}, charset=bad_charset
+        )
+        with pytest.raises(UnicodeDecodeError):
+            await http._json_from_body(ascii_bad_resp, utf8_payload, None)
