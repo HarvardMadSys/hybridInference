@@ -227,7 +227,8 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
   ([defaults](#model-fields)).
 - Make sure the route asks for stream usage. Without it, the gateway estimates
   a finished stream from its visible text and misses cached and reasoning
-  tokens, and `api_logs` doesn't flag the estimate.
+  tokens, and `api_logs` doesn't flag the estimate. A non-streaming reply
+  without usage is estimated the same way.
   `include_usage_in_stream` is on for `deepseek`, `zai`, `kimi`, `minimax`,
   `vllm` and `sglang`, and OpenRouter always asks. For any other kind, stream
   one request straight to the upstream with
