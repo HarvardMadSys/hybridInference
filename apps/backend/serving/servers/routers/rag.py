@@ -45,7 +45,7 @@ import asyncio
 import json
 import math
 from contextlib import asynccontextmanager, suppress
-from functools import cached_property
+from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -79,6 +79,7 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import get_client_ip_info
 
 if TYPE_CHECKING:
+    import ssl
     from collections.abc import AsyncIterator
 
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -97,8 +98,19 @@ MCP_STATE = "docs_mcp"
 _HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
 # Non-streamed generation has no intermediate chunks to reset the read clock, so
 # a slow-but-successful answer needs a long total read budget — otherwise it 503s
-# spuriously while the upstream call keeps running and gets billed to RAG_API_KEY.
+# spuriously, and what was sent upstream is still billed to RAG_API_KEY.
 _HTTP_TIMEOUT_JSON = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+
+
+@cache
+def _ssl_context() -> ssl.SSLContext:
+    """The TLS settings every self-call shares.
+
+    A client builds its own otherwise, reading the CA bundle on the event loop
+    for each call. The clients are not shared: one is bound to an event loop.
+    """
+    return httpx.create_ssl_context()
+
 
 # Lazily-loaded index, cached across requests and invalidated when the file's
 # mtime changes so a re-ingest is picked up without a restart. The stat + parse
@@ -249,7 +261,7 @@ async def _gateway_embed(
     _require_api_key(settings)
     url = f"{settings.api_base_url}/embeddings"
     try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, verify=_ssl_context()) as client:
             resp = await client.post(
                 url,
                 headers=_auth_headers(settings, on_behalf_of, route=_EMBEDDINGS_ROUTE, model=model),
@@ -288,7 +300,7 @@ async def _gateway_chat_json(
         "max_tokens": settings.max_tokens,
     }
     try:
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_JSON, verify=_ssl_context()) as client:
             resp = await client.post(
                 url,
                 headers=_auth_headers(settings, on_behalf_of, route=_CHAT_ROUTE, model=model),
@@ -330,7 +342,7 @@ async def _open_chat_stream(
         "temperature": settings.temperature,
         "max_tokens": settings.max_tokens,
     }
-    client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT)
+    client = httpx.AsyncClient(timeout=_HTTP_TIMEOUT, verify=_ssl_context())
     request = client.build_request(
         "POST",
         url,
