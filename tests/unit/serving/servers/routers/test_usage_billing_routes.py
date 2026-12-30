@@ -29,6 +29,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import completions, responses
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
+from tests.fixtures.cost_increments import written_costs
 
 pytestmark = pytest.mark.asyncio
 
@@ -133,7 +134,7 @@ class _BilledUpstream(BaseAdapter):
 
 def _op_store() -> MagicMock:
     store = MagicMock()
-    store.increment_user_cost = AsyncMock()
+    store.increment_user_costs = AsyncMock()
     return store
 
 
@@ -193,8 +194,8 @@ async def _client(app: FastAPI) -> AsyncClient:
 async def _recorded_charge(op_store: MagicMock) -> float:
     """The amount the spend ledger wrote to the caller's counters."""
     for _ in range(200):
-        if op_store.increment_user_cost.await_count:
-            return op_store.increment_user_cost.await_args.args[1]
+        if op_store.increment_user_costs.await_count:
+            return written_costs(op_store)[-1].cost_usd
         await asyncio.sleep(0.005)
     raise AssertionError("the request was never charged")
 
@@ -263,7 +264,7 @@ async def test_back_to_back_requests_count_the_charge_not_yet_written(chat_app, 
     async def slow_write(*args: Any, **kwargs: Any) -> None:
         await written.wait()
 
-    op_store.increment_user_cost.side_effect = slow_write
+    op_store.increment_user_costs.side_effect = slow_write
     app = chat_app(_BilledUpstream(), op_store, live=True)
     body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
 

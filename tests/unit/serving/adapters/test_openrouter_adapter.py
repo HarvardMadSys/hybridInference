@@ -14,6 +14,7 @@ from serving.adapters.profiles import (
     normalize_usage_openrouter,
 )
 from serving.adapters.upstream_limiter import UpstreamSlot
+from tests.fixtures.cost_increments import written_costs
 
 
 @pytest.mark.parametrize(
@@ -237,7 +238,6 @@ async def test_completions_preserves_openrouter_upstream_cost_and_provider_under
 ) -> None:
     """CostTracker billing must not overwrite OpenRouter's usage.cost in api_logs."""
     import asyncio
-    from unittest.mock import ANY
 
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
@@ -346,8 +346,12 @@ async def test_completions_preserves_openrouter_upstream_cost_and_provider_under
                 await asyncio.gather(*tracker._background_tasks)
 
     # Caller charge is 100 * $2/M + 50 * $4/M = $0.0004, while upstream_cost_usd stays $0.000087.
-    store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0004), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0004),
+        None,
+        1,
     )
     log = mock_log_store.log_request.call_args.kwargs
     assert log["upstream_cost_usd"] == pytest.approx(0.000087)

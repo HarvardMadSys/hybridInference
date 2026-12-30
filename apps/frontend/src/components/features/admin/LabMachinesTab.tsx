@@ -62,10 +62,10 @@ import { getErrorMessage } from '@/lib/utils/errors';
 export const LAB_REFRESH_MS = 15_000;
 
 /** The longest label the gateway keeps. */
-export const MAX_LABEL_LENGTH = 80;
+const MAX_LABEL_LENGTH = 80;
 
 /** The longest status URL the gateway keeps. */
-export const MAX_STATUS_URL_LENGTH = 512;
+const MAX_STATUS_URL_LENGTH = 512;
 
 const GLOBAL_SWITCH = 'Batch work on lab machines';
 

@@ -13,10 +13,7 @@ RoutingStrategy = Literal["fixed", "hybrid", "routewise", "nimbus"]
 RoutingProfile = Literal["equalized", "differentiated"]
 NimbusMode = Literal["admit_all", "decline_50", "tool_bypass"]
 
-VALID_ROUTING_STRATEGIES = frozenset({"fixed", "hybrid", "routewise", "nimbus"})
-VALID_ROUTING_PROFILES = frozenset({"equalized", "differentiated"})
 VALID_NIMBUS_MODES = frozenset({"admit_all", "decline_50", "tool_bypass"})
-VALID_ROUTEWISE_CANDIDATE_COUNTS = frozenset({2, 8, 16})
 
 HYBRID_FIXED_BEHAVIOR_NOTE = (
     "HybridRouter and shared FixedRouter still differ in affinity updates, primary-claim "

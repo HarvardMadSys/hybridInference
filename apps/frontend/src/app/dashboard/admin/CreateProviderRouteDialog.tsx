@@ -79,7 +79,7 @@ import {
  * What a route save's confirmation says when the save changes more than where
  * the provider's keys go. Without one, it asks about the keys' new address.
  */
-export interface RouteSavePrompt {
+interface RouteSavePrompt {
   title: string;
   /** What the save does, in a sentence or two the password request follows. */
   body: ReactNode;
@@ -94,7 +94,7 @@ export type PerformRouteSave = (
   prompt?: RouteSavePrompt,
 ) => Promise<string | null>;
 
-export type CreateRouteDialogMode = 'route' | 'model';
+type CreateRouteDialogMode = 'route' | 'model';
 
 interface CreateProviderRouteDialogProps {
   mode: CreateRouteDialogMode;

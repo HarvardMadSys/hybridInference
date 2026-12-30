@@ -41,6 +41,7 @@ from serving.spend_ledger import utc_day
 from serving.storage.erasure_fence import fence_account_digest
 from serving.utils import context as req_ctx
 from tests.fixtures import postgres, shared_spend_postgres as fixtures
+from tests.fixtures.cost_increments import add_cost
 from tests.fixtures.shared_spend_postgres import (
     PREFIX,
     Gate,
@@ -820,11 +821,11 @@ async def test_counter_writes_outside_the_shared_settlement_are_recorded_in_shar
         async with db.pool.acquire() as conn:
             return await conn.fetchval("SELECT count(*) FROM spend_unidentified_writes")
 
-    await db.store.increment_user_cost(PREFIX + "legacy", 0.1, day=utc_day())
+    await add_cost(db.store, PREFIX + "legacy", 0.1, day=utc_day())
     assert await evidence() == 0  # local mode: nothing recorded
     async with db.pool.acquire() as conn:
         await conn.execute("UPDATE spend_accounting SET mode = 'shared' WHERE id")
-    await db.store.increment_user_cost(PREFIX + "legacy", 0.1, day=utc_day())
+    await add_cost(db.store, PREFIX + "legacy", 0.1, day=utc_day())
     legacy = await evidence()
     assert legacy >= 1
     assert await _account(db.pool, PREFIX + "legacy") == Decimal("0.2")  # never refused

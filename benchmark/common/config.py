@@ -214,51 +214,6 @@ def format_short_stages_spec(stages: tuple[ShortStageSpec, ...] | list[ShortStag
     return ",".join(f"{s.name}:{s.rate}:{s.duration_sec:g}" for s in stages)
 
 
-def build_bidirectional_sweep_grid(
-    sustainable_streams: int,
-    sustainable_rps: int,
-    *,
-    fixed_fractions: tuple[float, ...] = (0.5, 0.8),
-    sweep_fractions: tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
-) -> list[dict[str, Any]]:
-    """Freeze baseline-scaled absolute ``(streams, rate)`` pairs for Section 6.2 bidirectional sweep."""
-    if sustainable_streams < 1 or sustainable_rps < 1:
-        raise ConfigError("sustainable_streams and sustainable_rps must be >= 1")
-    grid: list[dict[str, Any]] = []
-    seen: set[tuple[int, int]] = set()
-
-    def _add(streams: int, rate: int, direction: str) -> None:
-        key = (streams, rate)
-        if streams == 0 and rate == 0:
-            return
-        if key not in seen:
-            seen.add(key)
-            grid.append(
-                {
-                    "streams": streams,
-                    "rate": rate,
-                    "direction": direction,
-                    "is_single_control": streams == 0 or rate == 0,
-                }
-            )
-
-    # Direction 1: Long-stream affected (fix C at 50%, 80%; sweep short RPS 0%..100%)
-    for f_fix in fixed_fractions:
-        fixed_c = max(1, round(sustainable_streams * f_fix))
-        for f_sw in sweep_fractions:
-            sw_r = 0 if f_sw == 0.0 else max(1, round(sustainable_rps * f_sw))
-            _add(fixed_c, sw_r, "long_affected")
-
-    # Direction 2: Short-request affected (fix RPS at 50%, 80%; sweep long C 0%..100%)
-    for f_fix in fixed_fractions:
-        fixed_r = max(1, round(sustainable_rps * f_fix))
-        for f_sw in sweep_fractions:
-            sw_c = 0 if f_sw == 0.0 else max(1, round(sustainable_streams * f_sw))
-            _add(sw_c, fixed_r, "short_affected")
-
-    return grid
-
-
 @dataclass(frozen=True)
 class TrafficSpec:
     """Streaming, short-request, and mixed workload shape."""

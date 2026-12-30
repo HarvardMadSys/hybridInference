@@ -46,8 +46,8 @@ const redirect = vi.hoisted(() =>
 vi.mock('next/navigation', () => ({ redirect }));
 
 const saved = vi.hoisted(() => [] as Array<{ name: string; mime: string }>);
-vi.mock('./download', () => ({
-  saveFile: (name: string, _content: unknown, mime: string) => saved.push({ name, mime }),
+vi.mock('@/lib/utils/saveFile', () => ({
+  saveFile: (name: string, content: Blob) => saved.push({ name, mime: content.type }),
 }));
 
 // The page's metadata is computed on the server, from the request's language
@@ -696,7 +696,7 @@ describe('OpenInfraPage', () => {
     auth.state = { isAuthenticated: true, user: { is_admin: true } };
     api.exportOpenInfra.mockResolvedValue({
       filename: 'openinfra-export-7d.json',
-      blob: new Blob(['{}']),
+      blob: new Blob(['{}'], { type: 'application/json' }),
     });
     render(<OpenInfraContent />);
     await loaded();

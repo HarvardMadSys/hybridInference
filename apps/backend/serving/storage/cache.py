@@ -1444,10 +1444,8 @@ class CachedOperationalStore(OperationalStore):
 
     # -- cost counters (pass-through) ----------------------------------------
 
-    increment_user_cost_amount = _forward(OperationalStore.increment_user_cost_amount)
     get_user_cost_today_amount = _forward(OperationalStore.get_user_cost_today_amount)
     get_user_cost_month_amount = _forward(OperationalStore.get_user_cost_month_amount)
-    increment_user_cost = _forward(OperationalStore.increment_user_cost)
 
     def shared_spend_root(self) -> Any:
         """The wrapped store's shared spend root, or None when it has none.
@@ -1458,11 +1456,6 @@ class CachedOperationalStore(OperationalStore):
         """
         root_of = getattr(self._store, "shared_spend_root", None)
         return root_of() if callable(root_of) else None
-
-    @property
-    def atomic_cost_increments(self) -> bool:  # type: ignore[override]
-        """Whatever the wrapped store applies its batches as."""
-        return getattr(self._store, "atomic_cost_increments", False) is True
 
     increment_user_costs = _forward(OperationalStore.increment_user_costs)
     get_user_cost_today = _forward(OperationalStore.get_user_cost_today)
