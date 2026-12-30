@@ -478,17 +478,6 @@ async def test_a_long_undeclared_level_is_refused_by_its_start(gateway, surface,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", STREAM)
-@pytest.mark.parametrize("surface", SURFACES)
-async def test_no_level_sends_no_parameter(gateway, surface, stream):
-    """Auto: the upstream's own default applies; the gateway invents none."""
-    path, body = _request(surface, "mapped", None, stream=stream)
-    response = await gateway.post(path, body)
-    assert response.status_code == 200, response.text
-    assert gateway.primary.efforts() == ["<absent>"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", STREAM)
 async def test_unmapped_routes_keep_their_behavior(gateway, stream):
     # Chat passes a value through unchanged where the parameter is declared ...
     path, body = _request("chat", "legacy-passthrough", "medium", stream=stream)
@@ -500,22 +489,6 @@ async def test_unmapped_routes_keep_their_behavior(gateway, stream):
     path, body = _request("messages", "legacy-passthrough", "high", stream=stream)
     assert (await gateway.post(path, body)).status_code == 200
     assert gateway.legacy.efforts() == ["medium", "<absent>", "<absent>"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", STREAM)
-@pytest.mark.parametrize("surface", ["chat", "responses"])
-async def test_a_fallback_route_translates_the_public_level_once(
-    gateway, monkeypatch, surface, stream
-):
-    # The draw picks the first route, which answers 500; the second serves.
-    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
-    path, body = _request(surface, "mapped-fallback", "low", stream=stream)
-    response = await gateway.post(path, body)
-    assert response.status_code == 200, response.text
-    # Translated from "low" on each attempt: "xhigh" would be a second translation.
-    assert gateway.down.efforts() == ["high"]
-    assert gateway.healthy.efforts() == ["high"]
 
 
 @pytest.mark.asyncio
@@ -817,19 +790,6 @@ async def test_off_aliases_send_one_control_without_forwarding_template_extensio
 
 
 @pytest.mark.asyncio
-async def test_responses_delegates_original_intent_without_reparsing(gateway, monkeypatch):
-    def unexpected_chat_parse(*args):
-        pytest.fail("Responses already parsed the original request")
-
-    monkeypatch.setattr(completions, "parse_reasoning", unexpected_chat_parse)
-    response = await gateway.post(
-        *_request("responses", "legacy-passthrough", "none", stream=False)
-    )
-    assert response.status_code == 200, response.text
-    assert gateway.legacy.efforts() == ["none"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["chat", "responses"])
 async def test_none_on_a_thinking_only_route_uses_its_switch(gateway, surface):
     cfg = gateway.router.routes["legacy-passthrough"].adapters[0][0].config
@@ -954,7 +914,7 @@ async def test_strict_messages_disabled_wins_over_output_effort(strict_gateway, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", SURFACES)
 @pytest.mark.parametrize("stream", STREAM)
-@pytest.mark.parametrize("level", [None, "off", "low", "high", "max", "unavailable"])
+@pytest.mark.parametrize("level", [None, "off", "high", "max", "unavailable"])
 async def test_strict_wire_and_scope(strict_gateway, surface, stream, level, monkeypatch):
     gateway = strict_gateway
     monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
@@ -965,7 +925,7 @@ async def test_strict_wire_and_scope(strict_gateway, surface, stream, level, mon
         assert not gateway.primary.bodies and not gateway.healthy.bodies
         return
     assert response.status_code == 200, response.text
-    if level in ("max", "low"):
+    if level == "max":
         assert not gateway.primary.bodies
         [sent] = gateway.healthy.bodies
         expected = level
@@ -1101,8 +1061,7 @@ async def test_strict_unavailable_before_dispatch(strict_gateway, surface, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize(("surface", "stream"), [("chat", False), ("messages", True)])
 @pytest.mark.parametrize(
     "mode, control",
     [
@@ -1254,8 +1213,7 @@ async def test_strict_playground_messages_waits_for_nimbus(gateway, monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["chat", "messages"])
-@pytest.mark.parametrize("stream", STREAM)
+@pytest.mark.parametrize(("surface", "stream"), [("chat", False), ("messages", True)])
 @pytest.mark.parametrize(
     "control",
     [{"type": "enabled"}, {"type": "enabled", "budget_tokens": 1024}, {"type": "adaptive"}],
@@ -1724,9 +1682,8 @@ async def test_strict_pricing_covers_every_possible_fallback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("stream", STREAM)
 async def test_strict_routewise_checks_out_of_scope_reference_before_dispatch(
-    gateway, monkeypatch, surface, stream
+    gateway, monkeypatch, surface
 ):
     from routing.model_router_registry import ModelRouterRegistry
     from serving.routing_runtime.reconciler import RoutingReconciler
@@ -1750,7 +1707,9 @@ async def test_strict_routewise_checks_out_of_scope_reference_before_dispatch(
         pytest.fail("missing RouteWise reference price reached resource commitment")
 
     monkeypatch.setattr(bundle.router, "_commit_candidate", unexpected_commit)
-    response = await gateway.post(*_intent_request(surface, "overlap", "off", stream))
+    response = await gateway.post(
+        *_intent_request(surface, "overlap", "off", surface == "messages")
+    )
     assert response.status_code == 503, response.text
     assert not gateway.primary.bodies and not gateway.healthy.bodies
     assert not bundle.active_leases

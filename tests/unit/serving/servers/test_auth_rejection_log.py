@@ -594,37 +594,6 @@ async def test_blocked_ip_identity_lookup_failure_still_returns_429(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_missing_api_key_logs_rejection(monkeypatch):
-    """No Authorization header -> 401 + log_rejection(error_code='auth_missing')."""
-    app, log_calls, _op = _build_app(monkeypatch, op_store_user=None)
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/chat/completions")
-        await asyncio.sleep(0)
-    assert resp.status_code == 401
-    assert len(log_calls) == 1
-    assert log_calls[0]["error_code"] == "auth_missing"
-    assert log_calls[0]["status_code"] == 401
-    assert log_calls[0]["user"] is None
-
-
-@pytest.mark.asyncio
-async def test_invalid_api_key_logs_rejection(monkeypatch):
-    """Unknown key -> 401 + log_rejection(error_code='auth_invalid')."""
-    app, log_calls, _op = _build_app(monkeypatch, op_store_user=None)
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/v1/chat/completions",
-            headers={"Authorization": "Bearer hyi-bogus"},
-        )
-        await asyncio.sleep(0)
-    assert resp.status_code == 401
-    assert len(log_calls) == 1
-    assert log_calls[0]["error_code"] == "auth_invalid"
-
-
-@pytest.mark.asyncio
 async def test_quota_exceeded_logs_rejection(monkeypatch):
     """Authenticated user over quota -> 429 + log_rejection(error_code='quota_exceeded')."""
     user_row = {
@@ -725,6 +694,7 @@ async def test_invalid_key_that_was_never_issued_names_nobody(monkeypatch, caplo
     record = _auth_failure_record(caplog)
     assert record.user_id is None
     assert record.credential_state is None
+    assert [call["error_code"] for call in log_calls] == ["auth_invalid"]
     assert log_calls[0]["user"] is None
 
 
@@ -772,14 +742,17 @@ async def test_a_failed_identity_lookup_still_returns_401(monkeypatch, caplog):
 @pytest.mark.asyncio
 async def test_missing_key_records_the_path_it_was_missing_from(monkeypatch, caplog):
     """No key means no account to resolve, but still somewhere it was aimed."""
-    app, _log_calls, op = _build_app(monkeypatch, op_store_user=None)
+    app, log_calls, op = _build_app(monkeypatch, op_store_user=None)
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     with caplog.at_level("WARNING", logger="serving.servers.auth"):
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            await client.get("/v1/chat/completions")
+            response = await client.get("/v1/chat/completions")
             await asyncio.sleep(0)
 
     record = _auth_failure_record(caplog)
     assert record.path == "/v1/chat/completions"
     assert record.reason == "missing_api_key"
+    assert response.status_code == 401
+    [row] = log_calls
+    assert (row["error_code"], row["status_code"], row["user"]) == ("auth_missing", 401, None)
     op.get_key_owner_for_audit.assert_not_awaited()

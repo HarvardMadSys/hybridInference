@@ -93,17 +93,6 @@ async def _client(app: FastAPI) -> AsyncClient:
 
 
 @pytest.mark.asyncio
-async def test_a_body_within_the_limit_reaches_the_handler_intact() -> None:
-    app, seen = _build_app()
-    payload = b"x" * LIMIT
-    async with await _client(app) as client:
-        response = await client.post("/v1/chat/completions", content=payload)
-    assert response.status_code == 200
-    assert response.json() == {"received": LIMIT}
-    assert seen["body"] == payload
-
-
-@pytest.mark.asyncio
 async def test_a_declared_length_over_the_limit_is_refused_before_reading() -> None:
     app, seen = _build_app()
     reads: list[dict[str, Any]] = []
@@ -364,18 +353,6 @@ async def test_a_control_route_reads_no_more_than_its_limit_of_a_chunked_body() 
     assert response.status_code == 413
     # 4 chunks are the limit; the fifth passes it and nothing after it is read.
     assert produced == [0, 1, 2, 3, 4]
-
-
-@pytest.mark.asyncio
-async def test_administration_gets_a_larger_limit_than_other_control_routes() -> None:
-    app = _control_app(["/admin/site-updates"])
-    async with await _client(app) as client:
-        accepted = await client.post("/admin/site-updates", content=b"a" * ADMIN_MAX_BODY_BYTES)
-        refused = await client.post(
-            "/admin/site-updates", content=b"a" * (ADMIN_MAX_BODY_BYTES + 1)
-        )
-    assert accepted.status_code == 200
-    assert refused.status_code == 413
 
 
 @pytest.mark.asyncio

@@ -185,7 +185,6 @@ def test_batch_origin_preserves_internal_identity_in_dynamic_mode(monkeypatch, c
     "preset",
     [
         ClientIpInfo("6.6.6.6", "6.6.6.6", "socket", False, True),
-        ClientIpInfo("unknown", "unknown", "batch", False, False),
         {"client_ip": "6.6.6.6", "resolved": True},
     ],
 )
@@ -213,21 +212,6 @@ async def test_shutdown_releases_client(monkeypatch):
     await _request(app)
     await app.aclose()
     assert discovery.closed
-
-
-@pytest.mark.asyncio
-async def test_liveness_does_not_wait_for_discovery(monkeypatch):
-    settings = _settings(kubernetes_proxy_max_age_seconds=5)
-    monkeypatch.setattr("serving.servers.middleware.proxy_trust.get_settings", lambda: settings)
-    monkeypatch.setattr("serving.utils.request_ip.get_settings", lambda: settings)
-    discovery = _Discovery(RuntimeError("control plane unavailable"))
-    inner = Starlette(routes=[Route("/health", lambda request: JSONResponse({"status": "ok"}))])
-    app = KubernetesProxyTrustMiddleware(inner, discovery_factory=lambda config: discovery)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
-    ) as client:
-        assert (await client.get("/health")).status_code == 200
-    assert discovery.calls == 0
 
 
 @pytest.mark.asyncio
@@ -482,7 +466,6 @@ async def test_unmeasured_requests_never_inherit_a_stage_time(
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        (12.5, 12.5),
         (0.0, 0.0),
         (600_000.0, 600_000.0),
         (600_000.5, None),

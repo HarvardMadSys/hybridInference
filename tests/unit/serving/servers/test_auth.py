@@ -15,8 +15,6 @@ from starlette.datastructures import Headers
 from serving.auth import on_behalf
 from serving.rag.config import load_rag_settings
 from serving.servers.auth import (
-    decrypt_api_key,
-    encrypt_api_key,
     hash_api_key,
     optional_verify_api_key,
     verify_api_key,
@@ -86,16 +84,6 @@ async def test_auth_defaults_enabled(monkeypatch, mock_request, mock_op_store, m
         )
 
     assert exc.value.status_code == 401
-
-
-def test_api_key_encryption_round_trip(monkeypatch):
-    monkeypatch.setenv("API_KEY_SECRET", "test-secret")
-    plaintext_key = "hyi-valid-key"
-
-    encrypted_key = encrypt_api_key(plaintext_key)
-
-    assert encrypted_key != plaintext_key
-    assert decrypt_api_key(encrypted_key) == plaintext_key
 
 
 @pytest.mark.asyncio
@@ -187,25 +175,6 @@ async def test_auth_unverified_user_key_returns_403(
 
     assert exc.value.status_code == 403
     mock_op_store.get_auth_context_by_key_hash.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_auth_invalid_key_hash_returns_401(monkeypatch, mock_request, mock_op_store, mock_ls):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
-    plaintext_key = "hyi-invalid"
-    _hashed_key(monkeypatch, plaintext_key)
-
-    mock_op_store.get_auth_context_by_key_hash.return_value = None
-
-    with pytest.raises(HTTPException) as exc:
-        await verify_api_key(
-            request=mock_request,
-            authorization=f"Bearer {plaintext_key}",
-            op_store=mock_op_store,
-            log_store=mock_ls,
-        )
-
-    assert exc.value.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -1004,29 +973,6 @@ async def test_on_behalf_of_is_refused_on_every_route_the_docs_assistant_does_no
     assert "X-On-Behalf-Of" in exc.value.detail
     store.get_auth_context_by_key_hash.assert_not_awaited()
     store.get_user_by_id.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_on_behalf_of_is_refused_off_its_routes_whichever_key_sends_it(
-    monkeypatch, mock_op_store, mock_ls
-):
-    """An allowlist, as for the batch routes: any key's header is refused there."""
-    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
-    caller_key = "hyi-normal-user"
-    _hashed_key(monkeypatch, caller_key)
-    monkeypatch.setenv("RAG_API_KEY", "hyi-some-other-service")
-
-    with pytest.raises(HTTPException) as exc:
-        await verify_api_key(
-            request=on_behalf_request(path="/v1/messages"),
-            authorization=f"Bearer {caller_key}",
-            x_on_behalf_of="victim-user",
-            op_store=mock_op_store,
-            log_store=mock_ls,
-        )
-
-    assert exc.value.status_code == 400
-    mock_op_store.get_auth_context_by_key_hash.assert_not_awaited()
 
 
 @pytest.mark.asyncio

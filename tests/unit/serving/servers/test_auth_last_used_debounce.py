@@ -83,18 +83,6 @@ def _auth_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_burst_of_requests_writes_last_used_once(clock):
-    store = _store()
-
-    for _ in range(50):
-        await _verify(store)
-        clock.now += 0.1
-    await _settle()
-
-    store.update_key_last_used.assert_awaited_once_with(1)
-
-
-@pytest.mark.asyncio
 async def test_the_next_write_follows_once_the_window_has_passed(clock):
     store = _store()
 

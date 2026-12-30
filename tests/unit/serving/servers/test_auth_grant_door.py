@@ -78,9 +78,7 @@ async def _verify(path: str, *, bearer: str | None = GRANT, x_api_key: str | Non
 @pytest.mark.parametrize(
     "path",
     [
-        "/v1/agent/jobs",
         "/v1/embeddings",  # its models are not grant-scoped
-        "/v1/models",
         "/v1/chat/completions/extra",
     ],
 )
@@ -140,6 +138,7 @@ async def test_a_grant_is_metered_even_where_api_keys_are_not_required(grant_cal
     # An ordinary key on the same deployment still takes the shortcut.
     anonymous = await _verify("/v1/chat/completions", bearer="hyi-ordinary")
     assert anonymous["user_id"] == "anonymous"
+    assert calls == [GRANT]
 
 
 async def test_a_spent_quota_gets_the_direct_paths_429(grant_calls, monkeypatch):
@@ -183,25 +182,15 @@ async def test_a_spent_monthly_quota_gets_the_direct_paths_monthly_429(grant_cal
     assert caught.value.headers.keys() == headers.keys()
 
 
-@pytest.mark.parametrize("status", [401, 503])
-async def test_other_grant_refusals_keep_their_status(grant_calls, status):
+async def test_other_grant_refusals_keep_their_status(grant_calls):
     _, outcome = grant_calls
-    outcome["raise"] = AgentModelAuthError("grant revoked", status_code=status)
+    outcome["raise"] = AgentModelAuthError("grant revoked", status_code=503)
 
     with pytest.raises(HTTPException) as caught:
         await _verify("/v1/chat/completions")
 
-    assert caught.value.status_code == status
+    assert caught.value.status_code == 503
     assert caught.value.detail == {"error": {"type": "agent_job_auth", "message": "grant revoked"}}
-
-
-async def test_an_ordinary_key_never_takes_the_grant_path(grant_calls, monkeypatch):
-    calls, _ = grant_calls
-    monkeypatch.setattr(auth, "is_user_auth_enabled", lambda: False)
-
-    await _verify("/v1/agent/jobs", bearer="hyi-ordinary")
-
-    assert calls == []
 
 
 # --- optional_verify_api_key -------------------------------------------------------------

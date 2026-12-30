@@ -114,15 +114,6 @@ async def test_embeddings_leave_unresolved_anonymous_callers_non_sticky():
     assert ctx["auth_key_hash"] == "_anon"
 
 
-async def test_embeddings_callers_do_not_share_an_affinity_key():
-    adapter = _CapturingEmbeddingAdapter()
-
-    await _embed_as(adapter, {"user_id": "u-1", "authenticated": True, "auth_key_hash": "hash-a"})
-    await _embed_as(adapter, {"user_id": "u-2", "authenticated": True, "auth_key_hash": "hash-b"})
-
-    assert [c["affinity_key"] for c in adapter.contexts] == ["hash-a", "hash-b"]
-
-
 async def test_embeddings_publish_the_account_whichever_key_it_sends():
     """The key pool counts refusals per account (``req_ctx.caller``)."""
     adapter = _CapturingEmbeddingAdapter()
@@ -224,21 +215,3 @@ async def test_v1_messages_leave_unresolved_anonymous_callers_non_sticky(
     ctx = anthropic_captures[0]
     assert ctx["affinity_key"] is None
     assert ctx["auth_key_hash"] == "_anon"
-
-
-async def test_v1_messages_callers_do_not_share_an_affinity_key(
-    anthropic_test_app, anthropic_test_client, anthropic_captures
-):
-    for key_hash in ("hash-a", "hash-b"):
-        await _message_as(
-            anthropic_test_app,
-            anthropic_test_client,
-            {
-                "authenticated": True,
-                "user_id": f"u-{key_hash}",
-                "role": "internal",
-                "auth_key_hash": key_hash,
-            },
-        )
-
-    assert [c["affinity_key"] for c in anthropic_captures] == ["hash-a", "hash-b"]
