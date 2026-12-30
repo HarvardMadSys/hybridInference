@@ -2926,7 +2926,10 @@ export interface Experiment {
   warnings: string[];
   /** The endpoint ids a shadow may be sent to now. */
   shadow_endpoints: string[];
-  /** The per-process in-flight cap the experiment runs with (2 at most with shared capacity). */
+  /**
+   * The most shadows the experiment can run at once in one process: its own cap,
+   * the shared-capacity one (2) or the global one, whichever is lowest.
+   */
   effective_max_in_flight: number;
   /** Whether the process that answered runs the stored version. */
   applied_here: boolean;
