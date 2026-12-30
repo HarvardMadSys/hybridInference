@@ -20,6 +20,8 @@ from serving.model_access import disabled_models_of
 from serving.servers import auth
 from serving.servers.auth import generate_api_key, hash_api_key, verify_api_key
 from serving.servers.deps import get_router
+from serving.utils.application_accounts import handle_hash
+from serving.utils.key_authorization import application_key_metadata
 from tests.fixtures import organizations_app as shared
 from tests.fixtures.completions import DummyAdapter, _mk_cfg
 from tests.fixtures.on_behalf import on_behalf_request
@@ -298,6 +300,32 @@ async def test_an_organization_sees_the_keys_of_a_member_by_name_and_revokes_one
     recorded = await _audit(clean_organizations, "organization.member_key.revoke")
     assert [row["key_name"] for row in recorded] == ["laptop"]
     assert laptop[:12] not in json.dumps(recorded)
+
+
+async def test_revoking_an_applications_key_disconnects_the_application(
+    app, idp, store, clean_organizations, members_sign_straight_in
+):
+    """As when the owner revokes it: the application would ask for another key."""
+    state = await _organization_with_an_administrator(app, idp, store)
+    alice, headers, _ = state["alice"]
+    _bob, _bob_headers, bob_id = state["bob"]
+    _, key_id = await _key(store, bob_id, "agents")
+    await clean_organizations.execute(
+        "UPDATE api_keys SET metadata = $2::jsonb WHERE id = $1",
+        key_id,
+        json.dumps(application_key_metadata("agents.example.org")),
+    )
+    binding = {"application": "agents.example.org", "handle_hash": handle_hash("b" * 43)}
+    await store.link_application_account(**binding, user_id=bob_id)
+
+    revoked = await alice.post(
+        f"/user/organization/members/{bob_id}/keys/{key_id}/revoke", headers=headers
+    )
+
+    assert revoked.status_code == 200, revoked.text
+    assert await store.application_account_user(**binding) is None
+    [entry] = await _audit(clean_organizations, "organization.member_key.revoke")
+    assert entry["disconnected_application"] is True
 
 
 async def test_the_audit_log_of_the_organization_has_the_category_access(

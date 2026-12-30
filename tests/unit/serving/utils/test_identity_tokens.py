@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import jwt
@@ -687,11 +688,15 @@ def test_only_a_sign_in_that_allowed_a_key_proves_it(client: TestClient, configu
         return _exchange(client, code).json()["access_token"]
 
     allowing = token(scope="api_key")
-    allowed = identity_tokens.account_allowing_keys
+    allowed = partial(
+        identity_tokens.account_allowing_keys, application="agents.staging.freeinference.org"
+    )
     assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID) == "user_1"
     assert allowed(allowing, client_id="another") is None
     assert allowed(allowing[:-8] + "AAAAAAAA", client_id=CLOUD_AGENT_CLIENT_ID) is None
     assert allowed(token(), client_id=CLOUD_AGENT_CLIENT_ID) is None
+    # Allowed to one application, not to another that shares its client.
+    assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID, application="b.example.org") is None
     assert _request_code(client, scope="admin").status_code == 422
 
 
