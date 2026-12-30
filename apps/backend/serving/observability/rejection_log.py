@@ -260,9 +260,6 @@ async def rejection_logging_enabled(
     request: Request,
     *,
     status_code: int,
-    user: dict[str, Any] | None = None,
-    log_store: BaseLogStore | None = None,
-    runtime_settings: RuntimeSettings | None = None,
 ) -> bool:
     """Return whether a rejection for this request would be persisted.
 
@@ -271,16 +268,13 @@ async def rejection_logging_enabled(
     work would end up anywhere. :func:`log_rejection` applies the same gate, so
     a caller that skips this only loses the enrichment, never correctness.
 
-    ``user`` is the resolved caller when the call site has one; it decides
-    whether an ``X-Probe: synthetic`` marker is honoured. Call sites that
-    reject before identifying anyone pass ``None`` and the marker is ignored:
-    the header is caller-controlled, so honouring it from an unidentified
-    caller would hand every scanner a mute button for its own rejection rows.
+    The caller is not identified here, so an ``X-Probe: synthetic`` marker is
+    ignored: the header is caller-controlled, and honouring it would hand every
+    scanner a mute button for its own rejection rows.
 
     Never raises.
     """
-    source = rejection_source(request, log_store=log_store, runtime_settings=runtime_settings)
-    return await _logging_enabled(source, status_code=status_code, user=user)
+    return await _logging_enabled(rejection_source(request), status_code=status_code, user=None)
 
 
 async def _logging_enabled(

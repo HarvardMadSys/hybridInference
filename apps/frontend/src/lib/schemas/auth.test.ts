@@ -2,14 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import { catalogTranslator, translate } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
-import {
-  createAuthSchemas,
-  createSignupSchema,
-  loginSchema,
-  passwordSchema,
-  profileUpdateSchema,
-  signupSchema,
-} from './auth';
+import { createAuthSchemas } from './auth';
+
+const { createSignupSchema, loginSchema, passwordSchema, profileUpdateSchema } =
+  createAuthSchemas(translate);
+const signupSchema = createSignupSchema();
 
 describe('auth schemas', () => {
   it('rejects weak passwords', () => {
@@ -237,8 +234,8 @@ describe('auth schema distribution messages', () => {
   });
 
   it('keeps today’s English for a deployment that fills no slot', () => {
-    // The module-level exports are exactly this call, so a regression in the
-    // default path would silently reword every deployment's form errors.
+    // A regression in the default path would silently reword every
+    // deployment's form errors.
     const { emailSchema } = createAuthSchemas(translate);
 
     expect(emailSchema.safeParse('not-an-email').error?.issues[0]?.message).toBe(

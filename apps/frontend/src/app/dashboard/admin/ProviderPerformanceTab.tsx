@@ -32,6 +32,7 @@ import {
 import { ComputedAt } from '@/components/features/admin/ComputedAt';
 import { useRefreshedAdminView } from '@/components/features/admin/useRefreshedAdminView';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { saveFile } from '@/lib/utils/saveFile';
 import { Select } from '@/components/ui/Select';
 
 type RangeKey = '24h' | '7d' | '30d';
@@ -301,15 +302,8 @@ function TtftScatterCard({ model }: { model: AdminTtftScatterModel }) {
       )
       .join('\n');
     const blob = new Blob([`${header}${body}\n`], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
     const safeName = `${model.model_id}_${model.provider}`.replace(/[^A-Za-z0-9._-]+/g, '_');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `ttft_${safeName}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    saveFile(`ttft_${safeName}.csv`, blob);
   };
 
   const showDragArea =

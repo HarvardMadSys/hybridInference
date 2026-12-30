@@ -35,7 +35,7 @@ import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel, userAccountLabelKind } from '@/lib/utils/userLabel';
 import type { CostHistoryPoint, Density, FilterState, UserRow as UserRowType } from './types';
 import { UserRow } from './UserRow';
-import { COLUMN_GROUPS, type ColumnId } from './lib/columns';
+import { COLUMN_GROUPS, columnGroupLabel, type ColumnId } from './lib/columns';
 import { UserDetailPanel } from './UserDetailPanel';
 
 interface UserTableProps {
@@ -224,7 +224,7 @@ export function UserTable(props: UserTableProps) {
   const { automation } = useReports();
   if (!automation) hidden.add('automation');
   const visibleGroups = COLUMN_GROUPS.map((g) => ({
-    label: g.label === 'Spend (USD)' ? `Spend (${money.currency})` : g.label,
+    label: columnGroupLabel(g, money.currency),
     ids: g.columns
       .map((c) => c.id)
       .filter((id) => !hidden.has(id) && (id !== 'trend' || showSparkline)),

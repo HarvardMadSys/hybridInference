@@ -124,7 +124,7 @@ Registry 继续按模型配置返回入口 Router。构建器解析模型和候�
 
 ## 6. 配置
 
-保留 `router` / `router_params`、默认策略、别名和 Admin 切换。模型配置现在存在数据库的 `MODEL_CATALOG` 文档里（见 [database-only-configuration](2026-11-08-database-only-configuration.md)）。`router` 仍是模型的入口算法，不增加必填的 `router: hybrid`，请求仍只指定 model。
+保留 `router` / `router_params`、默认策略、别名和 Admin 切换。模型配置现在存在数据库的 `MODEL_CATALOG` 文档里（见[配置](../../operator/configuration.md)）。`router` 仍是模型的入口算法，不增加必填的 `router: hybrid`，请求仍只指定 model。
 
 - `router: routewise`：一个绑定完整候选池的 RouteWiseRouter。参数如 `budget_alpha`。
 - `router: fixed`：默认使用共享 FixedRouter。设置 `router_params.hybrid_composition: true` 且同时有 local 和 cloud 候选时，才构建 HybridRouter。

@@ -285,7 +285,7 @@ export function siteSummary(form: SiteForm): string[] {
  * begins (`TURN_OFF_REFUSED` in `apps/backend/serving/organizations.py`). It
  * names no JSON Pointer, so it is matched by its text.
  */
-export const ORGANIZATIONS_REFUSAL = 'Organizations cannot be turned off while one exists.';
+const ORGANIZATIONS_REFUSAL = 'Organizations cannot be turned off while one exists.';
 
 /**
  * Whether the reason a save was refused names the field with this id, or a

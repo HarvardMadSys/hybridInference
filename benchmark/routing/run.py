@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import re
 import secrets
@@ -34,7 +33,13 @@ from benchmark.common.cluster import (
     resolve_go_engine,
 )
 from benchmark.common.config import ConfigError, CpuAllocation, RunSpec
-from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.database import (
+    DatabaseHandle,
+    database_for_run,
+    fetch_owners,
+    snapshot_post_trial,
+    snapshot_pre_trial,
+)
 from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
@@ -47,10 +52,7 @@ from benchmark.common.report import (
     write_run_bundle,
 )
 from benchmark.mixed.run import (
-    _fetch_owners_async,
     _partition_keys_for_contention,
-    _snapshot_post_trial_async,
-    _snapshot_pre_trial_async,
     _wait_cluster_drain,
     execute_mixed_trial_cycle,
     verify_account_contention_owners,
@@ -553,7 +555,7 @@ def _run_single_routing_case(
         long_keys_path, long_acc_base, short_keys_path, short_acc_base = (
             _partition_keys_for_contention(all_keys, mx.account_contention, tmpdir)
         )
-        owners = asyncio.run(_fetch_owners_async(active_db))
+        owners = asyncio.run(fetch_owners(active_db))
         long_key_cnt = sum(
             1 for ln in long_keys_path.read_text(encoding="utf-8").splitlines() if ln.strip()
         )
@@ -623,7 +625,7 @@ def _run_single_routing_case(
         }
         worker_ids = [w.worker_id for w in cluster.workers]
 
-        before_counters, last_log_id = asyncio.run(_snapshot_pre_trial_async(active_db))
+        before_counters, last_log_id = asyncio.run(snapshot_pre_trial(active_db))
         t_begin_pre = time.time()
         cluster.begin_all(expected_accounting_mode=data.accounting_mode)
         _cluster_routing_reset(cluster, profile_cpu=spec.routing.profile_cpu)
@@ -666,7 +668,7 @@ def _run_single_routing_case(
                 window_ms=dur_s * 1000.0,
             )
             after_counters, logs, reservations_after = asyncio.run(
-                _snapshot_post_trial_async(active_db, last_log_id, include_routing_cols=True)
+                snapshot_post_trial(active_db, last_log_id, include_routing_cols=True)
             )
             stage_errs = [
                 *drain_errs,
@@ -958,27 +960,12 @@ def run_from_spec(
     db_handle: DatabaseHandle | None = None,
 ) -> dict[str, Any]:
     """Execute routing benchmark cases for one worker count and write versioned report bundle."""
-    dep, data, obs = spec.deployment, spec.data, spec.observability
+    dep, obs = spec.deployment, spec.observability
     if obs.output_dir is None:
         raise ConfigError("routing run_from_spec requires observability.output_dir")
 
     nofile = harness.raise_nofile_limit(dep.nofile_target)
     cases = resolve_cases_for_spec(spec)
-    pg_cpus = allocation.active_roles.get("postgres", ())
-
-    @contextlib.contextmanager
-    def _db_context() -> Any:
-        if db_handle is not None:
-            yield db_handle
-        else:
-            with managed_database(
-                data.db_mode,
-                db_name=data.db_name,
-                pg_cpus=pg_cpus,
-                block_device=data.block_device,
-                shared_cpus=allocation.shared,
-            ) as managed_handle:
-                yield managed_handle
 
     with tempfile.TemporaryDirectory(prefix="hi-rt-engine-") as eng_tmp:
         engine_info = resolve_go_engine(
@@ -986,7 +973,7 @@ def run_from_spec(
             engine_bin=dep.engine_bin,
             allow_stale=dep.allow_stale_engine,
         )
-        with _db_context() as active_db:
+        with database_for_run(db_handle, spec, allocation) as active_db:
             run_tag = secrets.token_hex(3)
             trials: list[dict[str, Any]] = []
             timelines: dict[str, list[dict[str, Any]]] = {}
