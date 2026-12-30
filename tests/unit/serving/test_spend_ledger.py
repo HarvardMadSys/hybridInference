@@ -225,7 +225,9 @@ async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
     ledger = SpendLedger(_AtomicStore())
     day = utc_day()
     other_day = day[:8] + ("02" if day[8:] != "02" else "03")
-    ledger._unconfirmed["u1"] = {(None, other_day, None): spend_ledger._Unconfirmed(0.5, 1)}
+    ledger._unconfirmed["u1"] = {
+        (None, other_day, None): spend_ledger._Unconfirmed(0.5, 1, counted=Decimal("0.5"))
+    }
 
     assert _check(ledger, account_quota_usd=0.1).refusal() is None
     month = _check(ledger, account_quota_usd=10.0, account_quota_monthly_usd=0.1)
