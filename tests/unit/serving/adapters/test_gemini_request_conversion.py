@@ -492,13 +492,21 @@ async def test_a_json_schema_is_described_in_the_prompt(adapter, stream):
             "data:image/png;base64,AAAA",
             {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
         ),
+        (
+            "data:image/png;base64,iVBO%2BA%3D%3D",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
+        (
+            "data:image/png;base64,iVBO+A==",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
         ("data:image/jpg,%01%02", {"inlineData": {"mimeType": "image/jpeg", "data": "AQI="}}),
         (
             "https://example.com/cat.png",
             {"text": "[Image not attached: only a data: URL can be sent to this model]"},
         ),
     ],
-    ids=["base64", "percent-encoded", "remote"],
+    ids=["base64", "encoded-base64", "base64-with-plus", "percent-encoded", "remote"],
 )
 def test_an_image_stays_where_it_stands_in_the_user_turn(adapter, url, part):
     content = [
@@ -512,3 +520,15 @@ def test_an_image_stays_where_it_stands_in_the_user_turn(adapter, url, part):
     assert body["contents"] == [
         {"role": "user", "parts": [{"text": "before"}, part, {"text": "after"}]}
     ]
+
+
+@pytest.mark.parametrize("url", ["", "data:image/png;base64,", "data:image/png,"])
+def test_an_image_without_data_is_left_out(adapter, url):
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
+
+    body = adapter._convert_messages_to_gemini([{"role": "user", "content": content}])
+
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "before"}]}]

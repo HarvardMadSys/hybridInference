@@ -7,7 +7,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager
 from typing import Any
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote, unquote_to_bytes
 
 import aiohttp
 
@@ -165,7 +165,7 @@ def _prompt_blocked(data: dict[str, Any]) -> bool:
 
 
 def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
-    """An ``image_url`` block as a Gemini part; None for one without a URL.
+    """An ``image_url`` block as a Gemini part; None for one without a URL or data.
 
     Only a ``data:`` URL holds the image. For any other the model is told that
     it is missing, rather than left to answer as if none had been sent.
@@ -177,9 +177,13 @@ def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
     header, comma, data = url.partition(",")
     if not comma or header[:5].lower() != "data:":
         return {"text": "[Image not attached: only a data: URL can be sent to this model]"}
+    if not data:
+        return None
     media_type, *options = [field.strip().lower() for field in header[5:].split(";")]
     if "base64" not in options:
         data = base64.b64encode(unquote_to_bytes(data)).decode("ascii")
+    elif "%" in data:
+        data = unquote(data)
     media_type = MIME_TYPE_ALIASES.get(media_type, media_type) or "image/jpeg"
     return {"inlineData": {"mimeType": media_type, "data": data}}
 
