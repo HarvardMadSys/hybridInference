@@ -40,24 +40,26 @@ export function SourceFilesPanel({
   const t = useT();
   const fmt = useFormatter();
   const toast = useAccountToast();
-  const [limit, setLimit] = useState(PAGE);
   const [list, setList] = useState<BatchSourceFileList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
+  // How many files to ask for, read when `load` runs: a deletion that finishes
+  // after "Show more" must ask for the longer listing too.
+  const wanted = useRef(PAGE);
   const latest = useRef(0);
   const load = useCallback(async () => {
     // A slow answer to a shorter listing must not replace a later one.
     const mine = ++latest.current;
     try {
-      const answer = await listSourceFiles(limit);
+      const answer = await listSourceFiles(wanted.current);
       if (mine !== latest.current) return;
       setList(answer);
       setError(null);
     } catch (err) {
       if (mine === latest.current) setError(getErrorMessage(err));
     }
-  }, [limit]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -166,7 +168,10 @@ export function SourceFilesPanel({
             className="mt-3"
             size="sm"
             variant="secondary"
-            onClick={() => setLimit(Math.min(list.data.length + PAGE, MAX_LISTED_SOURCE_FILES))}
+            onClick={() => {
+              wanted.current = Math.min(list.data.length + PAGE, MAX_LISTED_SOURCE_FILES);
+              void load();
+            }}
           >
             {t('batches.more', 'Show more')}
           </Button>

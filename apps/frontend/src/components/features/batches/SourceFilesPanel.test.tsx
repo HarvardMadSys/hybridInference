@@ -40,7 +40,10 @@ function gateway(_base: string, path: string): Response {
 beforeEach(() => {
   fetchWithAuth.mockReset().mockImplementation(async (base, path) => gateway(base, path));
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe('SourceFilesPanel', () => {
   it('shows the files past the first hundred on request', async () => {
@@ -53,6 +56,39 @@ describe('SourceFilesPanel', () => {
 
     expect(await screen.findByText('source-150.jsonl')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull());
+  });
+
+  it('asks again when loading more failed', async () => {
+    stored = 150;
+    render(<SourceFilesPanel />);
+    await screen.findByText('source-100.jsonl');
+    fetchWithAuth.mockRejectedValueOnce(new Error('gateway restarting'));
+    fireEvent.click(screen.getByText('Show more'));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Show more'));
+    expect(await screen.findByText('source-150.jsonl')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps the longer listing when a file is deleted while it loads', async () => {
+    stored = 150;
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    let deleted = () => {};
+    fetchWithAuth.mockImplementation(async (base, path, init) => {
+      if (init?.method !== 'DELETE') return gateway(base, path);
+      await new Promise<void>((resolve) => (deleted = resolve));
+      return Response.json({ id: 'file-1', deleted: true });
+    });
+    render(<SourceFilesPanel />);
+    fireEvent.click((await screen.findAllByText('Delete'))[0]);
+    fireEvent.click(screen.getByText('Show more'));
+    await screen.findByText('source-150.jsonl');
+
+    const before = fetchWithAuth.mock.calls.length;
+    deleted();
+    await waitFor(() => expect(fetchWithAuth.mock.calls.length).toBe(before + 1));
+    expect(fetchWithAuth.mock.lastCall?.[1]).toBe('/user/batch-files?limit=200');
   });
 
   it('says so when more files are stored than the gateway lists', async () => {
