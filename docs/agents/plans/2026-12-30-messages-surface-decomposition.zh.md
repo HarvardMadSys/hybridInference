@@ -1,7 +1,7 @@
 # Messages 执行切面拆解与协议边界收敛计划
 
 - **日期**：2026-12-30
-- **状态**：进行中（阶段 1 / PR 1 已实现；阶段 2–5 按序推进；全部合入后按 [AGENTS.md](../../../AGENTS.md) 第 8 节删除本计划记录）
+- **状态**：已实现（阶段 1–5 / PR 1–5 均已完成，待栈式 PR 合入 `dev` 后按 [AGENTS.md](../../../AGENTS.md) 第 8 节删除本计划记录）
 - **关联设计记录**：
   - [可组合的 Hybrid Routing 设计](../specs/2026-09-14-composable-hybrid-routing-design.zh.md)
   - [接入 Nimbus：通过 Unix 套接字申请 SGLang 租约](../specs/2026-11-26-nimbus-admission-design.zh.md)
@@ -40,11 +40,11 @@
 
 | 阶段 | 模块范围 | 目标 |
 |---|---|---|
-| **PR 1（当前）** | [routewise_gate.py](../../../apps/backend/serving/surfaces/messages/routewise_gate.py) | 提取 `_validate_and_narrow_for_routewise` 与混合池排序/OpenAI 请求体预备辅助函数，以 `RouteWisePoolPlan` 取代无名 6 元组与 8 变量闭包；将 `serving/surfaces/` 纳入错误脱敏 AST 门禁 |
-| **PR 2** | `serving/surfaces/messages/models.py`、`preparation.py`、`serving/protocols/anthropic/token_count.py` | 隔离模型解析、会话身份提取、小请求改派、协议能力校验与不可变 `PreparedMessagesRequest` 快照 |
-| **PR 3** | `serving/surfaces/messages/dispatch.py` | 整理 Nimbus 本地准入、`_SpillCarry` 转云生命周期（消除 `_serve_on_cloud` 22 变量闭包）与 `MessagesDispatchBinding` |
-| **PR 4** | `serving/protocols/anthropic/sse_parser.py`、`accumulator.py`、`serving/surfaces/messages/streaming.py`、`settlement.py` | 拆分流式生成器（以 `MessagesStreamLedger` 消除 `_run_messages_stream_gen` 46 变量闭包）、SSE 帧聚合与结算日志 |
-| **PR 5** | `serving/surfaces/messages/execution.py`、[anthropic_messages.py](../../../apps/backend/serving/servers/routers/anthropic_messages.py) | HTTP 路由入口与 `execute_messages` 正式分离，消除 `batch` 与 `experiments` 对 HTTP 路由层的反向依赖 |
+| **PR 1（已实现）** | [routewise_gate.py](../../../apps/backend/serving/surfaces/messages/routewise_gate.py) | 提取 `_validate_and_narrow_for_routewise` 与混合池排序/OpenAI 请求体预备辅助函数，以 `RouteWisePoolPlan` 取代无名 6 元组与 8 变量闭包；将 `serving/surfaces/` 纳入错误脱敏 AST 门禁 |
+| **PR 2（已实现）** | [models.py](../../../apps/backend/serving/surfaces/messages/models.py)、[preparation.py](../../../apps/backend/serving/surfaces/messages/preparation.py)、[token_count.py](../../../apps/backend/serving/protocols/anthropic/token_count.py) | 隔离模型解析、会话身份提取、小请求改派、协议能力校验与不可变 `PreparedMessagesRequest` 快照 |
+| **PR 3（已实现）** | [dispatch.py](../../../apps/backend/serving/surfaces/messages/dispatch.py) | 整理 Nimbus 本地准入、`_SpillCarry` 转云生命周期（消除 `_serve_on_cloud` 22 变量闭包）与 `MessagesDispatchBinding` |
+| **PR 4（已实现）** | [sse_parser.py](../../../apps/backend/serving/protocols/anthropic/sse_parser.py)、[accumulator.py](../../../apps/backend/serving/protocols/anthropic/accumulator.py)、[streaming.py](../../../apps/backend/serving/surfaces/messages/streaming.py)、[settlement.py](../../../apps/backend/serving/surfaces/messages/settlement.py) | 拆分流式生成器（以 `MessagesStreamLedger` 消除 `_run_messages_stream_gen` 46 变量闭包）、SSE 帧聚合与结算日志 |
+| **PR 5（已实现）** | [execution.py](../../../apps/backend/serving/surfaces/messages/execution.py)、[anthropic_messages.py](../../../apps/backend/serving/servers/routers/anthropic_messages.py) | HTTP 路由入口与 `execute_messages` 正式分离，消除 `batch` 与 `experiments` 对 HTTP 路由层的反向依赖 |
 
 ## 4. 经负责人批准的行为例外
 

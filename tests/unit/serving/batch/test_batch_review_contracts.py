@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from serving.batch import dispatch
-from serving.servers.routers import anthropic_messages
+from serving.surfaces.messages import execution as messages_execution
 from tests.fixtures.batch_dispatch import _body, _owner, _setup, _Upstream
 
 
@@ -21,11 +21,11 @@ async def test_batch_preserves_native_json_error_status(monkeypatch, status, ret
     """Native execution answers errors as values rather than raising HTTPException."""
     app, services = _setup(_Upstream())
     execute = AsyncMock(
-        return_value=anthropic_messages.MessagesError(
+        return_value=messages_execution.MessagesError(
             status=status, message="provider failed", error_type="api_error"
         )
     )
-    monkeypatch.setattr(anthropic_messages, "execute_messages", execute)
+    monkeypatch.setattr(messages_execution, "execute_messages", execute)
     result = await dispatch.dispatch_item(
         app=app,
         services=services,

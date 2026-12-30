@@ -789,9 +789,11 @@ async def test_a_malformed_messages_body_is_a_400_after_the_request_id(gateway):
 async def test_a_batch_item_without_a_batch_route_is_not_logged_as_invalid_reasoning(
     gateway, monkeypatch
 ):
+    from serving.surfaces.messages import execution as messages_execution
+
     codes: list[str] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
+        messages_execution, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
     )
     body = _anthropic(MID)
 
