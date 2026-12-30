@@ -592,21 +592,21 @@ async def _key_names_a_batch(store: Any, owner: str, key: str) -> bool:
     return False
 
 
-async def _hold_intake_slot(
+async def _hold_create_slot(
     request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),
     limiter: UserConcurrencyLimiter | None = Depends(get_user_concurrency_limiter),
 ) -> AsyncIterator[None]:
-    """Hold one of the caller's intake slots while a create's body is in memory.
+    """Hold one of the caller's create slots while the body is in memory.
 
     The body is read whole, and the caps on batches count only the stored ones,
     so without this a caller could have any number of bodies arriving at once.
     """
-    async with intake_slot(request, user_ctx, limiter):
+    async with intake_slot(request, user_ctx, limiter, batch_create=True):
         yield
 
 
-@router.post("/v1/batches", response_model=BatchObject, dependencies=[Depends(_hold_intake_slot)])
+@router.post("/v1/batches", response_model=BatchObject, dependencies=[Depends(_hold_create_slot)])
 async def create_batch(
     request: Request,
     user_ctx: dict = Depends(verify_batch_management_identity),

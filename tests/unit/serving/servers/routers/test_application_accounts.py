@@ -224,7 +224,7 @@ class FakeStore:
         return previous
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
         revoked = 0
         for key in self.keys:
@@ -232,7 +232,7 @@ class FakeStore:
             if (
                 key["user_id"] == user_id
                 and key["status"] == "active"
-                and key["id"] < newer_than
+                and oldest <= key["id"] < newer_than
                 and metadata.get("created_by") == "api_key_authorization"
                 and metadata.get("callback_host") == application
             ):
@@ -523,7 +523,11 @@ def test_a_key_made_while_the_owner_disconnects_the_application_does_not_stay(
     create_key = store.create_key
 
     async def disconnected_meanwhile(**kwargs: Any) -> dict[str, Any]:
-        store.bindings.clear()
+        # Linked to another handle, which got its key first.
+        store.bindings = {(APP, handle_hash(OTHER_HANDLE)): owner}
+        for key in store.active(owner):
+            key["status"] = "revoked"
+        await create_key(**{**kwargs, "name": "the other handle's"})
         return await create_key(**kwargs)
 
     monkeypatch.setattr(store, "create_key", disconnected_meanwhile)
@@ -531,7 +535,8 @@ def test_a_key_made_while_the_owner_disconnects_the_application_does_not_stay(
 
     assert response.status_code == 409
     assert response.json()["error"] == "account_changed"
-    assert store.active(owner) == []
+    assert [key["name"] for key in store.active(owner)] == ["the other handle's"]
+    assert store.audit_rows[-1]["details"]["account_changed"] is True
 
 
 def test_the_key_ceiling_applies(client, store, monkeypatch) -> None:

@@ -30,8 +30,10 @@ from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
 from serving.servers.concurrency import (
+    BATCH_CREATE_USER_CONCURRENCY_LIMIT,
     INTAKE_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
+    intake_slot_key,
     static_limits_provider,
 )
 from serving.servers.deps import AppServices, get_operational_store
@@ -446,13 +448,18 @@ async def test_a_caller_sends_only_a_few_batch_bodies_at_once(client, services, 
     async def create(key: str = "key-alice"):
         return await client.post("/v1/batches", json=_body(), headers=_auth(key))
 
-    sending = [asyncio.create_task(create()) for _ in range(INTAKE_USER_CONCURRENCY_LIMIT)]
-    while len(arrived) < INTAKE_USER_CONCURRENCY_LIMIT:
+    sending = [asyncio.create_task(create()) for _ in range(BATCH_CREATE_USER_CONCURRENCY_LIMIT)]
+    while len(arrived) < BATCH_CREATE_USER_CONCURRENCY_LIMIT:
         await asyncio.sleep(0)
     refused = await asyncio.wait_for(create(), 5)
     anothers = asyncio.create_task(create("key-bob"))
-    while len(arrived) == INTAKE_USER_CONCURRENCY_LIMIT:
+    while len(arrived) == BATCH_CREATE_USER_CONCURRENCY_LIMIT:
         await asyncio.sleep(0)
+    # The account's inference reads its bodies under a budget of its own.
+    granted, *_ = await limiter.try_acquire(
+        intake_slot_key("alice"), "internal", False, INTAKE_USER_CONCURRENCY_LIMIT
+    )
+    assert granted
     finish.set()
 
     assert refused.status_code == 429

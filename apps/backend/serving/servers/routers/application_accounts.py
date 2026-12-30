@@ -270,19 +270,21 @@ async def application_account_key(
         # stay as they are.
         raise _error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
     revoked = 0
+    # The owner may have disconnected the application, or linked the account to
+    # another handle, since the handle was looked up. A key made before a
+    # disconnect is revoked with it; one made after it must not stay either.
+    kept = user["id"] == await store.application_account_user(
+        application=application, handle_hash=digest
+    )
     if issued.key_id is not None:
         revoked = await store.revoke_older_application_keys(
-            user_id=user["id"], application=application, newer_than=issued.key_id
+            user_id=user["id"],
+            application=application,
+            newer_than=issued.key_id if kept else issued.key_id + 1,
+            # On a changed binding this request's own key alone: another may be
+            # the new handle's.
+            oldest=0 if kept else issued.key_id,
         )
-        # The owner may have disconnected the application since the handle was
-        # looked up: a key made before that is revoked with it, so what is left is
-        # one made after, which must not outlive it.
-        bound = await store.application_account_user(application=application, handle_hash=digest)
-        if bound != user["id"]:
-            await store.revoke_older_application_keys(
-                user_id=user["id"], application=application, newer_than=issued.key_id + 1
-            )
-            raise _error(status.HTTP_409_CONFLICT, "account_changed", _CHANGED)
 
     logger.info(
         f"API key created for an account {application} made",
@@ -297,11 +299,14 @@ async def application_account_key(
             "callback_host": application,
             "account_made": made,
             "keys_revoked": revoked,
+            **({} if kept else {"account_changed": True}),
         },
         # The application's server asked, with the application's secret.
         actor=AuditActor.user(user["id"], get_client_ip(request)),
         target=AuditTarget.user(user["id"]),
     )
+    if not kept:
+        raise _error(status.HTTP_409_CONFLICT, "account_changed", _CHANGED)
     response.headers.update(_NO_STORE)
     return {"key": issued.api_key, **_identity_token(application, user["id"])}
 

@@ -4536,19 +4536,20 @@ class PostgresOperationalStore(
             )
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*."""
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             revoked = await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-                "WHERE user_id = $1 AND status = 'active' AND id < $3 "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 AND id >= $4 "
                 "AND metadata->>'created_by' = 'api_key_authorization' "
                 "AND metadata->>'callback_host' = $2",
                 user_id,
                 application,
                 newer_than,
+                oldest,
             )
         return _parse_command_tag_count(revoked)
 

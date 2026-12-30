@@ -2282,9 +2282,9 @@ class OperationalStore(ABC):
 
     @abstractmethod
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*.
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*.
 
         A key is *application*'s when its metadata names it, as the auth
         lookups read ``key_application``. Under the account lock, so a key
