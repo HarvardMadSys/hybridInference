@@ -40,7 +40,7 @@ and optional `RoutingManager` weights as immutable startup seed inputs, then
 compiles and publishes each model's `PublishedModelBundle` into
 `LiveRoutingTable` (`apps/backend/serving/routing_runtime/`), the sole runtime
 routing source of truth. Each bundle carries its own router (built via
-`ModelRouterRegistry`), pin router, and `FixedRouter` `route_table`; live
+`ModelRouterRegistry`) and `FixedRouter` `route_table`; live
 requests and read-only lookups never execute from a shared mutable table. A
 model with a bad strategy name or `router_params:` is skipped then and logged;
 the others serve. At shutdown, `bootstrap.shutdown()` pauses active router
@@ -128,8 +128,8 @@ router_params:
 ```
 
 Otherwise the model's bundle uses a plain `FixedRouter` over its own
-`route_table`, as its `pin_router` always does for pinned requests
-(`X-Route-Pin`, the admin playground). "Local" means what it means
+`route_table`, which also serves pinned requests (`X-Route-Pin`, the admin
+playground) whatever the model's router. "Local" means what it means
 for outbound admission: the route's resolved `deployment_type` (`self_hosted`
 or `provider_api`), unless a composition root passes `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.
