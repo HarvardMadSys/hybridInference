@@ -25,6 +25,30 @@ def _retired_handle_hash(user_id: str) -> str:
     return hashlib.sha256(f"disconnected:{user_id}".encode()).hexdigest()
 
 
+async def retire_made_account(
+    conn: Any, *, application: str, user_id: str, keep_handle: str | None = None
+) -> int:
+    """Leave the account *application* made under no handle, unless *keep_handle* has it.
+
+    Its row stays: it counts against the accounts the application may make in an
+    hour, which giving up a handle must not give back. The caller holds
+    :func:`lock_application_accounts`.
+
+    Returns:
+        How many rows changed: 1, or 0 when nothing had to.
+    """
+    retired = _retired_handle_hash(user_id)
+    changed = await conn.execute(
+        "UPDATE application_accounts SET handle_hash = $3 "
+        "WHERE user_id = $1 AND application = $2 AND handle_hash NOT IN ($3, $4)",
+        user_id,
+        application,
+        retired,
+        keep_handle or retired,
+    )
+    return command_tag_count(changed)
+
+
 async def disconnect_application(conn: Any, *, user_id: str, key_prefix: str) -> bool:
     """Undo every binding of the account to the application its key is for.
 
@@ -34,9 +58,7 @@ async def disconnect_application(conn: Any, *, user_id: str, key_prefix: str) ->
     further key on this one, and any other key it has on the account, one made
     meanwhile say, is revoked too.
 
-    The row of an account the application made stays, under no handle: it counts
-    against the accounts the application may make in an hour, which revoking a
-    key must not give back.
+    An account the application made stays counted (:func:`retire_made_account`).
 
     Returns:
         Whether a binding was undone.
@@ -56,14 +78,8 @@ async def disconnect_application(conn: Any, *, user_id: str, key_prefix: str) ->
         user_id,
         application,
     )
-    retired = await conn.execute(
-        "UPDATE application_accounts SET handle_hash = $3 "
-        "WHERE user_id = $1 AND application = $2 AND handle_hash <> $3",
-        user_id,
-        application,
-        _retired_handle_hash(user_id),
-    )
-    if not command_tag_count(unlinked) + command_tag_count(retired):
+    retired = await retire_made_account(conn, application=application, user_id=user_id)
+    if not command_tag_count(unlinked) + retired:
         return False
     await conn.execute(
         "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "

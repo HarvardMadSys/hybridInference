@@ -694,7 +694,10 @@ def test_translator_abort_is_terminal_and_idempotent():
     out.append(b"".join(t.feed(_openai_chunk({"content": "received before error"}))))
 
     out.append(b"".join(t.abort()))
-    assert b'"text": "received before error"' in b"".join(out)
+    assert any(
+        name == "content_block_delta" and data["delta"].get("text") == "received before error"
+        for name, data in _events(out)
+    )
     assert list(t.abort()) == []
     assert list(t.finalize()) == []
     assert list(t.feed(_openai_chunk({"content": "must not appear"}))) == []

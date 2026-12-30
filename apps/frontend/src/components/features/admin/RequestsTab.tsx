@@ -20,6 +20,7 @@ import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
 import { relTime } from '@/lib/utils/formatTime';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
+import { parseJumpTarget } from '@/components/ui/PageJump';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { DragScrollArea } from '@/components/ui/DragScrollArea';
@@ -160,11 +161,9 @@ function applyOffsetJump(
   setOffset: (offset: number) => void,
   clearInput: () => void,
 ): void {
-  const totalPages = Math.ceil(total / pageSize);
-  const n = Number.parseInt(rawPage.trim(), 10);
-  if (!Number.isFinite(n)) return;
-  const p = Math.min(Math.max(1, n), totalPages);
-  setOffset((p - 1) * pageSize);
+  const page = parseJumpTarget(rawPage, Math.ceil(total / pageSize));
+  if (page === null) return;
+  setOffset(page * pageSize);
   clearInput();
 }
 
@@ -675,6 +674,13 @@ export function RequestsTab({
           query.window && { start: query.window.start, end: query.window.end },
         );
         if (seq !== reqSeqRef.current) return;
+        if (d.requests.length === 0 && query.offset > 0) {
+          // The list ends before this page now (errors cleared, rows aged out):
+          // show its last page, or the one before when the total trails too.
+          const lastPage = (Math.ceil(d.total / REQ_PAGE_SIZE) - 1) * REQ_PAGE_SIZE;
+          commitOffset(Math.max(0, Math.min(lastPage, query.offset - REQ_PAGE_SIZE)));
+          return;
+        }
         shownQueryRef.current = queryKey;
         setReqEntries(d.requests);
         setReqTotal(d.total);
@@ -697,7 +703,7 @@ export function RequestsTab({
         if (seq === reqSeqRef.current) setReqLoading(false);
       }
     },
-    [source, isBatch, isAddressModel, toast],
+    [source, isBatch, isAddressModel, commitOffset, toast],
   );
 
   // Debounce text-filter drafts into `committedQuery` alongside resetting
@@ -1113,7 +1119,7 @@ export function RequestsTab({
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-4">
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">Start date</span>
+              <span className="text-[12px] text-gray-500">Start date (UTC)</span>
               <input
                 type="date"
                 value={exportStartDate}
@@ -1122,7 +1128,7 @@ export function RequestsTab({
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">End date</span>
+              <span className="text-[12px] text-gray-500">End date (UTC)</span>
               <input
                 type="date"
                 value={exportEndDate}

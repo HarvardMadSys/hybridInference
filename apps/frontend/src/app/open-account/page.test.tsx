@@ -9,9 +9,7 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('@/lib/api/auth', () => ({ openAccount: vi.fn(), bindEmail: vi.fn() }));
 const login = vi.hoisted(() => vi.fn());
-vi.mock('@/components/providers/AuthProvider', () => ({
-  useAuth: () => ({ login, state: { user: null } }),
-}));
+vi.mock('@/components/providers/AuthProvider', () => ({ useAuth: () => ({ login }) }));
 vi.mock('@/lib/api/user', () => ({ giveResearchConsent: vi.fn() }));
 // The terms step has its own tests; here it only has to come first.
 vi.mock('../signup/SignupConsentStep', () => ({
@@ -64,7 +62,7 @@ describe('opening an account an application made', () => {
 
     expect(await screen.findByText('Confirm your email')).toBeInTheDocument();
     expect(openAccount).toHaveBeenCalledWith('one-time', 'Valid1234');
-    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234');
+    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234', { keepPage: true });
     expect(giveResearchConsent).not.toHaveBeenCalled();
     expect(bindEmail).toHaveBeenCalledWith({ email: 'me@example.org', password: 'Valid1234' });
     expect(window.location.search).toBe('');

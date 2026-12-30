@@ -54,6 +54,7 @@ import {
 import {
   resolveToolCall,
   selectedTools as pickTools,
+  serverFor,
   type McpServer,
   type McpTool,
   type ServerSelection,
@@ -234,7 +235,6 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
       arguments: existing?.arguments ?? '',
       ...(existing?.mcpName ? { mcpName: existing.mcpName } : {}),
       ...(existing?.serverUrl ? { serverUrl: existing.serverUrl } : {}),
-      ...(existing?.serverHeaders ? { serverHeaders: existing.serverHeaders } : {}),
       ...(existing?.status ? { status: existing.status } : {}),
       ...(existing?.complete !== undefined ? { complete: existing.complete } : {}),
       ...(existing?.result !== undefined ? { result: existing.result } : {}),
@@ -565,7 +565,8 @@ export default function PlaygroundPage() {
       const call = connection?.messages.find((message) => message.id === messageId)?.toolCalls?.[
         callIndex
       ];
-      if (!call?.serverUrl || !call.complete) return;
+      const server = call && serverFor(call, connection?.servers ?? []);
+      if (!server || !call.complete) return;
       const update = (next: Partial<ToolCall>) => {
         patchSession(sessionId, (s) => ({
           ...s,
@@ -588,8 +589,8 @@ export default function PlaygroundPage() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            url: call.serverUrl,
-            headers: call.serverHeaders ?? {},
+            url: server.url,
+            headers: server.headers,
             connection_id: connection?.connectionId ?? '',
             name: call.mcpName ?? call.name,
             arguments: args,
@@ -959,6 +960,7 @@ export default function PlaygroundPage() {
         firstToken: 0,
         contentStart: 0,
         tokens: 0,
+        reasoningTokens: undefined as number | undefined,
         promptTokens: undefined as number | undefined,
         cost: undefined as Message['cost'],
         finishReason: undefined as string | undefined,
@@ -1077,6 +1079,7 @@ export default function PlaygroundPage() {
               const event = parseStreamEvent(api, JSON.parse(payload));
               if (!event) continue;
               if (event.tokens) timing.tokens = event.tokens;
+              if (event.reasoningTokens) timing.reasoningTokens = event.reasoningTokens;
               if (event.promptTokens) timing.promptTokens = event.promptTokens;
               if (event.cost) timing.cost = event.cost;
               if (event.error) failure = { status: 'error', error: event.error };
@@ -1160,6 +1163,7 @@ export default function PlaygroundPage() {
             durationMs: Math.round(end - start),
             ttftMs: firstToken ? Math.round(firstToken - start) : undefined,
             completionTokens: tokens,
+            reasoningTokens: timing.reasoningTokens,
             promptTokens: timing.promptTokens,
             cost: timing.cost,
             waiting: false,
@@ -2082,7 +2086,7 @@ export default function PlaygroundPage() {
                                               <span className="text-[11px] text-red-600">
                                                 Failed
                                               </span>
-                                              {call.complete && call.serverUrl && (
+                                              {call.complete && serverFor(call, sessionServers) && (
                                                 <button
                                                   type="button"
                                                   onClick={() =>
@@ -2099,7 +2103,7 @@ export default function PlaygroundPage() {
                                             <span className="text-[11px] text-gray-500">
                                               Running...
                                             </span>
-                                          ) : call.complete && call.serverUrl ? (
+                                          ) : call.complete && serverFor(call, sessionServers) ? (
                                             <button
                                               type="button"
                                               onClick={() => void runToolCall(msg.id, callIndex)}
@@ -2108,7 +2112,7 @@ export default function PlaygroundPage() {
                                             >
                                               Run
                                             </button>
-                                          ) : call.serverUrl ? (
+                                          ) : serverFor(call, sessionServers) ? (
                                             <span className="text-[11px] text-gray-500">
                                               Incomplete
                                             </span>

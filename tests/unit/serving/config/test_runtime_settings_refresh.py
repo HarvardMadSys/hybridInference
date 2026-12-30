@@ -122,6 +122,28 @@ async def test_a_refresh_in_flight_does_not_undo_a_local_write() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [_row("user_auth_enabled", "False", "bool"), None])
+async def test_a_read_in_flight_does_not_undo_a_local_write(stored) -> None:
+    gate = asyncio.Event()
+
+    async def slow_get_setting(_key):
+        await gate.wait()
+        return stored
+
+    store = _store()
+    store.get_setting = slow_get_setting
+    runtime = RuntimeSettings(store)
+    read = asyncio.create_task(runtime.get_bool("user_auth_enabled"))
+    await asyncio.sleep(0)
+
+    runtime.set_cached("user_auth_enabled", True)  # an administrator's write
+    gate.set()
+
+    assert await read is True
+    assert runtime.get_cached("user_auth_enabled") == (True, True)
+
+
+@pytest.mark.asyncio
 async def test_the_refresh_loop_runs_until_stopped() -> None:
     store = _store([_row("signup_enabled", "False", "bool")])
     runtime = RuntimeSettings(store)

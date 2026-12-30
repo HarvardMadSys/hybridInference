@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import type { ReactNode } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,7 +23,9 @@ import {
   updateUserTag,
   type UserTag,
 } from '@/lib/api/admin';
+import { USER_TAGS_QUERY_KEY } from './hooks/useUserTags';
 import { UserTagsPanel, draftError, draftOf, draftWrite } from './UserTagsPanel';
+import { typeInto } from '@/test-utils/typeInto';
 
 afterEach(() => {
   cleanup();
@@ -69,7 +71,7 @@ function renderPanel(onShowMembers = vi.fn(), activeTag: string | null = null) {
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
   render(<UserTagsPanel activeTag={activeTag} onShowMembers={onShowMembers} />, { wrapper });
-  return onShowMembers;
+  return Object.assign(onShowMembers, { client });
 }
 
 describe('the draft', () => {
@@ -162,6 +164,48 @@ it('saves the limits an administrator sets on a tag', async () => {
     }),
   );
 });
+
+it('writes only the edited field after another administrator changed the tag', async () => {
+  vi.mocked(listUserTags).mockResolvedValueOnce({ tags: [lab], currency: 'USD' });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+  vi.mocked(updateUserTag).mockResolvedValue(lab);
+  const { client } = renderPanel();
+  fireEvent.click(await screen.findByRole('button', { name: 'Manage tags' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  fireEvent.change(screen.getByLabelText('Tag description'), { target: { value: 'Lab A' } });
+
+  vi.mocked(listUserTags).mockResolvedValue({
+    tags: [{ ...lab, quota_daily_cost: 50, max_concurrent_requests: 8 }],
+    currency: 'USD',
+  });
+  await act(() => client.invalidateQueries({ queryKey: USER_TAGS_QUERY_KEY }));
+  await screen.findByText(/≤ 8 concurrent/);
+  expect(screen.getByLabelText('Daily quota')).toHaveDisplayValue('50');
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+  await waitFor(() =>
+    expect(updateUserTag).toHaveBeenCalledExactlyOnceWith('lab-a', { description: 'Lab A' }),
+  );
+});
+
+it.each(['Daily quota', 'Monthly quota', 'Max concurrent requests'])(
+  'refuses a %s that is not a number instead of saving no limit',
+  async (label) => {
+    vi.mocked(listUserTags).mockResolvedValue({
+      tags: [{ ...lab, quota_monthly_cost: 20 }],
+      currency: 'USD',
+    });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
+    renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage tags' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    typeInto(screen.getByLabelText(label), '5o');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText(/^Enter a .*leave it empty for none\.$/)).toBeVisible();
+    expect(updateUserTag).not.toHaveBeenCalled();
+  },
+);
 
 it('warns about quotas saved in a currency the ledger cannot convert', async () => {
   vi.mocked(listUserTags).mockResolvedValue({

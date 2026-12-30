@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useMemo, useState, useSyncExternalStore } from 'react';
+import { Suspense, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -35,53 +35,6 @@ interface OpenAccountForm {
   confirmPassword: string;
 }
 
-/** How far opening an account has come. Never the password. */
-interface Progress {
-  loginName: string | null;
-  email: string;
-  researchConsent: boolean;
-  signedIn: boolean;
-  sentTo: string | null;
-  error: string | null;
-  running: boolean;
-}
-
-class OpenAccountFlow {
-  progress: Progress = {
-    loginName: null,
-    email: '',
-    researchConsent: false,
-    signedIn: false,
-    sentTo: null,
-    error: null,
-    running: false,
-  };
-  private listeners = new Set<() => void>();
-
-  subscribe = (listener: () => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  getProgress = () => this.progress;
-
-  update(changes: Partial<Progress>) {
-    this.progress = { ...this.progress, ...changes };
-    this.listeners.forEach((listener) => listener());
-  }
-}
-
-/**
- * The flow that last opened an account in this document. Signing in to it on a
- * browser that shows another account makes AuthProvider build the page again,
- * without its state and with the token gone from the address, while the flow
- * is still running. The new page takes the flow up from here, and only for the
- * account it opened.
- */
-let openedFlow: OpenAccountFlow | null = null;
-
 /**
  * Where the user of an account an application made for them takes it over: the
  * terms, then an email and a password. The application sends the browser here
@@ -95,69 +48,57 @@ function OpenAccountContent() {
   const t = useT();
   const skin = useAuthAppearance();
   const { features } = useSiteConfig();
-  const { login, state } = useAuth();
+  const { login } = useAuth();
   const token = useLinkToken();
   const hydrated = useHydrated();
   const [consent, setConsent] = useState<ConsentProgress>(NO_CONSENT);
   const [consented, setConsented] = useState(false);
-  const [ownFlow] = useState(() => new OpenAccountFlow());
-  const resumed =
-    !token && openedFlow && state.user?.login_name === openedFlow.progress.loginName
-      ? openedFlow
-      : null;
-  const flow = resumed ?? ownFlow;
-  const { loginName, email, signedIn, sentTo, error, running } = useSyncExternalStore(
-    flow.subscribe,
-    flow.getProgress,
-    flow.getProgress,
-  );
   const researchConsent = acceptsDeploymentTerms(
     consent,
     features.researchConsent,
     useConsentCopy(),
   );
+  const [loginName, setLoginName] = useState<string | null>(null);
+  const [signedIn, setSignedIn] = useState(false);
+  const [sentTo, setSentTo] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   const schema = useMemo(() => {
     const { emailSchema, passwordSchema } = createAuthSchemas(t);
     return z
       .object({ email: emailSchema, password: passwordSchema, confirmPassword: z.string() })
-      .refine((data) => resumed || data.password === data.confirmPassword, {
+      .refine((data) => data.password === data.confirmPassword, {
         message: t('auth.validation.passwords_differ', 'Passwords do not match'),
         path: ['confirmPassword'],
       });
-  }, [t, resumed]);
+  }, [t]);
   const {
     register,
     handleSubmit,
     watch,
     formState: { errors, isSubmitting },
-  } = useForm<OpenAccountForm>({
-    resolver: zodResolver(schema),
-    mode: 'onTouched',
-    defaultValues: { email, password: '', confirmPassword: '' },
-  });
+  } = useForm<OpenAccountForm>({ resolver: zodResolver(schema), mode: 'onTouched' });
 
   const onSubmit = async (data: OpenAccountForm) => {
-    flow.update({ error: null, email: data.email, running: true });
+    if (!token) return;
+    setError(null);
     try {
       let name = loginName;
       if (!name) {
-        if (!token) return;
         name = await openAccount(token, data.password);
-        flow.update({ loginName: name, researchConsent });
-        openedFlow = flow;
+        setLoginName(name);
       }
       if (!signedIn) {
-        await login(name, data.password);
-        if (flow.progress.researchConsent) await giveResearchConsent();
-        flow.update({ signedIn: true });
+        // Kept when another account was signed in here: the link works only once,
+        // so a page drawn afresh would have nothing left to go on with.
+        await login(name, data.password, { keepPage: true });
+        if (researchConsent) await giveResearchConsent();
+        setSignedIn(true);
       }
       await bindEmail({ email: data.email, password: data.password });
-      flow.update({ sentTo: data.email });
+      setSentTo(data.email);
     } catch (err) {
-      flow.update({ error: getErrorMessage(err) });
-    } finally {
-      flow.update({ running: false });
+      setError(getErrorMessage(err));
     }
   };
 
@@ -167,7 +108,7 @@ function OpenAccountContent() {
     </Link>
   );
 
-  if (!token && !resumed) {
+  if (!token) {
     return (
       <AuthPageFrame
         page="signup"
@@ -183,7 +124,7 @@ function OpenAccountContent() {
     );
   }
 
-  if (!consented && !resumed) {
+  if (!consented) {
     return (
       <SignupConsentStep
         progress={consent}
@@ -250,24 +191,6 @@ function OpenAccountContent() {
           />
         </AuthField>
 
-        {/* A page built again for the new account does not have the password. */}
-        {resumed && (
-          <AuthField
-            id="password"
-            label={t('auth.signup.password_label', 'Password')}
-            error={errors.password?.message}
-          >
-            <PasswordInput
-              id="password"
-              className={errors.password?.message ? skin.inputError : skin.input}
-              data-auth="control"
-              autoComplete="current-password"
-              disabled={!hydrated}
-              {...register('password')}
-            />
-          </AuthField>
-        )}
-
         {/* Set once: a second try is only about the email. */}
         {!loginName && (
           <>
@@ -315,8 +238,8 @@ function OpenAccountContent() {
           type="submit"
           className={skin.submit}
           data-auth="submit"
-          disabled={isSubmitting || running || !hydrated}
-          aria-busy={isSubmitting || running}
+          disabled={isSubmitting || !hydrated}
+          aria-busy={isSubmitting}
         >
           {t('auth.open_account.submit', 'Open account')}
         </button>
