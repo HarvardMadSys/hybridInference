@@ -329,16 +329,32 @@ def is_upstream_timeout_body(body: str | None) -> bool:
 def model_queued_cause(exc: BaseException | None) -> UpstreamModelQueued | None:
     """Return the :class:`UpstreamModelQueued` behind ``exc``, if there is one.
 
-    Follows the ``__cause__`` / ``__context__`` chain: a route answers the
-    upstream's failure as an ``HTTPException`` raised from it.
+    Follows ``__cause__``: a route answers the upstream's failure as an
+    ``HTTPException`` raised from it. Not ``__context__``, which on a fallback's
+    error is the failure of the route tried before it.
     """
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         if isinstance(exc, UpstreamModelQueued):
             return exc
         seen.add(id(exc))
-        exc = exc.__cause__ or exc.__context__
+        exc = exc.__cause__
     return None
+
+
+def upstreams_only_refused(exc: aiohttp.ClientResponseError) -> bool:
+    """Return whether every upstream attempt behind ``exc`` was answered with a refusal.
+
+    A provider that answered 4xx ran nothing. One that timed out (408, or no
+    answer) or failed may have run, and charged, before its answer was lost; the
+    attempts a router made besides the one it reports are in ``_routing``.
+    """
+    routing = getattr(exc, "_routing", None)
+    attempts = (routing.get("failed_attempts") if isinstance(routing, dict) else None) or ()
+    statuses = [exc.status, *(attempt.get("status_code") for attempt in attempts)]
+    return all(
+        isinstance(status, int) and 400 <= status < 500 and status != 408 for status in statuses
+    )
 
 
 # Upstream streaming faults

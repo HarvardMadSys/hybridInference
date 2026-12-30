@@ -118,6 +118,7 @@ from serving.exceptions import (
     operator_safe_error,
     safe_detail_text,
     scrub_error_for_user,
+    upstreams_only_refused,
 )
 from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
@@ -334,6 +335,7 @@ def _messages_error(
     headers: dict[str, str] | None = None,
     queued: UpstreamModelQueued | None = None,
     upstream_status: int | None = None,
+    only_refused: bool = False,
 ) -> MessagesError:
     """:func:`_anthropic_error` as a value, for the execution function.
 
@@ -347,6 +349,7 @@ def _messages_error(
         headers=headers,
         queued=queued,
         upstream_status=upstream_status,
+        upstreams_only_refused=only_refused,
     )
 
 
@@ -2915,6 +2918,9 @@ class MessagesError:
     #: 401, 402 and 403 for the Anthropic SDK. Never rendered; a batch attempt
     #: classifies the provider's answer by it, as on the other targets.
     upstream_status: int | None = field(default=None, repr=False, compare=False)
+    #: Every provider asked refused the request, so none can have charged for it
+    #: (``serving.exceptions.upstreams_only_refused``). Never rendered.
+    upstreams_only_refused: bool = field(default=False, repr=False, compare=False)
 
     def body(self) -> dict[str, Any]:
         """The Anthropic error envelope."""
@@ -5119,6 +5125,7 @@ async def _execute_messages_bound(
             error_type=err_type,
             queued=model_queued_cause(exc),
             upstream_status=exc.status,
+            only_refused=upstreams_only_refused(exc),
         )
     except KeyPoolExhausted as exc:
         # A route with no key at all is unavailable until it holds one again,
