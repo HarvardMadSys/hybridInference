@@ -16,6 +16,7 @@ from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.routers import completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
+from serving.spend_ledger import ledger_for
 from serving.storage.utils import calculate_cost
 from tests.fixtures.cost_increments import written_costs
 
@@ -146,6 +147,8 @@ async def test_inflight_request_keeps_its_price(
             await asyncio.wait_for(logged.wait(), 3)
             if tracker._background_tasks:
                 await asyncio.gather(*tracker._background_tasks)
+            # A cost recorded just after a write waits for the next batch.
+            assert await ledger_for(store).flush()
             assert store.increment_user_costs.await_count == 2
             assert written_costs(store)[-1].cost_usd == pytest.approx(0.0009)
             assert mock_log_store.log_request.call_args.kwargs["pricing"]["prompt"] == "9"
