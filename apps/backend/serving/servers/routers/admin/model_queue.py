@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends
 from pydantic import ValidationError
@@ -44,6 +44,9 @@ from serving.utils.admin_upstreams import (
     request_admin_upstream,
 )
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = get_logger(__name__)
 
@@ -112,20 +115,21 @@ async def fetch_status(url: str, api_key: str) -> Any:
         ) from None
 
 
-def _routes(services: Any) -> list[tuple[set[str], Any]]:
-    """Each chat or completion model's route, with the keys it is routed by, aliases included."""
-    router = getattr(services, "router", None)
-    table = resolve_active_live_routing_table(services, router)
+def _chat_routes(services: Any) -> Iterator[tuple[set[str], Any]]:
+    """Each chat route with the names it is reached by, its model's aliases included.
+
+    From the published models where the gateway has them, whose shared router
+    holds no routes of its own.
+    """
+    router_exec = getattr(services, "router", None)
+    table = resolve_active_live_routing_table(services, router_exec)
     if table is None:
-        routes = getattr(router, "routes", None) or {}
-        return [({route_key}, route) for route_key, route in routes.items()]
-    return [
-        ({bundle.model_id, *bundle.aliases}, bundle.route)
-        for bundle in table.all_bundles().values()
-        if bundle.model_type != "embedding"
-        and not table.is_model_retired(bundle.model_id)
-        and getattr(bundle.route, "published", True)
-    ]
+        for route_key, route in (getattr(router_exec, "routes", None) or {}).items():
+            yield {route_key}, route
+        return
+    for bundle in table.all_bundles().values():
+        if bundle.model_type != "embedding" and not table.is_model_retired(bundle.model_id):
+            yield {bundle.model_id, *bundle.aliases}, bundle.route
 
 
 def gateway_models_by_served_name(
@@ -142,7 +146,7 @@ def gateway_models_by_served_name(
     if origin is None:
         return {}
     found: dict[str, tuple[set[str], set[str]]] = defaultdict(lambda: (set(), set()))
-    for route_keys, route in _routes(services):
+    for route_keys, route in _chat_routes(services):
         for entry in getattr(route, "adapters", None) or ():
             adapter = entry[0] if isinstance(entry, tuple) else entry
             config = getattr(adapter, "config", None)
