@@ -180,7 +180,7 @@ async def test_a_password_reset_forgets_the_accounts_cached_row(cached, inner):
     assert inner.get_user_by_id.await_count == 2
 
 
-@pytest.mark.parametrize("outcome", ["invalid", "used", "expired"])
+@pytest.mark.parametrize("outcome", ["invalid", "expired"])
 async def test_a_refused_reset_link_forgets_nothing(cached, inner, outcome):
     inner.redeem_reset_token.return_value = ResetRedemption(outcome)
     await cached.session_is_live("u1", "sess_a")

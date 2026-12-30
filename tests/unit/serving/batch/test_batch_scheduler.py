@@ -35,6 +35,8 @@ from serving.storage.batch_store import (
     PAUSE_ORGANIZATION_SUSPENDED,
     encode_response,
 )
+from tests.fixtures.published_model_bundles import build_test_model_bundle, make_test_route_adapter
+from tests.fixtures.routing_runtime import make_default_world
 
 OWNER = "owner-1"
 OK = DispatchResult(
@@ -257,6 +259,7 @@ class FakeStore:
         return self._owned(item_id, worker_id, attempt) is not None
 
     async def claim_batch_work(self, *, phase, worker_id, lease_seconds, limit=1):
+        self.calls[phase] += 1
         return []
 
     async def stale_validations(self):
@@ -284,6 +287,11 @@ class FakeStore:
     async def sweep(self, *, retention_days):
         self.sweeps.append(retention_days)
         return {"expired": 0, "finalized": 0, "purged": 0}
+
+
+class FakeFileStore:
+    async def collect_garbage(self):
+        return {}
 
 
 class FakeLimits:
@@ -403,13 +411,23 @@ async def worker(settings, auth, dispatch, limiter):
     """Build schedulers on a store; every one built is stopped afterwards."""
     built: list[BatchScheduler] = []
 
-    def build(store, *, caps=None, timings=SLOW, load=None, router=None):
+    def build(
+        store,
+        *,
+        caps=None,
+        timings=SLOW,
+        load=None,
+        router=None,
+        live_table=None,
+        file_store=None,
+    ):
         services = types.SimpleNamespace(
             router=router,
             operational_store=object(),
             user_concurrency_limiter=limiter,
             model_concurrency_resolver=None,
             embedding_adapters=None,
+            live_routing_table=live_table,
         )
         scheduler = BatchScheduler(
             app=object(),
@@ -417,6 +435,7 @@ async def worker(settings, auth, dispatch, limiter):
             store=store,
             limits=FakeLimits(caps),
             load=load or InteractiveLoad(),
+            file_store=file_store,
             worker_id="worker-a",
             timings=timings,
         )
@@ -1249,6 +1268,36 @@ async def test_a_text_item_with_no_route_that_serves_one_waits_with_its_paused_m
     assert error["code"] == BATCH_ROUTE_UNAVAILABLE
     assert "does not support /v1/completions" in error["message"]
     assert len(dispatch.calls) == 1
+
+
+@pytest.mark.parametrize(("model_type", "chat"), [("completion", False), ("chat", True)])
+async def test_a_refused_text_item_is_sent_to_chat_only_by_a_published_model_that_chats(
+    worker, dispatch, model_type, chat
+):
+    """A started gateway keeps its routes in the live table; ``router.routes`` is empty."""
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.protocols.text_completions import text_completion_refusal
+
+    runtime, _db, _op_store, _reconciler = make_default_world()
+    adapter = make_test_route_adapter("m1", "r1", 8123, model_type=model_type)
+    runtime.live_routing_table.publish(
+        build_test_model_bundle(runtime, "m1", [(adapter, 1.0)], model_type=model_type),
+        services=runtime,
+    )
+    runtime.router.routes.clear()
+    runtime.router.batch_route_resolver = BatchRouteResolver(store=None)
+    runtime.router.batch_route_resolver.set_choice("m1", "r1", True)
+    store = FakeStore()
+    store.add(1, target="completions")
+    scheduler = worker(
+        store, caps={"m1": 1}, router=runtime.router, live_table=runtime.live_routing_table
+    )
+
+    scheduler.start()
+    await until(lambda: store.status(1) == "failed")
+
+    assert store.items[1]["error"]["message"] == text_completion_refusal("m1", chat=chat)
+    assert dispatch.calls == []
 
 
 async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
@@ -2340,6 +2389,8 @@ async def test_a_paused_worker_claims_nothing_and_finishes_what_it_runs(worker, 
     assert store.count("queued") == 3
 
     scheduler.resume_claims()
+    # Batches created meanwhile may be waiting to be validated or sealed.
+    assert scheduler._phases_due == {"validate", "seal"}
     await until(lambda: store.count("completed") == 4)
     assert scheduler.handoff_report()["paused"] is False
 
@@ -2433,3 +2484,75 @@ async def test_a_claim_under_way_when_paused_holds_the_handoff_and_hands_its_ite
     await until(lambda: scheduler.handoff_report()["finished"])
     assert dispatch.calls == []
     assert store.count("queued") == 2
+
+
+# -- validating and sealing ---------------------------------------------------------
+
+
+def _phase_claims(store: FakeStore) -> tuple[int, int]:
+    return store.calls["validating"], store.calls["sealing"]
+
+
+async def test_an_item_that_leaves_its_batch_running_looks_for_no_batch_to_validate_or_seal(
+    worker, dispatch
+):
+    # Every finished item woke a round, and every round claimed both phases,
+    # though nothing had happened to any batch.
+    store = FakeStore()
+    store.add(1, model="slow", batch="b1")
+    store.add(20, model="quick", batch="b1")
+    store.add(1, model="other", batch="b2")
+    gate, other = dispatch.hold("slow"), dispatch.hold("other")
+    scheduler = worker(store, caps={"quick": 1}, file_store=FakeFileStore())
+    scheduler.start()
+    await until(lambda: store.count("completed") == 20 and running_here(scheduler) == 2)
+    await settle()
+    assert _phase_claims(store) == (1, 1)
+
+    # The batch's last item: it is sealed now, though another batch still runs.
+    gate.set()
+    await until(lambda: running_here(scheduler) == 1)
+    await settle()
+    assert _phase_claims(store) == (1, 2)
+
+    # A batch created here is looked at once.
+    scheduler.notify()
+    await settle()
+    assert _phase_claims(store) == (2, 3)
+    other.set()
+
+
+async def test_validating_and_sealing_are_polled_for_while_items_keep_finishing(worker, dispatch):
+    store = FakeStore()
+    store.add(1, model="slow")
+    store.add(1000, model="quick")
+    dispatch.hold("slow")
+    scheduler = worker(
+        store,
+        caps={"quick": 1},
+        timings=dataclasses.replace(SLOW, poll_seconds=0.02),
+        file_store=FakeFileStore(),
+    )
+    scheduler.start()
+
+    await until(lambda: min(_phase_claims(store)) >= 3)
+
+    assert store.count("queued") > 0
+
+
+async def test_a_worker_left_without_items_looks_for_other_batch_work_first(worker, dispatch):
+    # The idle wait that follows is long: a batch waiting for validation since
+    # the last look must not sit it out.
+    store = FakeStore()
+    store.add(1)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, file_store=FakeFileStore())
+    scheduler.start()
+    await until(lambda: running_here(scheduler) == 1)
+    assert _phase_claims(store) == (1, 1)
+
+    gate.set()
+    await until(lambda: running_here(scheduler) == 0)
+    await settle()
+
+    assert _phase_claims(store) == (2, 2)

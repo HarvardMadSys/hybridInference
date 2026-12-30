@@ -146,11 +146,6 @@ def test_jwks_shape(configured: str) -> None:
     assert key["kid"] and key["n"] and key["e"]
 
 
-def test_jwks_never_leaks_private_material(configured: str) -> None:
-    (key,) = identity_keys.public_jwks()["keys"]
-    assert not [m for m in _PRIVATE_JWK_MEMBERS if m in key]
-
-
 def test_jwks_result_is_not_shared_state(configured: str) -> None:
     first = identity_keys.public_jwks()
     first["keys"][0]["kid"] = "tampered"

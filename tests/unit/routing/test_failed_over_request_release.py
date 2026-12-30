@@ -245,8 +245,17 @@ async def test_a_failed_over_request_releases_its_prompt(
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
-@pytest.mark.parametrize("build", [_fixed, _hybrid, _routewise, _hedged])
-@pytest.mark.parametrize("error", [_unreachable, _unreachable_unexplained])
+@pytest.mark.parametrize(
+    ("build", "error"),
+    [
+        (_fixed, _unreachable),
+        (_hybrid, _unreachable),
+        (_routewise, _unreachable),
+        (_hedged, _unreachable),
+        (_fixed, _unreachable_unexplained),
+        (_hedged, _unreachable_unexplained),
+    ],
+)
 @pytest.mark.parametrize("last_fails", [False, True], ids=["second_serves", "every_route_fails"])
 async def test_an_error_its_own_traceback_keeps_does_not_keep_the_prompt(
     no_collector: None, last_fails: bool, error: _Error, build: Any, streaming: bool

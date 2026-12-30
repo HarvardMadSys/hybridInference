@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -12,6 +14,18 @@ from httpx import ASGITransport, AsyncClient
 from serving.analytics.growth import summarize
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
+
+
+def _summary_row(**columns: Any) -> dict[str, Any]:
+    """The row of the summary query over an empty window, with *columns* replaced."""
+    lists = ("top_users", "by_model", "by_provider", "by_model_top_users")
+    return {
+        "active_users": 0,
+        "avg_turns": None,
+        "avg_user_turns": None,
+        **dict.fromkeys(lists, "[]"),
+        **columns,
+    }
 
 
 class TestAdminAnalyticsRoute:
@@ -25,10 +39,10 @@ class TestAdminAnalyticsRoute:
         """
         # Configure the mock connection's fetchrow / fetch as awaitables so
         # the production code (which uses one connection sequentially) works.
-        # The active-users count and turn averages are a single fetchrow.
+        # Everything but the sparkline is a single fetchrow.
         mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetchrow = AsyncMock(
-            return_value={"active_users": 7, "avg_turns": 12.5, "avg_user_turns": 6.0}
+            return_value=_summary_row(active_users=7, avg_turns=12.5, avg_user_turns=6.0)
         )
         mock_conn.fetch = AsyncMock(return_value=[])
 
@@ -100,9 +114,9 @@ class TestAdminAnalyticsRoute:
                 "model_completion_token_count": 5000,
             },
         ]
-        # conn.fetch call order in the endpoint: top_users, by_model, by_provider,
-        # by_model_top_users, sparkline.
-        mock_conn.fetch = AsyncMock(side_effect=[[], [], [], by_model_top_users_rows, []])
+        mock_conn.fetchrow = AsyncMock(
+            return_value=_summary_row(by_model_top_users=json.dumps(by_model_top_users_rows))
+        )
 
         async def _fake_admin() -> str:
             return "admin@test"
@@ -138,7 +152,7 @@ class TestAdminAnalyticsRoute:
 
 
 class TestAdminAnalyticsCache:
-    """Nine api_logs range scans per view, run once per period, window and generation."""
+    """Two api_logs range scans per view, run once per period, window and generation."""
 
     @pytest.fixture
     def cached_app(self, mock_db_pools):
@@ -146,9 +160,7 @@ class TestAdminAnalyticsCache:
 
         analytics._ANALYTICS_CACHE.clear()
         conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
-        conn.fetchrow = AsyncMock(
-            return_value={"active_users": 7, "avg_turns": None, "avg_user_turns": None}
-        )
+        conn.fetchrow = AsyncMock(return_value=_summary_row(active_users=7))
         conn.fetch = AsyncMock(return_value=[])
         # The erasure generation a hard delete advances.
         self.generation = 3
@@ -182,6 +194,8 @@ class TestAdminAnalyticsCache:
         assert first.json() == second.json() == third.json()
         # One summary query: three requests, one computation.
         assert conn.fetchrow.await_count == 1
+        # Beside it only the sparkline reads the window.
+        assert conn.fetch.await_count == 1
 
     @pytest.mark.asyncio
     async def test_each_period_and_each_erasure_has_its_own_summary(self, cached_app):

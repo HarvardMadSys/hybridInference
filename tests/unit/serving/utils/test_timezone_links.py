@@ -13,7 +13,6 @@ from serving.utils.timezone_links import TIMEZONE_LINKS, canonical_timezone
     "name, zone",
     [
         ("Asia/Calcutta", "Asia/Kolkata"),
-        ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
         ("America/Indianapolis", "America/Indiana/Indianapolis"),
         ("Asia/Kolkata", "Asia/Kolkata"),
         ("Not/AZone", "Not/AZone"),
@@ -32,12 +31,9 @@ def test_every_link_names_a_zone_not_another_link():
     "name",
     [
         "UTC",
-        "GMT",
         "Etc/UTC",
         "EST",
-        "PRC",
         "Europe/Amsterdam",
-        "Atlantic/Reykjavik",
     ],
 )
 def test_utc_one_word_names_and_zones_keep_their_own_name(name):

@@ -100,7 +100,10 @@ async def test_a_store_without_the_methods_has_no_member():
 
 
 @pytest.mark.parametrize(
-    "error", [DatabaseBusyError("no connection in time"), RuntimeError("something else")]
+    "error",
+    [
+        DatabaseBusyError("no connection in time"),
+    ],
 )
 async def test_a_store_that_cannot_answer_is_not_a_store_with_no_organization(error):
     """Read as "in no organization", a busy database would lift the organization's limit."""

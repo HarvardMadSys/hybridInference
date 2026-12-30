@@ -109,8 +109,8 @@ def test_the_console_preflight_refuses_the_same_lines(levels):
 # -- what the store encodes --------------------------------------------------------
 
 
-@pytest.mark.parametrize("depth", [2_000, 100_000])
-def test_a_nul_is_found_however_deeply_the_value_nests(depth):
+def test_a_nul_is_found_however_deeply_the_value_nests():
+    depth = 100_000
     assert batch_store._contains_nul({"k": _nested(depth, "a\x00b")})
     assert not batch_store._contains_nul({"k": _nested(depth, "ab")})
     assert batch_store._contains_nul(_nested(depth, {"a\x00": 1}))

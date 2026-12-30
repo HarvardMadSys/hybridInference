@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 import { Markdown } from '@/components/ui/Markdown';
 import { useMoney } from '@/lib/hooks/useMoney';
@@ -287,7 +287,7 @@ function Column({
   );
 }
 
-function Reply({ message, streaming }: { message: Message; streaming: boolean }) {
+function ReplyBody({ message, streaming }: { message: Message; streaming: boolean }) {
   const { requestCost } = useMoney();
   const note = finishNote(message);
   const rate = decodeRate(message);
@@ -347,6 +347,9 @@ function Reply({ message, streaming }: { message: Message; streaming: boolean })
     </div>
   );
 }
+
+/** Memoized: each draw of one column's stream would render the replies of all of them. */
+const Reply = memo(ReplyBody);
 
 /** Beside Send: how many requests it makes, and what the last round cost in all. */
 export function SendCost({ columns }: { columns: CompareColumn[] }) {

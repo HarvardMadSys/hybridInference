@@ -156,6 +156,44 @@ describe('RoutewiseDecisionsPanel', () => {
     );
     expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
   });
+
+  it.each([
+    ['range', () => fireEvent.click(screen.getByRole('button', { name: '7d' }))],
+    ['model', (show: (modelId: string) => void) => show('glm-4.6')],
+  ])('drops the figures of the previous %s, also when the next read fails', async (_, change) => {
+    const { rerender } = render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
+    await screen.findByTestId('selection-share-summary');
+    expect(screen.getByTestId('hedge-kpis')).toHaveTextContent('hedge rate 20.0%');
+
+    let fail!: (reason: Error) => void;
+    vi.mocked(getRoutewiseDecisions).mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    change((modelId) => rerender(<RoutewiseDecisionsPanel modelId={modelId} />));
+
+    expect(screen.queryByTestId('selection-share-summary')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hedge-kpis')).toHaveTextContent('hedge rate —');
+    // Nothing is known yet: not the same as a window without decisions.
+    expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
+
+    fail(new Error('gateway down'));
+    expect(await screen.findByText('gateway down')).toBeInTheDocument();
+    expect(screen.queryByTestId('selection-share-summary')).not.toBeInTheDocument();
+    expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
+  });
+
+  it('keeps the figures while the same selection is refreshed', async () => {
+    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
+    await screen.findByTestId('selection-share-summary');
+    vi.mocked(getRoutewiseDecisions).mockRejectedValueOnce(new Error('gateway down'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    expect(await screen.findByText('gateway down')).toBeInTheDocument();
+    expect(screen.getByTestId('selection-share-summary')).toBeInTheDocument();
+  });
 });
 
 describe('fillBucketGaps', () => {

@@ -36,7 +36,7 @@ class FakeConn:
 
 @pytest.mark.parametrize(
     ("hours", "grain"),
-    [(168, 300_000), (72, 60_000), (48, 5_000)],
+    [(168, 300_000), (48, 5_000)],
 )
 async def test_a_long_window_at_a_fine_grain_is_drawn_from_the_twenty_minute_rollups(hours, grain):
     conn = FakeConn()

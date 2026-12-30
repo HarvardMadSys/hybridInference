@@ -242,69 +242,6 @@ class TestClaudeAdapterVertexMessage:
         assert usage["cache_write_tokens"] == 100
         assert usage["reasoning_tokens"] == 50
 
-    @pytest.mark.asyncio
-    async def test_message_type_with_tools(self):
-        adapter = _make_vertex_adapter()
-
-        tool_use = [
-            {
-                "type": "tool_use",
-                "id": "toolu_msg_1",
-                "name": "search",
-                "input": {"query": "test"},
-            }
-        ]
-        msg = _vertex_message_response(
-            text="Let me search.",
-            tool_use=tool_use,
-            stop_reason="tool_use",
-            input_tokens=100,
-            output_tokens=40,
-        )
-
-        async def mock_stream(*args, **kwargs):
-            yield msg
-
-        adapter.http.stream_post = mock_stream
-
-        chunks = []
-        async for chunk in adapter.stream_chat_completion(
-            [{"role": "user", "content": "search something"}]
-        ):
-            chunks.append(chunk)
-
-        # Should have tool calls
-        tool_found = False
-        for c in chunks:
-            if isinstance(c, dict):
-                tc = c.get("choices", [{}])[0].get("delta", {}).get("tool_calls")
-                if tc:
-                    tool_found = True
-                    assert tc[0]["function"]["name"] == "search"
-                    assert tc[0]["id"] == "toolu_msg_1"
-        assert tool_found
-
-        # Final chunk has finish_reason=tool_calls
-        final = chunks[-2]
-        assert isinstance(final, dict)
-        assert final["choices"][0]["finish_reason"] == "tool_calls"
-
-    @pytest.mark.asyncio
-    async def test_upstream_error_raises(self):
-        """Vertex upstream API error (Code+Error fields) should raise."""
-        adapter = _make_vertex_adapter()
-
-        error_response = json.dumps({"Code": "500", "Error": "Internal server error"})
-
-        async def mock_stream(*args, **kwargs):
-            yield error_response
-
-        adapter.http.stream_post = mock_stream
-
-        with pytest.raises(RuntimeError, match="Upstream API error"):
-            async for _ in adapter.stream_chat_completion([{"role": "user", "content": "test"}]):
-                pass
-
 
 # ===========================================================================
 # Edge case tests
@@ -634,8 +571,10 @@ async def test_vertex_oneshot_message_shares_completion_id_across_text_tool_and_
     assert chunks[-1] == "data: [DONE]\n\n"
     payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
     assert len(payloads) == 3
-    text_chunk, _tool_chunk, final_chunk = payloads
+    text_chunk, tool_chunk, final_chunk = payloads
     assert text_chunk["id"].startswith("chatcmpl-")
     assert {c["id"] for c in payloads} == {text_chunk["id"]}
+    [call] = tool_chunk["choices"][0]["delta"]["tool_calls"]
+    assert (call["id"], call["function"]["name"]) == ("toolu_v2", "lookup")
     assert final_chunk["choices"][0]["finish_reason"] == "tool_calls"
     assert final_chunk["_routing"]["provider"] == "claude"

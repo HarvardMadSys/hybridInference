@@ -36,7 +36,7 @@ async def test_batch_preserves_native_json_error_status(monkeypatch, status, ret
     )
     assert result.status_code == status
     assert result.response is None
-    assert result.error is not None
+    assert result.error["anthropic"] == {"type": "api_error", "message": "provider failed"}
     assert result.retryable is retryable
 
 

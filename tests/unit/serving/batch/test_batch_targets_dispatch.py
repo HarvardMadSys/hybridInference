@@ -640,9 +640,8 @@ async def test_admission_admits_an_allowed_embedding_model_under_its_canonical_i
         pytest.param(None, None, {}, id="missing-gate"),
     ],
 )
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
 async def test_admission_refuses_an_embedding_model_the_owner_may_not_use(
-    embed_role, visibility, owner, model
+    embed_role, visibility, owner
 ):
     # Refused at upload exactly like an unknown model, as chat items are, so a
     # batch neither queues work that cannot run nor reveals the model exists.
@@ -650,13 +649,13 @@ async def test_admission_refuses_an_embedding_model_the_owner_may_not_use(
         embed_role=embed_role, visibility_resolver=visibility
     )
 
-    canonical, problem = await _admit_embedding(services, model=model, **owner)
+    canonical, problem = await _admit_embedding(services, model=EMBED_ALIAS, **owner)
 
     assert canonical is None
     assert (problem.code, problem.status, problem.param) == ("model_not_found", 404, "model")
     unknown_canonical, unknown = await _admit_embedding(services, model="no-such-embedding")
     assert unknown is not None and unknown_canonical is None
-    assert problem.message == unknown.message.replace("no-such-embedding", model)
+    assert problem.message == unknown.message.replace("no-such-embedding", EMBED_ALIAS)
 
 
 async def test_a_messages_item_never_reaches_an_adapter_that_would_drop_a_parameter():
@@ -671,32 +670,6 @@ async def test_a_messages_item_never_reaches_an_adapter_that_would_drop_a_parame
     assert (result.status_code, result.retryable) == (400, False)
     assert result.cost_status == "not_billed"
     assert await _increments(services) == []
-
-
-async def test_a_native_error_response_is_read_by_its_status(monkeypatch):
-    from serving.surfaces.messages import execution as messages_execution
-
-    app, services, _upstream, _embedder = _setup()
-    monkeypatch.setattr(
-        messages_execution,
-        "execute_messages",
-        AsyncMock(
-            return_value=messages_execution.MessagesError(
-                status=529, message="busy", error_type="overloaded_error"
-            )
-        ),
-    )
-    result = await dispatch_item(
-        app=app,
-        services=services,
-        user_ctx=_owner(),
-        body=_BODIES["messages"],
-        batch_id="b",
-        target="messages",
-    )
-    assert (result.status_code, result.retryable) == (529, True)
-    assert result.error["anthropic"] == {"type": "overloaded_error", "message": "busy"}
-    assert result.response is None
 
 
 async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatch):

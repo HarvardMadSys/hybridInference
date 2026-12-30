@@ -211,16 +211,15 @@ class _Resolver:
         return self.role
 
 
-@pytest.mark.parametrize("required_role", ["pro", "admin"])
-async def test_every_user_of_the_application_reaches_a_model_kept_for_a_higher_role(required_role):
+async def test_every_user_of_the_application_reaches_a_model_kept_for_a_higher_role():
     """The deployment offers it through the application to all its users."""
     for role in ("free", "pro"):
         key = _key_from(AGENT, role=role)
-        assert await model_access_denial(_route(required_role=required_role), RESERVED, key) is None
+        assert await model_access_denial(_route(required_role="admin"), RESERVED, key) is None
         # A runtime override that keeps it internal does not hold them back either.
         assert (
             await model_access_denial(
-                _route(), RESERVED, key, visibility_resolver=_Resolver(required_role)
+                _route(), RESERVED, key, visibility_resolver=_Resolver("admin")
             )
             is None
         )

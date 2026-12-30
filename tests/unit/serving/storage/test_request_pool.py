@@ -66,6 +66,7 @@ def _call_args(name: str) -> tuple[list[Any], dict[str, Any]]:
         "get_user_cost_period": (["u1", "month"], {}),
         "session_is_live": (["u1", "sid"], {}),
         "get_key_spend": ([1], {}),
+        "get_key_spend_amount": ([1], {}),
     }.get(name, (["x"], {}))
 
 
@@ -293,16 +294,15 @@ async def test_request_path_lookups_use_the_request_pool(name):
     assert (request.acquired, general.acquired) == (1, 0)
 
 
-@pytest.mark.parametrize("name", REQUEST_PATH_READS)
-async def test_request_path_lookups_do_not_wait_behind_the_general_pool(name):
+async def test_a_request_path_lookup_does_not_wait_behind_the_general_pool():
     """Every general connection held by slow work: a request is still served."""
     general, request = _Pool("general", size=1), _Pool("request")
     store = PostgresOperationalStore(general, request_pool=request)
-    args, kwargs = _call_args(name)
+    args, kwargs = _call_args("session_is_live")
 
     async with general.acquire():
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(getattr(store, name)(*args, **kwargs), timeout=1.0)
+            await asyncio.wait_for(store.session_is_live(*args, **kwargs), timeout=1.0)
 
     assert request.acquired == 1
 

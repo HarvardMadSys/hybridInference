@@ -131,14 +131,6 @@ def _fixed_rand(*values: float):
 
 
 @pytest.mark.unit
-def test_estimate_scales_with_text_length():
-    small = estimate_prefill_tokens([{"role": "user", "content": "x" * 400}])
-    large = estimate_prefill_tokens([{"role": "user", "content": "x" * 4000}])
-    assert small == 100
-    assert large == 1000
-
-
-@pytest.mark.unit
 def test_estimate_sums_across_messages():
     messages = [
         {"role": "system", "content": "y" * 40},
@@ -1364,24 +1356,14 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
     ("raw", "expected"),
     [
         ("false", False),
-        ("off", False),
-        ("no", False),
-        ("0", False),
-        ("FALSE", False),
-        (" off ", False),
-        ("n", False),
-        ("f", False),
         ("true", True),
-        ("on", True),
-        ("yes", True),
-        ("1", True),
         (None, True),
     ],
 )
 def test_prefill_aware_enabled_flag_parsing(
     monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool
 ) -> None:
-    """Boolean flag parsing handles word forms in both lookup and standalone env loading."""
+    """Both loaders read the flag; test_session_affinity has every word form."""
     lookup_settings = prefill_load.load_prefill_settings_from_lookup(
         {"ROUTING_PREFILL_AWARE_ENABLED": raw}.get
     )

@@ -157,17 +157,17 @@ The backend packages, `serving` and `routing`, are rooted at `apps/backend`.
 | Command | What it runs |
 |---|---|
 | `make format` | `ruff format .`, then `ruff check --fix --unsafe-fixes .` |
-| `make lint` | `ruff format --check .`, `ruff check --no-fix .`, `pydocstyle` |
+| `make lint` | `ruff format --check .`, `ruff check --no-fix .` |
 | `make test` | `pytest -m "not external and not dbtest" -n auto --dist loadfile` |
 | `make check` | `lint` + `test` |
 | `make all` | `format` + `check` |
 
 Nothing type-checks the backend. Ruff enforces style (line length 100, target
-`py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH` and `RUF`).
-pydocstyle checks Google-convention docstrings in `apps/backend` only (it skips
-`tests`, `.venv`, `node_modules`, `apps/frontend`, `ops` and `docs`).
+`py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH`, `RUF` and
+`D`). The `D` rules check Google-convention docstrings everywhere except
+`tests`, `ops` and `docs`.
 
-The pre-commit hooks run ruff at the version CI uses, pydocstyle, `gitleaks`
+The pre-commit hooks run ruff at the version CI uses, `gitleaks`
 secret scanning, the standard whitespace, YAML, JSON and TOML checks, and
 eslint and prettier for `apps/frontend`. `pre-commit run --all-files` runs them
 on the whole tree.
@@ -356,7 +356,7 @@ paths a pull request touches:
 
 | Job | What it does |
 |---|---|
-| Backend Quality | `ruff format --check`, `ruff check --no-fix`, `pydocstyle` |
+| Backend Quality | `ruff format --check`, `ruff check --no-fix` |
 | Frontend Quality | prettier, eslint, `tsc --noEmit`, vitest, `npm audit` |
 | Site UI Containers | builds the frontend image with no module and with the example's Site UI module, requires a module build that lacks its context to fail, and checks how the running example serves its assets |
 | Docs Build | `make docs-verify` |

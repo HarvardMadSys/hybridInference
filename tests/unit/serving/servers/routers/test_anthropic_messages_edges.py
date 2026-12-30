@@ -327,9 +327,10 @@ def test_batched_lf_events_parse_in_linear_time():
     batch = one_event * count
 
     parser = amod._MessagesSSEParser()
-    start = time.perf_counter()
+    # CPU time of this thread: the wall clock also counts the other tests' turns.
+    start = time.thread_time()
     events = parser.feed(batch)
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     assert len(events) == count
     assert elapsed < 1.0, f"parsing {count} batched LF events took {elapsed:.3f}s"

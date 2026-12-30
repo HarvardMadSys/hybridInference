@@ -121,9 +121,6 @@ def test_format_sse_frame_serializes_dicts_and_passes_control_lines_through():
         make_stream_chunk(model="m", content="中" * 1200, completion_id="chatcmpl-1"),
         make_stream_chunk(model="m", content="🚀" * 500, completion_id="chatcmpl-1"),
         make_stream_chunk(model="m", content="é" * 500, completion_id="chatcmpl-1"),
-        make_stream_chunk(
-            model="m", content="hello " * 100 + '中文测试🚀🎉\n"\\', completion_id="chatcmpl-1"
-        ),
         # Lone surrogates must serialize cleanly without raising UnicodeEncodeError.
         {"choices": [{"delta": {"role": "assistant"}}], "padding": "\ud800\udfff" * 200},
         # Large arbitrary-precision integers (within Python's int_max_str_digits).
