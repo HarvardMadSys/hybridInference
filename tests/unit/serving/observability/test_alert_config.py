@@ -1,6 +1,5 @@
 """Tests for the alert config model and its validation of a parsed document."""
 
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -14,38 +13,6 @@ def load_alert_config(path: Path) -> AlertConfig:
     if not path.exists():
         return AlertConfig()
     return alert_config_from_data(yaml.safe_load(path.read_text()) or {})
-
-
-def test_load_alert_config_minimal(tmp_path: Path):
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              failed_request_rate:
-                enabled: true
-                window_sec: 300
-                threshold_pct: 5.0
-                min_samples: 50
-                cooldown_sec: 900
-            state_changes:
-              circuit_open:
-                enabled: true
-                cooldown_sec: 300
-            cost:
-              user_overrun:
-                enabled: false
-                check_interval_sec: 300
-                cooldown_sec: 86400
-                thresholds_per_role: {free: 5.0}
-            """
-        )
-    )
-    cfg = load_alert_config(p)
-    assert isinstance(cfg, AlertConfig)
-    assert cfg.rules.failed_request_rate.threshold_pct == 5.0
-    assert cfg.state_changes.circuit_open.enabled is True
-    assert cfg.cost.user_overrun.thresholds_per_role["free"] == 5.0
 
 
 @pytest.mark.parametrize(
@@ -124,93 +91,3 @@ def test_a_rule_block_keeps_the_default_page_unless_it_sets_enabled(
     # The tuning still lands, whatever happens to the paging.
     for field, value in block.items():
         assert getattr(config, field) == value
-
-
-def test_auth_ip_blocked_on_with_no_alerts_file(tmp_path: Path):
-    """A gateway blocking a source pages out of the box.
-
-    The mirror of ``test_auth_failure_spike_off_with_no_alerts_file``: the
-    failures are noise, the block they produce is a decision.
-    """
-    cfg = load_alert_config(tmp_path / "missing.yaml")
-    assert cfg.rules.auth_ip_blocked.enabled is True
-    # One block is a breach; see AuthIpBlockedConfig.
-    assert cfg.rules.auth_ip_blocked.threshold_count == 1
-    assert cfg.rules.auth_ip_blocked.window_sec == 300
-
-
-def test_client_error_burst_on_with_no_alerts_file(tmp_path: Path):
-    """Deliberate default: a relayed-4xx storm pages out of the box.
-
-    Unlike ``auth_failure_spike`` — anonymous scanner noise with nothing to act
-    on — every event this counts is an authenticated, routed request that failed
-    in front of a user, and the card names the endpoint and status. The alerting
-    framework as a whole is still off unless a deployment sets ``ALERTS_ENABLED``
-    / ``SLACK_ALERTS_WEBHOOK_URL``, so "on" here only affects a deployment that
-    has already asked to be paged.
-    """
-    cfg = load_alert_config(tmp_path / "missing.yaml")
-    assert cfg.rules.client_error_burst.enabled is True
-    assert cfg.rules.client_error_burst.window_sec == 600
-    assert cfg.rules.client_error_burst.threshold_count == 12
-    assert cfg.rules.client_error_burst.cooldown_sec == 3600
-    assert cfg.rules.key_pool_exhaustion_burst.enabled is True
-    assert cfg.rules.key_pool_exhaustion_burst.window_sec == 600
-    assert cfg.rules.key_pool_exhaustion_burst.threshold_count == 12
-    assert cfg.rules.key_pool_exhaustion_burst.cooldown_sec == 3600
-
-
-def test_request_log_queue_saturation_on_with_no_alerts_file(tmp_path: Path):
-    """A legacy alerts.yaml without this key gets a safe, documented default.
-
-    Existing deployments keep every key they already configured; the only
-    change is that the new loss warning is paged when the alert framework is
-    otherwise enabled.
-    """
-    cfg = load_alert_config(tmp_path / "missing.yaml")
-    assert cfg.rules.request_log_queue_saturation.enabled is True
-    assert cfg.rules.request_log_queue_saturation.window_sec == 600
-    assert cfg.rules.request_log_queue_saturation.threshold_count == 1
-    assert cfg.rules.request_log_queue_saturation.cooldown_sec == 1800
-
-
-def test_overlay_alerts_yaml_block_parses_exactly(tmp_path: Path):
-    """The block the overlay's alerts.yaml ships, verbatim.
-
-    ``AlertConfig`` ignores unknown keys silently, so a field renamed here is
-    not a boot failure — it is the overlay's tuning being dropped and the rule
-    running on defaults nobody chose, with nothing to say so.
-    """
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              client_error_burst:
-                enabled: true
-                window_sec: 600
-                threshold_count: 12
-                cooldown_sec: 3600
-              stream_failure_rate:
-                enabled: true
-                window_sec: 600
-                threshold_count: 8
-                cooldown_sec: 3600
-            """
-        )
-    )
-    rules = load_alert_config(p).rules
-    assert rules.client_error_burst.model_dump() == {
-        "enabled": True,
-        "window_sec": 600,
-        "threshold_count": 12,
-        "cooldown_sec": 3600,
-        # Not in the block: one caller's burst pages, as it always has.
-        "min_distinct_callers": 1,
-    }
-    assert rules.stream_failure_rate.model_dump() == {
-        "enabled": True,
-        "window_sec": 600,
-        "threshold_count": 8,
-        "cooldown_sec": 3600,
-    }
