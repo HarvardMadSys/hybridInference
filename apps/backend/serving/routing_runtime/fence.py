@@ -230,13 +230,41 @@ def _extract_policy_from_snapshot(
 
 
 _UNSET_API_KEY = object()
+_ROLE_RANK_GET = ROLE_RANK.get
+
+
+@dataclass(frozen=True, slots=True)
+class _GateSnapshot:
+    """Immutable point-in-time snapshot published atomically under ``_lock``."""
+
+    published_policies: dict[str, _ModelSecurityPolicy]
+    effective_policies: dict[str, _ModelSecurityPolicy]
+    transition_blocks: dict[str, _TransitionBlock]
+    alias_to_canonical: dict[str, str]
+    known_canonicals: frozenset[str]
+    retired_published: frozenset[str]
+    has_any_retired_effective: bool
+    disabled_providers: frozenset[str]
+
+
+_EMPTY_SNAPSHOT = _GateSnapshot(
+    published_policies={},
+    effective_policies={},
+    transition_blocks={},
+    alias_to_canonical={},
+    known_canonicals=frozenset(),
+    retired_published=frozenset(),
+    has_any_retired_effective=False,
+    disabled_providers=frozenset(),
+)
 
 
 class RoutingSecurityGate:
     """In-memory two-tier security fence shared across all routers in a worker.
 
-    All checks on the hot inference path are pure O(1) dictionary/set lookups
-    with zero database queries and zero async lock waits.
+    All checks on the hot inference path are pure O(1) lock-free dictionary/set
+    lookups against an atomically swapped immutable snapshot, with zero
+    database queries and zero async or mutex lock waits.
     """
 
     def __init__(self) -> None:
@@ -256,6 +284,36 @@ class RoutingSecurityGate:
         self._locally_fenced_roles: dict[str, tuple[str, int]] = {}
         self._local_weight_fence_seq: int = 0
         self._locally_fenced_zero_weights: dict[str, dict[str, int]] = {}
+        self._snapshot: _GateSnapshot = _EMPTY_SNAPSHOT
+
+    def _publish_snapshot_locked(self) -> None:
+        """Rebuild and atomically publish the lock-free read snapshot."""
+        known: set[str] = set(self._published_policies)
+        known.update(self._transient_policies)
+        known.update(self._transition_blocks)
+        known.update(self._locally_fenced_roles)
+        known.update(self._locally_fenced_zero_weights)
+        effective: dict[str, _ModelSecurityPolicy] = {}
+        any_retired_eff = False
+        for cid in known:
+            policy = self._effective_policy_locked(cid)
+            if policy is not None:
+                effective[cid] = policy
+                if policy.retired:
+                    any_retired_eff = True
+        retired_pub = frozenset(
+            cid for cid, policy in self._published_policies.items() if policy.retired
+        )
+        self._snapshot = _GateSnapshot(
+            published_policies=dict(self._published_policies),
+            effective_policies=effective,
+            transition_blocks=dict(self._transition_blocks),
+            alias_to_canonical=dict(self._alias_to_canonical),
+            known_canonicals=frozenset(known),
+            retired_published=retired_pub,
+            has_any_retired_effective=any_retired_eff,
+            disabled_providers=self._disabled_providers,
+        )
 
     def provider_fence_mark(self) -> int:
         """Return the current monotonic local provider-disable fence sequence."""
@@ -280,6 +338,7 @@ class RoutingSecurityGate:
             self._locally_fenced_zero_weights.setdefault(canonical, {})[endpoint_id] = (
                 self._local_weight_fence_seq
             )
+            self._publish_snapshot_locked()
 
     def observe_local_role_tightening(self, model_id: str, required_role: str) -> None:
         """Immediately enforce a committed or ambiguous local visibility tightening."""
@@ -290,6 +349,7 @@ class RoutingSecurityGate:
             prev = self._locally_fenced_roles.get(canonical)
             enforced = stricter_role(prev[0], role) if prev is not None else role
             self._locally_fenced_roles[canonical] = (enforced, self._local_role_fence_seq)
+            self._publish_snapshot_locked()
 
     def _resolve_canonical_locked(self, model_id: str, adapter: Any | None = None) -> str:
         if (
@@ -331,8 +391,7 @@ class RoutingSecurityGate:
 
     def alias_owner(self, alias: str) -> str | None:
         """Return the canonical model currently owning *alias* in this gate, if any."""
-        with self._lock:
-            return self._alias_to_canonical.get(alias)
+        return self._snapshot.alias_to_canonical.get(alias)
 
     def can_register_alias(self, canonical_model_id: str, alias: str) -> bool:
         """Return whether *alias* may be bound to *canonical_model_id* without clobbering."""
@@ -343,6 +402,7 @@ class RoutingSecurityGate:
         """Replace *canonical_model_id*'s owned aliases while protecting canonical/retired ids."""
         with self._lock:
             self._replace_aliases_locked(canonical_model_id, aliases)
+            self._publish_snapshot_locked()
 
     def _replace_aliases_locked(self, canonical_model_id: str, aliases: Sequence[str]) -> None:
         self._alias_to_canonical.pop(canonical_model_id, None)
@@ -406,30 +466,46 @@ class RoutingSecurityGate:
                             prev_set.discard(alias)
                     self._alias_to_canonical[alias] = canonical_model_id
                     owned.add(alias)
+            self._publish_snapshot_locked()
 
     def transition_block_for(self, model_id: str) -> _TransitionBlock | None:
         """Return the active transition block for *model_id* (or its alias), if any."""
-        with self._lock:
-            canonical = self._resolve_canonical_locked(model_id)
-            return self._transition_blocks.get(canonical)
+        snap = self._snapshot
+        blocks = snap.transition_blocks
+        if not blocks:
+            return None
+        canonical = (
+            model_id
+            if model_id in snap.known_canonicals
+            else snap.alias_to_canonical.get(model_id, model_id)
+        )
+        return blocks.get(canonical)
 
     def policy_for(self, model_id: str) -> _ModelSecurityPolicy | None:
         """Return the active security policy for *model_id* (or its alias), if any."""
-        with self._lock:
-            canonical = self._resolve_canonical_locked(model_id)
-            return self._effective_policy_locked(canonical)
+        snap = self._snapshot
+        canonical = (
+            model_id
+            if model_id in snap.known_canonicals
+            else snap.alias_to_canonical.get(model_id, model_id)
+        )
+        return snap.effective_policies.get(canonical)
 
     def has_stored_policy(self, model_id: str) -> bool:
         """Return whether *model_id* published what the store holds, not only its catalog seed."""
-        with self._lock:
-            policy = self._published_policies.get(self._resolve_canonical_locked(model_id))
-            return policy is not None and policy.epoch is not None
+        snap = self._snapshot
+        canonical = (
+            model_id
+            if model_id in snap.known_canonicals
+            else snap.alias_to_canonical.get(model_id, model_id)
+        )
+        policy = snap.published_policies.get(canonical)
+        return policy is not None and policy.epoch is not None
 
     @property
     def disabled_providers(self) -> frozenset[str]:
         """Return the currently enforced disabled provider set."""
-        with self._lock:
-            return self._disabled_providers
+        return self._snapshot.disabled_providers
 
     def seed_baseline_model(
         self,
@@ -458,6 +534,7 @@ class RoutingSecurityGate:
                 ),
                 retired=False,
             )
+            self._publish_snapshot_locked()
 
     def mark_model_retired(
         self,
@@ -512,19 +589,24 @@ class RoutingSecurityGate:
             self._transition_blocks.pop(canonical, None)
             self._locally_fenced_roles.pop(canonical, None)
             self._locally_fenced_zero_weights.pop(canonical, None)
+            self._publish_snapshot_locked()
 
     def is_model_retired(self, model_id: str) -> bool:
         """Return True when *model_id* is tombstoned as retired."""
-        with self._lock:
-            canonical = self._resolve_canonical_locked(model_id)
-            policy = self._published_policies.get(canonical)
-            return bool(policy is not None and policy.retired)
+        snap = self._snapshot
+        retired = snap.retired_published
+        if not retired:
+            return False
+        canonical = (
+            model_id
+            if model_id in snap.known_canonicals
+            else snap.alias_to_canonical.get(model_id, model_id)
+        )
+        return canonical in retired
 
     def is_canonical_model_retired(self, canonical_model_id: str) -> bool:
         """Return True only when *canonical_model_id* itself is tombstoned as retired."""
-        with self._lock:
-            policy = self._published_policies.get(canonical_model_id)
-            return bool(policy is not None and policy.retired)
+        return canonical_model_id in self._snapshot.retired_published
 
     def clear_retirement_on_publish(
         self,
@@ -578,6 +660,7 @@ class RoutingSecurityGate:
             ):
                 self._transient_policies[model_id] = replace(transient, retired=False)
             self._replace_aliases_locked(model_id, aliases)
+            self._publish_snapshot_locked()
 
     def observe_disabled_providers(
         self,
@@ -607,6 +690,40 @@ class RoutingSecurityGate:
             ):
                 self._provider_epoch = epoch
                 self._provider_revision = provider_revision
+            self._publish_snapshot_locked()
+
+    def _commit_disabled_providers_locked(
+        self,
+        disabled_providers: frozenset[str],
+        *,
+        epoch: str | None = None,
+        provider_revision: int = 0,
+        read_fence_mark: int | None = None,
+    ) -> bool:
+        """Apply authoritative disabled providers under ``self._lock``; return True if updated."""
+        if epoch is None and self._provider_epoch is not None:
+            return False
+        if (
+            epoch is not None
+            and self._provider_epoch == epoch
+            and provider_revision < self._provider_revision
+        ):
+            return False
+        committed = set(disabled_providers)
+        if self._locally_fenced_disabled:
+            if read_fence_mark is None:
+                committed.update(self._locally_fenced_disabled.keys())
+            else:
+                for prov, fenced_seq in list(self._locally_fenced_disabled.items()):
+                    if read_fence_mark < fenced_seq:
+                        committed.add(prov)
+                    elif prov not in committed:
+                        self._locally_fenced_disabled.pop(prov, None)
+        self._disabled_providers = frozenset(committed)
+        if epoch is not None:
+            self._provider_epoch = epoch
+            self._provider_revision = provider_revision
+        return True
 
     def commit_disabled_providers(
         self,
@@ -618,28 +735,13 @@ class RoutingSecurityGate:
     ) -> None:
         """Commit the authoritative disabled provider set (allowing re-enables) on publish."""
         with self._lock:
-            if epoch is None and self._provider_epoch is not None:
-                return
-            if (
-                epoch is not None
-                and self._provider_epoch == epoch
-                and provider_revision < self._provider_revision
+            if self._commit_disabled_providers_locked(
+                disabled_providers,
+                epoch=epoch,
+                provider_revision=provider_revision,
+                read_fence_mark=read_fence_mark,
             ):
-                return
-            committed = set(disabled_providers)
-            if self._locally_fenced_disabled:
-                if read_fence_mark is None:
-                    committed.update(self._locally_fenced_disabled.keys())
-                else:
-                    for prov, fenced_seq in list(self._locally_fenced_disabled.items()):
-                        if read_fence_mark < fenced_seq:
-                            committed.add(prov)
-                        elif prov not in committed:
-                            self._locally_fenced_disabled.pop(prov, None)
-            self._disabled_providers = frozenset(committed)
-            if epoch is not None:
-                self._provider_epoch = epoch
-                self._provider_revision = provider_revision
+                self._publish_snapshot_locked()
 
     def observe_snapshot(
         self,
@@ -666,6 +768,7 @@ class RoutingSecurityGate:
                 and current.epoch == snapshot.stamp.epoch
                 and snapshot.stamp.model_revision < current.model_revision
             ):
+                self._publish_snapshot_locked()
                 return target
 
             published = self._published_policies.get(snapshot.model_id)
@@ -737,6 +840,7 @@ class RoutingSecurityGate:
                         target_model_revision=snapshot.stamp.model_revision,
                         reason=reason,
                     )
+            self._publish_snapshot_locked()
             return target
 
     def install_startup_fence(
@@ -756,6 +860,7 @@ class RoutingSecurityGate:
                         target_model_revision=0,
                         reason=reason,
                     )
+            self._publish_snapshot_locked()
 
     def commit_published(
         self,
@@ -817,12 +922,13 @@ class RoutingSecurityGate:
             ):
                 del self._transition_blocks[canonical]
             if disabled_providers is not None:
-                self.commit_disabled_providers(
+                self._commit_disabled_providers_locked(
                     disabled_providers,
                     epoch=stamp.epoch,
                     provider_revision=stamp.provider_revision,
                     read_fence_mark=read_fence_mark,
                 )
+            self._publish_snapshot_locked()
 
     def check_model_entry(
         self,
@@ -832,19 +938,24 @@ class RoutingSecurityGate:
         model_role_exempt: bool = False,
     ) -> None:
         """Verify model-level transition and persistent access gates before dispatch."""
-        with self._lock:
-            canonical = self._resolve_canonical_locked(model_id)
-            block = self._transition_blocks.get(canonical)
-            policy = self._effective_policy_locked(canonical)
+        snap = self._snapshot
+        canonical = (
+            model_id
+            if model_id in snap.known_canonicals
+            else snap.alias_to_canonical.get(model_id, model_id)
+        )
+        block = snap.transition_blocks.get(canonical) if snap.transition_blocks else None
         if block is not None:
             raise _ModelPolicyBlockedError(f"{block.reason} for model {canonical}")
+        policy = snap.effective_policies.get(canonical)
         if policy is not None:
             if policy.retired:
                 raise _ModelPolicyBlockedError(f"Model {canonical} has been retired")
             if (
                 not model_role_exempt
+                and policy.required_role != "free"
                 and caller_role is not None
-                and _role_rank(caller_role) < _role_rank(policy.required_role)
+                and _ROLE_RANK_GET(caller_role, 0) < _ROLE_RANK_GET(policy.required_role, 0)
             ):
                 raise _ModelPolicyBlockedError(
                     f"Model {canonical} now requires role {policy.required_role}"
@@ -864,41 +975,65 @@ class RoutingSecurityGate:
         at_send_time: bool = False,
     ) -> None:
         """Enforce all active security policies right before opening an upstream call."""
+        snap = self._snapshot
+        cfg = getattr(adapter, "config", None)
+        known = snap.known_canonicals
+        if model_id in known:
+            canonical = model_id
+        else:
+            mapped = snap.alias_to_canonical.get(model_id)
+            if mapped is not None:
+                canonical = mapped
+            else:
+                cfg_id_hint = getattr(cfg, "id", None) if cfg is not None else None
+                if isinstance(cfg_id_hint, str) and cfg_id_hint:
+                    canonical = (
+                        cfg_id_hint
+                        if cfg_id_hint in known
+                        else snap.alias_to_canonical.get(cfg_id_hint, cfg_id_hint)
+                    )
+                else:
+                    canonical = model_id
+
+        if snap.has_any_retired_effective and cfg is not None:
+            cfg_id = getattr(cfg, "id", None)
+            if isinstance(cfg_id, str) and cfg_id:
+                adapter_canonical = (
+                    cfg_id if cfg_id in known else snap.alias_to_canonical.get(cfg_id, cfg_id)
+                )
+                if adapter_canonical != canonical:
+                    adapter_policy = snap.effective_policies.get(adapter_canonical)
+                    if adapter_policy is not None and adapter_policy.retired:
+                        raise _ModelPolicyBlockedError(
+                            f"Model {adapter_canonical} has been retired"
+                        )
+
+        if snap.transition_blocks:
+            block = snap.transition_blocks.get(canonical)
+            if block is not None:
+                raise _ModelPolicyBlockedError(f"{block.reason} for model {canonical}")
+
+        policy = snap.effective_policies.get(canonical)
+        key_pool = getattr(adapter, "_key_pool", None)
+        need_role = key_pool is not None or (
+            policy is not None and not model_role_exempt and policy.required_role != "free"
+        )
         effective_role = caller_role
-        if effective_role is None:
+        if effective_role is None and need_role:
             ctx = req_ctx.get()
             if ctx:
                 raw_role = ctx.get(req_ctx.USER_ROLE) or ctx.get("caller_role")
                 if isinstance(raw_role, str) and raw_role:
                     effective_role = raw_role
 
-        adapter_retired_canonical: str | None = None
-        with self._lock:
-            canonical = self._resolve_canonical_locked(model_id, adapter=adapter)
-            block = self._transition_blocks.get(canonical)
-            policy = self._effective_policy_locked(canonical)
-            disabled_providers = self._disabled_providers
-            cfg_id = getattr(getattr(adapter, "config", None), "id", None)
-            if isinstance(cfg_id, str) and cfg_id:
-                adapter_canonical = self._resolve_canonical_locked(cfg_id)
-                if adapter_canonical != canonical:
-                    adapter_policy = self._effective_policy_locked(adapter_canonical)
-                    if adapter_policy is not None and adapter_policy.retired:
-                        adapter_retired_canonical = adapter_canonical
-
-        if adapter_retired_canonical is not None:
-            raise _ModelPolicyBlockedError(f"Model {adapter_retired_canonical} has been retired")
-
-        if block is not None:
-            raise _ModelPolicyBlockedError(f"{block.reason} for model {canonical}")
-
         if policy is not None:
             if policy.retired:
                 raise _ModelPolicyBlockedError(f"Model {canonical} has been retired")
             if (
                 not model_role_exempt
+                and policy.required_role != "free"
                 and effective_role is not None
-                and _role_rank(effective_role) < _role_rank(policy.required_role)
+                and _ROLE_RANK_GET(effective_role, 0) < _ROLE_RANK_GET(policy.required_role, 0)
             ):
                 raise _ModelPolicyBlockedError(
                     f"Model {canonical} now requires role {policy.required_role}"
@@ -906,29 +1041,30 @@ class RoutingSecurityGate:
 
         # The label the route carries, as everywhere else: a route labelled apart from the
         # provider it talks to has a switch of its own.
-        if getattr(getattr(adapter, "config", None), "provider", None) in disabled_providers:
+        disabled_providers = snap.disabled_providers
+        if disabled_providers and getattr(cfg, "provider", None) in disabled_providers:
             raise _EndpointPolicyBlockedError(f"Provider for endpoint {endpoint_id} is disabled")
 
         if policy is not None:
-            route_id = route_id_for_adapter(adapter)
-            if policy.disabled_route_ids and route_id in policy.disabled_route_ids:
-                raise _EndpointPolicyBlockedError(
-                    f"Route {route_id} for model {canonical} is disabled"
-                )
-            if (
-                policy.allowed_route_ids is not None
-                and route_id
-                and route_id not in policy.allowed_route_ids
-            ):
-                raise _EndpointPolicyBlockedError(
-                    f"Route {route_id} for model {canonical} has been removed or deactivated"
-                )
+            if policy.disabled_route_ids or policy.allowed_route_ids is not None:
+                route_id = route_id_for_adapter(adapter)
+                if policy.disabled_route_ids and route_id in policy.disabled_route_ids:
+                    raise _EndpointPolicyBlockedError(
+                        f"Route {route_id} for model {canonical} is disabled"
+                    )
+                if (
+                    policy.allowed_route_ids is not None
+                    and route_id
+                    and route_id not in policy.allowed_route_ids
+                ):
+                    raise _EndpointPolicyBlockedError(
+                        f"Route {route_id} for model {canonical} has been removed or deactivated"
+                    )
             if policy.zero_weight_endpoint_ids and endpoint_id in policy.zero_weight_endpoint_ids:
                 raise _EndpointPolicyBlockedError(
                     f"Endpoint {endpoint_id} for model {canonical} has zero routing weight"
                 )
 
-        key_pool = getattr(adapter, "_key_pool", None)
         if key_pool is not None:
             is_send_check = at_send_time or (selected_api_key is not _UNSET_API_KEY)
             if is_send_check:
@@ -949,7 +1085,7 @@ class RoutingSecurityGate:
             if callable(has_cap) and not has_cap(effective_role) and not key_pool.snapshot_keys():
                 provider_label = (
                     getattr(key_pool, "_provider_label", None)
-                    or getattr(getattr(adapter, "config", None), "provider", None)
+                    or getattr(cfg, "provider", None)
                     or endpoint_id
                 )
                 empty_exc = KeyPoolEmpty.for_provider(str(provider_label))
@@ -961,7 +1097,6 @@ class RoutingSecurityGate:
                     del empty_exc
 
         if policy is not None and policy.nimbus_active:
-            cfg = getattr(adapter, "config", None)
             admission = getattr(cfg, "admission", None)
             self_hosted = is_local_endpoint(
                 getattr(cfg, "base_url", None),
