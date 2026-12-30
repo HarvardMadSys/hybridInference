@@ -28,6 +28,7 @@ from serving.model_access import normalize_disabled_models
 from serving.storage import user_usage_rollup
 from serving.storage.application_bindings import disconnect_application
 from serving.storage.audit_schema import insert_audit_row
+from serving.storage.utils import like_escape
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -334,8 +335,7 @@ def contains_pattern(text: str) -> str:
     ``%``, ``_`` and the backslash of the text are escaped (:data:`_LIKE`), so
     a search for ``50%`` finds that text and not everything that has ``50``.
     """
-    escaped = text.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return f"%{like_escape(text.lower())}%"
 
 
 #: ``LIKE`` against a :func:`contains_pattern`; ``{n}`` is its parameter number.

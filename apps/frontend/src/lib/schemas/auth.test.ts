@@ -1,15 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { catalogTranslator } from '@/lib/i18n/translate';
+import { catalogTranslator, translate } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
-import {
-  createAuthSchemas,
-  createSignupSchema,
-  loginSchema,
-  passwordSchema,
-  profileUpdateSchema,
-  signupSchema,
-} from './auth';
+import { createAuthSchemas } from './auth';
+
+const { createSignupSchema, loginSchema, passwordSchema, profileUpdateSchema } =
+  createAuthSchemas(translate);
+const signupSchema = createSignupSchema();
 
 describe('auth schemas', () => {
   it('rejects weak passwords', () => {

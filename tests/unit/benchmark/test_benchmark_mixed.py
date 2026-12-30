@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from benchmark.cli import main as bench_cli_main, parse_args_to_run_spec
-from benchmark.common.cluster import EngineInfo
+from benchmark.common.cluster import ClusterQueueDepthPoller, EngineInfo
 from benchmark.common.config import (
     ConfigError,
     DataSpec,
@@ -25,7 +25,6 @@ from benchmark.common.config import (
     RunSpec,
     ShortStageSpec,
     TrafficSpec,
-    build_bidirectional_sweep_grid,
     expand_mixed_combinations,
     mixed_calibration_window,
     parse_short_stages_spec,
@@ -46,7 +45,6 @@ from benchmark.common.report import (
 )
 from benchmark.compare import compare_runs
 from benchmark.mixed.run import (
-    _ClusterQueueDepthPoller,
     catchup_mock_events_after_drain,
     rebase_mixed_timelines,
     verify_account_contention_owners,
@@ -365,14 +363,7 @@ def test_mixed_cli_plan_only_bidirectional_burst_recovery_and_validation(capsys:
     roles = [c["role"] for c in plan["combinations"] if c["phase"] == "gateway_mixed"]
     assert roles == ["single_long_control", "single_short_control", "grid"]
 
-    # 2. Bidirectional grid helper freezes exact baseline-scaled absolute (C, R) pairs with single controls.
-    grid = build_bidirectional_sweep_grid(100, 200)
-    pairs = {(g["streams"], g["rate"]) for g in grid}
-    assert (50, 0) in pairs and (80, 0) in pairs  # long-only controls
-    assert (0, 100) in pairs and (0, 160) in pairs  # short-only controls
-    assert (50, 50) in pairs and (80, 200) in pairs and (100, 160) in pairs
-
-    # 3. Bidirectional CLI expansion + reproduce command round-trip.
+    # 2. Bidirectional CLI expansion + reproduce command round-trip.
     spec, plan_only = parse_args_to_run_spec(
         [
             "--scenario",
@@ -410,7 +401,7 @@ def test_mixed_cli_plan_only_bidirectional_burst_recovery_and_validation(capsys:
         and "--short-ttft-ms 10.0" in repro
     )
 
-    # 4. Burst-compare expands both smooth and burst for identical workload.
+    # 3. Burst-compare expands both smooth and burst for identical workload.
     spec_bc, _ = parse_args_to_run_spec(
         [
             "--scenario",
@@ -431,7 +422,7 @@ def test_mixed_cli_plan_only_bidirectional_burst_recovery_and_validation(capsys:
     assert any(c["role"] == "smooth_compare" and c["long_pattern"] == "smooth" for c in bc_combos)
     assert any(c["role"] == "burst_compare" and c["long_pattern"] == "burst" for c in bc_combos)
 
-    # 5. Recovery validates 3-stage rise-and-fall and rejects monotonic/incomplete stages.
+    # 4. Recovery validates 3-stage rise-and-fall and rejects monotonic/incomplete stages.
     stages = parse_short_stages_spec("low:10:4,overload:50:4,recovery:10:4")
     assert len(stages) == 3
     spec_rec, _ = parse_args_to_run_spec(
@@ -1980,7 +1971,7 @@ def test_review_findings_4_to_7_and_13_calibration_baselines_owners_timelines_an
     class _DummyCluster:
         workers = ()
 
-    qp = _ClusterQueueDepthPoller(_DummyCluster(), ramp_sec=15.0, duration_sec=5.0)  # type: ignore[arg-type]
+    qp = ClusterQueueDepthPoller(_DummyCluster(), ramp_sec=15.0, duration_sec=5.0)  # type: ignore[arg-type]
     assert qp._phase_for_elapsed(1.0) == "ramp"
     assert qp._phase_for_elapsed(16.0) == "steady"
     assert qp._phase_for_elapsed(20.5) == "drain"

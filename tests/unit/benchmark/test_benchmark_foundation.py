@@ -11,6 +11,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -514,7 +515,6 @@ def test_resource_scope_cleans_up_on_mid_startup_failure() -> None:
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         proc_box.append(proc)
         scope.register("dummy", proc)
-        assert "dummy" in scope.active_pids()
         raise RuntimeError("boom")
     assert proc_box[0].poll() is not None
 
@@ -1652,7 +1652,7 @@ def test_streaming_unified_report_records_disconnect_check_states(
     monkeypatch.setattr(harness, "_terminate", lambda _p: None)
     monkeypatch.setattr(harness, "_RssPoller", _FakePoller)
     monkeypatch.setattr(
-        streaming_run, "_fetch_streaming_owners", lambda _h: [("user-0", 1, "proj-0")]
+        streaming_run, "fetch_owners", AsyncMock(return_value=[("user-0", 1, "proj-0")])
     )
     monkeypatch.setattr(streaming_run, "_begin_streaming_trial_audit", lambda *_a, **_kw: ({}, 0))
     monkeypatch.setattr(

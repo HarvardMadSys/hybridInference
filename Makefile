@@ -186,9 +186,7 @@ setup-dev:  ## Set up development environment
 	else \
 		uv venv -p $(PYTHON_VERSION); \
 	fi
-	@# Install package in editable mode
-	uv pip install -e .
-	@# Sync development dependencies from pyproject.toml
+	@# Installs the locked dependencies and this package, editable
 	uv sync --group dev
 	$(UV_RUN) pre-commit install
 	@echo "$(GREEN)✓ Development environment ready$(RESET)"

@@ -3785,9 +3785,7 @@ def test_ports_reconcile_late_mock_events_after_drain(
     records.write_text("[]")
     drain = MagicMock(return_value=({}, {"active_streams": 0}, {}, 0.05, False, []))
     monkeypatch.setattr(run, "_wait_backend_drain_cluster", drain)
-    monkeypatch.setattr(
-        run, "_snapshot_streaming_post_trial_async", AsyncMock(return_value=({}, [], 0))
-    )
+    monkeypatch.setattr(run, "snapshot_post_trial", AsyncMock(return_value=({}, [], 0)))
     monkeypatch.setattr(run, "merge_worker_probe_samples", lambda *a, **kw: ({}, []))
     audit = MagicMock(return_value={})
     monkeypatch.setattr(run, "reconcile_trial", audit)
