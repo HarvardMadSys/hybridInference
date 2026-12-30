@@ -163,8 +163,7 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 
     assert "--sort=-v:refname" in drill
     assert "creatordate" not in drill
-    assert "for ref in gateway:sha backend:sha backend:dev" in drill
-    assert "hybridinference-${ref}-${sha}" in drill
+    assert "hybridinference-gateway:sha-${sha}" in drill
 
 
 @pytest.mark.parametrize("image", ["gateway", "console"])
@@ -938,7 +937,6 @@ def test_every_registry_login_stays_in_a_docker_config_of_its_own() -> None:
 
 
 def test_publish_jobs_do_not_recreate_the_retired_backend_package() -> None:
-    """The restore drill can still read historical images under the old name."""
     for workflow, name, job, defaults in _jobs():
         permissions = job.get("permissions", defaults.get("permissions"))
         if isinstance(permissions, dict) and permissions.get("packages") == "write":

@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -57,7 +58,7 @@ from serving.storage.erasure_fence import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 #: Advisory lock classes of the scopes an admission checks (two-key space).
 LOCK_CLASS_ACCOUNT = 0x53500001
@@ -182,6 +183,10 @@ class SpendSnapshot:
     reserved_key_month: Decimal
     reserved_project_day: Decimal
     reserved_project_month: Decimal
+
+
+def _snapshot(read: Mapping[str, Any]) -> SpendSnapshot:
+    return SpendSnapshot(**{name: Decimal(read[name]) for name in SpendSnapshot.__slots__})
 
 
 #: ``admitted`` (row inserted), ``existing`` (an earlier attempt of this same
@@ -524,39 +529,19 @@ class SharedSpendStore:
                 if read["existing_digest"] != request.replacing_digest:
                     return await finish(AdmissionOutcome("conflict"))
                 prior_held = max(Decimal(read["existing_amount"]), Decimal(0))
-                snapshot = SpendSnapshot(
-                    account_day=Decimal(read["account_day"]),
-                    account_month=Decimal(read["account_month"]),
-                    key_day=Decimal(read["key_day"]),
-                    key_month=Decimal(read["key_month"]),
-                    project_day=Decimal(read["project_day"]),
-                    project_month=Decimal(read["project_month"]),
-                    reserved_account_day=max(
-                        Decimal(0), Decimal(read["reserved_account_day"]) - prior_held
-                    ),
-                    reserved_account_month=max(
-                        Decimal(0), Decimal(read["reserved_account_month"]) - prior_held
-                    ),
-                    reserved_key_day=(
-                        max(Decimal(0), Decimal(read["reserved_key_day"]) - prior_held)
-                        if request.check_key
-                        else Decimal(read["reserved_key_day"])
-                    ),
-                    reserved_key_month=(
-                        max(Decimal(0), Decimal(read["reserved_key_month"]) - prior_held)
-                        if request.check_key
-                        else Decimal(read["reserved_key_month"])
-                    ),
-                    reserved_project_day=(
-                        max(Decimal(0), Decimal(read["reserved_project_day"]) - prior_held)
-                        if request.check_project
-                        else Decimal(read["reserved_project_day"])
-                    ),
-                    reserved_project_month=(
-                        max(Decimal(0), Decimal(read["reserved_project_month"]) - prior_held)
-                        if request.check_project
-                        else Decimal(read["reserved_project_month"])
-                    ),
+                # What this reservation holds is not in the way of its own revision.
+                held_in = ["reserved_account_day", "reserved_account_month"]
+                if request.check_key:
+                    held_in += ["reserved_key_day", "reserved_key_month"]
+                if request.check_project:
+                    held_in += ["reserved_project_day", "reserved_project_month"]
+                snapshot = _snapshot(read)
+                snapshot = dataclasses.replace(
+                    snapshot,
+                    **{
+                        name: max(Decimal(0), getattr(snapshot, name) - prior_held)
+                        for name in held_in
+                    },
                 )
                 amount = decide(snapshot)
                 if amount is None:
@@ -594,9 +579,7 @@ class SharedSpendStore:
                 return await finish(AdmissionOutcome("retired"))
             if read["erased"]:
                 return await finish(AdmissionOutcome("erased"))
-            snapshot = SpendSnapshot(
-                **{name: Decimal(read[name]) for name in SpendSnapshot.__slots__}
-            )
+            snapshot = _snapshot(read)
             amount = decide(snapshot)
             if amount is None:
                 return await finish(AdmissionOutcome("refused", snapshot=snapshot))

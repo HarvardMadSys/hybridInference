@@ -143,11 +143,11 @@ from serving.protocols.text_completions import (
     chat_refusal,
     completion_model,
 )
+from serving.quota import next_utc_midnight
 from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
 from serving.schemas import message_modalities
 from serving.servers.auth import (
-    _next_utc_midnight,
     verify_api_key,
     verify_api_key_for_balance,
 )
@@ -6873,6 +6873,6 @@ async def anthropic_user_balance(
             "balance_usd": round(policy.usd_value(unrounded), 4) if policy.native else remaining,
             "daily_limit_usd": round(policy.usd_value(daily_limit), 4),
             "spent_today_usd": round(policy.usd_value(spent_today), 4),
-            "reset_at": _next_utc_midnight().isoformat(),
+            "reset_at": next_utc_midnight().isoformat(),
         }
     )

@@ -244,7 +244,7 @@ async def test_canonical_id_priority_over_alias_collision(
             "model-a",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "model-a"
     )
@@ -291,7 +291,7 @@ async def test_canonical_id_priority_over_alias_collision(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=snapshot,
+        model_view_lookup=snapshot.resolve_model,
     )
     assert cost_via_lookup == pytest.approx(cost_a_expected)
     assert cost_via_snapshot == pytest.approx(cost_a_expected)
@@ -439,7 +439,9 @@ async def test_spend_reservation_refreshes_across_async_wait(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
 
     # Compute V2's expected cost by projecting V2 directly on a temporary snapshot? Or compute after swap.
@@ -517,7 +519,9 @@ async def test_spend_reservation_refreshes_across_async_wait(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
     assert v2_cost > v1_cost * 10
     proceed.set()
@@ -1329,7 +1333,9 @@ async def test_concurrency_revalidates_slot_ownership_when_canonical_publishes_d
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+            model_view_lookup=resolve_readonly_routing_snapshot(
+                services, services.router
+            ).resolve_model,
         )
         release_b_exempt.set()
         outcome = await task
@@ -1992,7 +1998,9 @@ async def test_shared_spend_reserve_await_realigns_slot_load_and_reservation(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
     release_first_reserve.set()
     await task
@@ -2978,7 +2986,7 @@ async def test_auto_candidate_changes_during_shared_reserve_revise_in_place(
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None
@@ -3230,7 +3238,7 @@ async def test_anthropic_alias_raw_name_price_increase_revises_shared_reservatio
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None
@@ -3418,7 +3426,7 @@ async def test_auto_earlier_expensive_candidate_published_during_reachable_visib
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None

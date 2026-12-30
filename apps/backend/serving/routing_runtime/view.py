@@ -370,7 +370,6 @@ class PublishedModelView:
     nimbus_local_pending: bool
     transition_blocked: bool
     published: bool = True
-    nimbus_policy_blocked: bool = False
     security_gate_required_role: str | None = None
     reasoning_policy: CompiledReasoningPolicy | None = None
     uses_hybrid_composition: bool = False
@@ -625,7 +624,6 @@ def _project_bundle(
 
     admin_only = bool(bundle.route.admin_only)
     published = bool(getattr(bundle.route, "published", True))
-    nimbus_policy_blocked = bool(getattr(bundle.route, "nimbus_policy_blocked", False))
     cache_key = (
         policy,
         transition_blocked,
@@ -634,7 +632,6 @@ def _project_bundle(
         enforced_required_role,
         admin_only,
         published,
-        nimbus_policy_blocked,
         tuple(
             (
                 id(ep.adapter),
@@ -764,7 +761,6 @@ def _project_bundle(
         nimbus_local_pending=bundle.nimbus_local_pending,
         transition_blocked=transition_blocked,
         published=published,
-        nimbus_policy_blocked=nimbus_policy_blocked,
         security_gate_required_role=(policy.required_role if policy is not None else None),
         reasoning_policy=getattr(bundle, "reasoning_policy", None),
         uses_hybrid_composition=(

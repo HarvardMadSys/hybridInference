@@ -23,7 +23,6 @@ import pytest_asyncio
 from serving.batch.renderers import result_line
 from serving.storage import batch_store
 from serving.storage.batch_store import (
-    ACTIVE_BATCH_STATUSES,
     PAUSE_ORGANIZATION_SUSPENDED,
     TERMINAL_BATCH_STATUSES,
     BatchDeleteInProgress,
@@ -32,7 +31,7 @@ from serving.storage.batch_store import (
     BatchStore,
 )
 from serving.storage.pools import SingleConnectionPool
-from tests.fixtures import batch_results, postgres
+from tests.fixtures import batch_results, batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -739,7 +738,6 @@ async def test_active_batches_are_counted_per_user(store):
 
     statuses = [(await store.get_batch(b["id"]))["status"] for b in (started, fresh, cancelled)]
     assert statuses == ["in_progress", "validating", "cancelled"]
-    assert set(statuses[:2]) <= ACTIVE_BATCH_STATUSES
     assert statuses[2] in TERMINAL_BATCH_STATUSES
     assert await store.count_active_batches("alice") == 2
     assert await store.count_active_batches("bob") == 1
@@ -1851,8 +1849,8 @@ async def test_a_sweep_finds_the_batches_it_purges_in_one_read(pool, store):
             conn.remove_query_logger(_record)
 
     assert counts["purged"] == 3
-    assert [await store.batch_exists(batch_id) for batch_id in gone] == [False] * 3
-    assert await store.batch_exists(kept)
+    assert [await batch_rows.batch_exists(store, batch_id) for batch_id in gone] == [False] * 3
+    assert await batch_rows.batch_exists(store, kept)
     searches = [s for s in sent if "j.id <> ALL(" in s]
     purges = [s for s in sent if s.startswith("WITH victim AS")]
     assert (len(searches), len(purges)) == (1, 3)
@@ -1874,11 +1872,13 @@ async def test_the_purge_takes_the_oldest_first_and_the_next_sweep_the_rest(
     )
 
     assert (await store.sweep(retention_days=7))["purged"] == 2
-    remaining = {b for b in (oldest, deleted, middle, newest) if await store.batch_exists(b)}
+    remaining = {
+        b for b in (oldest, deleted, middle, newest) if await batch_rows.batch_exists(store, b)
+    }
     assert remaining == {middle, newest}
     assert (await store.sweep(retention_days=7))["purged"] == 2
-    assert not await store.batch_exists(middle)
-    assert not await store.batch_exists(newest)
+    assert not await batch_rows.batch_exists(store, middle)
+    assert not await batch_rows.batch_exists(store, newest)
 
 
 async def test_a_batch_another_sweep_holds_is_skipped_for_the_next_one(pool, store, monkeypatch):
@@ -1898,9 +1898,9 @@ async def test_a_batch_another_sweep_holds_is_skipped_for_the_next_one(pool, sto
         await pool.release(holder)
 
     assert counts["purged"] == 2
-    assert await store.batch_exists(held)
-    assert not await store.batch_exists(second)
-    assert not await store.batch_exists(third)
+    assert await batch_rows.batch_exists(store, held)
+    assert not await batch_rows.batch_exists(store, second)
+    assert not await batch_rows.batch_exists(store, third)
 
 
 async def _finished_with(store: BatchStore, pool: Any, count: int, *, days_ago: int) -> str:
@@ -1943,7 +1943,7 @@ async def test_a_purge_takes_a_large_batch_apart_a_slice_at_a_time(pool, store, 
         finally:
             conn.remove_query_logger(_record)
 
-    assert not await store.batch_exists(big)
+    assert not await batch_rows.batch_exists(store, big)
     assert await _rows(pool, big) == []
     assert await _attempts(pool, big) == 0
     # Seven items in slices of two; the batch row goes with the last slice.
@@ -1978,7 +1978,7 @@ async def test_a_purge_that_fails_goes_on_with_the_others_and_finishes_later(
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(timing_out))
 
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(newer)
+    assert not await batch_rows.batch_exists(store, newer)
     # The first slice stayed deleted; the batch is hidden and stays purgeable.
     assert len(await _rows(pool, oldest)) == 3
     assert await store.get_batch(oldest) is None
@@ -1991,7 +1991,7 @@ async def test_a_purge_that_fails_goes_on_with_the_others_and_finishes_later(
 
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(real))
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(oldest)
+    assert not await batch_rows.batch_exists(store, oldest)
     assert await _rows(pool, oldest) == []
 
 
@@ -2024,7 +2024,7 @@ async def test_delete_takes_a_large_batch_apart_outside_the_model_lock(pool, sto
     assert await store.delete_batch(created["id"], user_id="alice")
 
     assert free == [True, True, True]
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
     assert await _attempts(pool, created["id"]) == 0
 
@@ -2053,7 +2053,7 @@ async def test_a_delete_cut_short_is_finished_by_the_sweep(pool, store, monkeypa
 
     monkeypatch.setattr(BatchStore, "_delete_item_slice", staticmethod(real))
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
 
 
@@ -2074,10 +2074,10 @@ async def test_a_delete_answers_in_its_time_and_leaves_the_rest_to_the_sweep(
     assert not await store.delete_batch(created["id"], user_id="alice")
     # A batch its first slice takes whole is deleted before the answer.
     assert await store.delete_batch(small["id"], user_id="alice")
-    assert not await store.batch_exists(small["id"])
+    assert not await batch_rows.batch_exists(store, small["id"])
 
     assert (await store.sweep(retention_days=7))["purged"] == 1
-    assert not await store.batch_exists(created["id"])
+    assert not await batch_rows.batch_exists(store, created["id"])
     assert await _rows(pool, created["id"]) == []
 
 

@@ -258,8 +258,8 @@ msgid "Model and routing documents in the database"
 msgstr "数据库中的模型和路由文档"
 
 #: ../operator/configuration.md:65
-msgid "When you upgrade from a release that read YAML files:"
-msgstr "从读取 YAML 文件的版本升级时："
+msgid "When you upgrade from a release that read YAML files (`20261107.1` was the last):"
+msgstr "从读取 YAML 文件的版本升级时（最后一个是 `20261107.1`）："
 
 #: ../operator/configuration.md:67
 msgid ""

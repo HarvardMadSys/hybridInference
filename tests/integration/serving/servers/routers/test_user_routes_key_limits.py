@@ -11,6 +11,7 @@ from routing.routers import FixedRouter
 from serving.model_access import DISABLED_MODELS_PREFERENCE_KEY
 from serving.servers.deps import get_embedding_adapters, get_router
 from tests.fixtures.completions import DummyAdapter, _mk_cfg
+from tests.fixtures.cost_increments import add_cost
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -229,7 +230,7 @@ async def test_regenerating_keeps_the_limits_and_the_spend(
     prefix = test_user_with_key["key_prefix"]
     await _patch(auth_app_client, prefix, auth_headers, {"budget_daily_usd": 5})
     key_id = (await operational_store.list_account_keys(test_user_with_key["id"]))[0]["id"]
-    await operational_store.increment_user_cost(test_user_with_key["id"], 1.25, api_key_id=key_id)
+    await add_cost(operational_store, test_user_with_key["id"], 1.25, api_key_id=key_id)
 
     rotated = (
         await auth_app_client.post(f"/user/api-keys/{prefix}/regenerate", headers=auth_headers)

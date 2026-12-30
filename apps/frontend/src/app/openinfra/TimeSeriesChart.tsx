@@ -21,7 +21,7 @@ import {
 } from './chartCanvas';
 import type { ChartSpec } from './charts';
 import { fill } from '@/lib/utils/interpolate';
-import { saveFile } from './download';
+import { saveFile } from '@/lib/utils/saveFile';
 import type { InfraFormat } from './format';
 import { InfraDialog, smallButton } from './InfraDialog';
 
@@ -314,8 +314,7 @@ export function downloadChartCsv(spec: ChartSpec, deploy: string): void {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   saveFile(
     `${slug(spec.id)}-${slug(deploy || 'fleet')}-${stamp}.csv`,
-    seriesCsv(spec.series),
-    'text/csv',
+    new Blob([seriesCsv(spec.series)], { type: 'text/csv' }),
   );
 }
 
