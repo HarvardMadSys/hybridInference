@@ -14,10 +14,16 @@ from serving.protocols.request_limits import MAX_BODY_VALUES, text_values
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
-from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
+from serving.utils.tokens import estimate_text_tokens
 from serving.utils.tool_json import loads_tool_json
 
-from .base import BaseAdapter, UsageInfo, converts_client_body
+from .base import (
+    BaseAdapter,
+    UsageInfo,
+    converts_client_body,
+    estimate_request_prompt_tokens,
+)
+from .claude_format import MIME_TYPE_ALIASES
 from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
@@ -585,19 +591,19 @@ class GeminiAdapter(BaseAdapter):
                 # Validate calculation: fallback to estimation if invalid or zero with content
                 if calculated > 0:
                     completion_tokens = calculated
-                elif calculated == 0 and text_content:
-                    # Edge case: totalTokenCount=0 but model returned text
+                elif calculated == 0 and output_text:
+                    # Edge case: totalTokenCount=0 but the model answered
                     # This means usage metadata is incomplete, estimate from response
-                    completion_tokens = estimate_text_tokens(text_content)
+                    completion_tokens = estimate_text_tokens(output_text)
                     total_tokens = prompt_tokens + int(completion_tokens) + reasoning_tokens
                 elif calculated < 0:
                     # totalTokenCount missing or incomplete, estimate from response
-                    completion_tokens = estimate_text_tokens(text_content)
+                    completion_tokens = estimate_text_tokens(output_text)
                     # Recalculate total if it was missing
                     if total_tokens == 0:
                         total_tokens = prompt_tokens + int(completion_tokens) + reasoning_tokens
                 else:
-                    # calculated == 0 and no text_content, legitimately empty
+                    # calculated == 0 and no output, legitimately empty
                     completion_tokens = 0
 
             usage = UsageInfo(
@@ -610,9 +616,8 @@ class GeminiAdapter(BaseAdapter):
                 reasoning_reported="thoughtsTokenCount" in usage_meta,
             )
         else:
-            # Bounded, on the event loop: exact up to the inline bound.
-            prompt_tokens = estimate_prompt_tokens_bounded(messages)
-            completion_tokens = estimate_text_tokens(text_content)
+            prompt_tokens = estimate_request_prompt_tokens(messages, params.get("tools"))
+            completion_tokens = estimate_text_tokens(output_text)
             usage = UsageInfo(
                 prompt_tokens=int(prompt_tokens),
                 completion_tokens=int(completion_tokens),
@@ -628,6 +633,11 @@ class GeminiAdapter(BaseAdapter):
 
         return self.format_response(
             content=text_content,
+        # What an estimate of the output counts: the answer and its tool calls.
+        output_text = text_content + "".join(
+            call["function"]["name"] + call["function"]["arguments"] for call in tool_calls
+        )
+
             model=self.config.id,
             usage=usage,
             tool_calls=tool_calls if tool_calls else None,
@@ -708,6 +718,8 @@ class GeminiAdapter(BaseAdapter):
                         saw_end = True
                         break
                     data = json.loads(raw)
+        # Tool-call names and arguments, for the usage estimate alone.
+        tool_text = ""
 
                     # An error frame ends the stream with the upstream's own
                     # reason, e.g. a 503 "model is overloaded" mid-generation.
@@ -878,13 +890,16 @@ class GeminiAdapter(BaseAdapter):
             slot.release(status_code=upstream_outcome)
 
         # Prefer upstream precise values, fall back to estimation: bounded, as
+                                tool_text += (name or "") + args_str
         # this runs on the event loop and the prompt is the caller's size.
-        final_prompt_tokens = prompt_tokens or estimate_prompt_tokens_bounded(messages)
+        final_prompt_tokens = prompt_tokens or estimate_request_prompt_tokens(
+            messages, params.get("tools")
+        )
 
         if completion_tokens_upstream > 0:
             final_completion_tokens = completion_tokens_upstream
         else:
-            final_completion_tokens = estimate_text_tokens(total_content)
+            final_completion_tokens = estimate_text_tokens(total_content + tool_text)
 
         if total_tokens_upstream > 0:
             final_total_tokens = total_tokens_upstream

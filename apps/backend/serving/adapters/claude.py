@@ -32,7 +32,7 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
-from .base import BaseAdapter
+from .base import BaseAdapter, estimate_request_prompt_tokens
 from .claude_format import (
     ClaudeChatStreamState,
     chat_fields,
@@ -278,6 +278,10 @@ class ClaudeAdapter(BaseAdapter):
                         )
 
                     finish_reason = map_stop_reason(chunk_data.get("stop_reason", "end_turn"))
+                    tool_text = "".join(
+                        (call["function"]["name"] or "") + call["function"]["arguments"]
+                        for call in tool_calls_list
+                    )
 
                     if tool_calls_list:
                         yield self.format_tool_chunk(
@@ -292,8 +296,11 @@ class ClaudeAdapter(BaseAdapter):
                     yield make_final_usage_chunk(
                         model=self.config.id,
                         messages=messages,
-                        total_content=total_content,
-                        prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
+                        total_content=total_content + tool_text,
+                        prompt_tokens_override=(
+                            prompt_tokens
+                            or estimate_request_prompt_tokens(messages, payload.get("tools"))
+                        ),
                         completion_tokens_override=(
                             state.output_tokens if state.output_tokens > 0 else None
                         ),

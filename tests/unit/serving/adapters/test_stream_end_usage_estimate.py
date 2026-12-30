@@ -16,10 +16,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.adapters.base import ModelConfig
+from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.utils import tokens
-from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_prompt_tokens
+from serving.utils.tokens import (
+    INLINE_ESTIMATE_MAX_CHARS,
+    estimate_prompt_tokens,
+    estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
+    tool_and_reasoning_texts,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -117,3 +124,109 @@ async def test_gemini_does_not_tokenize_a_long_prompt_whole_at_stream_end(tokeni
     usage = frames[-2]["usage"]
     assert usage["prompt_tokens"] > 0
     assert sum(tokenized) <= INLINE_ESTIMATE_MAX_CHARS + 4096
+
+
+TOOLS = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+AGENT = [
+    {"role": "user", "content": "go"},
+    {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "I should read the file first",
+        "tool_calls": [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "read", "arguments": '{"path": "a long path to a file"}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "c1", "content": "the file"},
+]
+_GEMINI_CALL = {"functionCall": {"name": "read", "args": {"path": "another file"}}}
+_GEMINI_CALL_TEXT = 'read{"path": "another file"}'
+
+
+async def _final_usage(adapter: Any, **params: Any) -> dict[str, Any]:
+    frames = [frame async for frame in adapter.stream_chat_completion(AGENT, **params)]
+    return next(f["usage"] for f in reversed(frames) if isinstance(f, dict) and f.get("usage"))
+
+
+def _all_prompt_text(tools: Any) -> int:
+    return estimate_prompt_tokens_bounded(
+        AGENT, extra_texts=(json.dumps(tools), *tool_and_reasoning_texts(AGENT))
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"])
+async def test_an_openai_estimate_counts_calls_reasoning_and_tool_definitions(stream):
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="m",
+            name="m",
+            provider="p",
+            base_url="https://api.example/v1",
+            api_key="k",
+            supports_tools=True,
+        )
+    )
+    adapter.http = _StreamHTTP()
+    adapter.http.json_post = AsyncMock(
+        return_value={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+    )
+
+    if stream:
+        usage = await _final_usage(adapter, tools=TOOLS)
+    else:
+        usage = (await adapter.chat_completion(AGENT, tools=TOOLS))["usage"]
+
+    assert usage["prompt_tokens"] == _all_prompt_text(TOOLS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"])
+async def test_a_gemini_estimate_counts_calls_reasoning_and_tool_definitions(stream):
+    reply = {"candidates": [{"content": {"parts": [_GEMINI_CALL]}, "finishReason": "STOP"}]}
+    adapter = _gemini(reply)
+
+    async def stream_post(url: str, **_kw: Any):
+        yield f"data: {json.dumps(reply)}"
+
+    adapter.http.stream_post = stream_post
+
+    if stream:
+        usage = await _final_usage(adapter, tools=TOOLS)
+    else:
+        usage = (await adapter.chat_completion(AGENT, tools=TOOLS))["usage"]
+
+    assert usage["prompt_tokens"] == _all_prompt_text(TOOLS)
+    assert usage["completion_tokens"] == estimate_text_tokens(_GEMINI_CALL_TEXT)
+
+
+@pytest.mark.asyncio
+async def test_a_claude_message_without_usage_counts_calls_and_tool_definitions():
+    adapter = ClaudeAdapter(
+        ModelConfig(
+            id="c",
+            name="c",
+            provider="claude",
+            base_url="https://mock",
+            api_key="k",
+            supports_tools=True,
+        )
+    )
+    adapter.http = MagicMock()
+    sent: dict[str, Any] = {}
+
+    async def stream_post(url: str, **kw: Any):
+        sent.update(kw["json"])
+        call = {"type": "tool_use", "id": "t", "name": "read", "input": {"path": "another file"}}
+        yield json.dumps({"type": "message", "content": [call], "stop_reason": "tool_use"})
+
+    adapter.http.stream_post = stream_post
+
+    usage = await _final_usage(adapter, tools=TOOLS)
+
+    assert usage["prompt_tokens"] == _all_prompt_text(sent["tools"])
+    assert usage["completion_tokens"] == estimate_text_tokens(_GEMINI_CALL_TEXT)

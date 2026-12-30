@@ -601,6 +601,44 @@ async def test_a_buffered_stream_keeps_the_matched_stop(upstream):
     assert reply["_matched_stop"] == "END"
 
 
+@pytest.mark.parametrize("usage", ["missing", None, {}])
+async def test_a_reply_without_usage_is_estimated_as_its_stream_is(upstream, usage):
+    call = {"id": "c", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "a full answer", "reasoning_content": "thoughts"}
+    upstream.reply["choices"][0]["message"] = {**message, "tool_calls": [call]}
+    if usage == "missing":
+        del upstream.reply["usage"]
+    else:
+        upstream.reply["usage"] = usage
+
+    out = await _adapter(upstream).chat_completion(USER, tools=TOOLS)
+
+    upstream.frames = [
+        _chunk({"reasoning_content": "thoughts"}),
+        _chunk({"content": "a full answer"}),
+        _chunk({"tool_calls": [{"index": 0, **call}]}, "tool_calls"),
+        "[DONE]",
+    ]
+    streamed = [c for c in await _stream(_adapter(upstream), tools=TOOLS) if isinstance(c, dict)]
+    assert out["usage"]["prompt_tokens"] == streamed[-1]["usage"]["prompt_tokens"] > 0
+    assert out["usage"]["completion_tokens"] > 0
+    assert out["usage"]["total_tokens"] == sum(
+        out["usage"][name] for name in ("prompt_tokens", "completion_tokens")
+    )
+
+
+async def test_an_estimated_reply_counts_the_thinking_its_processor_removes(upstream):
+    del upstream.reply["usage"]
+    completion = []
+    for content in ("ok", "<think>a long train of thought</think>ok"):
+        upstream.reply["choices"][0]["message"] = {"role": "assistant", "content": content}
+        out = await _adapter(upstream, processor="think_block").chat_completion(USER)
+        assert out["choices"][0]["message"]["content"] == "ok"
+        completion.append(out["usage"]["completion_tokens"])
+
+    assert completion[1] > completion[0]
+
+
 @pytest.mark.parametrize(
     ("error", "status"),
     [
