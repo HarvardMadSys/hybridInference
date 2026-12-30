@@ -381,6 +381,28 @@ async def test_an_inline_file_or_text_about_one_reaches_the_adapter(monkeypatch,
     assert alpha.messages[0][0]["content"] == [_QUESTION, part]
 
 
+@pytest.mark.parametrize(
+    ("role", "content"),
+    [
+        pytest.param(
+            "assistant",
+            [{"type": "tool_use", "id": "t1", "name": "read", "input": {"file_id": "abc"}}],
+            id="a-replayed-calls-argument",
+        ),
+        pytest.param("tool", {"file_id": "abc", "status": "uploaded"}, id="a-tools-result"),
+        pytest.param("tool", {"result": {"file_id": "abc"}}, id="nested-in-a-tools-result"),
+    ],
+)
+async def test_a_file_id_in_the_callers_own_data_reaches_the_adapter(monkeypatch, role, content):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, messages=[*_HI, {"role": role, "content": content}])
+
+    assert response.status_code == 200, response.text
+    assert alpha.messages[0][1]["content"] == content
+
+
 async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkeypatch):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha])

@@ -111,16 +111,23 @@ def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(required)
 
 
+#: Content part types that can name a stored file: the media parts and the file ones.
+_FILE_PART_TYPES = frozenset({*CONTENT_BLOCK_MODALITY, "file", "input_file", "document"})
+
+
 def file_reference_index(content: Any) -> int | None:
     """Return the index of the first content part that names a file by ``file_id``, or None.
 
     The id is on the part (``input_file``, ``input_image``) or on an object it
-    holds (``file``, or the ``source`` of an Anthropic block). A bare part not
-    wrapped in a list is index 0.
+    holds (``file``, or the ``source`` of an Anthropic block). Only a part of a
+    type that carries a file is read: a ``file_id`` in a tool call's arguments
+    or a tool's result is the caller's own data. A bare part not wrapped in a
+    list is index 0.
     """
     parts = content if isinstance(content, list) else [content]
     for index, part in enumerate(parts):
-        if not isinstance(part, dict):
+        kind = part.get("type") if isinstance(part, dict) else None
+        if not isinstance(kind, str) or kind not in _FILE_PART_TYPES:
             continue
         if part.get("file_id") is not None:
             return index
@@ -171,7 +178,7 @@ class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
         if index is not None:
             raise ValueError(
                 f"part {index} names a file by file_id, which is not supported; "
-                "send the file's content in the request instead"
+                "send the content inline, to a model that accepts it"
             )
         return value
 
