@@ -1,0 +1,7 @@
+workload,concurrency,frames_per_read,stdlib_cpu_pct,msgspec_batch_cpu_pct,pyo3_batch_cpu_pct
+chat,64,1,37.48,33.48,30.57
+chat,96,1,56.34,48.02,44.53
+chat_tools_reasoning,64,1,39.1,33.6,32.4
+chat_tools_reasoning,64,8,26.9,16.0,16.05
+translated_messages,64,1,40.05,31.75,29.45
+translated_messages,64,8,27.2,16.3,15.15
