@@ -899,9 +899,6 @@ class SpendLedger:
         except RuntimeError:
             return None
         store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
-            return None
         if (
             getattr(store, "atomic_cost_increments", False) is True
             and self._flush_waiters == 0
@@ -920,10 +917,6 @@ class SpendLedger:
         if self._writer is not None:
             return self._writer
         if self._pool_closed or self._retry is not None or not self._pending:
-            return None
-        store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
             return None
         try:
             asyncio.get_running_loop()
@@ -956,16 +949,6 @@ class SpendLedger:
             for key, amount in batch.items():
                 self._unconfirm(key, amount)
             return
-        if _store_pool_closed(store):
-            # Restore unwritten entries so unwritten()/handoff_report() remain honest,
-            # while stopping background retry loops on a permanently closed pool.
-            for key, amount in batch.items():
-                self._pending.setdefault(key, _Amount(project_id=amount.project_id)).add(
-                    amount.cost, amount.counted, amount.requests
-                )
-                self._pending_requests += amount.requests
-            self._mark_pool_closed()
-            return
         self._writing = batch
         try:
             outcome = await _write(store, batch)
@@ -987,9 +970,7 @@ class SpendLedger:
                     batch[key].cost, batch[key].counted, batch[key].requests
                 )
                 self._pending_requests += batch[key].requests
-            if _store_pool_closed(store) or (
-                outcome.error is not None and _is_pool_closed_error(outcome.error)
-            ):
+            if outcome.error is not None and _is_pool_closed_error(outcome.error):
                 self._mark_pool_closed()
                 logger.warning(
                     "Cost counter pool is permanently closed; preserving %d unwritten entries",
@@ -1157,8 +1138,7 @@ class SpendLedger:
                     for key, amount in dropped.items():
                         self._unconfirm(key, amount)
                     return True
-                if self._pool_closed or _store_pool_closed(store):
-                    self._mark_pool_closed()
+                if self._pool_closed:
                     return False
                 if self._coalesce_timer is not None and self._retry is None:
                     self._start_write()
@@ -1215,16 +1195,7 @@ class SpendLedger:
             "unconfirmed_usd": round(float(policy.as_usd(unconfirmed_cost)), 6),
             "unconfirmed_requests": sum(a.requests for a in unconfirmed),
             "finished": not owed and self._writer is None,
-            "confirmed": (
-                not unconfirmed
-                and not (
-                    bool(owed)
-                    and (
-                        self._pool_closed
-                        or ((store := self._store()) is not None and _store_pool_closed(store))
-                    )
-                )
-            ),
+            "confirmed": not unconfirmed and not (owed and self._pool_closed),
             **native,
         }
 
@@ -1425,20 +1396,6 @@ def _fire_retry(ref: weakref.ref[SpendLedger]) -> None:
     ledger = ref()
     if ledger is not None:
         ledger._retry_now()
-
-
-def _store_pool_closed(store: Any) -> bool:
-    """Return True when *store*'s underlying asyncpg pool is permanently closing or closed."""
-    pool = getattr(store, "_pool", None)
-    if pool is None:
-        return False
-    is_closing = getattr(pool, "is_closing", None)
-    if callable(is_closing):
-        try:
-            return is_closing() is True
-        except Exception:
-            return False
-    return getattr(pool, "_closed", False) is True or getattr(pool, "_closing", False) is True
 
 
 def _is_pool_closed_error(exc: BaseException) -> bool:
