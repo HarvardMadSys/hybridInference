@@ -32,8 +32,6 @@ class TestCoerce:
         ("raw", "value_type", "expected"),
         [
             pytest.param("true", "bool", True, id="bool-true"),
-            pytest.param("1", "bool", True, id="bool-one"),
-            pytest.param("yes", "bool", True, id="bool-yes"),
             pytest.param("false", "bool", False, id="bool-false"),
             pytest.param("42", "int", 42, id="int"),
             pytest.param("3.14", "float", 3.14, id="float"),

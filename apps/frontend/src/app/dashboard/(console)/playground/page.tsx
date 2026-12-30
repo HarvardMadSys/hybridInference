@@ -347,14 +347,6 @@ export default function PlaygroundPage() {
   const counterRef = useRef(2);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
-  // Which session is on screen right now, as a ref so an animation-frame
-  // callback reads the current answer rather than the one captured when the
-  // stream began: the user can switch sessions mid-stream.
-  const visibleSessionRef = useRef<string>(activeSessionId);
-
-  useEffect(() => {
-    visibleSessionRef.current = activeSessionId;
-  }, [activeSessionId]);
 
   const setConfigShown = useCallback(
     (shown: boolean) => {
@@ -634,7 +626,7 @@ export default function PlaygroundPage() {
     routing: RoutingInfo | null;
     toolCalls: ToolCallDelta[];
     raf: number | null;
-    /** Characters of the reply so far, and when it was last drawn. */
+    /** Characters of the reply and its reasoning so far, and when it was last drawn. */
     length: number;
     drawnAt: number;
   }
@@ -681,19 +673,17 @@ export default function PlaygroundPage() {
         turn.raf = null;
         turn.drawnAt = now;
         flushDelta(sessionId, turn);
-        // Only the session the reader is looking at follows the stream: a
-        // background turn still lands its deltas in its own session, but it
-        // must not yank the visible one's scroll position. The ref, not the
-        // value captured when the stream began, because the user can switch
-        // sessions mid-generation.
-        if (visibleSessionRef.current === sessionId) {
-          scrollDown('auto');
-        }
       };
       turn.raf = requestAnimationFrame(draw);
     },
-    [flushDelta, scrollDown],
+    [flushDelta],
   );
+
+  // Follow the stream once the new text is laid out. Only the visible session's
+  // messages count: a background turn must not move this one's scroll position.
+  useLayoutEffect(() => {
+    if (activeStreaming) scrollDown('auto');
+  }, [msgs, activeStreaming, scrollDown]);
 
   useEffect(() => {
     scrollDown('auto', true);
@@ -1065,6 +1055,7 @@ export default function PlaygroundPage() {
               }
               if (event.reasoning) {
                 turn.reasoning += event.reasoning;
+                turn.length += event.reasoning.length;
                 scheduleFlush(turnSessionId, turn);
               }
               if (event.toolCalls?.length) {

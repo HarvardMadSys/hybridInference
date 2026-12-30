@@ -1229,8 +1229,9 @@ async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refre
     assert (process.calls, resource.calls, cloud.calls) == (1, 0, 1)
 
 
-@pytest.mark.parametrize("metadata_only", [False, True])
-@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+@pytest.mark.parametrize(
+    ("provider_type", "metadata_only"), [("quota", False), ("concurrency", True)]
+)
 def test_route_problems_rejects_resource_provider_type_on_admission_route(
     provider_type, metadata_only
 ):

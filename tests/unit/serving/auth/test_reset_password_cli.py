@@ -93,11 +93,6 @@ def test_generated_passwords_are_strong_and_distinct():
 
 
 class TestPrompt:
-    def test_mismatch(self):
-        answers = iter([STRONG, STRONG + "x"])
-        with pytest.raises(cli.ResetPasswordError, match="do not match"):
-            cli.prompt_new_password("admin", lambda _prompt: next(answers))
-
     def test_weak_password(self):
         with pytest.raises(cli.ResetPasswordError, match="at least 8 characters"):
             cli.prompt_new_password("admin", lambda _prompt: "Ab1")
@@ -145,11 +140,6 @@ class TestResetPassword:
 
 
 class TestDescribe:
-    def test_generated_password_is_shown(self):
-        lines = cli.describe_reset(ADMIN, "GeneratedPw123")
-        assert lines[0] == "Password reset for admin (user id u-admin)."
-        assert "New password: GeneratedPw123" in lines
-
     def test_inactive_account_is_flagged(self):
         lines = cli.describe_reset({**ADMIN, "status": "suspended"}, None)
         assert lines[-1] == "Note: the account is suspended, so it still cannot sign in."

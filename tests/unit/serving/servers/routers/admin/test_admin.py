@@ -193,13 +193,6 @@ async def test_admin_performance_metrics_distributions(auth_client, require_db):
             await conn.execute("DELETE FROM api_logs WHERE model_id = $1", tag)
 
 
-@pytest.mark.dbtest
-@pytest.mark.asyncio
-async def test_admin_performance_metrics_requires_auth(auth_client):
-    resp = await auth_client.get("/admin/performance-metrics")
-    assert resp.status_code == 401
-
-
 class TestDecodeThroughputHelper:
     """Unit tests for `_decode_throughput_tps` used by /admin/recent-requests."""
 

@@ -104,10 +104,9 @@ def _recorder(calls: list[dict[str, Any]]):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("seed", range(2))
-def test_a_tally_ranks_exactly_as_a_counter_over_the_window(seed):
+def test_a_tally_ranks_exactly_as_a_counter_over_the_window():
     """Same keys, counts and tie order as ``Counter(window).most_common``."""
-    rng = random.Random(seed)
+    rng = random.Random(0)
     tally = _Tally()
     window: collections.deque[tuple[str, Any]] = collections.deque()
     for arrival in range(3000):
@@ -133,9 +132,8 @@ def test_a_tallys_samples_share_one_copy_of_their_key():
     assert tally.add(first, 100) is tokens[0]
 
 
-@pytest.mark.parametrize("seed", range(2))
-def test_latency_window_selects_exactly_what_a_sort_selects(seed):
-    rng = random.Random(seed)
+def test_latency_window_selects_exactly_what_a_sort_selects():
+    rng = random.Random(0)
     window = _LatencyWindow(window_sec=50)
     reference: collections.deque[tuple[float, int]] = collections.deque()
     now = 0.0

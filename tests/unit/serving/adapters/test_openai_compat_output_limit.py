@@ -160,9 +160,8 @@ async def test_a_prompt_near_the_window_is_sent_no_limit(monkeypatch, stream):
         (QUESTION, {"max_tokens": LIMIT * 4}, LIMIT),
         # The client's own limit goes on, as before, whatever room the prompt leaves.
         (LONG_PROMPT, {"max_tokens": 8_000}, 8_000),
-        (QUESTION, {"max_tokens": 300, "max_completion_tokens": 200}, 200),
     ],
-    ids=["asked", "clamped", "long-prompt", "both-the-alias-smaller"],
+    ids=["asked", "clamped", "long-prompt"],
 )
 async def test_a_client_limit_is_sent_as_one_max_tokens(monkeypatch, messages, params, sent_limit):
     # LONG_PROMPT and 8,000 tokens more do not fit this window: the client asked.

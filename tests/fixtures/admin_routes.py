@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import socket
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -30,6 +31,7 @@ from serving.servers.registry import _make_adapter
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import RoutingConfigStore
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 AUTH = {"Authorization": "Bearer test-admin"}
 
@@ -751,6 +753,9 @@ def _build_stateful_op_store() -> MagicMock:
     # loads them rather than logging that it could not.
     op_store.list_provider_env_key_min_roles = AsyncMock(return_value={})
     op_store.list_provider_key_min_roles = AsyncMock(return_value={})
+    op_store.list_provider_key_states = AsyncMock(
+        side_effect=partial(ProviderKeyStates.list_provider_key_states, op_store)
+    )
     # No custom provider's definition row unless a test gives one.
     op_store.get_provider_definition = AsyncMock(return_value=None)
     op_store.get_user_by_id = AsyncMock(return_value=None)

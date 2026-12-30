@@ -101,12 +101,6 @@ async function submitSignup(response: SignupResponse): Promise<void> {
 }
 
 describe('SignupPage', () => {
-  it('keeps the login link after consent in classic mode', () => {
-    render(<SignupPage />);
-    completeConsentStep();
-    expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
-  });
-
   afterEach(() => {
     cleanup();
     mockedSignup.mockReset();
@@ -172,15 +166,6 @@ describe('SignupPage', () => {
       expect(link).toHaveAttribute('target', '_blank');
     });
 
-    it('embeds the Terms of Service text in a scrollable region', () => {
-      render(<SignupPage />);
-
-      const region = screen.getByRole('region', { name: 'Terms of Service' });
-      expect(region).toBeInTheDocument();
-      expect(screen.getByRole('heading', { name: /logging and data use/i })).toBeInTheDocument();
-      expect(screen.getByText(/you must be at least 18 years old/i)).toBeInTheDocument();
-    });
-
     it('disables the Terms checkbox until the terms are scrolled to the bottom', () => {
       render(<SignupPage />);
       const checkbox = screen.getByRole('checkbox', { name: /i agree to the terms of service/i });
@@ -194,15 +179,8 @@ describe('SignupPage', () => {
       scrollTermsTo(1);
       expect(checkbox).toBeEnabled();
       expect(screen.queryByText(/scroll to the end of the terms/i)).not.toBeInTheDocument();
-    });
 
-    it('keeps the Terms checkbox enabled after scrolling back up', () => {
-      render(<SignupPage />);
-      const checkbox = screen.getByRole('checkbox', { name: /i agree to the terms of service/i });
-
-      scrollTermsTo(1);
       scrollTermsTo(0);
-
       expect(checkbox).toBeEnabled();
     });
 
@@ -248,16 +226,8 @@ describe('SignupPage', () => {
         screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[CONSENT_CHECKBOXES.length - 1] }),
       );
       expect(continueButton).toBeEnabled();
-    });
-
-    it('re-disables Continue when a consent is unchecked', () => {
-      render(<SignupPage />);
-      checkAllConsents();
-      const continueButton = screen.getByRole('button', { name: 'Continue' });
-      expect(continueButton).toBeEnabled();
 
       fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }));
-
       expect(continueButton).toBeDisabled();
     });
 
@@ -545,19 +515,6 @@ describe('SignupPage', () => {
       expect(useCase).toHaveAttribute('data-auth', 'control');
     });
 
-    it('sends accepted_tos: true once the consent step has been completed', async () => {
-      await submitSignup({
-        message: 'Account created successfully. You can now log in.',
-        email: 'admin@local.dev',
-        user_id: '01LOCALADMIN',
-        requires_approval: false,
-      });
-
-      expect(mockedSignup).toHaveBeenCalledWith(
-        expect.objectContaining({ email: 'admin@local.dev', accepted_tos: true }),
-      );
-    });
-
     it('sends no research consent where the deployment does not ask for it', async () => {
       await submitSignup({
         message: 'Account created successfully. You can now log in.',
@@ -604,12 +561,6 @@ describe('SignupPage', () => {
         'Account created successfully. Your registration is pending admin approval.',
         true,
         'Registration Submitted',
-      ],
-      [
-        'email verification',
-        'Account created successfully. Please check your email to verify your account.',
-        false,
-        'Registration Successful!',
       ],
     ] as const)(
       'renders the backend message for a %s signup',

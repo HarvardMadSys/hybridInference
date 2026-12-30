@@ -74,7 +74,7 @@ async def upstream(monkeypatch) -> AsyncIterator[Upstream]:
     app = web.Application()
     app.router.add_get("/v1/models", fake._models)
     app.router.add_route("*", "/internal/models", fake._elsewhere)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()

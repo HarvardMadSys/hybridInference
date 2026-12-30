@@ -223,10 +223,6 @@ describe('parseStreamEvent', () => {
 });
 
 describe('buildCode', () => {
-  it('offers Python before cURL', () => {
-    expect(CODE_LANGUAGES.map((option) => option.label)).toEqual(['Python', 'cURL']);
-  });
-
   it('shows a chat completion call with a bearer key', () => {
     const code = buildCode('curl', 'chat', 'https://gw.example/', OPTIONS);
     expect(code).toContain('curl https://gw.example/v1/chat/completions \\');

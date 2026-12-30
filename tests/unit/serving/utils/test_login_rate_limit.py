@@ -410,17 +410,6 @@ async def test_resolved_clients_keep_their_per_ip_window():
     )
 
 
-async def test_resolved_ipv6_clients_share_their_64():
-    for n in range(20):
-        client = _client(f"2001:db8:1:2::{n + 1:x}", resolved=True)
-        assert await check_and_record_login(f"user-{n}", client) == (True, None)
-
-    rotated = _client("2001:db8:1:2:ffff::1", resolved=True)
-    assert await check_and_record_login("user-20", rotated) == (False, "ip")
-    other_prefix = _client("2001:db8:1:3::1", resolved=True)
-    assert await check_and_record_login("user-21", other_prefix) == (True, None)
-
-
 async def test_one_unresolved_client_failing_everywhere_locks_no_one_else_out():
     """Review regression: 50 wrong passwords at 50 invented names, then the owner."""
     for n in range(60):

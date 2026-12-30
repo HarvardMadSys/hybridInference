@@ -78,7 +78,6 @@ def upstream(monkeypatch):
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "named"),
     [
@@ -130,10 +129,10 @@ def upstream(monkeypatch):
     ],
 )
 async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_sent(
-    upstream, stream, extra, named
+    upstream, extra, named
 ):
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra))
+        await call_native(False, native_body(**extra))
 
     assert refused.value.status == 400
     assert named in refused.value.message

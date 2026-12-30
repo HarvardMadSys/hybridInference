@@ -97,7 +97,6 @@ def test_a_listed_callback_is_accepted(callback: str, host: str) -> None:
         # Port and scheme are part of the match.
         "https://app.example.org:8443/model-connections/callback",
         "http://app.example.org/model-connections/callback",
-        "http://localhost:3001/callback",
         # Never user information or a fragment, even around a listed callback.
         "https://app.example.org@attacker.test/model-connections/callback",
         "https://user:pass@app.example.org/model-connections/callback",

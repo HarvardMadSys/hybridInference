@@ -32,11 +32,18 @@ vi.mock('@/lib/api/client', () => ({
   },
 }));
 
+// Read once each time a comparison draws a reply.
+vi.mock('./turns', async (original) => {
+  const turns = await original<typeof import('./turns')>();
+  return { ...turns, decodeRate: vi.fn(turns.decodeRate) };
+});
+
 import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 
 import { APIError } from '@/lib/utils/errors';
 
 import PlaygroundPage from './page';
+import { decodeRate } from './turns';
 
 const MODELS = {
   ok: true,
@@ -714,6 +721,62 @@ describe('PlaygroundPage', () => {
     // The visible session's own stream still auto-scrolls.
     expect(scrollTo).toHaveBeenCalled();
     await waitFor(() => expect(screen.getByText(/visible deltas/)).toBeInTheDocument());
+  });
+
+  it('scrolls once the drawn text is on the page, not before', async () => {
+    const stream = controlledStream();
+    mockChats(stream.response);
+    render(<PlaygroundPage />);
+    await sendPrompt();
+    const seen: string[] = [];
+    const chat = screen.getByRole('region', { name: 'Conversation' });
+    chat.scrollTo = (() => seen.push(chat.textContent ?? '')) as typeof chat.scrollTo;
+
+    stream.push(contentFrame('newest text'));
+    await screen.findByText('newest text');
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((text) => text.includes('newest text'))).toBe(true);
+    stream.end();
+  });
+
+  it('draws a long reasoning phase less often than once a frame', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+    try {
+      const stream = controlledStream();
+      mockChats(stream.response);
+      render(<PlaygroundPage />);
+      await sendPrompt();
+      const conversation = screen.getByRole('region', { name: 'Conversation' });
+      const think = (text: string) =>
+        act(async () =>
+          stream.push(frame({ choices: [{ index: 0, delta: { reasoning_content: text } }] })),
+        );
+      const nextFrame = (at: number) => {
+        clock.mockReturnValue(at);
+        act(() => frames.splice(0).forEach((callback) => callback(at)));
+      };
+
+      await think('x'.repeat(5000));
+      nextFrame(10_100);
+      fireEvent.click(screen.getByRole('button', { name: /^Thinking/ }));
+      expect(conversation).toHaveTextContent('xxx');
+
+      // 5,000 characters are drawn every 100 ms.
+      await think('later thought');
+      nextFrame(10_116);
+      expect(conversation).not.toHaveTextContent('later thought');
+      nextFrame(10_300);
+      expect(conversation).toHaveTextContent('later thought');
+      await act(async () => stream.end());
+    } finally {
+      clock.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('never lets an old Undo overwrite a newer conversation', async () => {
@@ -1771,6 +1834,30 @@ describe('PlaygroundPage', () => {
         ),
       ).toBeInTheDocument();
       expect(screen.getByText(/last round \$0\.0050/)).toBeInTheDocument();
+    });
+
+    it('draws only the streaming reply again while one column streams', async () => {
+      const stream = controlledStream();
+      mockModels({
+        a: [reply('first A'), stream.response],
+        b: [reply('first B'), reply('done B')],
+      });
+      await openComparison();
+      await sendPrompt('one');
+      await screen.findByText('first A');
+      await waitFor(() => expect(screen.queryByText('Sending...')).toBeNull());
+      await sendPrompt('two');
+      await screen.findByText('done B');
+      await act(async () => stream.push(contentFrame('partial')));
+      await screen.findByText('partial');
+
+      vi.mocked(decodeRate).mockClear();
+      await act(async () => stream.push(contentFrame(' answer')));
+      await screen.findByText('partial answer');
+
+      const drawn = vi.mocked(decodeRate).mock.calls.map(([message]) => message.content);
+      expect(new Set(drawn)).toEqual(new Set(['partial answer']));
+      await act(async () => stream.end());
     });
 
     it('leaves the other columns alone when one fails, and retries only that one', async () => {

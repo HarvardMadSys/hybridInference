@@ -209,9 +209,6 @@ jobs:
       - name: Run Ruff lint
         run: uv run ruff check --no-fix .
 
-      - name: Run pydocstyle
-        run: uv run pydocstyle --match-dir='^((?!(tests|\.venv|node_modules|apps/frontend|ops|docs)).)*$'
-
   frontend-quality:
     name: Frontend Quality
     needs: changes

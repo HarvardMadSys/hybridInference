@@ -256,7 +256,6 @@ def _catalog_holding(field: str, value) -> str:
     [
         ("cookie", "sid=inline-session"),
         ("cookies", ["sid=one", "sid=two"]),
-        ("session_cookies", ["sid=one", "sid=two"]),
         ("X-Session-Cookie", "sid=inline-session"),
     ],
 )

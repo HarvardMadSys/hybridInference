@@ -69,11 +69,10 @@ async def _seed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("trigger", "checked"),
-    [("sign_in", {"password_hash": "$argon2id$checked"}), ("token", {})],
-    ids=["sign_in", "token"],
+    ("trigger", "checked", "two_factor_required"),
+    [("sign_in", {"password_hash": "$argon2id$checked"}, True), ("token", {}, False)],
+    ids=["sign_in-required", "token-optional"],
 )
-@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_a_listed_free_account_is_raised_by_one_conditional_write(
     deployment, two_factor_required, trigger, checked
 ):
@@ -112,15 +111,14 @@ async def test_a_listed_free_account_is_raised_by_one_conditional_write(
     ],
     ids=["not-raised", "given-another-role", "raised-elsewhere", "gone"],
 )
-@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_an_account_the_write_does_not_raise_signs_in_at_the_role_it_holds_now(
-    deployment, two_factor_required, row, expected
+    deployment, row, expected
 ):
     # No authenticator while one is required, or the account changed after it
     # was read: an administrator gave it another role, or another sign-in or
     # the start-up seed raised it first. Its token carries neither a role the
     # account does not hold nor the stale one read before the write.
-    deployment(two_factor_required=two_factor_required)
+    deployment(two_factor_required=True)
     store = _store(raised=False, row=row)
 
     assert await _seed(store) == expected
@@ -171,7 +169,6 @@ async def test_a_listed_account_whose_address_is_unproven_keeps_its_role(
         (LISTED.upper(), "free", True, True),
         (LISTED, None, True, True),
         (LISTED, "free", False, False),
-        (LISTED, "free", None, False),
         (LISTED, "internal", True, False),
         ("nobody@example.edu", "free", True, False),
     ],

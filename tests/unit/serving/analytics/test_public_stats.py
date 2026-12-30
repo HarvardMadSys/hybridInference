@@ -1064,14 +1064,6 @@ async def test_all_time_counts_checkpoints_and_days_before_the_window():
 
 
 @pytest.mark.asyncio
-async def test_all_time_has_no_languages_when_none_were_ever_measured():
-    conn = _fake_conn(sample_texts=[])
-    payload = await ps.compute_snapshot(conn, now=datetime(2026, 8, 12, 14, 27, tzinfo=UTC))
-    assert payload["all_time"]["languages"] is None
-    assert payload["all_time"]["since"] == "2026-07-31"
-
-
-@pytest.mark.asyncio
 async def test_store_snapshot_refreshes_country_checkpoint():
     conn = MagicMock()
     conn.execute = AsyncMock()

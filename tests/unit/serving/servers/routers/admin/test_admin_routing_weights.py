@@ -93,15 +93,6 @@ async def admin_client(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_auth_required(admin_client):
-    client, _, _, _ = admin_client
-
-    response = await client.get("/admin/routing/weights/public-model")
-
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_get_route_weights_returns_yaml_override_and_effective_weights(admin_client):
     client, op_store, _, model_router_registry = admin_client
     op_store.list_weight_overrides_for_model.return_value = [

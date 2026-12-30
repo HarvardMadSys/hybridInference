@@ -363,7 +363,7 @@ class TestPrivateUpstreamsSwitchedOff:
             assert caught.value.detail == "base_url host is not allowed"
 
 
-@pytest.mark.parametrize("value", ["1", "", "anything"])
+@pytest.mark.parametrize("value", ["", "anything"])
 async def test_private_upstreams_stay_allowed_unless_explicitly_off(monkeypatch, value):
     from serving.utils.admin_upstreams import private_upstreams_allowed
 

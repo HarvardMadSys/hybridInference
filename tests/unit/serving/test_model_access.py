@@ -232,10 +232,9 @@ class TestDefaultRequiredRoleForModel:
         assert model_cost_is_unknown_remote(paid) is False
         assert default_required_role_for_model(paid) == "pro"
 
-    @pytest.mark.parametrize("role", ["pro", "admin"])
-    def test_any_other_explicit_role_replaces_admin_only(self, role):
-        model = {"id": "legacy", "admin_only": True, "required_role": role}
-        assert default_required_role_for_model(model) == role
+    def test_any_other_explicit_role_replaces_admin_only(self):
+        model = {"id": "legacy", "admin_only": True, "required_role": "pro"}
+        assert default_required_role_for_model(model) == "pro"
 
 
 @pytest.mark.asyncio

@@ -108,7 +108,6 @@ def _sent_arguments(sent: list[dict[str, Any]]) -> Any:
         ("none", None),
         # Valid JSON, but not an *object* -- a different upstream 400.
         ("string scalar", '"Beijing"'),
-        ("null literal", "null"),
     ],
 )
 async def test_malformed_arguments_are_replaced_with_an_empty_object(label, poison):

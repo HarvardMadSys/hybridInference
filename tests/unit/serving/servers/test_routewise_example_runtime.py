@@ -97,7 +97,9 @@ def _start_example_fixture(
         module.QuotaState(quota_limit, quota_used) if quota_limit is not None else None
     )
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     return server, int(server.server_port)
 
 

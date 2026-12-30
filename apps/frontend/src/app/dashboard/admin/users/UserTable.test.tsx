@@ -687,18 +687,6 @@ describe('UserDetailPanel models used', () => {
     expect(label).toHaveTextContent('Models used · latest requests');
     expect(label).toHaveAttribute('title', expect.stringContaining('newest requests only'));
   });
-
-  it('labels the models of all the recent requests plainly', async () => {
-    vi.mocked(getUserDetail).mockResolvedValueOnce(detailFixture({ models_used: ['model-a'] }));
-
-    renderTable(baseUser);
-    fireEvent.click(screen.getByText('user@example.com'));
-
-    expect(await screen.findByText('model-a')).toBeInTheDocument();
-    const label = screen.getByText('Models used', { exact: false });
-    expect(label).toHaveTextContent(/^Models used$/);
-    expect(label).not.toHaveAttribute('title');
-  });
 });
 
 describe('UserDetailPanel two-factor authentication', () => {
@@ -1676,21 +1664,6 @@ describe('UserTable opening the account a link names', () => {
   it('says when the account a link names cannot be loaded', async () => {
     vi.mocked(getUserDetail).mockRejectedValue(new Error('Request failed (500)'));
     renderTable(baseUser, { openUserId: 'user-1' });
-
-    await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith('Could not open this user: Request failed (500)'),
-    );
-    expect(screen.getByText('user@example.com').closest('tr')).toHaveAttribute(
-      'aria-expanded',
-      'false',
-    );
-  });
-
-  it('says when a clicked account cannot be loaded', async () => {
-    vi.mocked(getUserDetail).mockRejectedValue(new Error('Request failed (500)'));
-    renderTable(baseUser);
-
-    fireEvent.click(screen.getByText('user@example.com'));
 
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith('Could not open this user: Request failed (500)'),

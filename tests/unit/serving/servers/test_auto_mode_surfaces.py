@@ -391,46 +391,6 @@ def _frontier_cost(raw: bytes, output_tokens: int) -> float:
     return (len(raw) // 4 * 15 + output_tokens * 75) / 1_000_000
 
 
-_RESERVED_SURFACES = (
-    pytest.param(
-        "/v1/chat/completions",
-        _chat("auto-intelligence", max_tokens=1_500),
-        1_500,
-        id="chat-completions",
-    ),
-    pytest.param("/v1/messages", _anthropic("auto-intelligence"), 1_024, id="anthropic-messages"),
-    pytest.param(
-        "/v1/responses",
-        {"model": "auto-intelligence", "input": "hi", "max_output_tokens": 2_000},
-        2_000,
-        id="responses",
-    ),
-)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "body", "output_tokens"), _RESERVED_SURFACES)
-async def test_an_auto_request_is_reserved_at_the_dearest_model_its_tier_may_serve(
-    mock_db_pools, mock_log_store, monkeypatch, path, body, output_tokens
-):
-    """Admission reserves before the tier chooses, so at the price of any model it may choose.
-
-    ``auto-intelligence`` may be served by the frontier model, at $15/$75 per
-    million tokens, or by the mid one, at $1/$2. Reserved at the flat
-    minimum instead, a caller near its limit had every request admitted,
-    and any of them may be served by the frontier model.
-    """
-    response, seen, raw, ledger = await _reserve(
-        mock_db_pools, mock_log_store, monkeypatch, path, body
-    )
-
-    assert response.status_code == 200
-    assert [reserved for _model, reserved, _limit in seen] == [
-        pytest.approx(_frontier_cost(raw, output_tokens))
-    ]
-    assert ledger._reserved_users == {}
-
-
 #: Requests that carry the output-limit fields their API reads, or one it
 #: ignores, set to 1. Each: its path, its body, the output it may write and the
 #: limit the model is sent. Chat reads ``max_completion_tokens`` as

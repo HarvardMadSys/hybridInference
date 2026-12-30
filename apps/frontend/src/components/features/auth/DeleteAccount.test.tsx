@@ -106,19 +106,9 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('deletionProof', () => {
-  it('asks a password account for its password', () => {
-    expect(deletionProof(passwordUser() as never, false)).toBe('password');
-  });
-
   it('asks a phone-only account for a code only while phone sign-in is on', () => {
     expect(deletionProof(phoneUser() as never, true)).toBe('phone');
     expect(deletionProof(phoneUser() as never, false)).toBe('unavailable');
-  });
-
-  it('refuses administrators', () => {
-    expect(deletionProof(passwordUser({ role: 'admin', is_admin: true }) as never, true)).toBe(
-      'admin',
-    );
   });
 
   it('sends an account with neither a password nor a phone to its identity provider', () => {

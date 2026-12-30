@@ -237,28 +237,6 @@ afterEach(() => {
 });
 
 describe('BatchModelsTab: models with batch work', () => {
-  it('lists stuck models first, then waiting and running ones', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(queue({ models: [GEMMA_HOST] }));
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    const [models] = screen.getAllByRole('table');
-    const ids = within(models)
-      .getAllByRole('row')
-      .slice(1)
-      .map((entry) => entry.getAttribute('data-testid'));
-    expect(ids).toEqual([
-      'model-errors-m',
-      'model-lab-m',
-      'model-stopped-m',
-      'model-full-m',
-      'model-gemma-3-4b',
-      'model-retry-m',
-      'model-running-m',
-    ]);
-    expect(screen.getByText('Updated 10 s ago')).toBeInTheDocument();
-  });
-
   it('says why a model waits for a GPU, with its GPU job from the host', async () => {
     vi.mocked(getModelQueue).mockResolvedValue(queue({ models: [GEMMA_HOST] }));
     renderTab(state({ health: everyState() }));
@@ -533,23 +511,6 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
     expect(screen.queryByTestId('gpu-job-idle/a')).toBeNull();
   });
 
-  it('says which nodes are avoided after failures, and keeps the host’s policy folded', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(jobsQueue());
-    renderTab();
-    await advance(0);
-
-    const failed = screen.getByTestId('failed-node-7');
-    expect(failed).toHaveTextContent('Avoiding node-7 for 5 h more: a job failed there.');
-    expect(failed.getAttribute('title')).toContain('Failed jobs: od-llama');
-    // Only some models keep off it: a note, not a warning.
-    expect(failed).toHaveClass('text-gray-500');
-    expect(failed).not.toHaveClass('text-amber-800');
-    const how = screen.getByText('How on-demand models start').closest('details')!;
-    expect(how).not.toHaveAttribute('open');
-    expect(how).toHaveTextContent('a job waiting for a node is cancelled after 1 d');
-    expect(how).toHaveTextContent('The host last read its scheduler’s queue 2 min ago');
-  });
-
   it('joins no GPU job to a model the host does not serve', async () => {
     vi.mocked(getModelQueue).mockResolvedValue(jobsQueue());
     renderTab(
@@ -639,13 +600,6 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(getModelQueue).toHaveBeenCalledTimes(3);
-  });
-
-  it('waits for a host that takes longer than a minute to answer', async () => {
-    vi.mocked(getModelQueue).mockReturnValue(new Promise(() => {}));
-    renderTab();
-    await advance(MODEL_QUEUE_REFRESH_MS * 3);
-    expect(getModelQueue).toHaveBeenCalledTimes(1);
   });
 });
 

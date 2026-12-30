@@ -651,6 +651,7 @@ async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
                     ttft_ms,
                     cache_read_tokens,
                     timestamp,
+                    id,
                     ROW_NUMBER() OVER (
                         PARTITION BY
                             model_id, provider,
@@ -669,30 +670,27 @@ async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
                   AND status_code BETWEEN 200 AND 399
                   AND stream = TRUE
             )
-            SELECT model_id, provider, prompt_tokens, ttft_ms,
-                   cache_read_tokens, timestamp
+            SELECT model_id, provider,
+                   array_agg(prompt_tokens ORDER BY timestamp DESC, id DESC) AS prompt_tokens,
+                   array_agg(ttft_ms ORDER BY timestamp DESC, id DESC) AS ttft_ms,
+                   array_agg(cache_read_tokens > 0 ORDER BY timestamp DESC, id DESC) AS cache_hit,
+                   array_agg(timestamp ORDER BY timestamp DESC, id DESC) AS timestamp
             FROM ranked
             WHERE rn <= 1000
-            ORDER BY model_id, provider, timestamp DESC
+            GROUP BY model_id, provider
+            ORDER BY model_id, provider
             """
         )
 
-    by_pair: dict[tuple[str, str], list[AdminTtftScatterPoint]] = {}
+    models = []
     for row in rows:
-        key = (row["model_id"], row["provider"])
-        cache_read = row["cache_read_tokens"]
-        point = AdminTtftScatterPoint(
-            prompt_tokens=int(row["prompt_tokens"]),
-            ttft_ms=int(row["ttft_ms"]),
-            cache_hit=None if cache_read is None else cache_read > 0,
-            timestamp=row["timestamp"],
+        columns = (row["prompt_tokens"], row["ttft_ms"], row["cache_hit"], row["timestamp"])
+        points = list(map(AdminTtftScatterPoint, *columns))
+        models.append(
+            AdminTtftScatterModel(model_id=row["model_id"], provider=row["provider"], points=points)
         )
-        by_pair.setdefault(key, []).append(point)
-
-    models = [
-        AdminTtftScatterModel(model_id=model_id, provider=provider, points=points)
-        for (model_id, provider), points in by_pair.items()
-    ]
+        # A series is thousands of points: let requests in between two of them.
+        await asyncio.sleep(0)
     models.sort(key=lambda m: len(m.points), reverse=True)
 
     return AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=models)
@@ -721,9 +719,10 @@ def _definition(*parts: Any) -> str:
 class _StoredView(Generic[_ResponseT]):
     """A view's result in ``admin_view_results``; keyed by the database pool."""
 
-    def __init__(self, name: str, model: type[_ResponseT], definition: str) -> None:
+    def __init__(self, name: str, model: type[_ResponseT], items: str, definition: str) -> None:
         self.name = name
         self.model = model
+        self.items = items  # the response's list field
         self.definition = definition
 
     async def generation(self, pool: asyncpg.Pool) -> int:
@@ -746,11 +745,21 @@ class _StoredView(Generic[_ResponseT]):
     async def write(
         self, pool: asyncpg.Pool, value: _ResponseT, computed_at: datetime, generation: int
     ) -> bool:
-        # The served state (refreshing, refresh_error) is the request's, not the result's.
-        payload = value.model_dump(mode="json", exclude={"refreshing", "refresh_error"})
+        payload = await asyncio.to_thread(self._encode, value)
         return await admin_view_results.write(
             pool, self.name, self.definition, payload, computed_at, generation
         )
+
+    def _encode(self, value: _ResponseT) -> str:
+        """The result as JSON, for a worker thread: the scatter is megabytes.
+
+        One item at a time, as pydantic holds the interpreter lock, and so the
+        event loop, for as long as one call takes.
+        """
+        # The served state (refreshing, refresh_error) is the request's, not the result's.
+        rest = value.model_dump_json(exclude={"refreshing", "refresh_error", self.items})
+        items = ",".join([item.model_dump_json() for item in getattr(value, self.items)])
+        return f'{rest[:-1]},"{self.items}":[{items}]}}'
 
 
 PERFORMANCE_METRICS: RefreshingResult[AdminPerformanceMetricsResponse] = RefreshingResult(
@@ -761,6 +770,7 @@ PERFORMANCE_METRICS: RefreshingResult[AdminPerformanceMetricsResponse] = Refresh
     store=_StoredView(
         "performance_metrics",
         AdminPerformanceMetricsResponse,
+        "windows",
         _definition(
             _load_performance_metrics,
             _PERF_METRICS_CTE,
@@ -777,6 +787,7 @@ TTFT_SCATTER: RefreshingResult[AdminTtftScatterResponse] = RefreshingResult(
     store=_StoredView(
         "ttft_scatter",
         AdminTtftScatterResponse,
+        "models",
         _definition(_load_ttft_scatter, AdminTtftScatterResponse),
     ),
 )

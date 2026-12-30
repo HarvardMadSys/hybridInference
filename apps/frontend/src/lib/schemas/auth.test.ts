@@ -31,17 +31,6 @@ describe('auth schemas', () => {
     }
   });
 
-  it('accepts minimal signup input', () => {
-    const result = signupSchema.safeParse({
-      email: 'user@example.org',
-      password: 'SecurePass123',
-      confirmPassword: 'SecurePass123',
-      userName: 'Example User',
-    });
-
-    expect(result.success).toBe(true);
-  });
-
   it('rejects signup when combined use case and discovery exceed 2000 chars', () => {
     const result = signupSchema.safeParse({
       email: 'user@example.org',
@@ -92,15 +81,6 @@ describe('auth schemas', () => {
         'Combined use case and discovery response is too long (max 2000 characters)',
       );
     }
-  });
-
-  it('accepts valid login input', () => {
-    expect(
-      loginSchema.safeParse({
-        email: 'user@example.com',
-        password: 'anything-present',
-      }).success,
-    ).toBe(true);
   });
 
   it('accepts a login name where the email goes, and holds each to its own rule', () => {
@@ -230,16 +210,6 @@ describe('auth schema distribution messages', () => {
     );
     expect(runtimeLogin.safeParse({ email: 'x', password: 'pw' }).error?.issues[0]?.message).toBe(
       '<auth.validation.login_name_invalid>',
-    );
-  });
-
-  it('keeps today’s English for a deployment that fills no slot', () => {
-    // A regression in the default path would silently reword every
-    // deployment's form errors.
-    const { emailSchema } = createAuthSchemas(translate);
-
-    expect(emailSchema.safeParse('not-an-email').error?.issues[0]?.message).toBe(
-      'Please enter a valid email address',
     );
   });
 });

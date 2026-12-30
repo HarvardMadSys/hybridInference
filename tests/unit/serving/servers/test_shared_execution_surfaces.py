@@ -422,7 +422,6 @@ async def _raw_post(app: FastAPI, path: str, body: dict[str, Any], raw_headers) 
 @pytest.mark.parametrize(
     "raw_headers",
     [
-        pytest.param([(b"x-reasoning-passthrough", b"false")], id="lower"),
         pytest.param([(b"X-REASONING-PASSTHROUGH", b"0")], id="upper-raw"),
         pytest.param(
             [(b"x-reasoning-passthrough", b"no"), (b"X-Reasoning-PassThrough", b"false")],

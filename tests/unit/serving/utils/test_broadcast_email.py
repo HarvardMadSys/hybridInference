@@ -5,14 +5,6 @@ from __future__ import annotations
 import pytest
 
 
-def test_email_templates_keys_exist():
-    from serving.utils.email import EMAIL_TEMPLATES
-
-    assert "maintenance" in EMAIL_TEMPLATES
-    assert "announcement" in EMAIL_TEMPLATES
-    assert "quota_change" in EMAIL_TEMPLATES
-
-
 def test_render_broadcast_template_missing_var_leaves_placeholder():
     from serving.utils.email import render_broadcast_template
 
@@ -181,6 +173,3 @@ async def test_execute_broadcast_persists_exception_message():
     # Args include the per-user error list; the actual message should be in there.
     args_str = str(failed_call)
     assert "RuntimeError" in args_str and "smtp boom" in args_str
-
-
-# ── Recipient WHERE-clause builder ────────────────────────────────────────

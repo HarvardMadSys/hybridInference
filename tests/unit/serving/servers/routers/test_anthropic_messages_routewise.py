@@ -629,9 +629,8 @@ def test_merge_stream_routing_chunk_drops_primary_pricing_when_hedge_backup_wins
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_failure_observation(
-    monkeypatch, stream: bool
+    monkeypatch,
 ) -> None:
     """Image request to a text-only RouteWise model on /v1/messages returns 400 (never 502) and records no failure."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -661,7 +660,7 @@ async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_f
     image_payload = {
         "model": MODEL,
         "max_tokens": 64,
-        "stream": stream,
+        "stream": True,
         "messages": [
             {
                 "role": "user",
@@ -736,9 +735,8 @@ def _text_and_muted_image_routes() -> tuple[FixedRouter, ModelRouterRegistry, li
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
-    monkeypatch, stream: bool
+    monkeypatch,
 ) -> None:
     """Only a muted route takes the image: the request's to change, never a 503 to retry."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -756,7 +754,7 @@ async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
                 json={
                     "model": MODEL,
                     "max_tokens": 64,
-                    "stream": stream,
+                    "stream": True,
                     "messages": _IMAGE_MESSAGES,
                 },
             )

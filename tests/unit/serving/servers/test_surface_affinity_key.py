@@ -93,16 +93,6 @@ async def _embed_as(adapter: _CapturingEmbeddingAdapter, user_ctx: dict[str, Any
     assert resp.status_code == 200
 
 
-async def test_embeddings_publishes_the_callers_key_hash():
-    adapter = _CapturingEmbeddingAdapter()
-
-    await _embed_as(adapter, {"user_id": "u-1", "authenticated": True, "auth_key_hash": "hash-a"})
-
-    ctx = adapter.contexts[0]
-    assert ctx["affinity_key"] == "hash-a"
-    assert ctx["auth_key_hash"] == "hash-a"
-
-
 async def test_embeddings_leave_unresolved_anonymous_callers_non_sticky():
     """Unresolved provenance never collapses callers onto a shared affinity key."""
     adapter = _CapturingEmbeddingAdapter()
@@ -121,6 +111,7 @@ async def test_embeddings_callers_do_not_share_an_affinity_key():
     await _embed_as(adapter, {"user_id": "u-2", "authenticated": True, "auth_key_hash": "hash-b"})
 
     assert [c["affinity_key"] for c in adapter.contexts] == ["hash-a", "hash-b"]
+    assert [c["auth_key_hash"] for c in adapter.contexts] == ["hash-a", "hash-b"]
 
 
 async def test_embeddings_publish_the_account_whichever_key_it_sends():

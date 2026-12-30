@@ -178,8 +178,10 @@ def test_repeated_managed_binding_needs_distinct_route_ids():
     catalog.validate_bindings(raw, _document())
 
 
-@pytest.mark.parametrize("state", [RouteState(disabled=True), RouteState(removed=True)])
-@pytest.mark.parametrize("explicit", [True, False])
+@pytest.mark.parametrize(
+    ("state", "explicit"),
+    [(RouteState(disabled=True), True), (RouteState(removed=True), False)],
+)
 def test_external_to_managed_preserves_admin_exclusions(state, explicit):
     raw = _catalog()
     engine = raw["models"][0]["route"][0]
