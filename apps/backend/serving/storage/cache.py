@@ -1482,6 +1482,7 @@ class CachedOperationalStore(OperationalStore):
     list_provider_keys_full = _forward(OperationalStore.list_provider_keys_full)
     list_provider_key_values = _forward(OperationalStore.list_provider_key_values)
     list_provider_key_min_roles = _forward(OperationalStore.list_provider_key_min_roles)
+    list_provider_key_states = _forward(OperationalStore.list_provider_key_states)
     get_provider_key_full = _forward(OperationalStore.get_provider_key_full)
     get_provider_key_min_role = _forward(OperationalStore.get_provider_key_min_role)
     set_provider_key_min_role = _forward(OperationalStore.set_provider_key_min_role)

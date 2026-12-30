@@ -255,3 +255,110 @@ async def test_import_finds_a_lower_case_variable_settings_reads(
 
     assert await import_environment_values(pool) == ["signup_enabled"]
     assert pool.connection.table["signup_enabled"] == ("False", "bool")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_serves_the_last_value_and_is_not_repeated_at_once(clock) -> None:
+    # Once refreshes had failed for the TTL, every read went to the database and
+    # raised, though the last value was in memory.
+    store = _store([_row("force_chat_completions_streaming", "True", "bool")])
+    runtime = RuntimeSettings(store)
+    await runtime.refresh()
+    store.get_setting.side_effect = OSError("down")
+
+    clock[0] += 31
+    assert await runtime.get_bool("force_chat_completions_streaming") is True
+    assert await runtime.get_bool("force_chat_completions_streaming") is True
+    assert store.get_setting.await_count == 1
+
+    # Retried soon, not after another TTL: the store's answer counts again.
+    store.get_setting.side_effect = None
+    store.get_setting.return_value = _row("force_chat_completions_streaming", "False", "bool")
+    clock[0] += runtime_module.FAILED_READ_RETRY_SECONDS
+    assert await runtime.get_bool("force_chat_completions_streaming") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dropped", [False, True])
+async def test_a_failed_read_with_no_value_in_memory_raises(clock, dropped) -> None:
+    store = _store([_row("log_synthetic_probes", "True", "bool")])
+    runtime = RuntimeSettings(store)
+    if dropped:  # Forgotten after a write: the old value must not come back.
+        await runtime.refresh()
+        runtime.invalidate_key("log_synthetic_probes")
+    store.get_setting.side_effect = OSError("down")
+
+    with pytest.raises(OSError, match="down"):
+        await runtime.get_bool("log_synthetic_probes")
+
+
+@pytest.mark.asyncio
+async def test_a_stored_value_that_does_not_parse_is_not_a_failed_read(clock) -> None:
+    store = _store([_row("user_concurrency_free", "5", "int")])
+    runtime = RuntimeSettings(store)
+    await runtime.refresh()
+    store.get_setting.return_value = _row("user_concurrency_free", "five", "int")
+    clock[0] += 31
+
+    with pytest.raises(ValueError):
+        await runtime.get_int("user_concurrency_free")
+
+
+@pytest.mark.asyncio
+async def test_a_value_written_during_a_failed_read_wins_over_the_older_one(clock) -> None:
+    store = _store([_row("log_synthetic_probes", "True", "bool")])
+    runtime = RuntimeSettings(store)
+    await runtime.refresh()
+    clock[0] += 31
+
+    async def fail_after_a_write(key):
+        runtime.set_cached(key, False)
+        raise OSError("down")
+
+    store.get_setting = fail_after_a_write
+
+    assert await runtime.get_bool("log_synthetic_probes") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read", "key"),
+    [
+        ("get_choice", "playground_min_role"),
+        *(
+            ("get_float", f"user_daily_quota_{role}")
+            for role in ("free", "pro", "internal", "admin")
+        ),
+    ],
+)
+async def test_a_setting_that_gates_access_or_is_copied_to_keys_still_fails_closed(
+    clock, read, key
+) -> None:
+    store = _store()
+    runtime = RuntimeSettings(store)
+    await runtime.refresh()
+    store.get_setting.side_effect = OSError("down")
+    clock[0] += 31
+
+    with pytest.raises(OSError, match="down"):
+        await getattr(runtime, read)(key)
+
+
+@pytest.mark.asyncio
+async def test_listing_reads_every_setting_with_one_query() -> None:
+    store = _store(
+        [
+            _row("user_concurrency_free", "7", "int"),
+            _row("user_concurrency_pro", "five", "int"),
+        ]
+    )
+    runtime = RuntimeSettings(store)
+
+    values = {item["key"]: item["value"] for item in await runtime.list_all()}
+
+    assert values.keys() == RUNTIME_SETTINGS_REGISTRY.keys()
+    assert values["user_concurrency_free"] == 7
+    assert values["user_concurrency_pro"] == "five"  # Unreadable: shown as stored.
+    assert values["user_concurrency_admin"] == 0
+    assert store.list_settings.await_count == 1
+    store.get_setting.assert_not_awaited()

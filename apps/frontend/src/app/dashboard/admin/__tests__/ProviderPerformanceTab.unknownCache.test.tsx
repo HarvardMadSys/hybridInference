@@ -31,7 +31,6 @@ vi.mock('recharts', () => ({
   Tooltip: () => null,
   XAxis: (props: object) => void given.set('x axis', { ...props }),
   YAxis: (props: object) => void given.set('y axis', { ...props }),
-  ZAxis: () => null,
 }));
 
 // Every observability response describes a provider that reports NO cache

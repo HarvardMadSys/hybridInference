@@ -11,6 +11,7 @@ import pytest
 
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.openai_compat import UpstreamStreamError
+from serving.adapters.upstream_limiter import UpstreamConcurrencyLimiter, reset_upstream_limiter
 from tests.fixtures.anthropic_upstream import (
     STREAM,
     call_native,
@@ -76,6 +77,38 @@ async def test_an_answer_goes_on_read_by_read(monkeypatch):
     for end in range(1, len(body)):
         assert await _relayed(monkeypatch, body[:end], body[end:]) == [body[:end], body[end:]]
     assert await _relayed(monkeypatch, *_bytewise(body)) == _bytewise(body)
+
+
+@pytest.mark.parametrize(
+    ("error", "limit", "leaves"),
+    [
+        ({"type": "rate_limit_error", "message": "slow down"}, 3, False),
+        ({"type": "rate_limit_error", "message": "slow down"}, 3, True),
+        ({"type": "permission_error", "message": "concurrent request limit reached"}, 3, False),
+        ({"type": "overloaded_error", "message": "overloaded"}, 4, False),
+    ],
+    ids=["429", "429-client-leaves", "403-concurrency", "529"],
+)
+async def test_an_error_event_counts_as_that_error_for_the_slot(monkeypatch, error, limit, leaves):
+    """A refusal after the 200 lowers the key's limit or leaves it; it never earns a probe."""
+    limiter = UpstreamConcurrencyLimiter(initial_limit=4, max_limit=8, probe_success_interval=1)
+    reset_upstream_limiter(limiter)
+    try:
+        body = STARTED + sse({"type": "error", "error": error})
+        record_upstream(monkeypatch, stream=body)
+        stream = AnthropicAdapter(native_config()).stream_messages(native_body(), request_id="r1")
+        relayed = b""
+        async for chunk in stream:
+            relayed += chunk
+            # The body is still open, so the slot is still taken.
+            assert [state["in_flight"] for state in limiter.snapshot().values()] == [1]
+            if leaves:
+                await stream.aclose()
+        assert relayed == body
+        [state] = limiter.snapshot().values()
+        assert (state["limit"], state["in_flight"]) == (limit, 0)
+    finally:
+        reset_upstream_limiter(None)
 
 
 async def test_a_chat_stream_that_ends_in_an_error_does_not_repeat_the_key(monkeypatch):

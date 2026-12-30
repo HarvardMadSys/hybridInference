@@ -25,13 +25,11 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
   }),
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
-  ADMIN_REAUTH_PURPOSE: 'admin_action',
   useAdminSsoReauth: () => null,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
       write(),
-  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
 }));
 
 function alertType(overrides: Partial<AlertTypeMute> = {}): AlertTypeMute {

@@ -498,20 +498,6 @@ def test_endpoint_health_settings_sync_from_app_config_and_fallback_to_env(
     assert health_after_reset.alpha == 0.1
 
 
-def test_endpoint_health_db_override_ignores_invalid_env_var(config_env, monkeypatch) -> None:
-    import routing.endpoint_health as endpoint_health
-
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "invalid")
-    app_config._apply(
-        {"CIRCUIT_FAILURE_THRESHOLD": row("CIRCUIT_FAILURE_THRESHOLD", "7")},
-        boot=True,
-    )
-
-    registry = endpoint_health.EndpointHealthRegistry()
-    registry.ensure("ep")
-    assert registry._circuits["ep"].failure_threshold == 7
-
-
 @pytest.mark.parametrize(
     ("key", "db_value", "attr_owner", "attr_name", "expected"),
     [

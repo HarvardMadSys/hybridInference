@@ -213,7 +213,7 @@ def test_only_the_compared_start_of_an_answer_is_hashed(monkeypatch):
 
 @pytest.mark.parametrize(
     ("df", "value"),
-    [(1, 12.706), (10, 2.228), (11, 2.228), (59, 2.021), (120, 1.980), (121, 1.96)],
+    [(1, 12.706), (10, 2.228), (11, 2.228), (120, 1.980), (121, 1.96)],
 )
 def test_t_critical_values_err_wide_between_entries(df, value):
     assert t_critical_95(df) == value

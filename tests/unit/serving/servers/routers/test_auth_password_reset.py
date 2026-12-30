@@ -51,6 +51,10 @@ async def test_reset_password_spends_the_link_in_one_redemption(
     )
 
     assert response.status_code == 200
+    # The store holds hashes: the token a link presents is hashed before every lookup.
+    mock_operational_store.get_reset_token.assert_awaited_once_with(
+        hash_link_token("valid_token_123")
+    )
     mock_operational_store.redeem_reset_token.assert_awaited_once()
     call = mock_operational_store.redeem_reset_token.await_args
     assert call.args == (hash_link_token("valid_token_123"),)
@@ -58,27 +62,6 @@ async def test_reset_password_spends_the_link_in_one_redemption(
     mock_operational_store.update_user_fields.assert_not_awaited()
     mock_operational_store.delete_user_reset_tokens.assert_not_awaited()
     mock_operational_store.delete_user_sessions.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_reset_password_looks_the_link_up_by_the_hash_of_its_token(
-    test_app, test_client, mock_operational_store
-):
-    """The store holds hashes: the token a link presents is hashed before every lookup."""
-    mock_operational_store.get_reset_token.return_value = _live_link()
-    mock_operational_store.redeem_reset_token.return_value = ResetRedemption("reset", "user123")
-
-    response = await test_client.post(
-        "/auth/reset-password", json={"token": "emailed-token", "new_password": "NewPassword123"}
-    )
-
-    assert response.status_code == 200
-    mock_operational_store.get_reset_token.assert_awaited_once_with(
-        hash_link_token("emailed-token")
-    )
-    assert mock_operational_store.redeem_reset_token.await_args.args == (
-        hash_link_token("emailed-token"),
-    )
 
 
 @pytest.mark.asyncio
@@ -106,20 +89,6 @@ async def test_reset_password_refused_where_the_link_is_spent(
 
     assert response.status_code == 400
     assert response.json()["detail"].lower() == detail
-
-
-@pytest.mark.asyncio
-async def test_reset_password_invalid_token(test_app, test_client, mock_operational_store):
-    """Test password reset with invalid token."""
-    mock_operational_store.get_reset_token.return_value = None
-
-    response = await test_client.post(
-        "/auth/reset-password", json={"token": "invalid_token", "new_password": "NewPassword123"}
-    )
-
-    assert response.status_code == 400
-    assert "invalid" in response.json()["detail"].lower()
-    mock_operational_store.redeem_reset_token.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -457,4 +426,5 @@ async def test_an_opening_token_resets_no_password(test_app, test_client, mock_o
             "/auth/reset-password", json={"token": token, "new_password": "NewPassword123"}
         )
         assert response.status_code == 400
+        assert "invalid" in response.json()["detail"].lower()
     mock_operational_store.redeem_reset_token.assert_not_awaited()

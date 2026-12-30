@@ -4,7 +4,7 @@ Reads every markdown file under the corpus directory, chunks it, embeds the
 chunks (through the gateway by default, or the offline hash embedder), and
 writes a JSON vector index.
 
-Examples
+Examples:
 --------
 Build with the offline hash embedder (no external services)::
 

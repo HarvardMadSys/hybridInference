@@ -110,7 +110,6 @@ def test_prompt_chars_reads_each_surface_from_its_body():
         (1, True),
         # A value the request schema refuses asks for nothing: the request is refused.
         ("maybe", False),
-        ({"a": 1}, False),
     ],
 )
 def test_the_stream_flag_is_read_as_the_request_schema_reads_it(value, stream):

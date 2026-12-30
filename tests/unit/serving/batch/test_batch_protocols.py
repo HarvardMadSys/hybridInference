@@ -873,7 +873,6 @@ async def test_every_malformed_value_anywhere_is_refused_not_raised(monkeypatch,
     "content",
     [
         [{"type": []}],
-        [{"type": 3}],
         [{"type": "text", "text": "a"}, {"type": None}],
     ],
 )

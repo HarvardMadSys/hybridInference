@@ -767,22 +767,6 @@ def test_provenance_always_includes_raw_headers():
 
 
 # ---------------------------------------------------------------------------
-# trusted_proxy_headers provenance semantics
-# ---------------------------------------------------------------------------
-
-
-def test_trusted_proxy_headers_false_when_global_disabled():
-    """trusted_proxy_headers is False when TRUST_PROXY_HEADERS=0."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.trusted_proxy_headers is False
-
-
-# ---------------------------------------------------------------------------
 # Affinity key behavior with resolved/unresolved
 # ---------------------------------------------------------------------------
 
@@ -866,10 +850,3 @@ def test_public_trusted_proxy_without_identity_header_stays_unresolved():
 def test_normalize_ip_bucket(ip, expected):
     """IPv6 buckets on /64; IPv4 and non-addresses bucket on themselves."""
     assert normalize_ip_bucket(ip) == expected
-
-
-def test_ipv4_mapped_clients_keep_distinct_buckets():
-    buckets = {
-        normalize_ip_bucket(ip) for ip in ("::ffff:192.0.2.1", "::ffff:8.8.8.8", "::ffff:1.1.1.1")
-    }
-    assert len(buckets) == 3

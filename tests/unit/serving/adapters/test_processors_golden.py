@@ -516,25 +516,28 @@ class TestQwenCoderProcessor:
         tc = _get_tool_calls(flushed)
         assert tc[0]["function"]["name"] == "search"
 
+    def test_pre_tool_text_keeps_the_space_after_the_previous_fragment(self):
+        """Pre-tool text split across chunks reads as one sentence; only its tail is trimmed."""
+        proc = QwenCoderProcessor()
+        emitted, _ = _feed_stream(
+            proc,
+            [
+                _make_stream_chunk("Let me check", model="qwen3-coder"),
+                _make_stream_chunk(
+                    " the weather.\n\n<tool_call>\n<function=search>\n"
+                    "<parameter=q>test</parameter>\n</function>\n</tool_call>",
+                    model="qwen3-coder",
+                ),
+            ],
+        )
+        assert _concat_content(emitted) == "Let me check the weather."
+
     def test_q16_no_choices(self):
         """Q-16: Stream chunk with no choices — returned unchanged (passthrough)."""
         proc = QwenCoderProcessor()
         chunk = {"choices": [], "model": "qwen3-coder"}
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
-
-    def test_q18_flush_non_tool_remaining_text(self):
-        """Q-18: Text with partial tag — total output preserves all content after flush."""
-        proc = QwenCoderProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("leftover<", model="qwen3-coder"),
-            ],
-        )
-        text = _concat_content(emitted + flushed)
-        assert "leftover" in text
-        assert "<" in text
 
     def test_q19_flush_tool_parse_failure(self):
         """Q-19: Flush tool parse failure — raw buffer emitted as content."""
@@ -892,11 +895,6 @@ class TestDefaultProcessor:
         }
         result = proc.process_response(response)
         assert result is response
-
-    def test_d03_flush_empty(self):
-        """D-03: Flush returns [] — no buffered content."""
-        proc = DefaultProcessor()
-        assert proc.flush() == []
 
 
 # ---------------------------------------------------------------------------

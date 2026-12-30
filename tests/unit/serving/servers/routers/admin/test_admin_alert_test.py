@@ -327,10 +327,7 @@ async def test_unsafe_destinations_are_rejected_without_echoing_credentials(
         ("slack", SLACK_URL + "/"),
         ("wecom", WECOM_URL.replace("send?", "send/?")),
         ("wecom", WECOM_URL + "&source=admin"),
-        (
-            "wecom",
-            WECOM_URL.replace("?key=", "?source=admin&key="),
-        ),
+        ("slack", SLACK_URL.replace("hooks.slack.com", "hooks.slack-gov.com")),
     ],
 )
 async def test_official_webhooks_allow_trailing_slash_and_extra_query_parameters(
@@ -397,18 +394,6 @@ async def test_saved_webhooks_still_reject_unusable_destinations(admin_client, c
     post_slack.assert_not_awaited()
     post_wecom.assert_not_awaited()
     audit.assert_not_awaited()
-
-
-async def test_slack_gov_webhook_is_supported(admin_client):
-    client, _, post_slack, _ = admin_client
-    url = SLACK_URL.replace("hooks.slack.com", "hooks.slack-gov.com")
-
-    response = await client.post(
-        "/admin/alerts/test", headers=AUTH, json={"channel": "slack", "webhook_url": url}
-    )
-
-    assert response.status_code == 200
-    assert post_slack.await_args.args[0] == url
 
 
 @pytest.mark.parametrize(

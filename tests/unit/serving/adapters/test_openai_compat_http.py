@@ -93,7 +93,7 @@ async def upstream(monkeypatch):
     server = Upstream()
     app = web.Application()
     app.router.add_route("POST", "/{tail:.*}", server.handle)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -580,12 +580,11 @@ async def test_messages_reports_the_stop_sequence_an_engine_matched(upstream, fi
     assert stop == ("stop_sequence", "END")
 
 
-@MATCH_FIELDS
 @pytest.mark.parametrize("matched", [151645, "</s>"], ids=["token-id", "not-asked"])
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_messages_keeps_an_ordinary_end_of_turn(upstream, field, matched, stream):
+async def test_messages_keeps_an_ordinary_end_of_turn(upstream, matched, stream):
     """A stop token's id, or a string the caller never sent, is no stop-sequence hit."""
-    stop = await _anthropic_stop(upstream, stream=stream, **{field: matched})
+    stop = await _anthropic_stop(upstream, stream=stream, stop_reason=matched)
 
     assert stop == ("end_turn", None)
 

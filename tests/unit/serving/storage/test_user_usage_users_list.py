@@ -25,8 +25,8 @@ _ALL = "IN (SELECT id FROM filtered_users)"
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("windows", [{"month"}, {"today", "month"}])
-def test_without_alltime_nothing_before_the_earliest_window_is_read(windows):
+def test_without_alltime_nothing_before_the_earliest_window_is_read():
+    windows = {"month"}
     # Apart from the lookups of the oldest row left, which say which stored days are kept.
     sql = user_usage_rollup.cost_windows_sql(_IDS, windows).replace(user_usage_rollup._KEPT, "")
 

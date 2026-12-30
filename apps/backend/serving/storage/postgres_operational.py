@@ -66,6 +66,7 @@ from serving.storage.base import (
     PasswordChangedError,
     ProviderDefinitionRow,
     ProviderKeyRow,
+    ProviderKeyState,
     ResetRedemption,
     Row,
     SettingsLimitReached,
@@ -1433,6 +1434,9 @@ REQUEST_PATH_READS = (
     "get_auth_context_with_spend",
     "get_auth_context_lightweight",
     "get_key_spend",
+    "get_key_spend_amount",
+    "get_project_spend",
+    "get_project_spend_amount",
     "session_is_live",
     "get_quota_context_for_user",
     "get_account_quota",
@@ -1441,11 +1445,21 @@ REQUEST_PATH_READS = (
     "get_model_visibility_override",
     "get_model_concurrency_exemption",
     "get_user_cost_today",
+    "get_user_cost_today_amount",
+    "get_user_cost_month_amount",
     "get_user_cost_period",
     "get_organization_month_spend",
     "get_organization_spend_scope",
     "get_suspended_organization",
 )
+
+
+def _keep_strictest(roles: dict[str, str], raw_key: str, min_role: str | None) -> None:
+    """Record *raw_key*'s tier in *roles*, unless a row holding the same key had a stricter one."""
+    role = min_role or "free"
+    current = roles.get(raw_key)
+    if current is None or ROLE_RANK.get(role, 0) > ROLE_RANK.get(current, 0):
+        roles[raw_key] = role
 
 
 class PostgresOperationalStore(
@@ -2985,7 +2999,7 @@ class PostgresOperationalStore(
 
     async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
         """:meth:`get_key_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2::numeric)) FILTER ("
                 "         WHERE day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
@@ -3374,7 +3388,7 @@ class PostgresOperationalStore(
 
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """Read the project's current UTC daily and monthly spend."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, cost_usd FROM spend_counters "
                 "WHERE scope_id = $1 AND period IN ("
@@ -3392,7 +3406,7 @@ class PostgresOperationalStore(
 
     async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
         """:meth:`get_project_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, COALESCE(cost_amount, cost_usd * $2::numeric) AS amount "
                 "FROM spend_counters "
@@ -5981,7 +5995,7 @@ class PostgresOperationalStore(
             if period == "today"
             else "day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"
         )
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             value = await conn.fetchval(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2)), 0) "
                 f"FROM user_daily_cost WHERE user_id = $1 AND {predicate}",
@@ -6881,12 +6895,43 @@ class PostgresOperationalStore(
                 )
         strictest: dict[str, str] = {}
         for row in rows:
-            raw = row["api_key"]
-            role = row["min_role"] or "free"
-            current = strictest.get(raw)
-            if current is None or ROLE_RANK.get(role, 0) > ROLE_RANK.get(current, 0):
-                strictest[raw] = role
+            _keep_strictest(strictest, row["api_key"], row["min_role"])
         return strictest
+
+    async def list_provider_key_states(
+        self, providers: Sequence[str], *, bound_ids: set[str]
+    ) -> dict[str, ProviderKeyState]:
+        """Return every one of *providers*' key state, with one query for each table."""
+        states = {provider: ProviderKeyState(set(), set(), set(), {}, {}) for provider in providers}
+        wanted = list(states)
+        async with self._pool.acquire() as conn:
+            keys = await conn.fetch(
+                "SELECT provider, id, api_key, min_role FROM provider_api_keys "
+                "WHERE provider = ANY($1::text[]) AND status = 'active' "
+                "ORDER BY created_at ASC",
+                wanted,
+            )
+            disabled = await conn.fetch(
+                "SELECT provider, key_hash FROM disabled_provider_env_keys "
+                "WHERE provider = ANY($1::text[])",
+                wanted,
+            )
+            env_roles = await conn.fetch(
+                "SELECT provider, key_hash, min_role FROM provider_env_key_min_roles "
+                "WHERE provider = ANY($1::text[])",
+                wanted,
+            )
+        for row in keys:
+            state = states[row["provider"]]
+            state.active.add(row["api_key"])
+            if row["id"] not in bound_ids:
+                state.shared.add(row["api_key"])
+            _keep_strictest(state.key_min_roles, row["api_key"], row["min_role"])
+        for row in disabled:
+            states[row["provider"]].disabled_env_hashes.add(row["key_hash"])
+        for row in env_roles:
+            states[row["provider"]].env_min_roles[row["key_hash"]] = row["min_role"]
+        return states
 
     async def get_provider_key_full(self, key_id: str) -> tuple[str, str] | None:
         """Return ``(provider, raw_key)`` for *key_id*, or None if absent."""

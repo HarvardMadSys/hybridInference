@@ -156,13 +156,13 @@ async def admin_client(monkeypatch, mock_stores):
 @pytest.mark.asyncio
 async def test_list_routewise_settings_returns_curated_runtime_keys(admin_client):
     client, op_store, _ = admin_client
-    op_store.get_setting = AsyncMock(
-        side_effect=lambda key: {
-            "routewise_budget_alpha": {"value": "0.6", "value_type": "float"},
-            "routewise_latency_slo_sec": {"value": "1.5", "value_type": "float"},
-            "routewise_probe_enabled": {"value": "false", "value_type": "bool"},
-            "routewise_probe_interval_sec": {"value": "300.0", "value_type": "float"},
-        }.get(key)
+    op_store.list_settings = AsyncMock(
+        return_value=[
+            {"key": "routewise_budget_alpha", "value": "0.6", "value_type": "float"},
+            {"key": "routewise_latency_slo_sec", "value": "1.5", "value_type": "float"},
+            {"key": "routewise_probe_enabled", "value": "false", "value_type": "bool"},
+            {"key": "routewise_probe_interval_sec", "value": "300.0", "value_type": "float"},
+        ]
     )
 
     response = await client.get(

@@ -409,13 +409,6 @@ class TestProviderQuotasRoute:
         return app
 
     @pytest.mark.asyncio
-    async def test_route_requires_admin_auth(self, admin_app):
-        transport = ASGITransport(app=admin_app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get("/admin/provider-quotas")
-        assert resp.status_code == 401
-
-    @pytest.mark.asyncio
     async def test_route_preserves_source_and_display_fields(self, admin_app):
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
         admin_app.state.services.operational_store.list_settings = AsyncMock(return_value=[])

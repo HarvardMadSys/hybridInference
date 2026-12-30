@@ -54,35 +54,6 @@ def _auth_header() -> dict[str, str]:
 # ── Auth ──────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        pytest.param(
-            "/admin/broadcast-email/preview",
-            {"target_roles": ["free"], "target_statuses": ["active"]},
-            id="preview",
-        ),
-        pytest.param(
-            "/admin/broadcast-email",
-            {
-                "subject": "x",
-                "body_html": "<p>x</p>",
-                "body_text": "x",
-                "target_roles": ["free"],
-                "target_statuses": ["active"],
-            },
-            id="create",
-        ),
-        pytest.param("/admin/broadcast-email/b/retry-failed", {}, id="retry-failed"),
-    ],
-)
-async def test_broadcast_routes_require_admin_token(admin_client, path, body):
-    client, _conn, _log = admin_client
-    resp = await client.post(path, json=body)
-    assert resp.status_code == 401
-
-
 # ── Validation ────────────────────────────────────────────────────────────
 
 

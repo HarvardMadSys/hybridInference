@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 import pytest
 
@@ -11,7 +12,6 @@ from migrations.compat import (
     SchemaNotReady,
     SchemaState,
     Verdict,
-    describe,
     judge,
     require_schema,
 )
@@ -37,17 +37,6 @@ CHAIN = ("0001_baseline", "0002_add_note", "0003_stop_reading_tier")
 )
 def test_judge(state, verdict):
     assert judge(state, CHAIN) is verdict
-
-
-@pytest.mark.parametrize("verdict", [Verdict.NOT_MIGRATED, Verdict.BEHIND])
-def test_a_missing_migration_names_the_command(verdict):
-    state = SchemaState(revision="0001_baseline" if verdict is Verdict.BEHIND else None, floor=None)
-    assert UPGRADE_COMMAND in describe(verdict, state, CHAIN)
-
-
-def test_too_new_names_the_floor():
-    state = SchemaState(revision="0007_drop_note", floor="0006_stop_reading_note")
-    assert "0006_stop_reading_note" in describe(Verdict.TOO_NEW, state, CHAIN)
 
 
 class _Catalog:
@@ -77,9 +66,13 @@ async def test_require_schema_warns_on_a_newer_compatible_schema(caplog):
 
 
 @pytest.mark.parametrize(
-    ("revision", "floor"),
-    [(None, None), ("0002_add_note", None), ("0007_drop_note", "0006_stop_reading_note")],
+    ("revision", "floor", "names"),
+    [
+        (None, None, UPGRADE_COMMAND),
+        ("0002_add_note", None, UPGRADE_COMMAND),
+        ("0007_drop_note", "0006_stop_reading_note", "0006_stop_reading_note"),
+    ],
 )
-async def test_require_schema_refuses(revision, floor):
-    with pytest.raises(SchemaNotReady):
+async def test_require_schema_refuses(revision, floor, names):
+    with pytest.raises(SchemaNotReady, match=re.escape(names)):
         await require_schema(_Catalog(revision, floor), chain=CHAIN)

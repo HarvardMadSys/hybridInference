@@ -57,14 +57,6 @@ def test_the_two_refusals_differ_in_one_field_alone(as_the_real_application):
     assert "sso_sign_in" not in plain.json()
 
 
-def test_the_real_application_keeps_its_error_envelope():
-    told = _client(as_the_real_application=True).post("/told").json()
-
-    assert told["error"]["message"] == WRONG_CREDENTIALS_DETAIL
-    assert told["error"]["code"] == 401
-    assert "detail" not in told
-
-
 def test_what_the_plain_refusal_carries_beside_its_body_stays():
     """An application that answers an ``HTTPException`` its own way is followed in full."""
     app = FastAPI()

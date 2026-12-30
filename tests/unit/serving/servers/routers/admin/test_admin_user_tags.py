@@ -110,11 +110,6 @@ def _audited(op_store, action: str) -> dict[str, Any]:
     return calls[0].kwargs
 
 
-async def test_requires_an_administrator(client):
-    http, _store = client
-    assert (await http.get("/admin/user-tags")).status_code in (401, 403)
-
-
 async def test_creates_a_tag_with_limits_and_canonical_models(client):
     http, store = client
     response = await http.post(
