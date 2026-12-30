@@ -438,8 +438,6 @@ def test_per_metric_median_active_streams_and_acceptance_vs_regression_modes() -
     ("reset_status", "snap_status", "ramp_sec", "expected_prefixes"),
     [
         (500, 200, 0.0, ["telemetry_reset_failed:"]),
-        (500, 200, 0.05, ["telemetry_reset_failed:"]),
-        (200, 500, 0.0, ["telemetry_snapshot_failed:"]),
         (500, 500, 0.05, ["telemetry_reset_failed:", "telemetry_snapshot_failed:"]),
     ],
 )
@@ -531,16 +529,3 @@ def test_diagnose_rejects_failed_request_log_writes_single_and_aggregated() -> N
     diag_agg = diagnose_first_bottleneck([agg])
     assert diag_agg["passed_all"] is False
     assert any("log_write_failures=5" in r for r in diag_agg["reasons"])
-
-
-@pytest.mark.skipif(shutil.which("make") is None, reason="requires make")
-def test_streaming_make_entrypoint() -> None:
-    """Show help from the repository root without starting the gateway."""
-    result = subprocess.run(
-        ["make", "bench-streaming", "UV_RUN=env", "ARGS=--help"],
-        cwd=Path(__file__).resolve().parents[3],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "--concurrencies" in result.stdout

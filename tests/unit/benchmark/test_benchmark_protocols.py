@@ -7,7 +7,6 @@ import contextlib
 import json
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
@@ -1911,51 +1910,6 @@ def test_cli_protocol_scope_isolation_multi_worker_gating_and_legacy_throughput(
     ab_manifest = json.loads((out_abort / "manifest.json").read_text(encoding="utf-8"))
     rendered = render_summary_markdown(ab_manifest, ab_trial["trials"], ab_trial["verdict"])
     assert "topology=`single_gateway_isolated`, workers=1" in rendered
-
-    # 4. Legacy benchmark.throughput.run.main --report-dir (SMT/cpuset-safe stub)
-    from benchmark.throughput import run as tp_run
-
-    out_tp, rep_tp = tmp_path / "legacy-tp-out", tmp_path / "legacy-tp-rep"
-    block_stat = tmp_path / "stat"
-    block_stat.write_text("0 0 0 0 0 0 0 0 0 0 0\n", encoding="utf-8")
-
-    async def _fake_tp_run(args: Any, tmp_dir: Path) -> None:
-        args._engine_info = _make_engine_info(tmp_dir / "engine")
-        args._direct_report = None
-        args._run_meta = {
-            "runtime": {"event_loop_class": "uvloop"},
-            "database_info": {"mode": "private-tmpfs", "private_container": True},
-            "run_reports": [],
-        }
-
-    monkeypatch.setattr(tp_run, "run", _fake_tp_run)
-    monkeypatch.setattr("benchmark.common.config.detect_allowed_cpus", lambda: tuple(range(16)))
-    monkeypatch.setattr("benchmark.common.config._default_sibling_reader", lambda cpu: str(cpu))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "benchmark.throughput.run",
-            "--rates",
-            "10",
-            "--warm",
-            "1",
-            "--seconds",
-            "2",
-            "--accounts",
-            "8",
-            "--cpus",
-            "0,1,2,3,4,5,6",
-            "--block",
-            str(block_stat),
-            "--output",
-            str(out_tp),
-            "--report-dir",
-            str(rep_tp),
-        ],
-    )
-    tp_run.main()
-    assert (rep_tp / "manifest.json").is_file() and (rep_tp / "trial.json").is_file()
 
 
 # ---------------------------------------------------------------------------

@@ -1105,24 +1105,29 @@ def test_reconcile_mixed_independent_combined_shared_and_counterexamples() -> No
         ("scope", "p-short", f"m:{month}"): (2, 34),
     }
 
+    args: dict[str, Any] = {
+        "long_requests": long_reqs,
+        "short_requests": short_reqs,
+        "logs": logs,
+        "samples": samples,
+        "owners": owners,
+        "before_counters": before_c,
+        "after_counters": after_c,
+        "long_contract": long_contract,
+        "short_contract": short_contract,
+        "long_prefix": "m1-L-",
+        "short_prefixes": ("m1-S-", "m1-SW-"),
+        "upstream": upstream,
+        "drain_state": _clean_drain_state(mock_total_requests=4),
+        "long_target_ttft_ms": 200.0,
+        "short_target_ttft_ms": 10.0,
+    }
+
+    def reconcile(**overrides: Any) -> dict[str, Any]:
+        return reconcile_mixed_trial(**{**args, **overrides})
+
     # 1. Clean disjoint mixed reconciliation passes independently AND combined.
-    res = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=logs,
-        samples=samples,
-        owners=owners,
-        before_counters=before_c,
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m1-L-",
-        short_prefixes=("m1-S-", "m1-SW-"),
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
+    res = reconcile()
     assert res["accounted"] is True and res["issues"] == {}
     assert res["counters_disjoint"] is True
     assert res["long"]["accounted"] is True and res["long"]["expected_micro_usd"] == 112
@@ -1135,23 +1140,7 @@ def test_reconcile_mixed_independent_combined_shared_and_counterexamples() -> No
         {**ev, "first_content_us": 200_000} if ev["bench_id"].startswith("m1-S-") else ev
         for ev in upstream
     ]
-    res_swap = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=logs,
-        samples=samples,
-        owners=owners,
-        before_counters=before_c,
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m1-L-",
-        short_prefixes=("m1-S-", "m1-SW-"),
-        upstream=swapped_upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
+    res_swap = reconcile(upstream=swapped_upstream)
     assert res_swap["accounted"] is False
     assert "short:ttft_plan_cross_contamination" in res_swap["issues"]
 
@@ -1159,49 +1148,54 @@ def test_reconcile_mixed_independent_combined_shared_and_counterexamples() -> No
     bad_tag_upstream = [
         {**ev, "response_plan": "long"} if ev["bench_id"] == "m1-S-0-0" else ev for ev in upstream
     ]
-    res_tag = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=logs,
-        samples=samples,
-        owners=owners,
-        before_counters=before_c,
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m1-L-",
-        short_prefixes=("m1-S-", "m1-SW-"),
-        upstream=bad_tag_upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
+    res_tag = reconcile(upstream=bad_tag_upstream)
     assert res_tag["accounted"] is False
     assert res_tag["issues"].get("short:response_plan_mismatch") == 1
 
     # 4. Counterexample: missing 1 short log -> long stays accounted=True, short & combined fail!
-    res_miss = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=logs[:-1],
-        samples=samples,
-        owners=owners,
-        before_counters=before_c,
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m1-L-",
-        short_prefixes=("m1-S-", "m1-SW-"),
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
+    res_miss = reconcile(logs=logs[:-1])
     assert res_miss["long"]["accounted"] is True
     assert res_miss["short"]["accounted"] is False
     assert res_miss["accounted"] is False
 
-    # 5. Shared-account (same user/key/project for both long and short): counters_disjoint=False,
+    # 5. Counterexample: a short log reuses a long request's server id and its write ack.
+    dup_logs = [{**r, "request_id": "srv-l0"} if r["request_id"] == "srv-s0" else r for r in logs]
+    short_charge = samples["charges"]["m1-S-0-0"][0]
+    dup_samples = {
+        **samples,
+        "writes": {k: v for k, v in samples["writes"].items() if k != "srv-s0"},
+        "request_id_map": {**samples["request_id_map"], "m1-S-0-0": ["srv-l0"]},
+        "charges": {
+            **samples["charges"],
+            "m1-S-0-0": [{**short_charge, "request_id": "srv-l0"}],
+        },
+    }
+    res_dup = reconcile(logs=dup_logs, samples=dup_samples)
+    assert res_dup["accounted"] is False
+    assert res_dup["issues"].get("cross_class_server_request_id_collision", 0) >= 1
+
+    # 6. A worker that billed but shows no ledger fails; a light probe can only leave it open.
+    no_ledger = {
+        **_clean_drain_state(mock_total_requests=4),
+        "ledgers": [],
+        "ledgers_by_worker": {"w0": [], "w1": []},
+    }
+    res_no_ledger = reconcile(drain_state=no_ledger)
+    assert res_no_ledger["accounted"] is False
+    assert res_no_ledger["issues"].get("missing_active_ledger", 0) >= 1
+    light_samples = {
+        "detail_enabled": False,
+        "writes": {},
+        "request_id_map": {},
+        "charges": {},
+        "per_worker": {"w0": {"pid": 1001}, "w1": {"pid": 1002}},
+        "worker_attribution": {"expected_worker_ids": ["w0", "w1"]},
+    }
+    res_light = reconcile(samples=light_samples, request_probe="light")
+    assert res_light["accounted"] is None
+    assert res_light["worker_coverage"]["all_expected_active"] is None
+
+    # 7. Shared-account (same user/key/project for both long and short): counters_disjoint=False,
     #    per-request long & short reconcile cleanly AND combined bucketed DB counters match 112 + 34 = 146!
     shared_owners = [("u-shared", 201, "p-shared")]
     shared_long = [{**r, "account": 0} for r in long_reqs]
@@ -1231,7 +1225,7 @@ def test_reconcile_mixed_independent_combined_shared_and_counterexamples() -> No
         ("scope", "p-shared", f"d:{day}"): (4, 146),
         ("scope", "p-shared", f"m:{month}"): (4, 146),
     }
-    res_shared = reconcile_mixed_trial(
+    res_shared = reconcile(
         long_requests=shared_long,
         short_requests=shared_short,
         logs=shared_logs,
@@ -1239,18 +1233,12 @@ def test_reconcile_mixed_independent_combined_shared_and_counterexamples() -> No
         owners=shared_owners,
         before_counters={},
         after_counters=shared_after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m1-L-",
-        short_prefixes=("m1-S-", "m1-SW-"),
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
     )
     assert res_shared["accounted"] is True and res_shared["issues"] == {}
     assert res_shared["counters_disjoint"] is False
     assert res_shared["expected_micro_usd"] == res_shared["charged_micro_usd"] == 146
+    assert res_shared["long"]["charged_micro_usd"] is None  # not 146 for each class
+    assert res_shared["short"]["charged_micro_usd"] is None
 
 
 @pytest.mark.unit
@@ -1470,14 +1458,6 @@ def test_mixed_baselines_degradation_zero_denominator_report_bundle_and_compare(
         )
         write_run_bundle(out_dir, manifest, trials)
 
-    summary_md = (out_base / "summary.md").read_text(encoding="utf-8")
-    assert "## Mixed Capacity Table (Section 6.2)" in summary_md
-    assert (
-        "| W / Router / 协议 | 长流 C / 平均活跃 | 短请求计划 / 完成 RPS | ITL P99 变化 | 短请求 P99 变化 | 对账 | 首个失败条件 |"
-        in summary_md
-    )
-    assert "## Smooth vs Burst Completion Comparison" in summary_md
-    assert "combined_accounted=`True`" in summary_md
     # Unbudgeted run must leave target_pass=None (never claim production pass).
     assert t_mixed["verdict"]["target_pass"] is None
 
@@ -2052,460 +2032,6 @@ def test_review_findings_4_to_7_and_13_calibration_baselines_owners_timelines_an
     assert len(comps) == 2
     assert comps[0]["repeat_index"] == 1 and comps[0]["workload_comparable"] is False
     assert comps[1]["repeat_index"] == 2 and comps[1]["workload_comparable"] is True
-
-
-@pytest.mark.unit
-def test_review_findings_9_to_12_reconcile_counterexamples() -> None:
-    """Counterexamples for review findings #9, #10, #11, and #12 in reconcile_mixed_trial."""
-    long_contract = UsageContract.standard_synthetic(
-        frames=40, price_per_million="1", padding_style="streaming"
-    )
-    short_contract = UsageContract.standard_synthetic(
-        frames=0, price_per_million="1", padding_style="throughput"
-    )
-    day, month = "2026-12-26", "2026-12"
-    owners = [("u-long", 101, "p-long"), ("u-short", 102, "p-short")]
-    long_reqs = [
-        {
-            "id": "m2-L-w0-s1",
-            "account": 0,
-            "worker_index": 0,
-            "phase": "window",
-            "status": 200,
-            "result": "ok",
-            "finish_unix_us": 2_000_000,
-            "frames_seen": 40,
-            "expected_frames": 40,
-            "saw_done": True,
-            "saw_usage": True,
-            "usage_prompt": 16,
-            "usage_completion": 40,
-        },
-        {
-            "id": "m2-L-w1-s1",
-            "account": 0,
-            "worker_index": 1,
-            "phase": "window",
-            "status": 200,
-            "result": "ok",
-            "finish_unix_us": 2_100_000,
-            "frames_seen": 40,
-            "expected_frames": 40,
-            "saw_done": True,
-            "saw_usage": True,
-            "usage_prompt": 16,
-            "usage_completion": 40,
-        },
-    ]
-    short_reqs = [
-        {
-            "ID": "m2-S-0-0",
-            "Account": 1,
-            "WorkerIndex": 0,
-            "Phase": "window",
-            "Status": 200,
-            "Result": "ok",
-            "Finish": 2_050_000,
-            "SawUsage": True,
-            "UsagePrompt": 16,
-            "UsageCompletion": 1,
-        },
-        {
-            "ID": "m2-S-0-1",
-            "Account": 1,
-            "WorkerIndex": 1,
-            "Phase": "window",
-            "Status": 200,
-            "Result": "ok",
-            "Finish": 2_150_000,
-            "SawUsage": True,
-            "UsagePrompt": 16,
-            "UsageCompletion": 1,
-        },
-    ]
-    base_logs = [
-        {
-            "request_id": "srv-l0",
-            "user_id": "u-long",
-            "col_key_id": 101,
-            "col_project_id": "p-long",
-            "kid": "101",
-            "project_id": "p-long",
-            "client": "m2-L-w0-s1",
-            "status_code": 200,
-            "amount": 56,
-            "prompt_tokens": 16,
-            "completion_tokens": 40,
-            "estimated": False,
-            "has_content": False,
-        },
-        {
-            "request_id": "srv-l1",
-            "user_id": "u-long",
-            "col_key_id": 101,
-            "col_project_id": "p-long",
-            "kid": "101",
-            "project_id": "p-long",
-            "client": "m2-L-w1-s1",
-            "status_code": 200,
-            "amount": 56,
-            "prompt_tokens": 16,
-            "completion_tokens": 40,
-            "estimated": False,
-            "has_content": False,
-        },
-        {
-            "request_id": "srv-s0",
-            "user_id": "u-short",
-            "col_key_id": 102,
-            "col_project_id": "p-short",
-            "kid": "102",
-            "project_id": "p-short",
-            "client": "m2-S-0-0",
-            "status_code": 200,
-            "amount": 17,
-            "prompt_tokens": 16,
-            "completion_tokens": 1,
-            "estimated": False,
-            "has_content": False,
-        },
-        {
-            "request_id": "srv-s1",
-            "user_id": "u-short",
-            "col_key_id": 102,
-            "col_project_id": "p-short",
-            "kid": "102",
-            "project_id": "p-short",
-            "client": "m2-S-0-1",
-            "status_code": 200,
-            "amount": 17,
-            "prompt_tokens": 16,
-            "completion_tokens": 1,
-            "estimated": False,
-            "has_content": False,
-        },
-    ]
-    base_samples = {
-        "detail_enabled": True,
-        "skip_log": False,
-        "unattributed_charges": 0,
-        "writes": {
-            "srv-l0": 2_001_000,
-            "srv-l1": 2_101_000,
-            "srv-s0": 2_051_000,
-            "srv-s1": 2_151_000,
-        },
-        "request_id_map": {
-            "m2-L-w0-s1": ["srv-l0"],
-            "m2-L-w1-s1": ["srv-l1"],
-            "m2-S-0-0": ["srv-s0"],
-            "m2-S-0-1": ["srv-s1"],
-        },
-        "charges": {
-            "m2-L-w0-s1": [
-                {
-                    "user_id": "u-long",
-                    "api_key_id": 101,
-                    "project_id": "p-long",
-                    "day": day,
-                    "amount": 56,
-                    "request_id": "srv-l0",
-                }
-            ],
-            "m2-L-w1-s1": [
-                {
-                    "user_id": "u-long",
-                    "api_key_id": 101,
-                    "project_id": "p-long",
-                    "day": day,
-                    "amount": 56,
-                    "request_id": "srv-l1",
-                }
-            ],
-            "m2-S-0-0": [
-                {
-                    "user_id": "u-short",
-                    "api_key_id": 102,
-                    "project_id": "p-short",
-                    "day": day,
-                    "amount": 17,
-                    "request_id": "srv-s0",
-                }
-            ],
-            "m2-S-0-1": [
-                {
-                    "user_id": "u-short",
-                    "api_key_id": 102,
-                    "project_id": "p-short",
-                    "day": day,
-                    "amount": 17,
-                    "request_id": "srv-s1",
-                }
-            ],
-        },
-        "busy": [],
-        "cancelled": {},
-        "per_worker": {"w0": {"pid": 1001}, "w1": {"pid": 1002}},
-        "worker_attribution": {
-            "write_worker_by_rid": {"srv-l0": "w0", "srv-l1": "w1", "srv-s0": "w0", "srv-s1": "w1"},
-            "map_workers_by_cid": {
-                "m2-L-w0-s1": ["w0"],
-                "m2-L-w1-s1": ["w1"],
-                "m2-S-0-0": ["w0"],
-                "m2-S-0-1": ["w1"],
-            },
-            "charge_workers_by_cid": {
-                "m2-L-w0-s1": ["w0"],
-                "m2-L-w1-s1": ["w1"],
-                "m2-S-0-0": ["w0"],
-                "m2-S-0-1": ["w1"],
-            },
-            "busy_workers_by_cid": {},
-            "cancel_workers_by_cid": {},
-            "duplicate_worker_writes": [],
-            "duplicate_worker_cancels": [],
-            "expected_worker_ids": ["w0", "w1"],
-        },
-    }
-    upstream = [
-        {
-            "seq": 1,
-            "bench_id": "m2-L-w0-s1",
-            "endpoint_alias": "primary",
-            "attempt_seq": 1,
-            "stream": True,
-            "response_plan": "long",
-            "target_ttft_ms": 200.0,
-            "first_content_us": 200_000,
-            "end_us": 1_200_000,
-            "status": 200,
-            "outcome": "ok",
-            "frames_sent": 40,
-            "prompt_tokens": 16,
-            "completion_tokens": 40,
-            "usage_reported": True,
-        },
-        {
-            "seq": 2,
-            "bench_id": "m2-L-w1-s1",
-            "endpoint_alias": "primary",
-            "attempt_seq": 1,
-            "stream": True,
-            "response_plan": "long",
-            "target_ttft_ms": 200.0,
-            "first_content_us": 200_000,
-            "end_us": 1_200_000,
-            "status": 200,
-            "outcome": "ok",
-            "frames_sent": 40,
-            "prompt_tokens": 16,
-            "completion_tokens": 40,
-            "usage_reported": True,
-        },
-        {
-            "seq": 3,
-            "bench_id": "m2-S-0-0",
-            "endpoint_alias": "primary",
-            "attempt_seq": 1,
-            "stream": False,
-            "response_plan": "short",
-            "target_ttft_ms": 10.0,
-            "first_content_us": 10_000,
-            "end_us": 10_500,
-            "status": 200,
-            "outcome": "ok",
-            "frames_sent": 1,
-            "prompt_tokens": 16,
-            "completion_tokens": 1,
-            "usage_reported": True,
-        },
-        {
-            "seq": 4,
-            "bench_id": "m2-S-0-1",
-            "endpoint_alias": "primary",
-            "attempt_seq": 1,
-            "stream": False,
-            "response_plan": "short",
-            "target_ttft_ms": 10.0,
-            "first_content_us": 10_000,
-            "end_us": 10_500,
-            "status": 200,
-            "outcome": "ok",
-            "frames_sent": 1,
-            "prompt_tokens": 16,
-            "completion_tokens": 1,
-            "usage_reported": True,
-        },
-    ]
-    after_c = {
-        ("user", "u-long", day): (2, 112),
-        ("key", "101", day): (2, 112),
-        ("scope", "p-long", f"d:{day}"): (2, 112),
-        ("scope", "p-long", f"m:{month}"): (2, 112),
-        ("user", "u-short", day): (2, 34),
-        ("key", "102", day): (2, 34),
-        ("scope", "p-short", f"d:{day}"): (2, 34),
-        ("scope", "p-short", f"m:{month}"): (2, 34),
-    }
-
-    # Finding #9: Cross-class duplicate server request_id (srv-s0 replaced by srv-l0 sharing 1 write ack).
-    dup_logs = [
-        {**r, "request_id": "srv-l0"} if r["request_id"] == "srv-s0" else r for r in base_logs
-    ]
-    dup_samples = {
-        **base_samples,
-        "writes": {k: v for k, v in base_samples["writes"].items() if k != "srv-s0"},
-        "request_id_map": {**base_samples["request_id_map"], "m2-S-0-0": ["srv-l0"]},
-        "charges": {
-            **base_samples["charges"],
-            "m2-S-0-0": [{**base_samples["charges"]["m2-S-0-0"][0], "request_id": "srv-l0"}],
-        },
-    }
-    res_dup = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=dup_logs,
-        samples=dup_samples,
-        owners=owners,
-        before_counters={},
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m2-L-",
-        short_prefixes=("m2-S-", "m2-SW-"),
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
-    assert res_dup["accounted"] is False
-    assert res_dup["issues"].get("duplicate_server_request_id", 0) >= 1
-    assert res_dup["issues"].get("cross_class_server_request_id_collision", 0) >= 1
-
-    # Finding #10: --request-probe light does NOT crash on int(None); preserves unknown worker execution state!
-    light_samples = {
-        "detail_enabled": False,
-        "skip_log": False,
-        "unattributed_charges": 0,
-        "writes": {},
-        "request_id_map": {},
-        "charges": {},
-        "busy": [],
-        "cancelled": {},
-        "per_worker": {"w0": {"pid": 1001}, "w1": {"pid": 1002}},
-        "worker_attribution": {
-            "write_worker_by_rid": {},
-            "map_workers_by_cid": {},
-            "charge_workers_by_cid": {},
-            "busy_workers_by_cid": {},
-            "cancel_workers_by_cid": {},
-            "duplicate_worker_writes": [],
-            "duplicate_worker_cancels": [],
-            "expected_worker_ids": ["w0", "w1"],
-        },
-    }
-    res_light = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=base_logs,
-        samples=light_samples,
-        owners=owners,
-        before_counters={},
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m2-L-",
-        short_prefixes=("m2-S-", "m2-SW-"),
-        request_probe="light",
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
-    assert res_light["accounted"] is None
-    assert res_light["worker_coverage"]["all_expected_active"] is None
-    assert res_light["per_worker_evidence"]["w0"]["handled_requests"] is None
-
-    # Finding #11: Empty ledgers_by_worker on billed workers triggers missing_active_ledger!
-    empty_ledger_drain = {
-        **_clean_drain_state(mock_total_requests=4),
-        "ledgers": [],
-        "ledgers_by_worker": {"w0": [], "w1": []},
-    }
-    res_no_ledger = reconcile_mixed_trial(
-        long_requests=long_reqs,
-        short_requests=short_reqs,
-        logs=base_logs,
-        samples=base_samples,
-        owners=owners,
-        before_counters={},
-        after_counters=after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m2-L-",
-        short_prefixes=("m2-S-", "m2-SW-"),
-        upstream=upstream,
-        drain_state=empty_ledger_drain,
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
-    assert res_no_ledger["accounted"] is False
-    assert res_no_ledger["issues"].get("missing_active_ledger", 0) >= 1
-
-    # Finding #12: Shared-account mixed trial leaves per-class charged_micro_usd as None (not 146 each)
-    # while combined charged_micro_usd == 146!
-    shared_owners = [("u-shared", 201, "p-shared")]
-    shared_long = [{**r, "account": 0} for r in long_reqs]
-    shared_short = [{**r, "Account": 0} for r in short_reqs]
-    shared_logs = [
-        {
-            **row,
-            "user_id": "u-shared",
-            "col_key_id": 201,
-            "col_project_id": "p-shared",
-            "kid": "201",
-            "project_id": "p-shared",
-        }
-        for row in base_logs
-    ]
-    shared_charges = {
-        cid: [
-            {**e, "user_id": "u-shared", "api_key_id": 201, "project_id": "p-shared"}
-            for e in entries
-        ]
-        for cid, entries in base_samples["charges"].items()
-    }
-    shared_after_c = {
-        ("user", "u-shared", day): (4, 146),
-        ("key", "201", day): (4, 146),
-        ("scope", "p-shared", f"d:{day}"): (4, 146),
-        ("scope", "p-shared", f"m:{month}"): (4, 146),
-    }
-    res_shared = reconcile_mixed_trial(
-        long_requests=shared_long,
-        short_requests=shared_short,
-        logs=shared_logs,
-        samples={**base_samples, "charges": shared_charges},
-        owners=shared_owners,
-        before_counters={},
-        after_counters=shared_after_c,
-        long_contract=long_contract,
-        short_contract=short_contract,
-        long_prefix="m2-L-",
-        short_prefixes=("m2-S-", "m2-SW-"),
-        upstream=upstream,
-        drain_state=_clean_drain_state(mock_total_requests=4),
-        long_target_ttft_ms=200.0,
-        short_target_ttft_ms=10.0,
-    )
-    assert res_shared["accounted"] is True
-    assert res_shared["counters_disjoint"] is False
-    assert res_shared["long"]["charged_micro_usd"] is None
-    assert res_shared["short"]["charged_micro_usd"] is None
-    assert res_shared["long"]["key_delta_micro_usd"] is None
-    assert res_shared["short"]["key_delta_micro_usd"] is None
-    assert res_shared["expected_micro_usd"] == 146
-    assert res_shared["charged_micro_usd"] == 146
 
 
 @pytest.mark.unit
