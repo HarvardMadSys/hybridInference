@@ -19,6 +19,7 @@ import uuid
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.json_codec import format_sse_data_bytes
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 
@@ -33,6 +34,31 @@ StreamChunk = dict[str, Any] | str
 
 _RAW_BYTES_TYPES = (bytes, bytearray)
 _CONTAINER_TYPES = (dict, list, tuple)
+
+
+class AnnotatedSSEBytes(bytes):
+    """Serialized SSE wire bytes carrying precomputed content presence.
+
+    Used when a translator already parsed the upstream chunk and serialized an
+    SSE frame so downstream router first-token checks do not re-parse JSON.
+    """
+
+    __slots__ = ()
+    has_content: bool = False
+
+
+class ContentSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry non-empty generated content."""
+
+    __slots__ = ()
+    has_content: bool = True
+
+
+class FramingSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry framing or metadata only."""
+
+    __slots__ = ()
+    has_content: bool = False
 
 
 class StreamText:
@@ -230,6 +256,19 @@ def format_sse_frame(chunk: Any) -> Any:
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n"
     return chunk
+
+
+def format_sse_bytes(chunk: Any) -> bytes:
+    """Serialize a stream chunk directly to UTF-8 SSE wire bytes for HTTP streaming."""
+    if isinstance(chunk, dict):
+        return format_sse_data_bytes(chunk)
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, bytearray):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    return str(chunk).encode("utf-8")
 
 
 class ReusableTimeout:
