@@ -30,7 +30,7 @@ question every few seconds (:mod:`serving.utils.docs_question_rate_limit`).
 caller's API key: the retrieval step alone, since the client is a model already.
 
 Both routes read their body under the caller's intake slot
-(:func:`serving.servers.concurrency._take_intake_slot`), as the inference
+(:func:`serving.servers.concurrency.intake_slot`), as the inference
 routes do, within the request body limit of ``/v1/rag/``
 (:data:`serving.servers.middleware.body_limit.RAG_MAX_BODY_BYTES`). A chat
 request carries at most :data:`MAX_CHAT_MESSAGES` turns of at most
@@ -67,7 +67,7 @@ from serving.rag.embedder import HashEmbedder
 from serving.rag.pipeline import MAX_HISTORY_MESSAGES, build_messages, sources_payload
 from serving.rag.store import Record, VectorStore
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import _take_intake_slot
+from serving.servers.concurrency import intake_slot
 from serving.servers.deps import get_current_user, get_current_user_if_signed_in
 from serving.servers.streaming_response import ClosingStreamingResponse
 from serving.utils.docs_question_rate_limit import (
@@ -489,28 +489,6 @@ def _concurrency_limiter(request: Request) -> UserConcurrencyLimiter | None:
     return getattr(services, "user_concurrency_limiter", None)
 
 
-@asynccontextmanager
-async def _intake_slot(
-    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter | None
-) -> AsyncIterator[None]:
-    """Hold one of the caller's intake slots while its body is read.
-
-    The budget the inference routes read their bodies under
-    (:data:`~serving.servers.concurrency.INTAKE_USER_CONCURRENCY_LIMIT`), taken
-    before anything of the body is read, so a caller has only a few bodies
-    arriving and being decoded at once; past that the request is refused with
-    the concurrency 429, its body unread. It is given back before the request
-    embeds or generates anything: those calls take the caller's slots of
-    their own, and must not wait on this one.
-    """
-    key = None if limiter is None else await _take_intake_slot(request, user, limiter)
-    try:
-        yield
-    finally:
-        if limiter is not None and key is not None:
-            limiter.release(key)
-
-
 async def _read_body(request: Request) -> bytes:
     try:
         return await request.body()
@@ -531,8 +509,8 @@ async def _authenticated_chat_body(
     depends on :func:`_chat_caller`, so the body is not read until the caller is
     known and, for a visitor, within their address's rate; it answers an invalid body the way FastAPI would, with
     a 422 that names the fields. The body is read, decoded and validated under
-    the caller's intake slot (:func:`_intake_slot`), or a visitor's within
-    :data:`VISITOR_BODY_TIMEOUT_SECONDS`.
+    the caller's intake slot (:func:`~serving.servers.concurrency.intake_slot`),
+    or a visitor's within :data:`VISITOR_BODY_TIMEOUT_SECONDS`.
     """
     if user is _VISITOR:
         try:
@@ -543,7 +521,7 @@ async def _authenticated_chat_body(
                 status_code=408, detail="The question took too long to arrive."
             ) from None
         return _validated_chat_body(request, raw)
-    async with _intake_slot(request, user, limiter):
+    async with intake_slot(request, user, limiter):
         return _validated_chat_body(request, await _read_body(request))
 
 
@@ -779,7 +757,7 @@ async def rag_mcp(
     # for the signed-in user; with user auth off there is no account to name.
     on_behalf_of = user.get("user_id") if user.get("authenticated") else None
     request.state.docs_index = _IndexedDocs(store, settings, on_behalf_of)
-    async with _intake_slot(request, user, limiter):
+    async with intake_slot(request, user, limiter):
         message = await _read_body(request)
     return _TransportResponse(manager, message)
 
