@@ -79,6 +79,7 @@ from serving.protocols.request_limits import (
 )
 from serving.protocols.responses_translator import (
     echo_problem,
+    file_reference_problem_for_part,
     merge_leading_system_messages,
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -1049,6 +1050,8 @@ def _responses_input_problem(value: Any) -> str | None:
                         f"input.{index}.content.{part_index}: images must be given by image_url "
                         "(file references are not supported in batches)"
                     )
+                if problem := file_reference_problem_for_part(part, index, "content", part_index):
+                    return problem
         elif kind in (None, "message") and content is not None and not isinstance(content, str):
             return f"input.{index}.content: must be a string or an array"
         if kind == "function_call_output" and not isinstance(item.get("output"), str):

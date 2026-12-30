@@ -25,6 +25,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import responses
 from serving.stream import done_sentinel, make_final_usage_chunk
+from tests.fixtures.playground import INTERNAL, _client, _Deployment
 
 RESPONSES_TEST_API_KEY = "hyi-responses-test"
 OTHER_USER_API_KEY = "hyi-responses-other"
@@ -330,6 +331,79 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
     assert r.json()["error"]["message"] == (
         f"Too many input items: {MAX_MESSAGES + 1}, at most {MAX_MESSAGES}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("part_type", ["input_file", "input_image"])
+@pytest.mark.parametrize("field", ["content", "output"])
+async def test_a_file_reference_is_refused_before_chat(
+    responses_client, responses_store, field, part_type, stream
+):
+    parts = [
+        {"type": "input_text", "text": "Describe this."},
+        {"type": part_type, "file_id": "file-private"},
+    ]
+    if field == "content":
+        items = [
+            {"role": "user", "content": "Hello"},
+            {"type": "message", "role": "user", "content": parts},
+        ]
+    else:
+        items = [
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": parts},
+        ]
+    TextAdapter.last_messages = []
+    r = await responses_client.post(
+        "/v1/responses",
+        json={"model": TEXT_MODEL, "input": items, "stream": stream},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert (error["type"], error["code"]) == ("invalid_request_error", "unsupported_file_reference")
+    assert f"input.1.{field}.1.file_id" in error["message"]
+    assert part_type in error["message"]
+    assert "file-private" not in r.text
+    assert TextAdapter.last_messages == []
+    assert responses_store.data == {}
+
+
+@pytest.mark.asyncio
+async def test_playground_responses_refuses_a_file_reference_before_streaming():
+    deployment = _Deployment()
+    parts = [{"type": "input_text", "text": "Read"}, {"type": "input_file", "file_id": "file-a"}]
+    items = [{"role": "user", "content": parts}]
+    async with _client(deployment, INTERNAL) as client:
+        r = await client.post(
+            "/internal/playground/responses",
+            json={"model": "open-model", "input": items, "stream": True},
+        )
+
+    assert r.status_code == 400
+    assert "input.0.content.1.file_id" in r.json()["detail"]["error"]["message"]
+    assert deployment.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_in_text_tool_arguments_and_tool_data_reaches_chat(responses_client):
+    data = {"type": "input_file", "file_id": "file-a"}
+    text = json.dumps(data)
+    items = [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        {"type": "function_call", "call_id": "c", "name": "read", "arguments": text},
+        {"type": "function_call_output", "call_id": "c", "output": data},
+    ]
+    r = await responses_client.post(
+        "/v1/responses", json={"model": TEXT_MODEL, "input": items}, headers=_auth()
+    )
+
+    assert r.status_code == 200, r.text
+    user, call, result = TextAdapter.last_messages
+    assert user["content"] == result["content"] == text
+    assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == data
 
 
 @pytest.mark.asyncio

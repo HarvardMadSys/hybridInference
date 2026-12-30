@@ -288,6 +288,16 @@ msgstr "Responses API"
 msgid "`POST /v1/responses` accepts OpenAI Responses requests for chat models:"
 msgstr "`POST /v1/responses` 接受对话模型的 OpenAI Responses 请求："
 
+#: ../user/api.md:179
+msgid ""
+"An `input_file` or `input_image` part that references a `file_id` returns "
+"`400` (`unsupported_file_reference`), including in a tool result. Send the "
+"document's text or use `image_url` for an image."
+msgstr ""
+"如果 `input_file` 或 `input_image` 内容块引用了 `file_id`，网关会返回 "
+"`400`（`unsupported_file_reference`）。工具结果里的内容块也遵循这一规则。"
+"请直接发送文档正文，或用 `image_url` 发送图片。"
+
 #: ../user/api.md:126
 #, python-brace-format
 msgid ""
