@@ -97,7 +97,7 @@ async def test_a_light_caller_goes_before_the_backlog_of_a_heavy_one(clock):
     assert await _serve_order(clock, held, tasks) == ["light", "heavy-0", "heavy-1", "heavy-2"]
 
 
-async def test_arrival_order_is_the_default(clock):
+async def test_arrival_order_when_turned_off(clock):
     limiter = _limiter(fair_queue=False)
     held = await _acquire(limiter, "heavy")
     clock.now += 5
@@ -105,7 +105,11 @@ async def test_arrival_order_is_the_default(clock):
     tasks["light"] = await _queue(limiter, "light")
 
     assert await _serve_order(clock, held, tasks) == ["heavy-0", "heavy-1", "heavy-2", "light"]
-    assert Settings.model_fields["upstream_concurrency_fair_queue"].default is False
+
+
+def test_the_fair_queue_is_the_default():
+    assert Settings.model_fields["upstream_concurrency_fair_queue"].default is True
+    assert UpstreamConcurrencyLimiter()._fair_queue is True
 
 
 async def test_a_slot_still_held_counts_for_the_time_it_has_been_held(clock):

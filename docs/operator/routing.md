@@ -204,10 +204,11 @@ a minute after it last changed. That minute doubles, up to 32, each time a rise
 draws a `429`. A request queued past `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`
 fails over without counting against the breaker.
 
-A key's queue is served in arrival order, so one caller who sends hundreds of
-requests at once holds everyone else back. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=true`
-gives each slot that comes free to the waiting caller who has had the least time
-on that key, counting how long each caller's requests hold slots.
+A key's queue is shared fairly, so one caller who sends hundreds of requests at
+once doesn't hold everyone else back. Each slot that comes free goes to the
+waiting caller who has had the least time on that key, counting how long each
+caller's requests hold slots. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=false` serves the
+queue in arrival order instead; a change needs a restart.
 
 - A caller is an account, whatever API key it uses, or a client address when
   sign-in is off. Batch items count against their owner.
@@ -237,7 +238,7 @@ only outbound admission and the hybrid composition's local/cloud split:
 | `UPSTREAM_CONCURRENCY_MAX_LIMIT` | `64` | Highest the limit can rise |
 | `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` | `100` | Successful responses between increases |
 | `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` | `30` | Longest a request waits for a slot before failing over |
-| `UPSTREAM_CONCURRENCY_FAIR_QUEUE` | `false` | `true` serves a full key's queue by who has had the least time on it, not in arrival order |
+| `UPSTREAM_CONCURRENCY_FAIR_QUEUE` | `true` | Serves a full key's queue by who has had the least time on it; `false` serves it in arrival order |
 
 ## Queue-wait offload
 

@@ -10,7 +10,14 @@ import pytest
 
 from serving.adapters.upstream_limiter import _current_caller
 from tests.fixtures.embeddings_app import _build_app, _CapturingLogger, _FakeAdapter, _post
-from tests.fixtures.experiments import EXPERIMENT_ID, MODEL, Upstream, gateway, model_config
+from tests.fixtures.experiments import (
+    EXPERIMENT_ID,
+    MODEL,
+    Upstream,
+    gateway,
+    model_config,
+    offer_experiments,
+)
 
 _USER = {
     "user_id": "user-1",
@@ -39,7 +46,10 @@ class _Spy(Upstream):
         ("/v1/responses", {"input": "Hi"}),
     ],
 )
-async def test_a_request_counts_against_its_account_and_its_copy_does_not(path, body, stream):
+async def test_a_request_counts_against_its_account_and_its_copy_does_not(
+    monkeypatch, path, body, stream
+):
+    offer_experiments(monkeypatch)
     production = _Spy(model_config("prod"), text="A")
     candidate = _Spy(model_config("candidate"), text="B")
     app = await gateway(candidate, prod=production, user_ctx=_USER)

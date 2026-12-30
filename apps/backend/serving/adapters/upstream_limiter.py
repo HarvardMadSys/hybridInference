@@ -60,8 +60,8 @@ its limit takes a sibling key's free slot instead, when one has one
 (:meth:`UpstreamConcurrencyLimiter.try_acquire`); only when every key the caller
 may use is full does it queue, on the key it would have used.
 
-**At the limit a request waits, then fails over.** Waiting is FIFO through a
-future queue (by caller instead, when the fair queue below is on), bounded by
+**At the limit a request waits, then fails over.** Waiting is by caller
+(FIFO when the fair queue below is off), through a future queue bounded by
 ``acquire_timeout``, which a pooled request spends once across all its keys. On
 timeout the caller gets
 :class:`UpstreamSaturated`, which callers turn into an upstream failure so the
@@ -81,7 +81,7 @@ One caller's own requests stay in arrival order. Nothing is reserved: while a
 bucket has room every request goes at once, and a caller alone in the queue gets
 every slot. A caller who asks for more than its share waits longer than it would
 in arrival order, so more of its requests time out. Counts are per bucket and per
-process. It is off by default.
+process. It is on by default; off, waiting is in arrival order.
 
 **A dispatch may wait less.** A router with somewhere better to send a request
 than the back of this queue -- an admin-designated offload route -- pushes a
@@ -958,7 +958,7 @@ class UpstreamConcurrencyLimiter:
         probe_success_interval: int = 100,
         acquire_timeout: float = 30.0,
         probe_interval_s: float = DEFAULT_PROBE_INTERVAL_S,
-        fair_queue: bool = False,
+        fair_queue: bool = True,
     ) -> None:
         self._enabled = enabled
         self._max_limit = max(1, int(max_limit))
