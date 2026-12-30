@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from routing.feedback import merge_strategy_metadata
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
@@ -26,23 +27,6 @@ from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from serving.accounting import Money
-
-
-def merge_strategy_metadata(
-    base: dict[str, Any] | None,
-    incoming: dict[str, Any],
-) -> dict[str, Any]:
-    """Shallow-merge strategy metadata, preserving nested routewise keys."""
-    merged = dict(base) if isinstance(base, dict) else {}
-    existing_routewise = merged.get("routewise")
-    incoming_routewise = incoming.get("routewise")
-    merged.update(incoming)
-    if isinstance(incoming_routewise, dict):
-        merged["routewise"] = {
-            **(existing_routewise if isinstance(existing_routewise, dict) else {}),
-            **incoming_routewise,
-        }
-    return merged
 
 
 @dataclass(frozen=True, slots=True)
