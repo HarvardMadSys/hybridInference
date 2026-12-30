@@ -807,10 +807,11 @@ _TYPED_EXCEPTION_FIELDS = {"status"}
 #: Builtins that turn an object into a string.
 _TEXT_RENDERERS = {"str", "repr", "format"}
 
-#: Everything under here is a public surface, by construction. A router added
-#: next month is covered the day it lands, rather than the day someone
-#: remembers that a list of filenames exists somewhere in the tests.
+#: Everything under these roots is a public surface, by construction. Both HTTP
+#: routers/middleware under ``serving/servers`` and HTTP-independent execution
+#: surfaces under ``serving/surfaces`` are covered the day a module lands.
 _GUARDED_ROOT = "serving/servers"
+_GUARDED_ROOTS = (_GUARDED_ROOT, "serving/surfaces")
 
 #: The one deliberate exclusion. ``routers/admin/`` is an operator surface
 #: behind admin authentication, where the exception text in a 400/503 is the
@@ -913,10 +914,13 @@ def _builder_leak(node: ast.Call) -> bool:
 
 
 def _guarded_modules(backend: pathlib.Path) -> list[str]:
-    """Every public-surface module under ``serving/servers/``, admin excluded."""
-    root = backend / _GUARDED_ROOT
-    modules = [p.relative_to(backend).as_posix() for p in sorted(root.rglob("*.py"))]
-    return [m for m in modules if not m.startswith(_UNGUARDED_PREFIX)]
+    """Every public-surface module under ``serving/servers/`` and ``serving/surfaces/``, admin excluded."""
+    modules = [
+        p.relative_to(backend).as_posix()
+        for guarded in _GUARDED_ROOTS
+        for p in sorted((backend / guarded).rglob("*.py"))
+    ]
+    return sorted(m for m in modules if not m.startswith(_UNGUARDED_PREFIX))
 
 
 def test_the_guard_covers_the_public_surface_by_construction() -> None:
@@ -930,9 +934,12 @@ def test_the_guard_covers_the_public_surface_by_construction() -> None:
     modules = _guarded_modules(backend)
 
     assert len(modules) > 20, f"the glob matched {len(modules)} files; the tree has many more"
-    # A router, a middleware and a top-level module: the three shapes that live
-    # under the root, so a glob that lost a directory level is caught.
+    # A router, a middleware, a top-level server module and an execution surface:
+    # the shapes that live under the guarded roots, so a lost root or directory
+    # level is caught immediately.
     assert "serving/servers/routers/anthropic_messages.py" in modules
+    assert "serving/surfaces/context.py" in modules
+    assert "serving/surfaces/messages/routewise_gate.py" in modules
     assert "serving/servers/middleware/exception_handler.py" in modules
     assert "serving/servers/deps.py" in modules
     # The exclusion holds, and is the *only* exclusion.
