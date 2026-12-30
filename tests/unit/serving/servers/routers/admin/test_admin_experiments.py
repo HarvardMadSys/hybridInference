@@ -1226,8 +1226,9 @@ async def test_each_experiment_shows_what_its_copies_cost_today(api):
 def _empty_summary(since: datetime, until: datetime, bucket_seconds: int) -> dict[str, Any]:
     """What the store answers for a window with one bucket and nothing compared."""
     bucket = defaultdict(int, start=since)
-    for key in ("primary_latency_p50", "shadow_latency_p50", "primary_ttft_p50", "shadow_ttft_p50"):
-        bucket[key] = None
+    for measure in ("latency", "ttft", "decode_tps"):
+        for arm in ("primary", "shadow"):
+            bucket[f"{arm}_{measure}_p50"] = None
     return _summary(
         defaultdict(lambda: None),
         declines=[{"reason": "in_flight_cap", "count": 3}],

@@ -3045,6 +3045,8 @@ export interface ExperimentBreakdownRow {
   declined: number;
   latency_delta_ms: number | null;
   ttft_delta_ms: number | null;
+  /** Output speed, shadow minus user; absent from an older gateway. */
+  decode_tps_delta?: number | null;
 }
 
 export interface ExperimentBucket {
@@ -3059,6 +3061,9 @@ export interface ExperimentBucket {
   shadow_latency_p50: number | null;
   primary_ttft_p50: number | null;
   shadow_ttft_p50: number | null;
+  /** Output speed; absent from an older gateway. */
+  primary_decode_tps_p50?: number | null;
+  shadow_decode_tps_p50?: number | null;
 }
 
 /** How many samples one version of an experiment took, and when. */
@@ -3111,7 +3116,10 @@ export interface ExperimentSummary {
     ci95_low: number | null;
     ci95_high: number | null;
   };
-  /** By measurement: `latency_ms`, `ttft_ms`, `completion_tokens`, `response_chars`, `cost_usd`. */
+  /**
+   * By measurement: `latency_ms`, `ttft_ms`, `decode_tps`, `completion_tokens`,
+   * `response_chars`, `cost_usd`.
+   */
   metrics: Record<string, ExperimentMetric>;
   answers: { compared: number; identical: number; finish_reasons_differ: number };
   cost: { shadow_usd: number; primary_usd: number };
