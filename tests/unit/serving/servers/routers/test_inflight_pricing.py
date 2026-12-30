@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -17,6 +17,7 @@ from serving.servers.deps import AppServices
 from serving.servers.routers import completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.storage.utils import calculate_cost
+from tests.fixtures.cost_increments import written_costs
 
 
 class HeldAdapter(BaseAdapter):
@@ -120,8 +121,12 @@ async def test_inflight_request_keeps_its_price(
         await asyncio.wait_for(logged.wait(), 3)
         if tracker._background_tasks:
             await asyncio.gather(*tracker._background_tasks)
-        store.increment_user_cost.assert_awaited_once_with(
-            "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+        [cost] = written_costs(store)
+        assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+            "test-user",
+            pytest.approx(0.0002),
+            None,
+            1,
         )
         log = mock_log_store.log_request.call_args.kwargs
         assert log["pricing"] == {"prompt": "2", "completion": "0"}
@@ -141,6 +146,6 @@ async def test_inflight_request_keeps_its_price(
             await asyncio.wait_for(logged.wait(), 3)
             if tracker._background_tasks:
                 await asyncio.gather(*tracker._background_tasks)
-            assert store.increment_user_cost.await_count == 2
-            assert store.increment_user_cost.call_args.args[1] == pytest.approx(0.0009)
+            assert store.increment_user_costs.await_count == 2
+            assert written_costs(store)[-1].cost_usd == pytest.approx(0.0009)
             assert mock_log_store.log_request.call_args.kwargs["pricing"]["prompt"] == "9"

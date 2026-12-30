@@ -388,17 +388,8 @@ async def test_playground_auto_only_reserves_for_the_callers_visible_models(
             del uid
             return 0.0
 
-        async def increment_user_cost(
-            self,
-            uid: str,
-            cost: float,
-            *,
-            day: str,
-            api_key_id: int | None = None,
-            requests: int = 1,
-            **_: Any,
-        ) -> None:
-            del uid, cost, day, api_key_id, requests
+        async def increment_user_costs(self, _increments: Any) -> None:
+            return None
 
     store = _PlaygroundAutoStore()
     limiter = concurrency.UserConcurrencyLimiter(
@@ -591,7 +582,7 @@ async def test_playground_rechecks_price_after_loading_quota(cancel_while_loadin
             del uid
             return 0.0
 
-        async def increment_user_cost(self, *_args: Any, **_kwargs: Any) -> None:
+        async def increment_user_costs(self, _increments: Any) -> None:
             return None
 
     store = _RepricingQuotaStore()

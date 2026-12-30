@@ -5962,41 +5962,6 @@ class PostgresOperationalStore(
 
     # -- cost counters -------------------------------------------------------
 
-    async def increment_user_cost_amount(
-        self,
-        user_id: str,
-        cost: Decimal | float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically add native money to the counters, with its legacy USD equivalent.
-
-        :meth:`increment_user_cost` in the ledger currency: the account's, the
-        key's and the project's counters, in one statement
-        (:meth:`increment_user_costs`).
-        """
-        from datetime import datetime
-
-        amount = money_decimal(cost)
-        if day is None:
-            day = datetime.now(UTC).strftime("%Y-%m-%d")
-        await self.increment_user_costs(
-            [
-                CostIncrement(
-                    user_id,
-                    day,
-                    api_key_id,
-                    get_accounting_policy().to_usd(amount),
-                    requests,
-                    project_id,
-                    cost_amount=amount,
-                )
-            ]
-        )
-
     async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
         """Read today's primary native counter, retaining pre-migration USD fallback."""
         return await self._get_user_cost_period_amount(user_id, "today")
@@ -6021,32 +5986,6 @@ class PostgresOperationalStore(
                 get_accounting_policy().usd_to_currency_rate,
             )
         return money_decimal(value)
-
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically increment the daily cost counters via upsert.
-
-        With ``api_key_id`` the key's own counter (``api_key_daily_cost``) is
-        bumped in the same statement: the key's budgets read it, so a write
-        that left it behind would let the key spend past them.
-        """
-        from datetime import datetime
-
-        if day is None:
-            day = datetime.now(UTC).strftime("%Y-%m-%d")
-        await self.increment_user_costs(
-            [CostIncrement(user_id, day, api_key_id, cost_usd, requests, project_id)]
-        )
-
-    atomic_cost_increments = True
 
     async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
         """Add a batch of increments to the counters in one transaction, exactly once.

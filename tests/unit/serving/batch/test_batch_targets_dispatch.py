@@ -45,6 +45,7 @@ from tests.fixtures.batch_targets import (
     _setup,
     _Upstream,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -786,15 +787,15 @@ def observed_charges(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
 async def _native_increments(services: AppServices) -> list[Any]:
     """Settle background billing, then return the native ledger charges."""
-    ledger = services.operational_store.increment_user_cost_amount
+    store = services.operational_store
     for _ in range(50):
-        if ledger.await_count:
+        if store.increment_user_costs.await_count:
             break
         await asyncio.sleep(0.001)
     # Give a hypothetical second increment time to land before asserting.
     for _ in range(20):
         await asyncio.sleep(0.001)
-    charges = [call.args[1] for call in ledger.await_args_list]
+    charges = [cost.cost_amount for cost in written_costs(store)]
     # The spend ledger writes each charge as the exact amount the native
     # counters store (twelve places), never a binary float.
     assert all(isinstance(charge, Decimal) for charge in charges), charges
@@ -837,8 +838,6 @@ async def test_cny_dispatch_charges_native_once_and_reports_the_usd_equivalent(
     # it is not the USD amount itself.
     assert native[0] == pytest.approx(expected_usd * float(CNY_RATE))
     assert native[0] != pytest.approx(expected_usd)
-    # The USD-only ledger function must never be used on a CNY deployment.
-    services.operational_store.increment_user_cost.assert_not_awaited()
     # The billing point handed the observer the USD equivalent of exactly the
     # native charge above -- once, not the native amount, not a re-priced value.
     assert observed_charges == [pytest.approx(expected_usd)]
@@ -884,7 +883,7 @@ async def test_cny_zero_or_unknown_pricing_never_charges(
 
     assert result.error is None, result
     assert await _native_increments(services) == []
-    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.operational_store.increment_user_costs.assert_not_awaited()
     assert observed_charges == [charge]
     assert (result.cost_status, result.cost_usd) == cost
 
@@ -914,7 +913,7 @@ async def test_cny_message_error_answer_is_not_billed(monkeypatch, cny_policy, o
     assert (result.status_code, result.retryable) == (529, True)
     assert result.cost_status == "not_billed"
     assert await _native_increments(services) == []
-    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.operational_store.increment_user_costs.assert_not_awaited()
     # Error answers are never billed: the billing point is never reached.
     assert observed_charges == []
 
@@ -1002,8 +1001,6 @@ async def test_cny_online_route_and_batch_item_charge_the_same_native_amount(
 
     expected_usd = EMBED_COST if target == "embeddings" else CHAT_COST
     assert online == batch == [pytest.approx(expected_usd * float(CNY_RATE))]
-    services.operational_store.increment_user_cost.assert_not_awaited()
-    batch_services.operational_store.increment_user_cost.assert_not_awaited()
     # The online billing point reports too (nothing listens outside a batch);
     # both reports are the USD equivalent of the identical native charge.
     assert observed_charges == [pytest.approx(expected_usd)] * 2

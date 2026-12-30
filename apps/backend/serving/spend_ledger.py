@@ -844,10 +844,8 @@ class SpendLedger:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-        store = self._store()
         if (
-            getattr(store, "atomic_cost_increments", False) is True
-            and self._flush_waiters == 0
+            self._flush_waiters == 0
             and self._last_write_finished_at is not None
             and _WRITE_COALESCE_WINDOW_S > 0
             and self._pending_requests < _WRITE_BATCH_MAX_REQUESTS
@@ -1223,38 +1221,14 @@ def _remove_reserved(table: dict[Any, list[Any]], who: Any, amount: Money) -> No
 async def _write(store: Any, batch: dict[_Key, _Amount]) -> _Outcome:
     """Write *batch*; say what became of each entry.
 
-    A store that applies a batch atomically and exactly once
-    (``atomic_cost_increments``, the PostgreSQL store) takes it in one call.
-    That call fails whole when the counters refuse any one entry, so a batch
+    The store applies a batch atomically and exactly once
+    (:meth:`~serving.storage.base.OperationalStore.increment_user_costs`). That
+    call fails whole when the counters refuse any one entry, so a batch
     that fails for anything but the store being down is written again one
     entry at a time, each exactly once as well: an entry the counters refuse
-    is then set aside, and cannot hold back everyone else's costs. Any other
-    store is written one entry at a time with ``increment_user_cost``.
+    is then set aside, and cannot hold back everyone else's costs.
     """
     keys = list(batch)
-    if getattr(store, "atomic_cost_increments", False) is not True:
-
-        async def write_one(key: _Key) -> None:
-            amount = batch[key]
-            scopes = {}
-            if amount.project_id is not None:
-                scopes["project_id"] = amount.project_id
-            # A native ledger writes its own counters with the exact counted
-            # amount; a USD one writes the dollars it always has.
-            if get_accounting_policy().native:
-                increment, value = store.increment_user_cost_amount, amount.counted
-            else:
-                increment, value = store.increment_user_cost, amount.cost
-            await increment(
-                key[0],
-                value,
-                day=key[2],
-                api_key_id=key[1],
-                requests=amount.requests,
-                **scopes,
-            )
-
-        return await _write_each(keys, write_one)
     try:
         await store.increment_user_costs([_increment(key, batch[key]) for key in keys])
     except CostWriteOutcomeUnknown as exc:

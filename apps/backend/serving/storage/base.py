@@ -2422,23 +2422,6 @@ class OperationalStore(ABC):
     # -- cost counters (user_daily_cost table) ---------------------------------
 
     @abstractmethod
-    async def increment_user_cost_amount(
-        self,
-        user_id: str,
-        cost: Decimal | float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Write native accounting money; implementations must persist it atomically.
-
-        :meth:`increment_user_cost` in the ledger currency: the same counters,
-        keys and scopes, written in their native columns.
-        """
-
-    @abstractmethod
     async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
         """Read today's primary native accounting amount."""
 
@@ -2447,21 +2430,8 @@ class OperationalStore(ABC):
         """Read this UTC month's primary native accounting amount."""
 
     @abstractmethod
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically increment the daily cost counter for *user_id*.
-
-        Uses upsert: inserts a new row if none exists for (user_id, day),
-        otherwise adds *cost_usd* to the existing total and *requests* to
-        the request count.
+    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
+        """Add every increment to its counters, in one transaction, exactly once.
 
         The key's counter is written with the account's, both or neither:
         the key's budgets read it, so it is a quota input too.
@@ -2470,21 +2440,6 @@ class OperationalStore(ABC):
         cost > 0), not for auth failures or 4xx errors. Request handlers do
         not call it: they record costs in :mod:`serving.spend_ledger`, which
         writes them.
-
-        Args:
-            project_id: Project attributed at request admission.
-            user_id: The user whose cost to increment.
-            cost_usd: Amount to add (must be >= 0).
-            day: Date string (YYYY-MM-DD). Defaults to UTC today.
-            api_key_id: The key the request was made with, whose own daily
-                counter (``api_key_daily_cost``) is bumped as well; None for a
-                request made without one of the account's keys.
-            requests: How many requests *cost_usd* is the cost of.
-        """
-
-    @abstractmethod
-    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
-        """Add every increment to its counters, in one transaction, exactly once.
 
         Raises :class:`CostWriteOutcomeUnknown` when it cannot tell whether
         that transaction committed.

@@ -73,8 +73,6 @@ def _check(ledger: SpendLedger, **overrides: Any) -> SpendCheck:
 class _AtomicStore:
     """A store that applies batches atomically, like the PostgreSQL one."""
 
-    atomic_cost_increments = True
-
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
         self.fail_next: list[BaseException] = []
@@ -340,8 +338,6 @@ class _Counters:
     The batch is one statement: when any counter would overflow, all of it
     fails, with the error asyncpg raises for that (SQLSTATE 22003).
     """
-
-    atomic_cost_increments = True
 
     def __init__(self) -> None:
         self.counters: dict[tuple[str, str], Decimal] = {}
@@ -676,8 +672,6 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     import asyncpg
 
     class _PoolStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
             self.calls = 0
@@ -717,8 +711,6 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     # When the ledger's first write meets InterfaceError("pool is closed"), the
     # failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
     class _RaceClosedStore:
-        atomic_cost_increments = True
-
         async def increment_user_costs(self, increments) -> None:
             raise asyncpg.InterfaceError("pool is closed")
 
@@ -764,8 +756,6 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     """20ms and 64-request thresholds trigger flushes; a blocked write still tracks full backlog."""
 
     class _BlockedStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.block = asyncio.Event()
             self.started = asyncio.Event()

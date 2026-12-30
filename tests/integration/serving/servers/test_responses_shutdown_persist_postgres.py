@@ -91,9 +91,7 @@ async def test_interrupted_responses_stream_persists_to_postgres_before_bootstra
     db.bump(MODEL_ID)
     bundle = await rec.reconcile_model(MODEL_ID, op_store=op, start_managed=False)
     assert bundle is not None
-    op.atomic_cost_increments = True  # type: ignore[attr-defined]
     op.increment_user_costs = AsyncMock()  # type: ignore[attr-defined]
-    op.increment_user_cost = AsyncMock()  # type: ignore[attr-defined]
     op.cleanup = AsyncMock()  # type: ignore[attr-defined]
     svc.db_pools = db_pools
     svc.responses_store = _BarrierResponseStore(pool)
