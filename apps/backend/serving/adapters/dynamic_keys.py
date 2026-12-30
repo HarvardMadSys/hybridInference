@@ -141,6 +141,17 @@ def _count_admin_key_change_locked(provider: str) -> None:
     _admin_key_changes[provider] = _admin_key_changes.get(provider, 0) + 1
 
 
+def count_admin_key_change(provider: str) -> None:
+    """Count an administrator's change to *provider*'s stored keys that no function here made."""
+    with _lock:
+        _count_admin_key_change_locked(provider)
+
+
+def _admin_changed_since_locked(snapshot: DbKeysSnapshot, provider: str) -> bool:
+    """Whether an administrator changed *provider*'s keys here since *snapshot* was taken."""
+    return _admin_key_changes.get(provider, 0) != snapshot.admin_key_changes.get(provider, 0)
+
+
 def admin_key_change_marks() -> dict[str, int]:
     """The administrators' key changes counted so far, to pass to ``read_db_keys_snapshot``.
 
@@ -305,7 +316,8 @@ def unregister_known_provider(provider: str) -> bool:
 
     Providers with live adapters are left registered because model routes still
     depend on them. Returns True when the provider was removed from the known
-    provider set.
+    provider set. Not counted as an administrator's key change, since refreshes
+    call this too; deleting the provider's keys is (:func:`count_admin_key_change`).
     """
     global _credential_mutation_seq
     with _lock:
@@ -1621,6 +1633,8 @@ def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
 
     Never adds new or re-enabled keys, lowers a min-role tier, or releases an
     empty pool back to keyless mode; relaxations wait for :func:`commit_db_keys_snapshot`.
+    A provider whose keys an administrator changed here since the snapshot was
+    taken is left as it is: the commit reports it, and the next read applies it.
     """
     global _credential_mutation_seq
     with _lock:
@@ -1631,6 +1645,8 @@ def apply_db_keys_tightening(snapshot: DbKeysSnapshot) -> None:
             _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
         )
         for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
+            if _admin_changed_since_locked(snapshot, provider):
+                continue
             if disabled:
                 _disabled_env_key_hashes.setdefault(provider, set()).update(disabled)
             if env_roles:
@@ -1701,7 +1717,7 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
             _judged_keyless_locked(snapshot.keyless_registered_by) if snapshot.judge_keyless else {}
         )
         for provider, (active, shared, disabled, env_roles, db_roles) in snapshot.snapshots.items():
-            if _admin_key_changes.get(provider, 0) != snapshot.admin_key_changes.get(provider, 0):
+            if _admin_changed_since_locked(snapshot, provider):
                 changed.append(provider)
                 continue
             _disabled_env_key_hashes[provider] = set(disabled)

@@ -552,3 +552,46 @@ async def test_the_number_of_store_reads_does_not_grow_with_the_providers(provid
         "list_all_provider_route_candidates",
         "list_provider_key_states",
     ]
+
+
+async def test_a_key_given_back_before_a_stale_snapshot_tightens_stays_in_the_pool():
+    store = Store()
+    env_hash = dynamic_keys.env_key_hash("env-secret")
+    store.disabled = {env_hash}
+    instance = adapter("env-secret", "other-env")
+    await dynamic_keys.reconcile_db_keys(store)
+    assert instance._key_pool.snapshot_keys() == ["other-env"]
+    snapshot = await dynamic_keys.read_db_keys_snapshot(store, epoch="e", provider_revision=1)
+
+    dynamic_keys.add_key_to_provider("sync", "new-secret")
+    dynamic_keys.enable_env_key_for_provider("sync", env_hash)
+    dynamic_keys.apply_db_keys_tightening(snapshot)
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+        dynamic_keys.commit_db_keys_snapshot(snapshot)
+
+    assert set(instance._key_pool.snapshot_keys()) == {"env-secret", "other-env", "new-secret"}
+
+
+@pytest.mark.parametrize(
+    ("change", "args"),
+    [
+        (dynamic_keys.add_key_to_provider, ("secret",)),
+        (dynamic_keys.remove_key_from_provider, ("secret",)),
+        (dynamic_keys.remove_key_from_pools, ("secret",)),
+        (dynamic_keys.disable_env_key_for_provider, ("secret", "hash")),
+        (dynamic_keys.enable_env_key_for_provider, ("hash",)),
+        (dynamic_keys.set_env_key_min_role, ("hash", "pro")),
+        (dynamic_keys.declare_db_key_min_role_no_relax, ("secret", "pro")),
+        (dynamic_keys.load_env_key_min_roles, ({"hash": "pro"},)),
+        (dynamic_keys.load_db_key_min_roles, ({"secret": "pro"},)),
+    ],
+    ids=lambda value: getattr(value, "__name__", ""),
+)
+async def test_every_administrators_change_makes_an_older_snapshot_stale(change, args):
+    adapter("env-secret")
+    snapshot = await dynamic_keys.read_db_keys_snapshot(Store())
+
+    change("sync", *args)
+
+    with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+        dynamic_keys.commit_db_keys_snapshot(snapshot)

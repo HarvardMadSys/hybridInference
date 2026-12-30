@@ -1375,9 +1375,12 @@ async def update_provider_definition(
 async def _delete_provider_keys(op_store, provider: str) -> int:
     """Delete the provider's keys; 409 while a Nimbus engine is bound to one."""
     try:
-        return await op_store.delete_provider_keys_for_provider(provider)
+        deleted = await op_store.delete_provider_keys_for_provider(provider)
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # A routing refresh that read the keys before must not publish them after.
+    dynamic_keys.count_admin_key_change(provider)
+    return deleted
 
 
 @router.delete(

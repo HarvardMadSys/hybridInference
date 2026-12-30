@@ -1010,6 +1010,8 @@ async def test_a_key_disabled_here_during_a_refresh_is_left_to_the_next_one(
     shown = dict(db.keys)
 
     def disable() -> None:
+        if db.keys["k1"][2] == "disabled":
+            return  # Only the first time: a later change would hide a mark taken too late.
         db.keys["k1"] = ("chutes", key, "disabled")
         dynamic_keys.remove_key_from_pools("chutes", key)
 
