@@ -37,6 +37,10 @@ logger = get_logger(__name__)
 #: worker reaches the others.
 REFRESH_INTERVAL_SECONDS = 10.0
 
+#: How long the last value read stands in after a read of the store fails,
+#: before the store is asked again.
+FAILED_READ_RETRY_SECONDS = 5.0
+
 #: An entry marked ``"security_relevant": True`` decides who may sign in,
 #: register or use the Playground, whether inference needs a key, what is logged
 #: of a request, or how much each account may spend and run at once. A stolen
@@ -45,6 +49,10 @@ REFRESH_INTERVAL_SECONDS = 10.0
 #: (:func:`serving.servers.routers.admin.reauthentication.confirm_administrator`).
 #: The rest -- analytics sections, routing behaviour -- change as they always
 #: have.
+#:
+#: An entry marked ``"fail_closed": True`` lets someone in, or is copied onto API
+#: keys: once its cached value has expired, a read the store does not answer
+#: raises. Any other setting then keeps its last value.
 RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "analytics_token_usage_enabled": {
         "type": "bool",
@@ -77,6 +85,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "playground_min_role": {
         "type": "str",
         "security_relevant": True,
+        "fail_closed": True,
         "default": "internal",
         "choices": ("free", "pro", "internal"),
         "description": (
@@ -94,6 +103,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "signup_require_email_verification": {
         "type": "bool",
         "security_relevant": True,
+        "fail_closed": True,
         "default": True,
         "description": "Require email verification for new signups",
     },
@@ -205,6 +215,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_free": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -214,6 +225,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_pro": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -223,6 +235,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_internal": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -232,6 +245,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_admin": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -441,7 +455,18 @@ class RuntimeSettings:
         if cached is not None and (now - cached[0]) < self._ttl:
             return cached[1]
 
-        db_val = await self._read_from_db(key)
+        try:
+            db_val = await self._read_from_db(key)
+        except ValueError:  # The store answered, with a row that does not parse.
+            raise
+        except Exception:
+            # Looked up again: the value may have been replaced or dropped meanwhile.
+            cached = self._cache.get(key)
+            if cached is None or entry.get("fail_closed"):
+                raise
+            retry_in = min(FAILED_READ_RETRY_SECONDS, self._ttl)
+            self._cache[key] = (time.monotonic() - self._ttl + retry_in, cached[1])
+            return cached[1]
         if db_val is not None:
             self._cache[key] = (now, db_val)
             return db_val
