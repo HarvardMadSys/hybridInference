@@ -185,7 +185,7 @@ def verify_gate(event_name: str, classification_payload: str, job_results_payloa
         if event_name in {"schedule", "workflow_dispatch"} and (
             not classification.booleans["full"] or classification.docker_matrix != DOCKER_IMAGES
         ):
-            raise ValueError("scheduled/manual CI must classify as a full three-image run")
+            raise ValueError("scheduled/manual CI must classify as a full run of both images")
 
     # Unlike the normal quality jobs, this two-image integration check remains
     # classifier-driven on pushes. Scheduled/manual runs still select it because

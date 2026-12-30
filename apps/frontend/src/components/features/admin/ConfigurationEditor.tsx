@@ -110,6 +110,7 @@ import {
 } from '@/lib/api/config';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { navigateTo } from '@/lib/utils/navigation';
+import { saveFile } from '@/lib/utils/saveFile';
 
 function downloadBackupJson(payload: ConfigBackupPayload): void {
   const datePart = (payload.exported_at ?? new Date().toISOString()).slice(0, 10);
@@ -118,17 +119,7 @@ function downloadBackupJson(payload: ConfigBackupPayload): void {
   const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], {
     type: 'application/json',
   });
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  if (typeof URL.revokeObjectURL === 'function') {
-    URL.revokeObjectURL(url);
-  }
+  saveFile(filename, blob);
 }
 
 /** One `domain:name` label from the backup API, as a dialog lists it. */

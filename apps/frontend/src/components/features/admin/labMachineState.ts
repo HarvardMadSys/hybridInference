@@ -138,7 +138,7 @@ export function machineOn(machine: LabMachine, globalOn: boolean): boolean {
  * not in this repository and sends its own words, so they are matched by
  * keyword; an unknown reason stays as it came.
  */
-export function preemptReasonText(reason: string): string {
+function preemptReasonText(reason: string): string {
   const key = reason.toLowerCase();
   if (key.includes('interactive')) return 'an interactive model needed its GPUs';
   if (key.includes('foreign')) return 'another process started on its GPUs';
@@ -293,7 +293,7 @@ export function gpuLine(gpu: GpuView, engines: EngineView[], now: number): GpuLi
 
 // -- the machine ----------------------------------------------------------------------
 
-export type MachineStateKind =
+type MachineStateKind =
   | 'unread'
   | 'all_off'
   | 'not_configured'

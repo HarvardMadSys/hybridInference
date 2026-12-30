@@ -23,6 +23,7 @@ from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.utils import calculate_cost
 from tests.fixtures import postgres
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -697,7 +698,7 @@ async def test_verify_api_key_against_real_database(log_store: PostgresLogStore,
     # Increment the daily cost counter (verify_api_key reads from user_daily_cost,
     # not api_logs)
     cost = calculate_cost(usage, pricing) or 0.0
-    await op_store.increment_user_cost(user_id, cost)
+    await add_cost(op_store, user_id, cost)
 
     mock_request = MagicMock(spec=Request)
     result = await verify_api_key(

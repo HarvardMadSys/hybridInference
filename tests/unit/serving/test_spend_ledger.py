@@ -74,8 +74,6 @@ def _check(ledger: SpendLedger, **overrides: Any) -> SpendCheck:
 class _AtomicStore:
     """A store that applies batches atomically, like the PostgreSQL one."""
 
-    atomic_cost_increments = True
-
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
         self.fail_next: list[BaseException] = []
@@ -226,7 +224,9 @@ async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
     ledger = SpendLedger(_AtomicStore())
     day = utc_day()
     other_day = day[:8] + ("02" if day[8:] != "02" else "03")
-    ledger._unconfirmed["u1"] = {(None, other_day, None): spend_ledger._Unconfirmed(0.5, 1)}
+    ledger._unconfirmed["u1"] = {
+        (None, other_day, None): spend_ledger._Unconfirmed(0.5, 1, counted=Decimal("0.5"))
+    }
 
     assert _check(ledger, account_quota_usd=0.1).refusal() is None
     month = _check(ledger, account_quota_usd=10.0, account_quota_monthly_usd=0.1)
@@ -339,8 +339,6 @@ class _Counters:
     The batch is one statement: when any counter would overflow, all of it
     fails, with the error asyncpg raises for that (SQLSTATE 22003).
     """
-
-    atomic_cost_increments = True
 
     def __init__(self) -> None:
         self.counters: dict[tuple[str, str], Decimal] = {}
@@ -721,8 +719,6 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     import asyncpg
 
     class _PoolStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
             self.calls = 0
@@ -762,8 +758,6 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     # When the ledger's first write meets InterfaceError("pool is closed"), the
     # failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
     class _RaceClosedStore:
-        atomic_cost_increments = True
-
         async def increment_user_costs(self, increments) -> None:
             raise asyncpg.InterfaceError("pool is closed")
 
@@ -809,8 +803,6 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     """20ms and 64-request thresholds trigger flushes; a blocked write still tracks full backlog."""
 
     class _BlockedStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.block = asyncio.Event()
             self.started = asyncio.Event()

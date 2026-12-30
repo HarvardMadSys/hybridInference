@@ -419,10 +419,11 @@ msgid ""
 "Removing a member suspends the account, as **Admin → Users** does: no "
 "more sign-in, including SSO, sessions end and API keys are revoked. Usage"
 " history stays. Restoring reactivates the account, but the member has to "
-"create new keys."
+"create new keys, which waits while the operator has the account's keys "
+"suspended."
 msgstr ""
 "移除成员会停用这个账号，和 **Admin → Users** 一样：不能再登录（包括 SSO），会话结束，API key "
-"被作废。用量历史会保留。恢复会让账号重新可用，但成员需要新建 key。"
+"被作废。用量历史会保留。恢复会让账号重新可用，但成员需要新建 key；如果运营方停用了该账号的 key，则要等运营方恢复之后才能新建。"
 
 #: ../user/organizations.md:100
 msgid ""

@@ -77,6 +77,13 @@ BATCH_MORE_QUEUED = "batch_more_queued"
 # entry in REQUEST_SCOPED_KEYS.
 UPSTREAM_QUEUE_DEADLINE = "upstream_queue_deadline"
 
+# req_ctx key holding the seconds a pooled request may still queue for an outbound
+# slot, whichever keys it queued on before. The OpenAI-compatible adapter pushes
+# it around each wait of one request, and ``upstream_limiter`` reads it for a
+# dispatch without UPSTREAM_QUEUE_DEADLINE or UPSTREAM_NO_WAIT, which bound the
+# wait themselves. Only ever pushed, like UPSTREAM_QUEUE_DEADLINE.
+UPSTREAM_SLOT_WAIT_LEFT = "upstream_slot_wait_left"
+
 # req_ctx key set (True) for a dispatch that takes an outbound slot only if one
 # is free at once and never waits for one: an experiment's shadow
 # (``serving.experiments.context``). No router sets it, so unlike

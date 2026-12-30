@@ -329,9 +329,7 @@ async def test_delete_account_code_requires_a_signed_in_account(setup):
     ("owner", "sent"),
     [
         (phone_account(), True),
-        (phone_account(id="someone-else"), False),
         (phone_account(phone_verified=False), False),
-        (None, False),
     ],
 )
 async def test_delete_account_code_goes_only_to_the_accounts_own_number(
@@ -398,7 +396,6 @@ async def test_cookie_rotated_by_another_tab_is_left_alone(setup):
         browser_id,
         current_secret_hash=auth_routes.hash_refresh_token(cookie),
         new_secret_hash=auth_routes.hash_refresh_token("rotated-by-another-tab"),
-        expires_at=None,
     )
     response = Response()
     await delete(

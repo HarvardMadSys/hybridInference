@@ -7,8 +7,7 @@ import contextlib
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from routing.dependencies import RouterBuildDependencies
 from routing.observability import noop_task_tracker
@@ -36,6 +35,7 @@ from .compiler import (
     without_unusable_strategy,
 )
 from .credentials import (
+    ProviderKeyRows,
     ResolvedCredentials,
     commit_bundle_key_pools,
     load_unsynced_provider,
@@ -45,7 +45,7 @@ from .credentials import (
 from .errors import (
     EpochChangedError,
     RoutesNotResolvedError,
-    RoutingConflictError,
+    RoutingBuildRacedError,
     RoutingUnavailableError,
 )
 from .fence import RoutingSecurityGate
@@ -70,12 +70,9 @@ from .snapshot import (
     _read_scope,
     model_required_role_setting_key,
 )
-from .view import (
-    CatalogModelBaselineView,
-    CatalogRouteBaselineView,
-    ReadOnlyRoutingSnapshot,
-    build_catalog_baseline_view,
-)
+
+if TYPE_CHECKING:
+    from .view import ReadOnlyRoutingSnapshot
 
 logger = get_logger(__name__)
 
@@ -201,17 +198,8 @@ class RoutingReconciler:
         return self._catalog_seeds
 
     def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
-        """Return an adapter-free immutable snapshot of live bundles and catalog baselines."""
-        return self.live_table.readonly_snapshot(catalog_seeds=dict(self._catalog_seeds))
-
-    def catalog_baseline_views(self) -> Mapping[str, CatalogModelBaselineView]:
-        """Return adapter-free immutable catalog baseline views keyed by canonical model id."""
-        return MappingProxyType(
-            {
-                mid: build_catalog_baseline_view(seed)
-                for mid, seed in list(self._catalog_seeds.items())
-            }
-        )
+        """Return an adapter-free immutable snapshot of live bundles."""
+        return self.live_table.readonly_snapshot()
 
     def release_catalog_seeds_for_shutdown(self) -> None:
         """Drop strong references to catalog baseline seeds and inputs during process shutdown."""
@@ -220,19 +208,6 @@ class RoutingReconciler:
         self._explicit_alias_to_catalog.clear()
         if self._explicit_catalog_inputs is not None:
             self._explicit_catalog_inputs.clear()
-
-    def catalog_route_baseline(
-        self, model_id: str, route_id: str
-    ) -> CatalogRouteBaselineView | None:
-        """Return the immutable boot baseline view for one catalog route, if present."""
-        seed = self._catalog_seeds.get(model_id)
-        if seed is None:
-            return None
-        model_view = build_catalog_baseline_view(seed)
-        for route_view in model_view.routes:
-            if route_view.route_id == route_id:
-                return route_view
-        return None
 
     def known_canonical_models(self) -> set[str]:
         """Return all published, seeded, and unretired explicit-catalog canonical model ids."""
@@ -399,7 +374,6 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
         """Return ``(is_fresh, epoch_changed)`` against PostgreSQL right before publishing."""
         store = self._connected_store(config_store)
@@ -438,6 +412,7 @@ class RoutingReconciler:
         restoring: bool = True,
         nimbus_keyless: bool = False,
         bound_db_key_ids: frozenset[str] | set[str] | None = None,
+        key_rows: dict[str, ProviderKeyRows] | None = None,
     ) -> ResolvedCredentials:
         """Resolve credential material privately without mutating live pools pre-publish."""
         return await resolve_route_credentials(
@@ -447,6 +422,7 @@ class RoutingReconciler:
             restoring=restoring,
             nimbus_keyless=nimbus_keyless,
             bound_db_key_ids=bound_db_key_ids,
+            key_rows=key_rows,
         )
 
     async def compile_validation_table(
@@ -467,7 +443,6 @@ class RoutingReconciler:
             snapshot,
             services=self.services,
             live_table=self.live_table,
-            security_gate=self.security_gate,
             catalog_seeds=self._catalog_seeds,
             op_store=op_store,
             strict=strict,
@@ -491,8 +466,6 @@ class RoutingReconciler:
             snapshot,
             services=self.services,
             live_table=self.live_table,
-            security_gate=self.security_gate,
-            catalog_seeds=self._catalog_seeds,
             op_store=op_store,
             strict=strict,
             required_route_ids=required_route_ids,
@@ -912,7 +885,6 @@ class RoutingReconciler:
         self,
         model_id: str,
         *,
-        config_store: Any | None = None,
         op_store: Any | None = None,
         already_locked: bool = False,
     ) -> PublishedModelBundle | None:
@@ -922,13 +894,11 @@ class RoutingReconciler:
             if already_locked:
                 return await self.reconcile_model_locked(
                     canonical_id,
-                    config_store=config_store,
                     op_store=op_store,
                     raise_on_unresolved=False,
                 )
             return await self.reconcile_model(
                 canonical_id,
-                config_store=config_store,
                 op_store=op_store,
                 raise_on_unresolved=False,
             )
@@ -962,12 +932,9 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        strict: bool = False,
-        required_route_ids: Sequence[str] = (),
         max_retries: int = 4,
         start_managed: bool = True,
         raise_on_unresolved: bool = True,
-        openrouter_payload_fetcher: Any | None = None,
     ) -> PublishedModelBundle | None:
         """Acquire the model transition lock, reconcile *model_id*, and publish atomically."""
         canonical_id = self.canonical_model_id(model_id)
@@ -976,12 +943,9 @@ class RoutingReconciler:
                 canonical_id,
                 config_store=config_store,
                 op_store=op_store,
-                strict=strict,
-                required_route_ids=required_route_ids,
                 max_retries=max_retries,
                 start_managed=start_managed,
                 raise_on_unresolved=raise_on_unresolved,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
             )
 
     async def reconcile_model_locked(
@@ -1043,7 +1007,6 @@ class RoutingReconciler:
                     canonical_id,
                     config_store=config_store,
                     op_store=operational,
-                    expected_bound_db_key_ids=snapshot.bound_db_key_ids,
                 )
                 if epoch_changed:
                     raise EpochChangedError(snapshot.stamp.epoch, "changed")
@@ -1056,7 +1019,7 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Routing snapshot for model {canonical_id!r} changed concurrently during build"
                     )
 
@@ -1126,7 +1089,7 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Routing state for model {canonical_id!r} changed concurrently before start"
                     )
                 if (
@@ -1210,10 +1173,10 @@ class RoutingReconciler:
                     if attempt + 1 < max(1, max_retries):
                         continue
                     if state_contended:
-                        raise RoutingConflictError(
+                        raise RoutingBuildRacedError(
                             f"Routing state for model {canonical_id!r} changed concurrently before commit"
                         )
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Provider credentials for model {canonical_id!r} changed concurrently before commit"
                     )
             except BaseException:
@@ -1275,7 +1238,6 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        strict: bool = False,
         start_managed: bool = True,
         is_cold_start: bool = False,
         raise_on_error: bool = False,
@@ -1348,7 +1310,6 @@ class RoutingReconciler:
                     canonical,
                     config_store=config_store,
                     op_store=operational,
-                    strict=strict,
                     start_managed=start_managed,
                 )
             except EpochChangedError:
@@ -1357,7 +1318,6 @@ class RoutingReconciler:
                         canonical,
                         config_store=config_store,
                         op_store=operational,
-                        strict=strict,
                         start_managed=start_managed,
                     )
                 except Exception as exc:

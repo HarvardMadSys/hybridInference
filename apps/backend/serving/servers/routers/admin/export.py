@@ -35,7 +35,6 @@ from serving.servers.deps import (
     get_operational_store,
 )
 from serving.servers.routers.admin._common import (
-    _escape_ilike_substring_term,
     accounts_named,
     planned_reads,
     require_audited_pool,
@@ -44,6 +43,7 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
+from serving.storage.utils import like_escape
 from serving.utils.jwt import get_jwt_secret
 from serving.utils.logging import get_logger
 
@@ -308,7 +308,7 @@ def _where(
         params.append(filters.model_id)
         where_clauses.append(f"l.model_id = ${len(params)}")
     elif filters.model_id:
-        params.append(_escape_ilike_substring_term(filters.model_id))
+        params.append(like_escape(filters.model_id))
         where_clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     # Same outcome vocabulary as the list view, so exporting the rows an admin

@@ -854,7 +854,8 @@ async def fetch_openrouter_endpoint_payload(provider_model_id: str) -> dict[str,
             if response.status >= 400:
                 body = (await response.text() or response.reason or "")[:300]
                 raise RoutingBadGatewayError(
-                    f"OpenRouter provider discovery failed with HTTP {response.status}: {body}"
+                    f"OpenRouter provider discovery failed with HTTP {response.status}: {body}",
+                    retryable=response.status not in (400, 404),
                 )
             payload = await response.json(content_type=None)
     except RoutingBadGatewayError:
@@ -899,7 +900,10 @@ async def resolve_openrouter_endpoint_pricing_with_status(
         return (
             None,
             pinned_provider,
-            RoutingBadGatewayError(f"OpenRouter provider discovery failed: {detail}"),
+            RoutingBadGatewayError(
+                f"OpenRouter provider discovery failed: {detail}",
+                retryable=not isinstance(exc, RoutingValidationError),
+            ),
         )
     resolved = _parse_openrouter_endpoint_pricing(payload, pinned_provider)
     if resolved is None:

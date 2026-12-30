@@ -333,10 +333,6 @@ class ResourceScope:
         self._procs.append((label, proc))
         return proc
 
-    def active_pids(self) -> dict[str, int]:
-        """Return labels and PIDs of currently live owned subprocesses."""
-        return {label: proc.pid for label, proc in self._procs if proc.poll() is None}
-
     def close(self) -> list[str]:
         """Terminate all owned subprocesses in reverse order and return any straggler labels."""
         stragglers: list[str] = []
@@ -1948,7 +1944,107 @@ class WorkerCluster:
             out[w.worker_id] = val
         return out
 
-    def terminate_all(self) -> None:
-        """Terminate all worker processes owned by this cluster."""
-        for w in reversed(self.workers):
-            harness._terminate(w.proc)
+
+class ClusterQueueDepthPoller:
+    """Poll ``/__bench__/progress`` across all workers on one shared monotonic clock."""
+
+    def __init__(
+        self,
+        cluster: WorkerCluster,
+        *,
+        interval_sec: float = 1.0,
+        expected_accounting_mode: str | None = None,
+        ramp_sec: float = 0.0,
+        duration_sec: float | None = None,
+    ) -> None:
+        self._cluster = cluster
+        self._interval_sec = max(0.05, float(interval_sec))
+        self._expected_accounting_mode = expected_accounting_mode
+        self._ramp_sec = max(0.0, float(ramp_sec))
+        self._duration_sec = float(duration_sec) if duration_sec is not None else None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._t0 = 0.0
+        self._start_unix_s = 0.0
+        self._samples: dict[str, list[tuple[float, int]]] = {
+            w.worker_id: [] for w in cluster.workers
+        }
+        self._snapshots: list[tuple[float, dict[str, int | None]]] = []
+        self._validation_errors: list[str] = []
+
+    def _phase_for_elapsed(self, elapsed: float) -> str:
+        if elapsed < self._ramp_sec:
+            return "ramp"
+        if self._duration_sec is not None and elapsed >= (self._ramp_sec + self._duration_sec):
+            return "drain"
+        return "steady"
+
+    def start(self) -> None:
+        """Start polling in a daemon thread."""
+        self._start_unix_s = time.time()
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def start_unix_s(self) -> float:
+        """Wall-clock time at which polling started."""
+        return self._start_unix_s
+
+    def _run(self) -> None:
+        roster = self._cluster.expected_roster()
+        while not self._stop.wait(self._interval_sec):
+            elapsed = time.monotonic() - self._t0
+            poll_phase = self._phase_for_elapsed(elapsed)
+            progs, errs, _ = self._cluster.progress_all(phase=poll_phase)
+            for wid, err in errs.items():
+                self._validation_errors.append(f"progress:worker_error:{wid}({err})")
+            val = validate_worker_snapshots(
+                expected_workers=roster,
+                snapshots_by_worker=progs,
+                expected_accounting_mode=self._expected_accounting_mode,
+                stage="progress",
+            )
+            if not val["valid"]:
+                self._validation_errors.extend(val["reasons"])
+            snap: dict[str, int | None] = {}
+            for w in self._cluster.workers:
+                prog = progs.get(w.worker_id)
+                if not isinstance(prog, dict):
+                    snap[w.worker_id] = None
+                    continue
+                queued = (prog.get("logs") or {}).get("queued")
+                if isinstance(queued, int) and not isinstance(queued, bool):
+                    self._samples[w.worker_id].append((elapsed, queued))
+                    snap[w.worker_id] = queued
+                else:
+                    snap[w.worker_id] = None
+            self._snapshots.append((elapsed, snap))
+
+    def stop(
+        self, *, win_start: float, win_end: float
+    ) -> tuple[list[int], dict[str, list[tuple[float, int]]]]:
+        """Stop polling; return the window's cluster totals and per-worker samples."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        in_win = {
+            wid: [(ts, q) for ts, q in pts if win_start <= ts < win_end]
+            for wid, pts in self._samples.items()
+        }
+        aligned = aggregate_synchronized_peaks(
+            self._snapshots,
+            expected_worker_ids=[w.worker_id for w in self._cluster.workers],
+            win_start=win_start,
+            win_end=win_end,
+        )
+        totals = [round(pt["total"]) for pt in aligned["timeline"]]
+        return totals, in_win
+
+    def synchronized_snapshots(self) -> list[tuple[float, dict[str, int | None]]]:
+        """Return every tick with the queue depth each worker reported."""
+        return list(self._snapshots)
+
+    def validation_errors(self) -> list[str]:
+        """Return the distinct worker and snapshot errors seen while polling."""
+        return list(dict.fromkeys(self._validation_errors))

@@ -26,7 +26,9 @@ from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
+
+    from serving.storage.base import CostIncrement
 
 
 INTERNAL = {"user_id": "u-internal", "role": "internal", "is_admin": False}
@@ -125,18 +127,10 @@ class _Store:
     async def get_user_cost_today(self, user_id: str) -> float:
         return self.spent_today
 
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost: float,
-        *,
-        day: str,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        **_: Any,
-    ) -> None:
-        self.increments.append(
-            {"user_id": user_id, "cost": cost, "api_key_id": api_key_id, "day": day}
+    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
+        self.increments.extend(
+            {"user_id": i.user_id, "cost": i.cost_usd, "api_key_id": i.api_key_id, "day": i.day}
+            for i in increments
         )
 
 

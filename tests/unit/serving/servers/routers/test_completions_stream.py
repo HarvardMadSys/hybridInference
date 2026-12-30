@@ -27,6 +27,7 @@ from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.completions import (
     _make_session,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -910,7 +911,7 @@ async def test_the_row_the_ledger_and_the_quote_state_one_cost(in_context, annou
     A context-only stream used to log a priced row that the ledger never saw.
     """
     op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
+    op_store.increment_user_costs = AsyncMock()
     pricing = PricingLookup(router=SimpleNamespace(routes=_priced_routes("m")))
     tracker = CostTracker(op_store=op_store, pricing=pricing)
     session = _make_session(
@@ -931,7 +932,7 @@ async def test_the_row_the_ledger_and_the_quote_state_one_cost(in_context, annou
     row = session._completions_logger.schedule_log.call_args.args[1]
     assert row["provider"] == served_by
     assert calculate_cost(row["usage"], row["pricing"]) == expected
-    charged = [call.args[1] for call in op_store.increment_user_cost.call_args_list]
+    charged = [cost.cost_usd for cost in written_costs(op_store)]
     assert charged == ([] if expected is None else [pytest.approx(expected)])
     usage = next(c["usage"] for c in out if isinstance(c, dict) and "usage" in c)
     assert usage.get("cost_usd") == (None if expected is None else pytest.approx(expected))

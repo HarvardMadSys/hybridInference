@@ -64,13 +64,13 @@ def test_attach_attempt_history_adds_the_merged_records_to_the_error() -> None:
 
 
 @pytest.mark.unit
-def test_attach_attempt_history_deduplicates_by_endpoint() -> None:
-    """The raised error already names its own attempt; the caller sees each once."""
+def test_attach_attempt_history_keeps_the_order_the_attempts_ran() -> None:
+    """The error's router lists only its own attempts; the request's list holds them too."""
     exc = RuntimeError("every backend failed")
     exc._routing = {  # type: ignore[attr-defined]
         "failed_attempts": [
-            {"endpoint_id": "combo:local", "error_type": "ConnectionError"},
             {"endpoint_id": "combo:zai-api", "error_type": "TimeoutError"},
+            {"endpoint_id": "combo:other-api", "error_type": "TimeoutError"},
         ]
     }
 
@@ -78,14 +78,15 @@ def test_attach_attempt_history_deduplicates_by_endpoint() -> None:
         exc,
         [
             {"endpoint_id": "combo:local", "error_type": "ConnectionError"},
-            {"endpoint_id": "combo:local-2", "error_type": "ConnectionError"},
+            {"endpoint_id": "combo:zai-api", "error_type": "TimeoutError"},
+            {"endpoint_id": "combo:other-api", "error_type": "TimeoutError"},
         ],
     )
 
     assert [attempt["endpoint_id"] for attempt in exc._routing["failed_attempts"]] == [  # type: ignore[attr-defined]
         "combo:local",
         "combo:zai-api",
-        "combo:local-2",
+        "combo:other-api",
     ]
 
 

@@ -545,25 +545,7 @@ class SharedSpendLedger:
             AccountErased: The account was hard-deleted meanwhile.
             ReservationConflict: The id was already used otherwise (a defect).
         """
-        started = time.monotonic()
-        outcome = "failed"
-        try:
-            reservation, refusal = await self._admit(check, amount, operation=operation)
-            outcome = "admitted" if reservation is not None else "refused"
-            return reservation, refusal
-        except SpendAdmissionUnavailable as exc:
-            outcome = "unavailable"
-            self._admission_unavailable(exc)
-            raise
-        except AccountErased:
-            outcome = "erased"
-            raise
-        except asyncio.CancelledError:
-            outcome = "cancelled"
-            raise
-        finally:
-            self._stats.admitted(outcome, time.monotonic() - started)
-            self._start_upkeep()
+        return await self._admit_measured(check, amount, operation=operation)
 
     async def readmit(
         self,
@@ -591,14 +573,24 @@ class SharedSpendLedger:
         )
         if requested == existing._requested_amount:
             return existing, None
+        return await self._admit_measured(
+            check, amount, operation=existing.operation, existing=existing
+        )
+
+    async def _admit_measured(
+        self,
+        check: SpendCheck,
+        amount: float,
+        *,
+        operation: str,
+        existing: SharedReservation | None = None,
+    ) -> tuple[SharedReservation | None, quota.BudgetRefusal | None]:
+        """:meth:`_admit`, with its outcome and duration counted and an outage alerted."""
         started = time.monotonic()
         outcome = "failed"
         try:
             reservation, refusal = await self._admit(
-                check,
-                amount,
-                operation=existing.operation,
-                existing=existing,
+                check, amount, operation=operation, existing=existing
             )
             outcome = "admitted" if reservation is not None else "refused"
             return reservation, refusal

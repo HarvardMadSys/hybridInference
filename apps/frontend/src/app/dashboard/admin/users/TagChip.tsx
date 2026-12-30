@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import type { UserTagSource } from '@/lib/api/admin';
 
 /** The built-in automatic tag: accounts sending requests around the clock. */
-export const UNATTENDED_TAG = 'unattended';
+const UNATTENDED_TAG = 'unattended';
 
 const PALETTE = [
   'bg-sky-50 text-sky-700 ring-sky-600/20',
@@ -16,7 +16,7 @@ const PALETTE = [
 ];
 
 /** A tag's colors: `unattended` amber, every other tag a stable color of its name. */
-export function tagTone(name: string): string {
+function tagTone(name: string): string {
   if (name === UNATTENDED_TAG) return 'bg-amber-50 text-amber-800 ring-amber-600/30';
   let hash = 0;
   for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;

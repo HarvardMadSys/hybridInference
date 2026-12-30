@@ -38,7 +38,7 @@ export const ADAPTER_KINDS = [
 ] as const;
 
 /** What an adapter is called in the console, while its ID stays the stored value. */
-export const ADAPTER_LABELS: Record<string, string> = {
+const ADAPTER_LABELS: Record<string, string> = {
   openai_compat: 'OpenAI-compatible',
   vllm: 'vLLM',
   sglang: 'SGLang',
@@ -103,7 +103,7 @@ export const ROUTE_CAPABILITY_KEYS = [
 ] as const;
 
 /** Route keys the route rows edit. Any other key is kept, and shown as kept. */
-export const FORM_ROUTE_KEYS = [
+const FORM_ROUTE_KEYS = [
   'kind',
   'base_url',
   'provider_model_id',

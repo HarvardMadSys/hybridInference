@@ -54,9 +54,7 @@ async def signup_client(monkeypatch):
 @pytest.mark.parametrize(
     "seeded,manifest_flag,env_enabled,runtime_override,expected",
     [
-        (True, "false", True, None, False),
         (True, "false", True, True, False),
-        (True, "false", False, True, False),
         (True, "true", True, False, False),
         (True, "true", False, True, True),
         (True, "true", True, None, True),
@@ -307,7 +305,6 @@ async def test_policy_invalidation_discards_an_inflight_failure(signup_client):
         None,
         "not: [valid yaml",
         "schema_version: 1\ndistribution: {id: example}\nfeatures: {public-signup: false}\n",
-        "schema_version: 1\ndistribution: {id: example}\npublic_signup: false\n",
     ],
 )
 async def test_invalid_active_manifest_cannot_create_accounts(

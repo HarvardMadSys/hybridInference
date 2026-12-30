@@ -866,11 +866,6 @@ async def _build_backup(
     )
 
 
-#: Secret values handed out, or the deployment's security settings replaced,
-#: outlive any session: both ask for the administrator's password again.
-_confirm_administrator = confirm_administrator
-
-
 async def _export(
     response: Response,
     actor: AuditActor,
@@ -932,11 +927,11 @@ async def export_config_backup_with_secrets(
     With ``include_secrets`` the bundle carries every secret in plain text --
     the signing and encryption secrets, the admin token, the identity key and
     every provider key -- so the signed-in administrator must give the
-    account's password (:func:`_confirm_administrator`); the admin token
+    account's password (:func:`confirm_administrator`); the admin token
     cannot. Without it, the same bundle as ``GET``.
     """
     if body.include_secrets:
-        await _confirm_administrator(
+        await confirm_administrator(
             request, op_store, body.password, action="Exporting secret values"
         )
     return await _export(
@@ -2196,7 +2191,7 @@ async def restore_config_backup(
                 f"{', '.join(security_changes)}. Preview the restore, confirm these changes and "
                 "give your password.",
             )
-        await _confirm_administrator(
+        await confirm_administrator(
             request, op_store, payload.password, action="Restoring security settings"
         )
 

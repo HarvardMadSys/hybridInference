@@ -39,6 +39,7 @@ import pytest_asyncio
 from serving import quota
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -104,7 +105,7 @@ async def _seed(
         await store.update_key(user_id, status=key_status)
     if user_status != "active":
         await store.update_user_fields(user_id, status=user_status)
-    await store.increment_user_cost(user_id, float(spend), day=day)
+    await add_cost(store, user_id, float(spend), day=day)
     return user_id
 
 

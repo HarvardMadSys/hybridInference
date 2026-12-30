@@ -194,7 +194,7 @@ def test_schedule_and_manual_require_all_app_jobs_and_docker(event_name: str) ->
 
 
 def test_schedule_rejects_partial_docker_plan() -> None:
-    with pytest.raises(ValueError, match="full three-image"):
+    with pytest.raises(ValueError, match="full run of both images"):
         verify_gate(
             "schedule",
             _classification(frontend=True, site_ui=True, matrix=("frontend",)),
