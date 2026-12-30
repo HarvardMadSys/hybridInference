@@ -357,6 +357,8 @@ export function BroadcastsTab() {
         </>
       ),
       run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAtMs !== null && scheduledAtMs <= Date.now()) throw new Error(SCHEDULE_PASSED);
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
         // Sent, so no draft is left to keep, or to send twice. What was typed
@@ -423,6 +425,10 @@ export function BroadcastsTab() {
         </>
       ),
       run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAt !== null && Date.parse(scheduledAt) <= Date.now()) {
+          throw new Error(SCHEDULE_PASSED);
+        }
         await retryFailedBroadcast(broadcast.id, scheduledAt);
         toast.success(scheduledAt ? 'Retry scheduled' : 'Retry queued');
         await Promise.all([loadBroadcasts(), reloadDetail(broadcast.id)]);

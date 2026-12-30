@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('react-hot-toast', () => ({
   default: { success: vi.fn(), error: vi.fn() },
@@ -615,6 +615,23 @@ describe('BroadcastsTab', () => {
       ]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast scheduled');
     });
+
+    it('refuses a time that passed while the confirmation was open', async () => {
+      vi.mocked(previewBroadcast).mockResolvedValue(previewOf(3));
+      await renderComposed();
+      fireEvent.click(screen.getByLabelText('Schedule for later'));
+      fireEvent.change(screen.getByLabelText('Scheduled send time'), {
+        target: { value: '2099-11-01T09:30' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Schedule' }));
+      await screen.findByRole('dialog');
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2100-01-01'));
+      onTestFinished(() => clock.mockRestore());
+      clickInDialog('Schedule');
+
+      expect(await within(dialog()).findByText(/This time has passed/)).toBeInTheDocument();
+      expect(createBroadcast).not.toHaveBeenCalled();
+    });
   });
 
   describe('test send', () => {
@@ -790,6 +807,21 @@ describe('BroadcastsTab', () => {
           new Date('2099-11-02T09:30').toISOString(),
         ),
       );
+    });
+
+    it('refuses a retry time that passed while the confirmation was open', async () => {
+      const history = await openHistory();
+      fireEvent.click(within(history).getByRole('radio', { name: 'At a chosen time' }));
+      fireEvent.change(within(history).getByLabelText('Retry time'), {
+        target: { value: '2099-11-02T09:30' },
+      });
+      fireEvent.click(within(history).getByRole('button', { name: 'Retry failed (120)' }));
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2100-01-01'));
+      onTestFinished(() => clock.mockRestore());
+      clickInDialog('Schedule retry');
+
+      expect(await within(dialog()).findByText(/This time has passed/)).toBeInTheDocument();
+      expect(retryFailedBroadcast).not.toHaveBeenCalled();
     });
 
     it('keeps a refused retry in its confirmation', async () => {
