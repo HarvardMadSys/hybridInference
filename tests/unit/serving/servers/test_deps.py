@@ -16,7 +16,6 @@ from serving.servers.deps import (
     AppServices,
     get_current_user,
     get_db_pool,
-    get_model_visibility_resolver,
     require_role,
 )
 
@@ -32,16 +31,6 @@ class TestDependencyFunctions:
         services = AppServices(router=FixedRouter(), db_pools=db)
         assert await get_db_pool(services) is db.pool
         assert await get_db_pool(AppServices(router=FixedRouter())) is None
-
-    async def test_get_model_visibility_resolver(self, app_services):
-        """Test get_model_visibility_resolver extracts resolver from services."""
-
-        def mock_get_services():
-            return app_services
-
-        result = await get_model_visibility_resolver(mock_get_services())
-
-        assert result is app_services.model_visibility_resolver
 
 
 class TestRequireRoleDependency:

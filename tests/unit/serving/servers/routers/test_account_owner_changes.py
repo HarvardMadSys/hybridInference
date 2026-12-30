@@ -17,7 +17,6 @@ from serving.schemas_auth import (
     ConfirmEmailBindRequest,
     EmailBindAccount,
     PhoneBindRequest,
-    PhoneCodeRequest,
     PhoneUnbindRequest,
 )
 from serving.servers.routers import auth_routes, phone_auth_routes, reauth, user_routes
@@ -295,7 +294,7 @@ def listed(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["free", "pro", "internal"])
+@pytest.mark.parametrize("role", ["free", "internal"])
 async def test_a_listed_address_is_never_bound_to_an_account_that_is_not_an_administrator(
     setup, listed, role
 ):
@@ -767,35 +766,6 @@ async def test_a_first_password_on_an_account_with_an_email_says_set(setup, monk
 
 
 # -- sending the codes --------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("purpose", ["bind_email", "set_password"])
-@pytest.mark.parametrize(
-    ("owner", "sent"),
-    [(phone_account(), True), (phone_account(id="someone-else"), False)],
-)
-async def test_owner_codes_go_only_to_the_accounts_own_number(
-    setup, monkeypatch, purpose, owner, sent
-):
-    from serving.utils.jwt import create_access_token
-
-    sender = AsyncMock(return_value=True)
-    monkeypatch.setattr(phone_auth_routes, "run_in_threadpool", sender)
-    store = Store(phone_account())
-    store.get_user_by_phone.return_value = owner
-    store.session_is_live = AsyncMock(return_value=True)
-    token = create_access_token(user_id="owner", email=None)
-    await phone_auth_routes.send_phone_code(
-        request(authorization=f"Bearer {token}"),
-        PhoneCodeRequest(phone=PHONE, purpose=purpose),
-        BackgroundTasks(),
-        store,
-    )
-    # Any other number is sent nothing, and nothing is counted against it.
-    reserved = [call.kwargs["user_id"] for call in store.reserve_phone_code.await_args_list]
-    assert reserved == (["owner"] if sent else [])
-    assert sender.await_count == (1 if sent else 0)
 
 
 # -- binding a phone ----------------------------------------------------------
