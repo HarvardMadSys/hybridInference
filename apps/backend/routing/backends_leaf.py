@@ -45,7 +45,7 @@ class _SendCheck:
     the attempt ends.
     """
 
-    __slots__ = ("_leaf", "_messages", "_outer", "_params")
+    __slots__ = ("_guard", "_leaf", "_messages", "_outer", "_params")
 
     def __init__(
         self,
@@ -53,6 +53,7 @@ class _SendCheck:
         messages: list[dict[str, Any]],
         params: Mapping[str, Any],
     ) -> None:
+        self._guard = attempt_context.get_dispatch_guard()
         self._leaf: LeafBackend | None = leaf
         self._messages = messages
         self._params = params
@@ -61,6 +62,8 @@ class _SendCheck:
     def __call__(self, adapter: Any, selected_api_key: str | None = None) -> None:
         if self._leaf is None:
             raise RuntimeError("the attempt has ended, so its sends cannot be checked")
+        if callable(self._guard):
+            self._guard()
         if callable(self._outer):
             self._outer(adapter, selected_api_key)
         self._leaf._check_dispatch(
@@ -73,14 +76,19 @@ class _SendCheck:
 
     def end(self) -> None:
         """Let the prompt go, and refuse any later send."""
-        self._leaf, self._messages, self._params, self._outer = None, [], {}, None
+        self._guard, self._leaf, self._messages, self._params, self._outer = (
+            None,
+            None,
+            [],
+            {},
+            None,
+        )
 
 
 class _GuardedStreamIterator:
     """Thin async-iterator wrapper enforcing dispatch checks on first pull without an extra generator frame."""
 
     __slots__ = (
-        "_attempt_validator",
         "_inner",
         "_leaf",
         "_messages",
@@ -100,12 +108,10 @@ class _GuardedStreamIterator:
         self._params = params
         self._inner: Any = None
         self._started = False
-        self._attempt_validator = attempt_context.get_attempt_state().attempt_validator
         self._validator = _SendCheck(leaf, messages, params)
 
     def _end(self) -> None:
         """Drop retained prompt and validator references once the stream ends or aborts."""
-        self._attempt_validator = None
         self._messages = []
         self._params = {}
         self._validator.end()
@@ -116,14 +122,14 @@ class _GuardedStreamIterator:
     async def __anext__(self) -> Any:
         if not self._started:
             try:
-                if attempt_context.get_attempt_state().attempt_validator is None and callable(
-                    self._attempt_validator
+                if attempt_context.get_dispatch_guard() is None and callable(
+                    self._validator._guard
                 ):
-                    self._attempt_validator(self._leaf._adapter)
+                    self._validator._guard()
                 self._leaf._check_dispatch(self._messages, self._params)
-                with attempt_context.push_attempt_state(
-                    attempt_validator=None,
-                    send_validator=self._validator,
+                with (
+                    attempt_context.clear_dispatch_guard(),
+                    attempt_context.push_attempt_state(send_validator=self._validator),
                 ):
                     self._inner = self._leaf._adapter.stream_chat_completion(
                         self._messages, **self._params
@@ -133,9 +139,9 @@ class _GuardedStreamIterator:
                 self._end()
                 raise
         try:
-            with attempt_context.push_attempt_state(
-                attempt_validator=None,
-                send_validator=self._validator,
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=self._validator),
             ):
                 return await self._inner.__anext__()
         except BaseException:
@@ -309,7 +315,7 @@ class LeafBackend:
     ) -> None:
         target = self._adapter if adapter is None else adapter
         if not at_send_time:
-            attempt_context.validate_attempt_dispatch(target)
+            attempt_context.check_dispatch_guard()
         if self._dispatch_gate is not None:
             kwargs: dict[str, Any] = {
                 "model_id": self._model_id,
@@ -332,21 +338,17 @@ class LeafBackend:
     ) -> dict[str, Any]:
         """Run the bound adapter and return its response unchanged."""
         self._check_dispatch(messages, params)
-        state = attempt_context.get_attempt_state()
         if (
             self._dispatch_gate is None
-            and state.send_validator is None
-            and state.attempt_validator is None
+            and attempt_context.get_attempt_state().send_validator is None
+            and attempt_context.get_dispatch_guard() is None
         ):
             return await self._adapter.chat_completion(messages, **params)
-        if self._dispatch_gate is None and state.send_validator is None:
-            with attempt_context.push_attempt_state(attempt_validator=None):
-                return await self._adapter.chat_completion(messages, **params)
         validator = _SendCheck(self, messages, params)
         try:
-            with attempt_context.push_attempt_state(
-                attempt_validator=None,
-                send_validator=validator,
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=validator),
             ):
                 return await self._adapter.chat_completion(messages, **params)
         finally:
@@ -363,11 +365,10 @@ class LeafBackend:
         a frame between the caller and the upstream stream, which changes when the
         connection is opened and closed and can swallow a cancellation.
         """
-        state = attempt_context.get_attempt_state()
         if (
             self._dispatch_gate is None
-            and state.attempt_validator is None
-            and state.send_validator is None
+            and attempt_context.get_attempt_state().send_validator is None
+            and attempt_context.get_dispatch_guard() is None
         ):
             return self._adapter.stream_chat_completion(messages, **params)
         self._check_dispatch(messages, params)

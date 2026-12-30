@@ -71,15 +71,21 @@ solely on `experiments_enabled` in `site_settings`.
      `PATCH /admin/experiments/settings`).
   2. Wait for `experiments_enabled: false` to propagate across every gateway
      replica (runtime settings refresh takes up to about ten seconds, plus the
-     one-second watch loop) and verify per-worker disablement and drain
+     one-second watch loop) and verify per-worker confirmation and drain
      directly on **every** replica rather than relying on stored database
      state (`settings.enabled` and `experiments[*].active` reflect the
-     database, not whether a given worker has refreshed its local cache). On
-     each replica, query either:
+     database, not whether a given worker has refreshed its local cache). Note
+     that `enabled: false` and `watching: false` alone can also occur during a
+     60-second stale fail-closed outage while a worker's local cache still
+     holds `experiments_enabled: true`, so they do **not** prove the worker
+     received `experiments_enabled: false`. On each replica, query either:
 
      - `GET /admin/experiments` directly against that replica, confirming
        `settings.enabled: false`, no active experiments, and the answering
        worker's live `worker` block reports `worker.runner_configured == true`,
+       `worker.site_config_valid == true`, `worker.site_config_fresh == true`,
+       `worker.settings_fresh == true`, `worker.snapshot_fresh == true`,
+       `worker.kill_switch_loaded == true`, `worker.kill_switch_off == true`,
        `worker.enabled == false`, `worker.watching == false`,
        `worker.running == 0`, `worker.unwritten == 0`, and
        `worker.finished == true`, while verifying every expected replica's
@@ -87,17 +93,27 @@ solely on `experiments_enabled` in `site_settings`.
        inventory or `GET /admin/config/live`); or
      - `GET /internal/handoff` directly against that replica when
        `HANDOFF_TOKEN` (at least 32 characters; the endpoint returns `404`
-       without it) is configured, confirming `experiments.enabled == false`,
+       without it) is configured, confirming
+       `experiments.runner_configured == true`,
+       `experiments.site_config_valid == true`,
+       `experiments.site_config_fresh == true`,
+       `experiments.settings_fresh == true`,
+       `experiments.snapshot_fresh == true`,
+       `experiments.kill_switch_loaded == true`,
+       `experiments.kill_switch_off == true`, `experiments.enabled == false`,
        `experiments.watching == false`, `experiments.running == 0`,
        `experiments.unwritten == 0`, and `experiments.finished == true`.
 
-     If per-worker status is unavailable or unconfirmed (for example `worker`
-     is missing, `worker.runner_configured` is `false`, multiple workers
-     share one port without confirming every live `instance_id`, a replica is
-     unreachable, or database refreshes are failing), or any worker still
-     reports `watching: true`, `enabled: true`, `running > 0`, or
-     `unwritten > 0`, **pause the rollback** until every live worker is
-     confirmed quiesced.
+     If any required field above is missing, `false`, stale, invalid, or
+     unconfigured (for example `worker` is missing, `runner_configured`,
+     `site_config_valid`, `site_config_fresh`, `settings_fresh`,
+     `snapshot_fresh`, `kill_switch_loaded`, or `kill_switch_off` is `false`,
+     multiple workers share one port without confirming every live
+     `instance_id`, a replica is unreachable, or database refreshes are
+     failing), or any worker still reports `watching: true`, `enabled: true`,
+     `running > 0`, `unwritten > 0`, or `finished: false`, **pause the
+     rollback** until every live worker is confirmed quiesced with fresh
+     configuration and a loaded local `experiments_enabled: false`.
   3. Remove `features.experiments` completely from `SITE_CONFIGURATION`
      (toggling the **Experiments** switch off under **Admin → Settings →
      General → Site & features** omits the key; confirm in the **JSON** view
@@ -547,7 +563,7 @@ Every endpoint is behind admin authentication, under `/admin/experiments`:
 
 | Endpoint | Purpose |
 |---|---|
-| `GET` | Every experiment, whether it runs now according to stored settings (`active`, `inactive_reason`), its warnings, its spend today, whether this process applied the stored version (`applied_here`), and the writes of its shadows the isolation guards stopped in this process (`isolation_breaches`); the stored global settings (`settings`); the answering worker's live runtime status (`worker`, including `instance`, `runner_configured`, `site_config_fresh`, `settings_fresh`, `feature_enabled`, `enabled`, `watching`, `draining`, `running`, `in_flight`, `pending_pairs`, `unwritten`, `finished`); unreadable rows |
+| `GET` | Every experiment, whether it runs now according to stored settings (`active`, `inactive_reason`), its warnings, its spend today, whether this process applied the stored version (`applied_here`), and the writes of its shadows the isolation guards stopped in this process (`isolation_breaches`); the stored global settings (`settings`); the answering worker's live runtime status (`worker`, including `instance`, `runner_configured`, `site_config_valid`, `site_config_fresh`, `settings_fresh`, `snapshot_fresh`, `kill_switch_loaded`, `kill_switch_off`, `feature_enabled`, `enabled`, `watching`, `draining`, `running`, `in_flight`, `pending_pairs`, `unwritten`, `finished`); unreadable rows |
 | `GET` / `PATCH .../settings` | The three global settings; a `PATCH` returns `409` if a setting it changes was changed since it was read |
 | `GET` / `PUT .../{experiment_id}` | Read, create or replace an experiment |
 | `POST .../{experiment_id}/stop` | Stop an experiment |

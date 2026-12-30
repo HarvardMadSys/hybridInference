@@ -67,7 +67,7 @@ from serving.experiments.context import (
     shadow_context,
     shadow_priority,
 )
-from serving.experiments.feature import feature_enabled, site_config_stale
+from serving.experiments.feature import feature_enabled, site_config_stale, site_config_valid
 from serving.experiments.filters import (
     DEFAULT_ROLE,
     RequestFeatures,
@@ -255,6 +255,16 @@ class ExperimentRunner:
 
     # -- settings ---------------------------------------------------------------
 
+    def _kill_switch_cached(self) -> tuple[bool, bool | None]:
+        """Return ``(loaded, value)`` for this worker's cached ``experiments_enabled`` switch."""
+        get_cached = getattr(self._settings, "get_cached", None)
+        if not callable(get_cached):
+            return False, None
+        found, value = get_cached(EXPERIMENTS_ENABLED_KEY)
+        if found and isinstance(value, bool):
+            return True, value
+        return False, None
+
     def _settings_stale(self) -> bool:
         """Whether ``runtime_settings`` has gone stale past :data:`STALE_AFTER_SECONDS`."""
         seconds_since_refresh = getattr(self._settings, "seconds_since_refresh", None)
@@ -264,8 +274,18 @@ class ExperimentRunner:
         return age is not None and age > STALE_AFTER_SECONDS
 
     def settings_fresh(self) -> bool:
-        """Whether this worker's runtime settings cache is fresh (not stale)."""
-        return not self._settings_stale()
+        """Whether this worker's runtime settings cache has a fresh confirmed refresh."""
+        if self._settings is None:
+            return False
+        seconds_since_refresh = getattr(self._settings, "seconds_since_refresh", None)
+        if not callable(seconds_since_refresh):
+            return True
+        age = seconds_since_refresh()
+        return (
+            isinstance(age, int | float)
+            and not isinstance(age, bool)
+            and age <= STALE_AFTER_SECONDS
+        )
 
     def _config_stale(self) -> bool:
         """Whether site configuration or runtime settings have gone stale."""
@@ -281,11 +301,8 @@ class ExperimentRunner:
         """
         if self._config_stale() or not feature_enabled():
             return False
-        get_cached = getattr(self._settings, "get_cached", None)
-        if not callable(get_cached):
-            return False
-        found, value = get_cached(EXPERIMENTS_ENABLED_KEY)
-        return bool(found) and value is True
+        loaded, value = self._kill_switch_cached()
+        return loaded and value is True
 
     def _stop_reason(self, experiment_id: str, *, now: datetime | None = None) -> str | None:
         """Why *experiment_id* must not run a shadow now, or ``None`` while it may."""
@@ -1019,12 +1036,21 @@ class ExperimentRunner:
 
         Samples still waiting for their user's arm do not hold a handoff up:
         once no request is in flight none will come, and they are written when
-        the process stops. Also exposes this worker's live opt-in, kill-switch
-        and watching state so operators can verify per-replica rollback drain.
+        the process stops. Also exposes this worker's live opt-in, config
+        validity/freshness, local kill-switch confirmation, and watching state
+        so operators can verify per-replica rollback drain.
         """
         running = len(self._shadows)
         unwritten = self._writer.unwritten
+        loaded, cached_enabled = self._kill_switch_cached()
         return {
+            "runner_configured": True,
+            "site_config_valid": site_config_valid(),
+            "site_config_fresh": not site_config_stale(),
+            "settings_fresh": self.settings_fresh(),
+            "snapshot_fresh": self._resolver.ready(),
+            "kill_switch_loaded": loaded,
+            "kill_switch_off": loaded and cached_enabled is False,
             "feature_enabled": feature_enabled(),
             "enabled": self._enabled(),
             "watching": self.watching(),
@@ -1039,10 +1065,20 @@ class ExperimentRunner:
     def status(self) -> dict[str, Any]:
         """This process's experiments as they stand, for diagnostics."""
         report = self.handoff_report()
+        top_level = (
+            "runner_configured",
+            "site_config_valid",
+            "site_config_fresh",
+            "settings_fresh",
+            "snapshot_fresh",
+            "kill_switch_loaded",
+            "kill_switch_off",
+            "feature_enabled",
+            "enabled",
+            "watching",
+        )
         return {
-            "feature_enabled": report["feature_enabled"],
-            "enabled": report["enabled"],
-            "watching": report["watching"],
+            **{k: report[k] for k in top_level},
             "draining": self._draining,
             "in_flight": self._in_flight.total,
             "backing_off": self._backoff.backing_off(),
@@ -1050,11 +1086,7 @@ class ExperimentRunner:
                 None if self._inventory is None else round(time.monotonic() - self._inventory_at, 3)
             ),
             "counts": dict(self.counts),
-            **{
-                f"handoff_{k}": v
-                for k, v in report.items()
-                if k not in {"feature_enabled", "enabled", "watching"}
-            },
+            **{f"handoff_{k}": v for k, v in report.items() if k not in top_level},
         }
 
     # -- background loops --------------------------------------------------------------

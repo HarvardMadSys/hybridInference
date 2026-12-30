@@ -32,6 +32,17 @@ DISABLED_DETAIL = "Experiments are not enabled on this deployment."
 _MISSING = object()
 
 
+def site_config_valid() -> bool:
+    """Whether ``SITE_CONFIGURATION`` is currently valid in this process."""
+    if app_config.validation_problem("SITE_CONFIGURATION"):
+        return False
+    try:
+        get_active_distribution_config()
+    except DistributionConfigError:
+        return False
+    return True
+
+
 def site_config_stale() -> bool:
     """Whether ``app_config`` is attached to a database and has gone stale.
 
@@ -73,13 +84,16 @@ def require_feature_enabled() -> None:
 
 
 def worker_quiesced_for_rollback(status_or_report: Mapping[str, Any] | Any) -> bool:
-    """Whether one worker's live status proves it is disabled and drained for rollback.
+    """Whether one worker's live status proves it confirmed kill-switch off and drained.
 
     Accepts either the ``worker`` object from ``GET /admin/experiments`` or the
     ``experiments`` block from ``GET /internal/handoff`` (mapping or model).
-    Fails closed (``False``) when status is absent, incomplete, reports an
-    unconfigured runner, is still enabled or watching, or still has running
-    shadows or unwritten result rows.
+    Fails closed (``False``) when status is absent, incomplete (any required
+    field missing), reports an unconfigured runner, has invalid or stale site
+    configuration, stale or unrefreshed runtime settings, a stale experiment
+    snapshot, has not loaded a local ``experiments_enabled: false`` value, is
+    still enabled or watching, or still has running shadows or unwritten result
+    rows.
     """
     if status_or_report is None:
         return False
@@ -92,22 +106,23 @@ def worker_quiesced_for_rollback(status_or_report: Mapping[str, Any] | Any) -> b
         def _field(name: str) -> Any:
             return getattr(status_or_report, name, _MISSING)
 
-    runner_configured = _field("runner_configured")
-    if runner_configured is not _MISSING and runner_configured is not True:
-        return False
-    enabled = _field("enabled")
-    watching = _field("watching")
     running = _field("running")
     unwritten = _field("unwritten")
-    finished = _field("finished")
     return (
-        enabled is False
-        and watching is False
+        _field("runner_configured") is True
+        and _field("site_config_valid") is True
+        and _field("site_config_fresh") is True
+        and _field("settings_fresh") is True
+        and _field("snapshot_fresh") is True
+        and _field("kill_switch_loaded") is True
+        and _field("kill_switch_off") is True
+        and _field("enabled") is False
+        and _field("watching") is False
         and isinstance(running, int)
         and not isinstance(running, bool)
         and running == 0
         and isinstance(unwritten, int)
         and not isinstance(unwritten, bool)
         and unwritten == 0
-        and finished is True
+        and _field("finished") is True
     )

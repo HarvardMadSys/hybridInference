@@ -3172,8 +3172,12 @@ class ExperimentWorkerStatus(BaseModel):
 
     instance: str
     runner_configured: bool
+    site_config_valid: bool
     site_config_fresh: bool
     settings_fresh: bool
+    snapshot_fresh: bool
+    kill_switch_loaded: bool
+    kill_switch_off: bool
     feature_enabled: bool
     enabled: bool
     watching: bool

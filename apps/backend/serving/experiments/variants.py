@@ -878,36 +878,13 @@ class EngineDispatch:
             self._aborted = True
             raise
 
-    def _validate_attempt(self, _adapter: Any = None) -> None:
-        self._check_before_dispatch()
-
-    def _validate_send(self, _adapter: Any = None, _api_key: str | None = None) -> None:
-        self._check_before_dispatch()
-
     @contextlib.contextmanager
     def _guard_attempts(self) -> Iterator[None]:
-        """Install pre-attempt and send-time guards around router and leaf dispatches."""
+        """Install the pre-dispatch guard in its own ContextVar without touching router state."""
         if self._before_dispatch is None:
             yield
             return
-        state = attempt_context.get_attempt_state()
-        outer_attempt = state.attempt_validator
-        outer_send = state.send_validator
-
-        def _attempt_validator(adapter: Any) -> None:
-            self._validate_attempt(adapter)
-            if callable(outer_attempt):
-                outer_attempt(adapter)
-
-        def _send_validator(adapter: Any, api_key: str | None = None) -> None:
-            self._validate_send(adapter, api_key)
-            if callable(outer_send):
-                outer_send(adapter, api_key)
-
-        with attempt_context.push_attempt_state(
-            attempt_validator=_attempt_validator,
-            send_validator=_send_validator,
-        ):
+        with attempt_context.push_dispatch_guard(self._check_before_dispatch):
             yield
 
     # -- the router protocol the replay calls -----------------------------------
@@ -1235,22 +1212,25 @@ class ShadowHealth:
 class _MessagesSendCheck:
     """Endable send-time guard for Messages shadows so pooled connections retain no closures."""
 
-    __slots__ = ("_before_dispatch", "_outer")
+    __slots__ = ("_before_dispatch", "_outer", "_outer_guard")
 
     def __init__(self, before_dispatch: Callable[[], None]) -> None:
         self._before_dispatch: Callable[[], None] | None = before_dispatch
+        self._outer_guard = attempt_context.get_dispatch_guard()
         self._outer = attempt_context.get_attempt_state().send_validator
 
     def __call__(self, adapter: Any, api_key: str | None = None) -> None:
         if self._before_dispatch is None:
             raise RuntimeError("the attempt has ended, so its sends cannot be checked")
         self._before_dispatch()
+        if callable(self._outer_guard):
+            self._outer_guard()
         if callable(self._outer):
             self._outer(adapter, api_key)
 
     def end(self) -> None:
         """Drop guard and outer validator references once the Messages attempt ends."""
-        self._before_dispatch, self._outer = None, None
+        self._before_dispatch, self._outer_guard, self._outer = None, None, None
 
 
 class _GuardedMessagesAdapter:
@@ -1268,11 +1248,12 @@ class _GuardedMessagesAdapter:
     async def messages(self, *args: Any, **kwargs: Any) -> Any:
         """Invoke the pre-dispatch guard, then forward the non-streaming Messages call."""
         self._before_dispatch()
+        attempt_context.check_dispatch_guard()
         check = _MessagesSendCheck(self._before_dispatch)
         try:
-            with attempt_context.push_attempt_state(
-                attempt_validator=None,
-                send_validator=check,
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=check),
             ):
                 return await self._adapter.messages(*args, **kwargs)
         finally:
@@ -1281,22 +1262,24 @@ class _GuardedMessagesAdapter:
     def stream_messages(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         """Invoke the pre-dispatch guard, then open the streaming Messages call when iterated."""
         self._before_dispatch()
+        attempt_context.check_dispatch_guard()
         return self._stream(*args, **kwargs)
 
     async def _stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         self._before_dispatch()
+        attempt_context.check_dispatch_guard()
         check = _MessagesSendCheck(self._before_dispatch)
         stream: Any = None
         try:
-            with attempt_context.push_attempt_state(
-                attempt_validator=None,
-                send_validator=check,
+            with (
+                attempt_context.clear_dispatch_guard(),
+                attempt_context.push_attempt_state(send_validator=check),
             ):
                 stream = aiter(self._adapter.stream_messages(*args, **kwargs))
             while True:
-                with attempt_context.push_attempt_state(
-                    attempt_validator=None,
-                    send_validator=check,
+                with (
+                    attempt_context.clear_dispatch_guard(),
+                    attempt_context.push_attempt_state(send_validator=check),
                 ):
                     try:
                         chunk = await anext(stream)

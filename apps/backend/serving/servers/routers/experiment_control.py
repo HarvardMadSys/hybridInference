@@ -65,7 +65,6 @@ from serving.config.experiments import (
     RESERVED_EXPERIMENT_IDS,
     RETENTION_DAYS_KEY,
     SHARED_CAPACITY_MAX_IN_FLIGHT,
-    STALE_AFTER_SECONDS,
     TIMEOUT_RANGE,
     EngineTarget,
     EngineVariant,
@@ -87,11 +86,11 @@ from serving.config.experiments import (
     validate_for_save,
     widens,
 )
-from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
+from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 from serving.config.settings import get_settings
 from serving.exceptions import scrub_error_for_user
 from serving.experiments import isolation
-from serving.experiments.feature import feature_enabled, site_config_stale
+from serving.experiments.feature import feature_enabled, site_config_stale, site_config_valid
 from serving.experiments.variants import VariantCheck, check_variant, load_inventory
 from serving.routing_runtime.view import (
     resolve_active_live_routing_table,
@@ -576,21 +575,18 @@ async def describe(services: Any, op_store: Any, experiment: Experiment) -> Expe
 def worker_status(services: Any) -> ExperimentWorkerStatus:
     """Live experiments runtime state of the single gateway worker answering this request."""
     runner = getattr(services, "experiment_runner", None)
+    site_valid = site_config_valid()
     site_fresh = not site_config_stale()
     if runner is None:
-        rt = getattr(services, "runtime_settings", None)
-        if rt is None:
-            rt = get_runtime_settings()
-        seconds_since_refresh = getattr(rt, "seconds_since_refresh", None)
-        age = seconds_since_refresh() if callable(seconds_since_refresh) else None
-        settings_fresh = not (
-            isinstance(age, int | float) and not isinstance(age, bool) and age > STALE_AFTER_SECONDS
-        )
         return ExperimentWorkerStatus(
             instance=restart.INSTANCE_ID,
             runner_configured=False,
+            site_config_valid=site_valid,
             site_config_fresh=site_fresh,
-            settings_fresh=settings_fresh,
+            settings_fresh=False,
+            snapshot_fresh=False,
+            kill_switch_loaded=False,
+            kill_switch_off=False,
             feature_enabled=feature_enabled(),
             enabled=False,
             watching=False,
@@ -603,17 +599,30 @@ def worker_status(services: Any) -> ExperimentWorkerStatus:
         )
     report = runner.handoff_report()
     status = runner.status()
-    settings_fresh_fn = getattr(runner, "settings_fresh", None)
-    if callable(settings_fresh_fn):
-        settings_fresh = bool(settings_fresh_fn())
+    if "settings_fresh" in report:
+        settings_fresh = bool(report["settings_fresh"])
     else:
-        settings_stale_fn = getattr(runner, "_settings_stale", None)
-        settings_fresh = not bool(settings_stale_fn()) if callable(settings_stale_fn) else True
+        settings_fresh_fn = getattr(runner, "settings_fresh", None)
+        if callable(settings_fresh_fn):
+            settings_fresh = bool(settings_fresh_fn())
+        else:
+            settings_stale_fn = getattr(runner, "_settings_stale", None)
+            settings_fresh = not bool(settings_stale_fn()) if callable(settings_stale_fn) else False
+    if "snapshot_fresh" in report:
+        snapshot_fresh = bool(report["snapshot_fresh"])
+    else:
+        resolver = getattr(services, "experiment_resolver", None)
+        ready = getattr(resolver, "ready", None)
+        snapshot_fresh = bool(ready()) if callable(ready) else False
     return ExperimentWorkerStatus(
         instance=restart.INSTANCE_ID,
-        runner_configured=True,
-        site_config_fresh=site_fresh,
+        runner_configured=bool(report.get("runner_configured", True)),
+        site_config_valid=bool(report.get("site_config_valid", site_valid)),
+        site_config_fresh=bool(report.get("site_config_fresh", site_fresh)),
         settings_fresh=settings_fresh,
+        snapshot_fresh=snapshot_fresh,
+        kill_switch_loaded=bool(report.get("kill_switch_loaded", False)),
+        kill_switch_off=bool(report.get("kill_switch_off", False)),
         feature_enabled=bool(report.get("feature_enabled", feature_enabled())),
         enabled=bool(report.get("enabled", status.get("enabled", False))),
         watching=bool(report.get("watching", runner.watching())),

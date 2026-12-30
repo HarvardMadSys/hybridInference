@@ -54,6 +54,7 @@ from serving.experiments import (
     require_feature_enabled,
     runner as runner_module,
     site_config_stale,
+    site_config_valid,
     worker_quiesced_for_rollback,
 )
 from serving.experiments.research_policy import is_research_id
@@ -1765,7 +1766,7 @@ async def test_messages_target_key_rotation_retry_aborts_when_switch_turns_off(s
 
 @pytest.mark.parametrize("stream", [False, True])
 async def test_messages_target_pooled_connection_does_not_retain_guard_closure(stream):
-    """_GuardedMessagesAdapter masks attempt_validator and ends its send check on completion."""
+    """_GuardedMessagesAdapter clears dispatch guard and ends its send check on completion."""
     from serving.adapters import attempt_context
     from serving.experiments.variants import MessagesTarget, Route, ServingPlan
 
@@ -1799,36 +1800,34 @@ async def test_messages_target_pooled_connection_does_not_retain_guard_closure(s
 
     async def run() -> tuple[weakref.ref[_GuardSentinel], weakref.ref[_GuardSentinel]]:
         guard_sentinel = _GuardSentinel()
-        outer_attempt_sentinel = _GuardSentinel()
+        outer_guard_sentinel = _GuardSentinel()
 
         def _before_dispatch() -> None:
             _ = guard_sentinel
 
-        def _outer_attempt(_a: Any) -> None:
-            _ = outer_attempt_sentinel
+        def _outer_guard() -> None:
+            _ = outer_guard_sentinel
 
         target = MessagesTarget(
             ServingPlan(MODEL, CANDIDATE, route=route),
             experiment_id=EXPERIMENT_ID,
             before_dispatch=_before_dispatch,
         )
-        with attempt_context.push_attempt_state(attempt_validator=_outer_attempt):
+        with attempt_context.push_dispatch_guard(_outer_guard):
             if stream:
                 async for _ in target.adapter.stream_messages(body={}):
                     pass
             else:
                 await target.adapter.messages(body={})
-        return weakref.ref(guard_sentinel), weakref.ref(outer_attempt_sentinel)
+        return weakref.ref(guard_sentinel), weakref.ref(outer_guard_sentinel)
 
-    guard_ref, outer_attempt_ref = await run()
+    guard_ref, outer_guard_ref = await run()
     gc.collect()
 
     assert len(kept_contexts) == 1
     assert guard_ref() is None
-    assert outer_attempt_ref() is None
-    assert (
-        kept_contexts[0].run(lambda: attempt_context.get_attempt_state().attempt_validator) is None
-    )
+    assert outer_guard_ref() is None
+    assert kept_contexts[0].run(attempt_context.get_dispatch_guard) is None
     with pytest.raises(RuntimeError, match="the attempt has ended"):
         kept_contexts[0].run(req_ctx.validate_upstream_send, adapter, api_key="sk-msg")
 
@@ -1971,9 +1970,15 @@ async def test_review_rollback_signals_after_missed_refresh(monkeypatch):
 
 
 def test_worker_quiesced_for_rollback_fail_closed_cases():
-    """worker_quiesced_for_rollback fails closed for missing, unconfigured, or active workers."""
+    """worker_quiesced_for_rollback fails closed when any required field is missing, stale, or bad."""
     quiesced = {
         "runner_configured": True,
+        "site_config_valid": True,
+        "site_config_fresh": True,
+        "settings_fresh": True,
+        "snapshot_fresh": True,
+        "kill_switch_loaded": True,
+        "kill_switch_off": True,
         "enabled": False,
         "watching": False,
         "running": 0,
@@ -1986,8 +1991,12 @@ def test_worker_quiesced_for_rollback_fail_closed_cases():
             ExperimentWorkerStatus(
                 instance="inst-1",
                 runner_configured=True,
+                site_config_valid=True,
                 site_config_fresh=True,
                 settings_fresh=True,
+                snapshot_fresh=True,
+                kill_switch_loaded=True,
+                kill_switch_off=True,
                 feature_enabled=True,
                 enabled=False,
                 watching=False,
@@ -1998,13 +2007,20 @@ def test_worker_quiesced_for_rollback_fail_closed_cases():
         )
         is True
     )
-    # Handoff reports omit runner_configured; they pass only when disabled, not watching, and drained.
-    handoff_quiesced = {k: v for k, v in quiesced.items() if k != "runner_configured"}
-    assert worker_quiesced_for_rollback(handoff_quiesced) is True
+    # Dropping any single required key must fail closed (no missing-key pass-through).
+    for key in quiesced:
+        without = {k: v for k, v in quiesced.items() if k != key}
+        assert worker_quiesced_for_rollback(without) is False, f"expected False without {key}"
 
     assert worker_quiesced_for_rollback(None) is False
     assert worker_quiesced_for_rollback({}) is False
     assert worker_quiesced_for_rollback({**quiesced, "runner_configured": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "site_config_valid": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "site_config_fresh": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "settings_fresh": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "snapshot_fresh": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "kill_switch_loaded": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "kill_switch_off": False}) is False
     assert worker_quiesced_for_rollback({**quiesced, "enabled": True}) is False
     assert worker_quiesced_for_rollback({**quiesced, "watching": True}) is False
     assert worker_quiesced_for_rollback({**quiesced, "running": 1}) is False
@@ -2042,5 +2058,435 @@ async def test_list_experiments_hides_worker_diagnostics_on_filtered_research_pr
         unconfigured = experiment_control.worker_status(gw.services)
         assert unconfigured.runner_configured is False
         assert worker_quiesced_for_rollback(unconfigured) is False
+    finally:
+        await gw.close()
+
+
+@pytest.mark.parametrize("guarded", ["control", "guard", "gateway_free", "gateway_busy"])
+async def test_review_router_stream_keeps_engine_slot(guarded, monkeypatch):
+    """An enabled experiment should retain the same attempt controls across _routing."""
+    from routing.offload import OffloadPolicy
+    from routing.routers import FixedRouter
+    from serving.adapters import attempt_context
+    from serving.adapters.upstream_limiter import EngineHold, UpstreamConcurrencyLimiter
+    from serving.experiments.variants import EngineDispatch, ServingPlan
+
+    class Policies:
+        def get_offload_policy(self, model_id):
+            return OffloadPolicy("one", 3.0, engine_queue_limit=1)
+
+    limiter = UpstreamConcurrencyLimiter()
+    seen = []
+
+    class Probe(Upstream):
+        async def _wait(self, messages, params):
+            state = attempt_context.get_attempt_state()
+            slot = await limiter.acquire(
+                self.config.provider,
+                None,
+                base_url=self.config.base_url,
+                deployment_type="self_hosted",
+            )
+            try:
+                seen.append(
+                    (
+                        state.model,
+                        state.provider,
+                        state.dispatch_watch is not None,
+                        getattr(state.engine_hold, "limit", None),
+                        slot.held,
+                    )
+                )
+                await super()._wait(messages, params)
+            finally:
+                slot.release()
+
+    target = Probe(model_config("one", model="lab", deployment_type="self_hosted"), text="B")
+    router = FixedRouter(offload_policy_resolver=Policies())
+    if guarded.startswith("gateway"):
+        offer_experiments(monkeypatch)
+        occupied = None
+        if guarded == "gateway_busy":
+            with attempt_context.push_attempt_state(engine_hold=EngineHold(1)):
+                occupied = await limiter.acquire(
+                    target.config.provider,
+                    None,
+                    base_url=target.config.base_url,
+                    deployment_type="self_hosted",
+                )
+            assert occupied.held
+        exp = running_experiment(variant=engine_variant(mode="router", model="lab", route_id=None))
+        gw = await gateway(
+            experiments=(exp,),
+            extra_routes={"lab": [(target, 1.0)]},
+            roles={"lab": "admin"},
+            router=router,
+            user_ctx=CALLER,
+        )
+        try:
+            resp = await gw.post(body={"stream": True})
+            assert resp.status_code == 200
+            await gw.shadows_end()
+        finally:
+            if occupied is not None:
+                occupied.release()
+            await gw.close()
+        assert len(gw.prod.calls) == 1
+        if guarded == "gateway_busy":
+            [paired] = gw.store.merged().values()
+            print(
+                "BUSY_ENGINE",
+                len(target.calls),
+                "SHADOW",
+                paired.shadow.status,
+                paired.shadow.error_class,
+            )
+            # The only place remains occupied. Shadows cannot wait or skip the engine limit.
+            assert not target.calls
+            return
+    else:
+        router.register_route("lab", [(target, 1.0)], required_role="admin")
+        dispatch = EngineDispatch(
+            ServingPlan("lab", "router:lab", router=router),
+            experiment_id=EXPERIMENT_ID,
+            before_dispatch=(lambda: None) if guarded == "guard" else None,
+        )
+        output = [f async for f in dispatch.stream_chat_completion(MODEL, _CHAT["messages"])]
+        assert "_routing" in output[0]
+    assert len(target.calls) == 1
+    print("GUARDED", guarded, "ATTEMPT", seen)
+    assert seen == [("lab", target.config.provider, True, 1, True)]
+
+
+@pytest.mark.parametrize("early_close", [False, True])
+async def test_review_router_guard_is_removed_after_header(early_close):
+    """The dispatcher must not leave its callbacks in the caller's ContextVars."""
+    from routing.routers import FixedRouter
+    from serving.adapters import attempt_context
+    from serving.experiments.variants import EngineDispatch, ServingPlan
+
+    target = Upstream(model_config("one", model="lab"), text="B")
+    router = FixedRouter()
+    router.register_route("lab", [(target, 1.0)], required_role="admin")
+    dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=router),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=lambda: None,
+    )
+    before = attempt_context.raw_attempt_state()
+    stream = dispatch.stream_chat_completion(MODEL, _CHAT["messages"])
+    try:
+        assert "_routing" in await anext(stream)
+        if not early_close:
+            async for _ in stream:
+                pass
+    finally:
+        await stream.aclose()
+    after = attempt_context.raw_attempt_state()
+    print(
+        "EARLY_CLOSE",
+        early_close,
+        "SAME_CONTEXT",
+        after is before,
+        "HAS_VALIDATOR",
+        callable(getattr(after, "send_validator", None)),
+    )
+    assert after is before
+
+
+@pytest.mark.parametrize("case", ["12s", "61s", "unconfigured", "fresh_off"])
+async def test_review_rollback_requires_refresh_confirmation(monkeypatch, case):
+    """A stale or unavailable worker must not count as an acknowledgement of the DB change."""
+    from serving.servers import handoff
+
+    offer_experiments(monkeypatch)
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    gw = await gateway(_candidate(), experiments=(exp,), settings=rt)
+    try:
+        assert await store.compare_and_set_setting(
+            EXPERIMENTS_ENABLED_KEY, "True", "False", "bool", "admin-1"
+        )
+        if case == "fresh_off":
+            await rt.refresh()
+        elif case == "unconfigured":
+            gw.services.experiment_runner = None
+        else:
+            original = store.list_settings.side_effect
+            store.list_settings.side_effect = ConnectionError("worker missed refresh")
+            with pytest.raises(ConnectionError):
+                await rt.refresh()
+            store.list_settings.side_effect = original
+            rt._last_refresh_at = time.monotonic() - (12 if case == "12s" else 61)
+        gw.runner.watch_once()
+        async with _review_admin(gw, store, rt) as admin:
+            response = await admin.get("/admin/experiments")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["settings"]["enabled"] is False
+        worker = body["worker"]
+        report = handoff.status(gw.services)["experiments"]
+        accepted = (worker_quiesced_for_rollback(worker), worker_quiesced_for_rollback(report))
+        print(
+            "CASE",
+            case,
+            "CACHE",
+            rt.get_cached(EXPERIMENTS_ENABLED_KEY),
+            "FRESH",
+            worker["settings_fresh"],
+            "ENABLED",
+            worker["enabled"],
+            "CONFIGURED",
+            worker["runner_configured"],
+            "ACCEPTED",
+            accepted,
+        )
+        expected = case == "fresh_off"
+        assert accepted == (expected, expected)
+    finally:
+        gw.services.experiment_runner = gw.runner
+        await gw.close()
+
+
+@pytest.mark.parametrize("mode", ["router", "route"])
+@pytest.mark.parametrize("outcome", ["normal", "error", "cancel", "early_close"])
+async def test_stream_restores_non_none_outer_attempt_state_and_dispatch_guard(mode, outcome):
+    """Both router and route streams restore non-None outer attempt state and dispatch guard."""
+    from routing.routers import FixedRouter
+    from serving.adapters import attempt_context
+    from serving.experiments.variants import EngineDispatch, Route, ServingPlan
+
+    class _ModeUpstream(Upstream):
+        async def _wait(self, messages, params):
+            if outcome == "error":
+                raise ConnectionError("upstream boom")
+            if outcome == "cancel":
+                raise asyncio.CancelledError("caller cancelled")
+            await super()._wait(messages, params)
+
+    target = _ModeUpstream(model_config("one", model="lab"), text="B")
+    if mode == "router":
+        router = FixedRouter()
+        router.register_route("lab", [(target, 1.0)], required_role="admin")
+        plan = ServingPlan("lab", "router:lab", router=router)
+    else:
+        route = Route(
+            model_id="lab",
+            route_id="lab:one",
+            endpoint_id="lab:one",
+            adapter=target,
+            weight=0.0,
+            exclusion=None,
+        )
+        plan = ServingPlan("lab", "lab:one", route=route)
+
+    dispatch = EngineDispatch(
+        plan,
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=lambda: None,
+    )
+    outer_guard_calls = 0
+
+    def _outer_guard() -> None:
+        nonlocal outer_guard_calls
+        outer_guard_calls += 1
+
+    with (
+        attempt_context.push_attempt_state(model="outer-m", provider="outer-p", priority=7),
+        attempt_context.push_dispatch_guard(_outer_guard),
+    ):
+        before_state = attempt_context.raw_attempt_state()
+        before_guard = attempt_context.get_dispatch_guard()
+        assert before_state is not None
+        assert before_guard is _outer_guard
+
+        stream = dispatch.stream_chat_completion(MODEL, _CHAT["messages"])
+        try:
+            first = await anext(stream)
+            assert "_routing" in first
+            if outcome == "normal":
+                chunks = [c async for c in stream]
+                assert chunks
+            elif outcome == "error":
+                with pytest.raises(Exception, match="upstream boom"):
+                    async for _ in stream:
+                        pass
+            elif outcome == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    async for _ in stream:
+                        pass
+        finally:
+            await stream.aclose()
+
+        assert attempt_context.raw_attempt_state() is before_state
+        assert attempt_context.get_dispatch_guard() is before_guard
+        assert outer_guard_calls >= (1 if mode == "router" or outcome != "early_close" else 0)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_router_fallback_stream_keeps_engine_slot(busy, monkeypatch):
+    """Streaming fallback retains engine_hold and attempt context on the backup endpoint."""
+    from routing.offload import OffloadPolicy
+    from routing.routers import FixedRouter
+    from serving.adapters import attempt_context
+    from serving.adapters.upstream_limiter import EngineHold, UpstreamConcurrencyLimiter
+
+    class Policies:
+        def get_offload_policy(self, model_id):
+            return OffloadPolicy("offload-none", 3.0, engine_queue_limit=1)
+
+    limiter = UpstreamConcurrencyLimiter()
+    attempts: list[str] = []
+    backup_seen: list[tuple[Any, ...]] = []
+
+    class FallbackProbe(Upstream):
+        async def _wait(self, messages, params):
+            attempts.append(self.config.endpoint_id)
+            if len(attempts) == 1:
+                raise ConnectionError("primary failed before first token")
+            state = attempt_context.get_attempt_state()
+            slot = await limiter.acquire(
+                self.config.provider,
+                None,
+                base_url=self.config.base_url,
+                deployment_type="self_hosted",
+            )
+            try:
+                backup_seen.append(
+                    (
+                        state.model,
+                        state.provider,
+                        state.dispatch_watch is not None,
+                        getattr(state.engine_hold, "limit", None),
+                        slot.held,
+                    )
+                )
+                await super()._wait(messages, params)
+            finally:
+                slot.release()
+
+    targets = [
+        FallbackProbe(model_config(name, model="lab", deployment_type="self_hosted"), text="B")
+        for name in ("one", "two")
+    ]
+    router = FixedRouter(offload_policy_resolver=Policies())
+    offer_experiments(monkeypatch)
+    occupied: list[Any] = []
+    if busy:
+        with attempt_context.push_attempt_state(engine_hold=EngineHold(1)):
+            for target in targets:
+                slot = await limiter.acquire(
+                    target.config.provider,
+                    None,
+                    base_url=target.config.base_url,
+                    deployment_type="self_hosted",
+                )
+                assert slot.held
+                occupied.append(slot)
+    exp = running_experiment(variant=engine_variant(mode="router", model="lab", route_id=None))
+    gw = await gateway(
+        experiments=(exp,),
+        extra_routes={"lab": [(target, 1.0) for target in targets]},
+        roles={"lab": "admin"},
+        router=router,
+        user_ctx=CALLER,
+    )
+    try:
+        resp = await gw.post(body={"stream": True})
+        assert resp.status_code == 200
+        await gw.shadows_end()
+    finally:
+        for slot in occupied:
+            slot.release()
+        await gw.close()
+
+    assert len(gw.prod.calls) == 1
+    assert len(attempts) >= 2
+    assert attempts[1] != attempts[0]
+    backup_target = next(t for t in targets if t.config.endpoint_id == attempts[1])
+    [paired] = gw.store.merged().values()
+    if busy:
+        assert not backup_target.calls
+        assert not backup_seen
+        assert paired.shadow.status != "ok"
+    else:
+        assert len(backup_target.calls) == 1
+        assert backup_seen == [("lab", backup_target.config.provider, True, 1, True)]
+        assert paired.shadow.status == "ok"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale_after_off",
+        "invalid_site_config",
+        "stale_site_config",
+        "stale_snapshot",
+        "never_refreshed_settings",
+    ],
+)
+async def test_rollback_rejects_stale_invalid_and_unrefreshed_worker_states(monkeypatch, case):
+    """Rollback confirmation fails closed on stale-after-off, invalid/stale config, stale snapshot, or unrefreshed settings."""
+    from serving.servers import handoff
+
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(True))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    if case != "never_refreshed_settings":
+        await rt.refresh()
+    gw = await gateway(_candidate(), experiments=(exp,), settings=rt)
+    try:
+        assert await store.compare_and_set_setting(
+            EXPERIMENTS_ENABLED_KEY, "True", "False", "bool", "admin-1"
+        )
+        if case != "never_refreshed_settings":
+            await rt.refresh()
+        if case == "stale_after_off":
+            rt._last_refresh_at = time.monotonic() - (STALE_AFTER_SECONDS + 1)
+        elif case == "invalid_site_config":
+            await config_store.write([row("SITE_CONFIGURATION", "{not valid json")])
+            await app_config.refresh()
+            assert site_config_valid() is False
+        elif case == "stale_site_config":
+            monkeypatch.setattr(app_config, "seconds_since_read", lambda: STALE_AFTER_SECONDS + 1)
+            assert site_config_stale() is True
+        elif case == "stale_snapshot":
+            monkeypatch.setattr(gw.runner._resolver, "ready", lambda: False)
+        elif case == "never_refreshed_settings":
+            assert rt.seconds_since_refresh() is None
+
+        gw.runner.watch_once()
+        worker = experiment_control.worker_status(gw.services)
+        report = handoff.status(gw.services)["experiments"]
+
+        if case == "stale_after_off":
+            assert worker.kill_switch_off is True
+            assert worker.settings_fresh is False
+            assert report["kill_switch_off"] is True
+            assert report["settings_fresh"] is False
+        elif case == "invalid_site_config":
+            assert worker.site_config_valid is False
+            assert report["site_config_valid"] is False
+        elif case == "stale_site_config":
+            assert worker.site_config_fresh is False
+            assert report["site_config_fresh"] is False
+        elif case == "stale_snapshot":
+            assert worker.snapshot_fresh is False
+            assert report["snapshot_fresh"] is False
+        elif case == "never_refreshed_settings":
+            assert worker.settings_fresh is False
+            assert worker.kill_switch_loaded is False
+            assert worker.kill_switch_off is False
+            assert report["settings_fresh"] is False
+            assert report["kill_switch_loaded"] is False
+            assert report["kill_switch_off"] is False
+
+        assert worker_quiesced_for_rollback(worker) is False
+        assert worker_quiesced_for_rollback(report) is False
     finally:
         await gw.close()

@@ -2975,8 +2975,12 @@ export interface ExperimentLimits {
 export interface ExperimentWorkerStatus {
   instance: string;
   runner_configured: boolean;
+  site_config_valid: boolean;
   site_config_fresh: boolean;
   settings_fresh: boolean;
+  snapshot_fresh: boolean;
+  kill_switch_loaded: boolean;
+  kill_switch_off: boolean;
   feature_enabled: boolean;
   enabled: boolean;
   watching: boolean;
