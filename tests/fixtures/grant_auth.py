@@ -31,8 +31,6 @@ def _signing_secret(monkeypatch):
 class FakeStore:
     """Just the four reads the grant path makes, and where a finished request's cost goes."""
 
-    atomic_cost_increments = True
-
     async def increment_user_costs(self, increments: list[Any]) -> None:
         self.written.extend(increments)
 

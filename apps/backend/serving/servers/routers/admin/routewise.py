@@ -462,23 +462,13 @@ async def update_model_routewise_setting_endpoint(
         resolver.set_override(canonical_model_id, key, value)
         resolved = await resolver.get_resolved(canonical_model_id, key)
         if _model_uses_live_routewise(services, canonical_model_id):
-            try:
-                await services.routing_reconciler.reconcile_after_committed_write(
-                    canonical_model_id,
-                    op_store=op_store,
-                    already_locked=True,
-                )
-            except Exception:
-                # The persisted value is authoritative. Rolling it back here
-                # would race a newer write made by another worker and could
-                # overwrite that worker's value. The reconciler retries this
-                # router from the durable snapshot.
-                logger.exception(
-                    "Failed to immediately apply RouteWise model setting "
-                    "model=%s key=%s; background reconciliation will retry",
-                    canonical_model_id,
-                    key,
-                )
+            # The persisted value is authoritative: when it cannot be applied now
+            # the reconciler logs that and has the routing refresh try again.
+            await services.routing_reconciler.reconcile_after_committed_write(
+                canonical_model_id,
+                op_store=op_store,
+                already_locked=True,
+            )
 
     # The model is the target; its id is not a user's, so target_user_id stays
     # NULL (legacy rows of this action hold the model id there).
@@ -530,19 +520,11 @@ async def reset_model_routewise_setting_endpoint(
         resolver.clear_override(canonical_model_id, key)
         resolved = await resolver.get_resolved(canonical_model_id, key)
         if _model_uses_live_routewise(services, canonical_model_id):
-            try:
-                await services.routing_reconciler.reconcile_after_committed_write(
-                    canonical_model_id,
-                    op_store=op_store,
-                    already_locked=True,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to immediately apply RouteWise model setting reset "
-                    "model=%s key=%s; background reconciliation will retry",
-                    canonical_model_id,
-                    key,
-                )
+            await services.routing_reconciler.reconcile_after_committed_write(
+                canonical_model_id,
+                op_store=op_store,
+                already_locked=True,
+            )
 
     await _log_admin_action_best_effort(
         op_store,

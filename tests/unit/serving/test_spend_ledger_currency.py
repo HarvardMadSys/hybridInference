@@ -41,8 +41,6 @@ def cny(monkeypatch: pytest.MonkeyPatch) -> AccountingPolicy:
 
 
 class _AtomicStore:
-    atomic_cost_increments = True
-
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
 

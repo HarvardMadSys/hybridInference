@@ -10,7 +10,7 @@ import type { UserRole } from '../types';
  */
 export const SERVICE_ACCOUNT_TIER = 'service_account';
 
-export type TierValue = UserRole | typeof SERVICE_ACCOUNT_TIER;
+type TierValue = UserRole | typeof SERVICE_ACCOUNT_TIER;
 
 /** Title-case labels for the tiers; the account Role control reuses them. */
 export const TIER_LABELS: Record<UserRole, string> = {

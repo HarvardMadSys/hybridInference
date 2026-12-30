@@ -15,9 +15,14 @@ from typing import TYPE_CHECKING, Any
 
 from benchmark.common import harness
 from benchmark.common.config import ConfigError, DbMode, validate_db_name
+from benchmark.common.reconcile import snapshot_counters
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    import asyncpg
+
+    from benchmark.common.config import CpuAllocation, RunSpec
 
 
 @dataclass(frozen=True)
@@ -142,8 +147,12 @@ def managed_database(
     )
 
     if db_mode == "shared-local":
-        harness.prepare_benchmark_database(resolved_name)
-        yield DatabaseHandle(
+        subprocess.run(
+            ["bash", str(harness.TEST_DB_LOCAL_SH), "up"],
+            check=True,
+            cwd=str(harness.REPO_ROOT),
+        )
+        handle = DatabaseHandle(
             mode="shared-local",
             host=harness.BENCH_DB_HOST,
             port=harness.BENCH_DB_PORT,
@@ -159,6 +168,8 @@ def managed_database(
             io_available=bool(block_device and block_device.is_file()),
             volume_info={"backing": "shared_local_container"},
         )
+        _migrate_database(handle)
+        yield handle
         return
 
     if db_mode not in ("private-tmpfs", "private-disk"):
@@ -249,3 +260,106 @@ def managed_database(
             stderr=subprocess.DEVNULL,
             check=False,
         )
+
+
+async def _connect(db_handle: DatabaseHandle) -> asyncpg.Connection:
+    import asyncpg
+
+    return await asyncpg.connect(
+        host=db_handle.host,
+        port=db_handle.port,
+        user=db_handle.user,
+        password=db_handle.password,
+        database=db_handle.db_name,
+    )
+
+
+async def fetch_owners(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
+    """Load seeded ``(user_id, key_id, project_id)`` tuples in key-file order."""
+    conn = await _connect(db_handle)
+    try:
+        rows = await conn.fetch("SELECT user_id, id, project_id FROM api_keys ORDER BY id")
+        return [(str(r[0]), int(r[1]), str(r[2])) for r in rows]
+    finally:
+        await conn.close()
+
+
+async def snapshot_pre_trial(
+    db_handle: DatabaseHandle,
+) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
+    """Read the billing counters and the last ``api_logs`` id before a trial."""
+    conn = await _connect(db_handle)
+    try:
+        before = await snapshot_counters(conn, bucketed=True)
+        last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
+        return before, last_id
+    finally:
+        await conn.close()
+
+
+async def snapshot_post_trial(
+    db_handle: DatabaseHandle,
+    last_log_id: int,
+    *,
+    include_routing_cols: bool = False,
+) -> tuple[dict[tuple[str, ...], tuple[int, int]], list[dict[str, Any]], int]:
+    """Read the counters, the logs after *last_log_id* and the open reservations."""
+    conn = await _connect(db_handle)
+    routing_select = (
+        """provider,
+                metadata->>'endpoint_id' AS endpoint_id,
+                metadata->>'offload' AS offload,
+                metadata->>'fallback' AS fallback,
+                metadata->'failed_attempts' AS failed_attempts,
+                metadata->'routewise' AS routewise_meta,
+                metadata->'nimbus' AS nimbus_meta,
+                metadata->>'backend' AS routing_backend,
+                """
+        if include_routing_cols
+        else ""
+    )
+    try:
+        after = await snapshot_counters(conn, bucketed=True)
+        logs = [
+            dict(r)
+            for r in await conn.fetch(
+                f"""SELECT request_id, user_id,
+                {routing_select}key_id AS col_key_id,
+                project_id AS col_project_id,
+                metadata->>'api_key_id' AS kid,
+                metadata->>'project_id' AS project_id,
+                metadata->>'surface' AS surface,
+                coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
+                status_code, round(cost_usd * 1000000)::bigint AS amount,
+                prompt_tokens, completion_tokens,
+                coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
+                prompt IS NOT NULL AS has_content,
+                metadata->'spend_charged_days' AS spend_charged_days,
+                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS logged_day
+                FROM api_logs
+                WHERE id > $1""",
+                last_log_id,
+            )
+        ]
+        reservations = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
+        return after, logs, reservations
+    finally:
+        await conn.close()
+
+
+@contextmanager
+def database_for_run(
+    db_handle: DatabaseHandle | None, spec: RunSpec, allocation: CpuAllocation
+) -> Iterator[DatabaseHandle]:
+    """Use the caller's *db_handle*, or provision the database *spec* asks for."""
+    if db_handle is not None:
+        yield db_handle
+        return
+    with managed_database(
+        spec.data.db_mode,
+        db_name=spec.data.db_name,
+        pg_cpus=allocation.active_roles.get("postgres", ()),
+        block_device=spec.data.block_device,
+        shared_cpus=allocation.shared,
+    ) as handle:
+        yield handle

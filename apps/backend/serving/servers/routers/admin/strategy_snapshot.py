@@ -35,13 +35,6 @@ class StrategySnapshot(RoutingModelSnapshot):
         except RoutingRuntimeError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    async def model_revision(self, conn: Any, *, lock: bool = False) -> tuple[str, int | None]:
-        """Identify the exact committed write a failed publication may undo."""
-        try:
-            return await super().model_revision(conn, lock=lock)
-        except RoutingRuntimeError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-
     async def lock_for_write(self, conn: Any) -> None:
         """Fence all routing triggers, converting revision conflicts to HTTP 409."""
         try:
