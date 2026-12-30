@@ -464,11 +464,12 @@ msgstr "4、10 美元、无、300 秒"
 
 #: ../operator/experiments.md:12
 msgid ""
-"`max_in_flight` shadows at once per process (at most 64), "
+"`max_in_flight` shadows at once per process (at most 64, and never more "
+"than `experiments_max_in_flight` allows), "
 "`daily_budget_usd` and `daily_requests` per UTC day across processes, "
 "`timeout_s` per shadow (at most 900). `null` lifts a daily cap"
 msgstr ""
-"`max_in_flight`：每个进程同时运行的影子请求数（最多 64）；`daily_budget_usd` 和 "
+"`max_in_flight`：每个进程同时运行的影子请求数（最多 64，且不超过 `experiments_max_in_flight`）；`daily_budget_usd` 和 "
 "`daily_requests`：所有进程合计，按 UTC 自然日计算；`timeout_s`：每个影子请求的超时（最多 900）。`null` "
 "表示取消每日上限"
 
@@ -573,8 +574,10 @@ msgid "`8`"
 msgstr ""
 
 #: ../operator/experiments.md:12
-msgid "Shadows one process runs at once, across every experiment (at most 256)"
-msgstr "一个进程同时运行的影子请求数，所有实验合计（最多 256）"
+msgid ""
+"Shadows one process runs at once, across every experiment (at most 256). "
+"It also bounds each experiment's own `max_in_flight`"
+msgstr "一个进程同时运行的影子请求数，所有实验合计（最多 256）。它也限制每个实验自己的 `max_in_flight`"
 
 #: ../operator/experiments.md:12
 msgid "`experiments_retention_days`"
@@ -1031,9 +1034,10 @@ msgstr ""
 
 #: ../operator/experiments.md:12
 msgid ""
-"Enough shadows are running already: in this process, of this experiment, "
-"or to this shared-capacity target"
-msgstr "已有足够多的影子请求在运行：在本进程中、属于本实验，或发往这个共享容量的目标"
+"Enough shadows are running already: in this process "
+"(`experiments_max_in_flight`), of this experiment, or to this "
+"shared-capacity target"
+msgstr "已有足够多的影子请求在运行：在本进程中（`experiments_max_in_flight`）、属于本实验，或发往这个共享容量的目标"
 
 #: ../operator/experiments.md:297
 msgid "A shadow that ran ends with one of these statuses:"
