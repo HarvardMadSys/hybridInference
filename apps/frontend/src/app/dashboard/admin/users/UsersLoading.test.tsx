@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import UsersTab from './index';
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import { getBulkUsageTotals, listUsers, type AdminUser } from '@/lib/api/admin';
 
 vi.mock('next/navigation', () => {
@@ -18,10 +20,11 @@ vi.mock('@/lib/api/admin', () => ({
   listUsers: vi.fn(),
   getBulkUsageTotals: vi.fn(),
   listAdminOrganizations: vi.fn(async () => []),
+  listJoinCodes: vi.fn(),
+  listUserTags: vi.fn(),
 }));
 vi.mock('./SummaryCards', () => ({ SummaryCards: () => null }));
 vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
-vi.mock('./JoinCodesPanel', () => ({ JoinCodesPanel: () => null }));
 vi.mock('./SavedViews', () => ({ SavedViews: () => null }));
 vi.mock('./FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('./hooks/useUserCostHistory', () => ({ useBulkCostHistory: () => ({ data: {} }) }));
@@ -77,14 +80,23 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function renderUsers() {
+function renderUsers(initialConfig = buildTimeSiteConfig) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <UsersTab />
+      <SiteConfigProvider initialConfig={initialConfig}>
+        <UsersTab />
+      </SiteConfigProvider>
     </QueryClientProvider>,
   );
 }
+
+it.each([true, false])('shows the join codes panel only when enabled: %s', async (enabled) => {
+  vi.mocked(getBulkUsageTotals).mockResolvedValue({ totals: {} });
+  renderUsers({ ...buildTimeSiteConfig, joinCodesEnabled: enabled });
+  expect(await screen.findByText('Fixture user')).toBeInTheDocument();
+  expect(Boolean(screen.queryByRole('region', { name: 'Join codes' }))).toBe(enabled);
+});
 
 it('reads the list once, at the page size saved earlier', async () => {
   // Read in an effect after the first render, the saved size fetched the

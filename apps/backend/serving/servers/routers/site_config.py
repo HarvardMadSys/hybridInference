@@ -21,6 +21,7 @@ from fastapi import APIRouter, Request
 
 from serving.accounting import get_accounting_policy
 from serving.analytics.site_reports import site_reports
+from serving.auth.join_codes import join_codes_enabled
 from serving.auth.research_consent import public_terms
 from serving.auth.signup_policy import is_public_signup_enabled, research_consent_required
 from serving.config.app_config import get_config_health
@@ -140,6 +141,9 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         "default_on": experiments_default_on(),
         "enabled": feature_enabled(),
     }
+    # Keep the effective flag outside the strict features object for older consoles.
+    if not join_codes_enabled():
+        deployment_state["join_codes_enabled"] = False
     if terms is not None:
         deployment_state["consent_terms"] = terms
     clients = public_identity_clients()
@@ -186,7 +190,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         },
         "features": _public_features(
             {
-                **config.features.model_dump(),
+                **config.features.model_dump(exclude={"join_codes"}),
                 "public_stats": config.features.public_stats
                 and site_reports().public_stats is not None,
                 "public_signup": public_signup,

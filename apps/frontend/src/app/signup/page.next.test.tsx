@@ -139,8 +139,23 @@ describe('signing up on the way somewhere', () => {
 
 describe('signing up with a join code', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     window.history.replaceState(null, '', '/');
   });
+
+  function pageWithCodes(joinCodesEnabled: boolean) {
+    return (
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          joinCodesEnabled,
+          features: { ...buildTimeSiteConfig.features, phoneAuth: true },
+        }}
+      >
+        <SignupPage />
+      </SiteConfigProvider>
+    );
+  }
 
   async function submitted(): Promise<Parameters<typeof signup>[0]> {
     vi.mocked(signup).mockResolvedValue({
@@ -154,6 +169,31 @@ describe('signing up with a join code', () => {
     await screen.findByRole('heading', { name: 'Registration Successful!' });
     return vi.mocked(signup).mock.calls[0][0];
   }
+
+  it('neither reads nor submits a linked code when join codes are disabled', async () => {
+    const readParam = vi.spyOn(URLSearchParams.prototype, 'get');
+    window.history.replaceState(null, '', '/signup#code=ABCD-EFGH-JKM2');
+    render(pageWithCodes(false));
+    completeConsentStep();
+    window.history.replaceState(null, '', '/signup#code=WXYZ-2345-ABCD');
+    fireEvent(window, new HashChangeEvent('hashchange'));
+
+    expect(readParam).not.toHaveBeenCalledWith('code');
+    expect(screen.queryByLabelText(/^Join code/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Phone verification code' }));
+    expect(screen.queryByText(/your join code/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Email and password' }));
+    expect(await submitted()).not.toHaveProperty('join_code');
+  });
+
+  it('discards a draft code that would block ordinary signup after the switch changes', async () => {
+    const { rerender } = render(pageWithCodes(true));
+    completeConsentStep();
+    fireEvent.change(screen.getByLabelText(/^Join code/), { target: { value: 'A'.repeat(65) } });
+    rerender(pageWithCodes(false));
+    expect(screen.queryByLabelText(/^Join code/)).not.toBeInTheDocument();
+    expect(await submitted()).not.toHaveProperty('join_code');
+  });
 
   it('fills in the code a class link carries', async () => {
     window.history.replaceState(null, '', '/signup#code=ABCD-EFGH-JKM2');

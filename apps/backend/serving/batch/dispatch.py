@@ -10,7 +10,7 @@ target             execution
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
 ``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
-``messages``       ``anthropic_messages.execute_messages``
+``messages``       ``surfaces.messages.execution.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
 =================  ==========================================================
 
@@ -99,6 +99,14 @@ from serving.surfaces.context import (
     ClientOrigin,
     ExecutionContext,
     read_only,
+)
+from serving.surfaces.messages import execution as messages_execution
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesResponse,
+    MessagesServices,
+    MessagesStream,
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -548,14 +556,7 @@ async def _run_embeddings(
 async def _run_messages(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
-    from serving.servers.routers.anthropic_messages import (
-        MessagesConstraints,
-        MessagesServices,
-        MessagesStream,
-        execute_messages,
-    )
-
-    outcome = await execute_messages(
+    outcome = await messages_execution.execute_messages(
         body,
         ctx,
         MessagesServices(
@@ -801,8 +802,6 @@ def _no_route_message(body: dict[str, Any]) -> str:
 
 def _messages_only_refused(result: Any) -> bool | None:
     """The same attempt history check for Messages, which returns rather than raises a 4xx."""
-    from serving.servers.routers.anthropic_messages import MessagesError
-
     if (
         isinstance(result, MessagesError)
         and result.upstream_status is not None
@@ -820,12 +819,6 @@ def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     be encoded raises. That includes one with a lone surrogate, which the route
     answers with its JSON escape but which PostgreSQL does not store.
     """
-    from serving.servers.routers.anthropic_messages import (
-        MessagesError,
-        MessagesResponse,
-        MessagesStream,
-    )
-
     if isinstance(result, MessagesError):
         if result.queued is not None:
             # The model waits for capacity upstream, as the other targets'

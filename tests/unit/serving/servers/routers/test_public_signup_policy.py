@@ -1,6 +1,7 @@
 """The signup API and public configuration must expose the same policy."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import asyncpg
@@ -13,11 +14,12 @@ from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
 )
+from serving.config import app_config
 from serving.config.distribution import get_distribution_config
 from serving.config.runtime_settings import init_runtime_settings
 from serving.config.settings import get_settings
 from serving.servers.deps import get_operational_store
-from serving.servers.routers import auth_routes, site_config
+from serving.servers.routers import auth_routes, phone_auth_routes, site_config
 from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.application_documents import seed_site
 from tests.fixtures.auth_factories import create_signup_request
@@ -124,6 +126,104 @@ async def test_signup_policy_without_runtime_settings(signup_client, monkeypatch
     assert response.status_code == (201 if enabled else 403)
     assert configuration.json()["features"]["public_signup"] is enabled
     assert store.create_user.await_count == int(enabled)
+
+
+def _join_code_policy(monkeypatch, enabled):
+    site = {
+        "schema_version": 1,
+        "distribution": {"id": "test"},
+        "features": {"join_codes": enabled},
+    }
+    monkeypatch.setenv("SITE_CONFIGURATION", json.dumps(site))
+    get_distribution_config.cache_clear()
+
+
+@pytest.mark.parametrize("value", [None, True])
+async def test_join_codes_still_approve_and_tag_by_default(signup_client, monkeypatch, value):
+    client, store = signup_client
+    if value is not None:
+        _join_code_policy(monkeypatch, value)
+    store.signup_allowlist_is_empty.return_value = False
+    store.is_signup_domain_allowed.return_value = False
+    store.get_join_code.return_value = {
+        "id": "class-1",
+        "status": "live",
+        "tag": "class",
+        "max_uses": 40,
+        "email_domain": None,
+    }
+
+    site = (await client.get("/site-config")).json()
+    assert site.get("join_codes_enabled", True) is True
+    assert "join_codes" not in site["features"]
+    response = await client.post("/auth/signup", json=create_signup_request(join_code="ABCD"))
+    assert response.status_code == 201, response.text
+    assert response.json()["requires_approval"] is False
+    assert store.create_user.await_args.kwargs["join_code_id"] == "class-1"
+
+
+async def test_disabled_codes_refuse_signup_before_lookup_or_approval(signup_client, monkeypatch):
+    client, store = signup_client
+    _join_code_policy(monkeypatch, False)
+    site = (await client.get("/site-config")).json()
+    assert site["join_codes_enabled"] is False
+    assert set(site["features"]) == {"routers", "public_signup", "rag"}
+    assert site["features"]["public_signup"] is True
+    response = await client.post("/auth/signup", json=create_signup_request(join_code=" ABCD "))
+    assert response.status_code == 400
+    assert "Join codes are disabled" in response.json()["detail"]
+    store.get_join_code.assert_not_awaited()
+    store.create_user.assert_not_awaited()
+    auth_routes.check_and_record_signup.assert_not_awaited()
+    auth_routes.verify_turnstile_token.assert_not_awaited()
+
+
+@pytest.mark.parametrize("problem", ["invalid", "stale"])
+async def test_unreadable_join_code_policy_fails_closed(signup_client, monkeypatch, problem):
+    client, store = signup_client
+    if problem == "invalid":
+        _join_code_policy(monkeypatch, "typo")
+    else:
+        _join_code_policy(monkeypatch, True)
+        monkeypatch.setattr(app_config, "seconds_since_read", lambda: float("inf"))
+    assert (await client.get("/site-config")).json()["join_codes_enabled"] is False
+    response = await client.post("/auth/signup", json=create_signup_request(join_code="ABCD"))
+    assert response.status_code in {400, 403}
+    store.get_join_code.assert_not_awaited()
+    store.create_user.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fields", [{}, {"join_code": None}, {"join_code": ""}, {"join_code": " "}])
+async def test_disabled_codes_keep_ordinary_signup_policy(signup_client, monkeypatch, fields):
+    client, store = signup_client
+    _join_code_policy(monkeypatch, False)
+    store.signup_allowlist_is_empty.return_value = False
+    store.is_signup_domain_allowed.return_value = False
+
+    response = await client.post("/auth/signup", json=create_signup_request(**fields))
+    assert response.status_code == 201, response.text
+    assert response.json()["requires_approval"] is True
+    assert "join_code_id" not in store.create_user.await_args.kwargs
+    store.get_join_code.assert_not_awaited()
+
+
+async def test_disabled_codes_cannot_be_ignored_on_phone_signup(signup_client, monkeypatch):
+    client, store = signup_client
+    _join_code_policy(monkeypatch, False)
+    monkeypatch.setattr(phone_auth_routes, "is_sms_enabled", lambda: True)
+    store.consume_phone_code.return_value = "ok"
+    store.create_phone_user.return_value = True
+    body = {"phone": "+8613800138000", "code": "123456", "user_name": "User", "accepted_tos": True}
+
+    refused = await client.post("/auth/phone/signup", json={**body, "join_code": "ABCD"})
+    assert refused.status_code == 400
+    assert "Join codes are disabled" in refused.json()["detail"]
+    store.consume_phone_code.assert_not_awaited()
+    store.create_phone_user.assert_not_awaited()
+
+    ordinary = await client.post("/auth/phone/signup", json=body)
+    assert ordinary.status_code == 201, ordinary.text
+    store.create_phone_user.assert_awaited_once()
 
 
 @pytest.mark.asyncio

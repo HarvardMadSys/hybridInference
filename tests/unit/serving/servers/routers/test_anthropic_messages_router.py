@@ -1799,9 +1799,11 @@ async def test_requests_of_the_same_microsecond_get_different_ids(
     anthropic_test_client, monkeypatch
 ):
     """The id is the log row's key: two processes sharing one lost a row."""
-    monkeypatch.setattr(anthropic_messages, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
+    from serving.surfaces.messages import execution as messages_execution
+
+    monkeypatch.setattr(messages_execution, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
     ids = []
-    monkeypatch.setattr(anthropic_messages, "note_request_id", ids.append)
+    monkeypatch.setattr(messages_execution, "note_request_id", ids.append)
 
     for _ in range(2):
         await anthropic_test_client.post("/v1/messages", json={}, headers=_auth())

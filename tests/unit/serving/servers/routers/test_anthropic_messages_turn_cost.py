@@ -15,7 +15,6 @@ from typing import Any
 
 import pytest
 
-from serving.servers.routers import anthropic_messages
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 AUTH = {"Authorization": f"Bearer {ANTHROPIC_TEST_API_KEY}"}
@@ -65,14 +64,16 @@ async def test_a_streamed_turn_snapshots_the_body_once(
     from serving.http import AsyncHTTPClient
 
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
+    from serving.surfaces.messages import execution as messages_execution
+
     copies: list[Any] = []
-    copy_of = anthropic_messages._copy_of
+    copy_of = messages_execution._copy_of
 
     def counting_copy_of(value: Any) -> Any:
         copies.append(value)
         return copy_of(value)
 
-    monkeypatch.setattr(anthropic_messages, "_copy_of", counting_copy_of)
+    monkeypatch.setattr(messages_execution, "_copy_of", counting_copy_of)
 
     cached = {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
     body = {

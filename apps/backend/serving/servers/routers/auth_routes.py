@@ -33,7 +33,11 @@ from serving.auth.browser_sessions import (
     session_cookie_repeated,
     session_live,
 )
-from serving.auth.join_codes import hash_join_code, join_code_takes_email
+from serving.auth.join_codes import (
+    check_join_code_submission,
+    hash_join_code,
+    join_code_takes_email,
+)
 from serving.auth.mail_links import hash_link_token, hash_opening_token, new_link_token
 from serving.auth.request_origin import require_console_origin
 from serving.auth.signup_policy import (
@@ -351,6 +355,7 @@ async def signup(
             detail="Public signup is currently disabled. Please contact administrator.",
         )
 
+    check_join_code_submission(body.join_code)
     # Count only admitted attempts; refusals do not grow or extend a bucket.
     client_ip_info = get_client_ip_info(request)
     client_ip = client_ip_info.client_ip if client_ip_info.resolved else "unknown"
