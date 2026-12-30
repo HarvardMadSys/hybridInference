@@ -495,7 +495,8 @@ async def test_a_confirmation_code_for_another_number_is_answered_but_not_counte
 
     own = await ask(user())
     assert others == [own] * 3
-    assert store.reserve_phone_code.await_args.kwargs["purpose"] == purpose
+    reserved = store.reserve_phone_code.await_args.kwargs
+    assert (reserved["user_id"], reserved["purpose"]) == ("existing-user", purpose)
     sender.assert_awaited_once()
 
 

@@ -504,6 +504,14 @@ class TestEnvelope5RequestValidation:
         else:
             assert body["error"]["code"] == 422
 
+    def test_the_field_list_is_bounded(self, client: TestClient) -> None:
+        """A caller controls the error count; it must not control the body size."""
+        paths = anthropic_messages._validation_field_paths(
+            [{"loc": ("body", i), "input": "sk-secret-value"} for i in range(500)]
+        )
+        assert len(paths) == anthropic_messages._MAX_REPORTED_VALIDATION_FIELDS
+        assert not any("sk-secret" in p for p in paths)
+
     def test_the_log_line_renders_a_bounded_number_of_errors(
         self, client: TestClient, caplog: pytest.LogCaptureFixture
     ) -> None:

@@ -9,6 +9,7 @@ changed a production default by accident.
 
 import pytest
 
+from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
 from serving.config.settings import Settings
 
 _SITE_ENV_VARS = (
@@ -59,6 +60,26 @@ def test_cors_default_origins(settings):
         "https://127.0.0.1:8443",
     ]
     assert not any("freeinference" in origin for origin in settings.cors_allowed_origins)
+
+
+def test_role_concurrency_defaults():
+    registry = RUNTIME_SETTINGS_REGISTRY
+    assert registry["user_concurrency_free"]["default"] == 3
+    assert registry["user_concurrency_pro"]["default"] == 3
+    assert registry["user_concurrency_internal"]["default"] == 10
+    assert registry["user_concurrency_admin"]["default"] == 0  # 0 = unlimited
+
+
+def test_role_daily_quota_defaults():
+    registry = RUNTIME_SETTINGS_REGISTRY
+    assert registry["user_daily_quota_free"]["default"] == 100.0
+    assert registry["user_daily_quota_pro"]["default"] == 100.0
+    assert registry["user_daily_quota_internal"]["default"] == 1000.0
+    assert registry["user_daily_quota_admin"]["default"] == 1000.0
+
+
+def test_non_streaming_chat_is_not_sent_upstream_as_streaming_by_default():
+    assert RUNTIME_SETTINGS_REGISTRY["force_chat_completions_streaming"]["default"] is False
 
 
 def test_the_auth_503_names_the_right_remedy(monkeypatch) -> None:

@@ -67,7 +67,8 @@ def test_the_scope_does_not_outlive_a_request():
     assert req_ctx.BATCH_MORE_QUEUED in req_ctx.REQUEST_SCOPED_KEYS
 
 
-async def test_the_dispatch_publishes_the_flag_in_the_attempts_scope():
+@pytest.mark.parametrize("queued", [True, False])
+async def test_the_dispatch_publishes_the_flag_in_the_attempts_scope(queued):
     upstream = _Upstream()
     app, services = _setup(upstream)
 
@@ -77,10 +78,10 @@ async def test_the_dispatch_publishes_the_flag_in_the_attempts_scope():
         user_ctx=_owner(),
         body=_body(),
         batch_id="batch_q",
-        more_queued=False,
+        more_queued=queued,
     )
 
-    assert upstream.calls[0]["ctx"][req_ctx.BATCH_MORE_QUEUED] is False
+    assert upstream.calls[0]["ctx"][req_ctx.BATCH_MORE_QUEUED] is queued
     # Nothing leaked back into the caller's context.
     assert req_ctx.BATCH_MORE_QUEUED not in req_ctx.get()
 

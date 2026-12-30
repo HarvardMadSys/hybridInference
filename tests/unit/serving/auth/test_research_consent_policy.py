@@ -49,8 +49,9 @@ def _environment_says(monkeypatch, value: str) -> None:
     get_settings.cache_clear()
 
 
-def test_changing_the_setting_is_security_relevant():
+def test_the_setting_is_off_by_default_and_security_relevant():
     entry = RUNTIME_SETTINGS_REGISTRY[KEY]
+    assert entry["default"] is False
     # What new users consent to: a stolen session must not change it alone.
     assert entry["security_relevant"] is True
 

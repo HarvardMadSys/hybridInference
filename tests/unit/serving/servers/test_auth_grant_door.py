@@ -79,6 +79,7 @@ async def _verify(path: str, *, bearer: str | None = GRANT, x_api_key: str | Non
     "path",
     [
         "/v1/embeddings",  # its models are not grant-scoped
+        "/v1/models",
         "/v1/chat/completions/extra",
     ],
 )

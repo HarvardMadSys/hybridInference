@@ -36,6 +36,14 @@ def test_developer_message_after_a_turn_is_hoisted_to_the_front():
     assert req.messages[0].content == "now be terse"
 
 
+@pytest.mark.unit
+def test_chat_completion_request_refuses_top_p_over_one():
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest.model_validate(
+            {"model": "m", "messages": [{"role": "user", "content": "u"}], "top_p": 2}
+        )
+
+
 def _padded(shape: dict[str, Any], limit: int) -> tuple[dict[str, Any], dict[str, Any]]:
     """*shape* with a ``pad`` text that makes it take *limit* characters as JSON, and one more."""
     low, high = 0, limit

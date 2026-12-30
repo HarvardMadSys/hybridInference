@@ -6,6 +6,13 @@ import pytest
 from pydantic import ValidationError
 
 
+def test_create_request_requires_title():
+    from serving.schemas_admin import CreateSiteUpdateRequest
+
+    with pytest.raises(ValidationError):
+        CreateSiteUpdateRequest(title="")
+
+
 def test_update_request_exclude_unset_only_sets_supplied_fields():
     from serving.schemas_admin import UpdateSiteUpdateRequest
 

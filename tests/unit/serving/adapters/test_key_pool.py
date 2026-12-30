@@ -228,6 +228,16 @@ def test_affinity_sweep_drops_expired_entries(monkeypatch):
 # --- rotate first, mute as a last resort -----------------------------------
 
 
+def test_mute_seconds_is_twenty():
+    """The mute window is 20s: long enough to move traffic, short to recover.
+
+    Pinned because it is the number an operator feels — a muted key is capacity
+    the pool is not spending, and every caller-facing ``retry-after`` for an
+    exhausted pool is derived from it.
+    """
+    assert KeyPool.MUTE_SECONDS == 20.0
+
+
 @pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_rotates_without_muting_while_a_key_is_untried(monkeypatch, status_code):
     """A failure with somewhere to go rotates; the failing key keeps its place."""

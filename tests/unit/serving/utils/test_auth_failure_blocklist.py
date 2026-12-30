@@ -12,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from serving.config.settings import settings
+from serving.config.settings import Settings, settings
 from serving.utils import auth_failure_blocklist as afb
 from serving.utils.auth_failure_blocklist import (
     clear_block,
@@ -45,6 +45,17 @@ def small_limits(monkeypatch):
     monkeypatch.setattr(settings, "auth_failure_block_threshold", 3)
     monkeypatch.setattr(settings, "auth_failure_block_window_sec", 100)
     monkeypatch.setattr(settings, "auth_failure_block_duration_sec", 1000)
+
+
+def test_default_config_encodes_the_spec():
+    """Defaults are '200 auth failures in a day → blocked for a day'."""
+    fields = Settings.model_fields
+    assert fields["auth_failure_block_enabled"].default is True
+    assert fields["auth_failure_block_threshold"].default == 200
+    assert fields["auth_failure_block_window_sec"].default == 86400
+    assert fields["auth_failure_block_duration_sec"].default == 86400
+    # No source is exempt unless an operator lists it.
+    assert fields["auth_failure_block_exempt_ips"].default == ""
 
 
 @pytest.mark.asyncio

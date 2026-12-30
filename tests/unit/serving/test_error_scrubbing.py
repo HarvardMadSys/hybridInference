@@ -8,6 +8,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from serving.exceptions import (
+    HybridInferenceError,
     UserFacingError,
     is_model_queued_body,
     is_upstream_timeout_body,
@@ -76,6 +77,14 @@ def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):
 def test_scrub_omits_request_id_when_blank():
     msg = scrub_error_for_user(RuntimeError("boom"), "", 500)
     assert "request_id" not in msg
+
+
+def test_non_user_facing_subclass_is_scrubbed():
+    class InternalUpstream(HybridInferenceError):
+        pass
+
+    msg = scrub_error_for_user(InternalUpstream("anthropic 500"), "req_i", 500)
+    assert "anthropic" not in msg.lower()
 
 
 # ----------------------------------------------------------------------

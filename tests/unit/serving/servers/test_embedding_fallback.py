@@ -149,7 +149,7 @@ async def test_an_input_rejection_from_a_fallback_route_ends_the_walk_there():
         # a smaller body limit (413), a timeout or rate limit (408, 429).
         *(
             pytest.param(partial(_upstream_error, status), id=str(status))
-            for status in (401, 429, 503)
+            for status in (401, 404, 413, 429, 503)
         ),
         pytest.param(TimeoutError, id="timeout"),
         # Refused by this gateway before anything was sent: the next route has

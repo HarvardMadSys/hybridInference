@@ -27,6 +27,16 @@ def _production_cost(production_password_context, monkeypatch):
 class TestPasswordHashing:
     """Test password hashing and verification."""
 
+    def test_hash_password_returns_different_hash_each_time(self):
+        """Test that same password produces different hashes (salt)."""
+        password = "TestPass123!"
+        hash1 = hash_password(password)
+        hash2 = hash_password(password)
+
+        assert hash1 != hash2
+        assert hash1.startswith("$argon2")
+        assert hash2.startswith("$argon2")
+
 
 class TestPasswordValidation:
     """Test password strength validation."""

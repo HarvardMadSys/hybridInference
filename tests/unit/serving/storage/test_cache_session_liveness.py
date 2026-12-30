@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.storage import cache as cache_module
 from serving.storage.base import ResetRedemption
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
@@ -45,6 +46,10 @@ def inner() -> MagicMock:
 @pytest.fixture
 def cached(inner) -> CachedOperationalStore:
     return CachedOperationalStore(inner, InMemoryCache())
+
+
+def test_the_ttl_is_seconds():
+    assert 15 <= cache_module._SESSION_TTL <= 30
 
 
 @pytest.mark.parametrize(

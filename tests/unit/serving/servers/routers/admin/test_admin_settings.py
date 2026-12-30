@@ -290,6 +290,24 @@ async def test_update_float_setting_rejects_a_non_finite_number(admin_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["log_rejected_requests", "log_synthetic_probes"])
+async def test_list_settings_includes_a_logging_switch(admin_client, key):
+    """The bool logging switches are exposed via /admin/settings, off by default."""
+    client, op_store, _ = admin_client
+    op_store.get_setting = AsyncMock(return_value=None)
+
+    response = await client.get(
+        "/admin/settings",
+        headers={"Authorization": "Bearer test-admin"},
+    )
+    assert response.status_code == 200
+    by_key = {item["key"]: item for item in response.json()["settings"]}
+    assert key in by_key
+    assert by_key[key]["value_type"] == "bool"
+    assert by_key[key]["default_value"] is False
+
+
+@pytest.mark.asyncio
 async def test_a_setting_with_choices_lists_them_and_takes_no_other_value(admin_client):
     client, op_store, _ = admin_client
     headers = {"Authorization": "Bearer test-admin"}
