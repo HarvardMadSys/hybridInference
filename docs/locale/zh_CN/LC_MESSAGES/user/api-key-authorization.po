@@ -236,6 +236,16 @@ msgid "`key_limit_reached`"
 msgstr ""
 
 #: ../user/api-key-authorization.md
+msgid "`account_changed`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid ""
+"The user disconnected or relinked the account during the request. Ask "
+"again"
+msgstr "用户在请求期间断开或重新关联了账号。请重新请求"
+
+#: ../user/api-key-authorization.md
 msgid "The account already has as many active API keys as it may"
 msgstr "该账号的有效 API key 已达上限"
 

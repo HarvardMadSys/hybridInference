@@ -616,7 +616,9 @@ def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() ->
     assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, "db-1", "db-2"]
     postgres = job["services"]["postgres"]
     assert postgres["image"] == "${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}"
-    assert postgres["env"]["POSTGRES_HOST_AUTH_METHOD"] == "trust"
+    # Reachable from the runner alone, and only with the password.
+    assert postgres["ports"] == ["127.0.0.1::5432/tcp"]
+    assert "POSTGRES_HOST_AUTH_METHOD" not in postgres["env"]
 
     prepare_db = next(
         step for step in job["steps"] if step.get("name") == "Prepare PostgreSQL test databases"
