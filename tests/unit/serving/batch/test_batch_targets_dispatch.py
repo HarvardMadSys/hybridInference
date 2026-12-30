@@ -282,6 +282,76 @@ async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(st
     assert result.cost_status == "not_billed"
 
 
+def _two_key_route(upstream: _Upstream, errors: list[BaseException]) -> Any:
+    """A route that tries a second key when the first one fails, with *errors* in order."""
+    from dataclasses import replace
+
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+
+    route = OpenAICompatAdapter(
+        replace(upstream.config, api_keys=["first-key", "second-key"], endpoint_id="two-keys")
+    )
+    route.http = AsyncMock()
+    route.http.json_post.side_effect = errors
+    return route
+
+
+@pytest.mark.parametrize("target", ["chat", "messages"])
+@pytest.mark.parametrize(
+    ("first", "cost_status"),
+    [
+        (lambda: _answer(504), "unknown"),
+        (TimeoutError, "unknown"),
+        (lambda: _answer(401), "not_billed"),
+    ],
+    ids=["504", "timeout", "401"],
+)
+async def test_a_key_lost_before_the_account_refusal_keeps_the_cost_unknown(
+    target, first, cost_status
+):
+    # Only the last key's 401 is raised, but the first key's call may have been charged.
+    app, services, upstream, _ = _setup()
+    route = _two_key_route(upstream, [first(), _answer(401)])
+    services.router.register_route(upstream.config.id, [(route, 1.0)])
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-keys",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert route.http.json_post.await_count == 2
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.cost_status == cost_status
+
+
+@pytest.mark.parametrize("two_keys_first", [True, False])
+async def test_a_key_lost_on_another_route_keeps_the_cost_unknown(two_keys_first):
+    # Both routes end on a 401, whichever is tried first and reported.
+    app, services, upstream, _ = _setup()
+    route = _two_key_route(upstream, [_answer(504), _answer(401)])
+    upstream.chat_completion = AsyncMock(side_effect=_answer(401))  # type: ignore[method-assign]
+    first, second = (route, upstream) if two_keys_first else (upstream, route)
+    services.router.register_route(upstream.config.id, [(first, 1.0), (second, 1e-9)])
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES["chat"],
+        batch_id="batch-keys",
+        target="chat",
+    )
+
+    assert (route.http.json_post.await_count, upstream.chat_completion.await_count) == (2, 1)
+    assert result.error["code"] == "upstream_error", result.error
+    assert result.cost_status == "unknown"
+
+
 async def test_an_embedding_refusal_after_a_lost_attempt_keeps_its_cost_unknown():
     from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 

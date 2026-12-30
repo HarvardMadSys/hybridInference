@@ -16,7 +16,7 @@ import aiohttp
 
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
-from serving.exceptions import UpstreamStreamIdleError
+from serving.exceptions import UpstreamStreamIdleError, mark_lost_answer
 from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
 from serving.protocols.json_codec import JSON_DECODE_ERRORS, loads_json
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
@@ -1465,6 +1465,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         outcome = lease_pool.release(lease, status_code=status, tried=tried)
                         lease_released = True
                         if outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1477,6 +1478,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     else:
@@ -1743,6 +1745,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         )
                         lease_released = True
                         if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1756,6 +1759,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     except (TimeoutError, aiohttp.ClientError):

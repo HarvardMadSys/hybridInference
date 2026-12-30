@@ -33,12 +33,20 @@ class FakeProviderDefinitionStore:
         self.disabled_providers: list[str] = []
         self.settings: dict[str, str] = dict(settings or {})
         self.route_candidates: list[dict[str, object]] = []
+        self.route_configs: list[dict[str, object]] = []
+        self.route_states: list[dict[str, object]] = []
 
     def on_connection(self, _connection):
         return self
 
     async def list_provider_route_candidates_for_model(self, model_id: str):
         return [row for row in self.route_candidates if row["model_id"] == model_id]
+
+    async def list_provider_route_configs_for_model(self, model_id: str):
+        return [row for row in self.route_configs if row["model_id"] == model_id]
+
+    async def list_provider_route_states_for_model(self, model_id: str):
+        return [row for row in self.route_states if row["model_id"] == model_id]
 
     async def delete_runtime_model_state(self, model_id: str, setting_keys) -> bool:
         kept = [row for row in self.route_candidates if row["model_id"] != model_id]
@@ -2082,6 +2090,31 @@ async def test_a_built_in_provider_stays_while_a_model_it_would_drop_has_another
     _kimi_untouched(registry_api)
     assert registry_api.store.route_candidates == [other]
     registry_api.store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "removed", "status"),
+    [("chutes", False, 409), ("chutes", True, 200), ("kimi", False, 200)],
+    ids=["re-pointed", "re-pointed-then-removed", "same-provider"],
+)
+async def test_a_built_in_provider_stays_while_its_catalog_route_is_edited_to_another(
+    registry_api, provider, removed, status
+):
+    """The catalog still names the provider; the edit that moved the route is stored apart."""
+    from tests.fixtures.console_admin import PASSWORD
+
+    registry_api.sign_in()
+    route = {"model_id": "kimi-only", "route_id": "kimi-only:kimi-api"}
+    registry_api.store.route_configs = [{**route, "provider": provider}]
+    registry_api.store.route_states = [{**route, "disabled": False, "removed": removed}]
+
+    answer = await _delete(registry_api, "kimi", PASSWORD)
+
+    assert answer.status_code == status, answer.text
+    if status == 409:
+        assert "kimi-only" in answer.json()["detail"]
+        _kimi_untouched(registry_api)
 
 
 @pytest.mark.asyncio

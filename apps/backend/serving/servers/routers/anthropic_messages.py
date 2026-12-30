@@ -1822,8 +1822,13 @@ def _modality_problem(
     """
     supported: set[str] = set()
     for adapter, _weight in router_exec.routes[canonical].adapters:
-        if batch or not is_lab_route(adapter):
-            supported.update(adapter.config.input_modalities or ["text"])
+        if not batch and is_lab_route(adapter):
+            continue
+        if adapter.native_format != "openai":
+            # It takes any media, declared or not (_pick_dispatch_adapter), once
+            # it serves again.
+            return None
+        supported.update(adapter.config.input_modalities or ["text"])
     unsupported = sorted(modalities - supported)
     if unsupported:
         return f"Model '{model_id}' does not support {unsupported[0]} input"
