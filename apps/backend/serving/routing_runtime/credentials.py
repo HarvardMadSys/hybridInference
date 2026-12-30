@@ -64,8 +64,8 @@ class ResolvedCredentials:
 class ProviderKeyRows:
     """What the database holds about one provider's keys, as one compile read it."""
 
-    env_min_roles: dict[str, str]
-    db_min_roles: dict[str, str]
+    env_tiers: dict[str, str]
+    db_tiers: dict[str, str]
     disabled_env_hashes: frozenset[str]
     active_db_keys: tuple[str, ...]
     shared_db_keys: tuple[str, ...]
@@ -197,8 +197,8 @@ async def _read_provider_key_rows(
             f"Failed to load provider keys for {key_provider}: {exc}"
         ) from exc
     return ProviderKeyRows(
-        env_min_roles=env_min_roles,
-        db_min_roles=db_min_roles,
+        env_tiers=env_min_roles,
+        db_tiers=db_min_roles,
         disabled_env_hashes=disabled_hashes,
         active_db_keys=tuple(active_db_list),
         shared_db_keys=tuple(shared_db_list),
@@ -235,8 +235,8 @@ async def resolve_route_credentials(
         rows = await _read_provider_key_rows(op_store, key_provider, bound_db_key_ids)
         if key_rows is not None:
             key_rows[key_provider] = rows
-    env_min_roles = dict(rows.env_min_roles)
-    db_min_roles = dict(rows.db_min_roles)
+    env_min_roles = dict(rows.env_tiers)
+    db_min_roles = dict(rows.db_tiers)
     disabled_hashes = rows.disabled_env_hashes
     shared_db_list = rows.shared_db_keys
 
