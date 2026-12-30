@@ -15,7 +15,6 @@ from typing import Any
 
 import pytest
 
-from serving.servers.routers import anthropic_messages
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 AUTH = {"Authorization": f"Bearer {ANTHROPIC_TEST_API_KEY}"}

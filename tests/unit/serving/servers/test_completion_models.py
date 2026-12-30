@@ -22,7 +22,6 @@ from serving.protocols.text_completions import (
     chat_refusal,
     text_completion_refusal,
 )
-from serving.servers.routers import anthropic_messages
 from tests.fixtures import auto_mode_gateway
 from tests.fixtures.auto_mode_gateway import (
     MID,
