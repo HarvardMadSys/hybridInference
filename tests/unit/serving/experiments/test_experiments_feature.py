@@ -9,11 +9,14 @@ platform's, must not exist for it.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
+import gc
 import hashlib
 import json
 import math
 import time
+import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -1758,6 +1761,118 @@ async def test_messages_target_key_rotation_retry_aborts_when_switch_turns_off(s
         else:
             await target.adapter.messages(body={})
     assert keys_sent == ["sk-msg-1"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_target_pooled_connection_does_not_retain_guard_closure(stream):
+    """_GuardedMessagesAdapter masks attempt_validator and ends its send check on completion."""
+    from serving.adapters import attempt_context
+    from serving.experiments.variants import MessagesTarget, Route, ServingPlan
+
+    class _GuardSentinel:
+        pass
+
+    kept_contexts: list[contextvars.Context] = []
+
+    class _PooledMessagesAdapter:
+        config = model_config("candidate")
+
+        async def messages(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            req_ctx.validate_upstream_send(self, api_key="sk-msg")
+            kept_contexts.append(contextvars.copy_context())
+            return {"id": "msg_1", "content": []}
+
+        async def stream_messages(self, *args: Any, **kwargs: Any):
+            req_ctx.validate_upstream_send(self, api_key="sk-msg")
+            kept_contexts.append(contextvars.copy_context())
+            yield {"type": "message_stop"}
+
+    adapter = _PooledMessagesAdapter()
+    route = Route(
+        model_id=MODEL,
+        route_id=CANDIDATE,
+        endpoint_id=CANDIDATE,
+        adapter=adapter,
+        weight=0.0,
+        exclusion=None,
+    )
+
+    async def run() -> tuple[weakref.ref[_GuardSentinel], weakref.ref[_GuardSentinel]]:
+        guard_sentinel = _GuardSentinel()
+        outer_attempt_sentinel = _GuardSentinel()
+
+        def _before_dispatch() -> None:
+            _ = guard_sentinel
+
+        def _outer_attempt(_a: Any) -> None:
+            _ = outer_attempt_sentinel
+
+        target = MessagesTarget(
+            ServingPlan(MODEL, CANDIDATE, route=route),
+            experiment_id=EXPERIMENT_ID,
+            before_dispatch=_before_dispatch,
+        )
+        with attempt_context.push_attempt_state(attempt_validator=_outer_attempt):
+            if stream:
+                async for _ in target.adapter.stream_messages(body={}):
+                    pass
+            else:
+                await target.adapter.messages(body={})
+        return weakref.ref(guard_sentinel), weakref.ref(outer_attempt_sentinel)
+
+    guard_ref, outer_attempt_ref = await run()
+    gc.collect()
+
+    assert len(kept_contexts) == 1
+    assert guard_ref() is None
+    assert outer_attempt_ref() is None
+    assert (
+        kept_contexts[0].run(lambda: attempt_context.get_attempt_state().attempt_validator) is None
+    )
+    with pytest.raises(RuntimeError, match="the attempt has ended"):
+        kept_contexts[0].run(req_ctx.validate_upstream_send, adapter, api_key="sk-msg")
+
+
+async def test_router_stream_does_not_yield_fallback_routing_chunk_after_switch_off():
+    """Pre-content fallback _routing chunks are aborted before yielding once experiments turn off."""
+    from serving.experiments.variants import EngineDispatch, ServingPlan
+
+    enabled = True
+    closed = False
+
+    class _FallbackRoutingRouter:
+        async def stream_chat_completion(
+            self, model_id: str, messages: list[dict[str, Any]], **params: Any
+        ):
+            nonlocal enabled, closed
+            try:
+                yield {"choices": [], "_routing": {"endpoint_id": "lab:rw-one"}}
+                enabled = False
+                yield {"choices": [], "_routing": {"endpoint_id": "lab:rw-two", "fallback": True}}
+                yield {"choices": [{"delta": {"content": "should-not-arrive"}}]}
+            finally:
+                closed = True
+
+    def _before_dispatch() -> None:
+        if not enabled:
+            raise asyncio.CancelledError("experiments_off")
+
+    dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=_FallbackRoutingRouter()),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=_before_dispatch,
+    )
+    yielded: list[Any] = []
+    with pytest.raises(asyncio.CancelledError, match="experiments_off"):
+        async for chunk in dispatch.stream_chat_completion(
+            MODEL, [{"role": "user", "content": "Hi"}]
+        ):
+            yielded.append(chunk)
+
+    assert len(yielded) == 1
+    assert yielded[0]["_routing"]["endpoint_id"] == "lab:rw-one"
+    assert closed is True
+    assert dispatch._aborted is True
 
 
 async def test_review_rollback_signals_after_missed_refresh(monkeypatch):

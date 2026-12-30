@@ -293,3 +293,78 @@ async def test_guarded_stream_releases_prompt_and_validator_when_aborted_before_
     assert adapter.kept == []
     assert prompt_ref() is None
     assert sentinel_ref() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("with_gate", [False, True])
+@pytest.mark.parametrize("with_send_validator", [False, True])
+async def test_pooled_connection_does_not_retain_attempt_validator_closure(
+    streaming: bool,
+    with_gate: bool,
+    with_send_validator: bool,
+) -> None:
+    """LeafBackend masks attempt_validator inside the adapter so pooled connections leak nothing."""
+    adapter = _Opens()
+    leaf = LeafBackend(
+        adapter,
+        endpoint_id="m:p",
+        model_id="m",
+        dispatch_gate=RoutingSecurityGate() if with_gate else None,
+    )
+    attempt_calls = 0
+    send_calls = 0
+
+    async def run() -> tuple[
+        weakref.ref[_Prompt], weakref.ref[_Sentinel], weakref.ref[_Sentinel] | None
+    ]:
+        prompt = _Prompt([{"role": "user", "content": "hi"}])
+        attempt_sentinel = _Sentinel()
+        send_sentinel = _Sentinel() if with_send_validator else None
+
+        def _attempt_check(_a: Any) -> None:
+            nonlocal attempt_calls
+            _ = attempt_sentinel
+            attempt_calls += 1
+
+        def _send_check(_a: Any, _key: str | None = None) -> None:
+            nonlocal send_calls
+            _ = send_sentinel
+            send_calls += 1
+
+        updates: dict[str, Any] = {"attempt_validator": _attempt_check}
+        if with_send_validator:
+            updates["send_validator"] = _send_check
+
+        with attempt_context.push_attempt_state(**updates):
+            if streaming:
+                async for _ in leaf.stream_chat_completion(prompt, max_tokens=5):
+                    pass
+            else:
+                await leaf.chat_completion(prompt, max_tokens=5)
+            # Outer router scope keeps its attempt_validator intact for fallback attempts.
+            assert attempt_context.get_attempt_state().attempt_validator is _attempt_check
+
+        return (
+            weakref.ref(prompt),
+            weakref.ref(attempt_sentinel),
+            weakref.ref(send_sentinel) if send_sentinel is not None else None,
+        )
+
+    prompt_ref, attempt_sentinel_ref, send_sentinel_ref = await run()
+    gc.collect()
+
+    assert len(adapter.kept) == 1
+    assert attempt_calls >= 1
+    assert send_calls == (1 if with_send_validator else 0)
+    assert prompt_ref() is None
+    assert attempt_sentinel_ref() is None
+    if send_sentinel_ref is not None:
+        assert send_sentinel_ref() is None
+    # Masked inside the copied connection context.
+    assert (
+        adapter.kept[0].run(lambda: attempt_context.get_attempt_state().attempt_validator) is None
+    )
+    if streaming or with_gate or with_send_validator:
+        with pytest.raises(RuntimeError, match="the attempt has ended"):
+            adapter.kept[0].run(req_ctx.validate_upstream_send, adapter)

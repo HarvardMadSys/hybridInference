@@ -121,15 +121,22 @@ class _GuardedStreamIterator:
                 ):
                     self._attempt_validator(self._leaf._adapter)
                 self._leaf._check_dispatch(self._messages, self._params)
-                self._inner = self._leaf._adapter.stream_chat_completion(
-                    self._messages, **self._params
-                ).__aiter__()
+                with attempt_context.push_attempt_state(
+                    attempt_validator=None,
+                    send_validator=self._validator,
+                ):
+                    self._inner = self._leaf._adapter.stream_chat_completion(
+                        self._messages, **self._params
+                    ).__aiter__()
                 self._started = True
             except BaseException:
                 self._end()
                 raise
         try:
-            with attempt_context.push_attempt_state(send_validator=self._validator):
+            with attempt_context.push_attempt_state(
+                attempt_validator=None,
+                send_validator=self._validator,
+            ):
                 return await self._inner.__anext__()
         except BaseException:
             # Over, whichever way: exhausted, failed or cancelled.
@@ -325,14 +332,22 @@ class LeafBackend:
     ) -> dict[str, Any]:
         """Run the bound adapter and return its response unchanged."""
         self._check_dispatch(messages, params)
+        state = attempt_context.get_attempt_state()
         if (
             self._dispatch_gate is None
-            and attempt_context.get_attempt_state().send_validator is None
+            and state.send_validator is None
+            and state.attempt_validator is None
         ):
             return await self._adapter.chat_completion(messages, **params)
+        if self._dispatch_gate is None and state.send_validator is None:
+            with attempt_context.push_attempt_state(attempt_validator=None):
+                return await self._adapter.chat_completion(messages, **params)
         validator = _SendCheck(self, messages, params)
         try:
-            with attempt_context.push_attempt_state(send_validator=validator):
+            with attempt_context.push_attempt_state(
+                attempt_validator=None,
+                send_validator=validator,
+            ):
                 return await self._adapter.chat_completion(messages, **params)
         finally:
             validator.end()
