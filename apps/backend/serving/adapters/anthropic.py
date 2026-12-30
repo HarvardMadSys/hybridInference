@@ -47,7 +47,7 @@ from .claude_format import (
     convert_messages,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -1044,7 +1044,7 @@ class AnthropicAdapter(BaseAdapter):
 
         # Translate Anthropic response -> OpenAI Chat Completion shape.
         text, tool_calls = parse_response_content(upstream.get("content", []))
-        usage = parse_usage(upstream.get("usage", {}))
+        usage = reply_usage(upstream, messages, payload.get("tools"))
         finish_reason = map_stop_reason(upstream.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -1105,12 +1105,12 @@ class AnthropicAdapter(BaseAdapter):
                 async for message in idle_bounded(
                     _sse_events(resp.content.iter_any()), self.config
                 ):
-                    for payload in _data_lines(message):
-                        if payload == "[DONE]":
+                    for data in _data_lines(message):
+                        if data == "[DONE]":
                             state.mark_done()
                             continue
                         try:
-                            evt = json.loads(payload)
+                            evt = json.loads(data)
                         except json.JSONDecodeError:
                             continue
 
@@ -1122,7 +1122,9 @@ class AnthropicAdapter(BaseAdapter):
 
                 state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
 
-        for chunk in state.final_chunks(self, completion_id=completion_id):
+        for chunk in state.final_chunks(
+            self, completion_id=completion_id, messages=messages, tools=payload.get("tools")
+        ):
             yield chunk
 
     # ------------------------------------------------------------------

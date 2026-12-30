@@ -399,10 +399,11 @@ msgstr ""
 
 #: ../developer/provider-adapters.md:427
 msgid ""
-"Usage is provider-reported when possible, else `estimate_prompt_tokens()`"
-" and `estimate_text_tokens()`."
+"Usage is provider-reported when possible, else "
+"`estimate_request_prompt_tokens()`, which also counts tool calls, "
+"reasoning and tool definitions, and `estimate_text_tokens()`."
 msgstr ""
-"尽量使用 provider 报告的用量，否则用 `estimate_prompt_tokens()` 和 "
+"尽量使用 provider 报告的用量，否则用 `estimate_request_prompt_tokens()`（还会计入工具调用、推理和工具定义）和 "
 "`estimate_text_tokens()`。"
 
 #: ../developer/provider-adapters.md:425

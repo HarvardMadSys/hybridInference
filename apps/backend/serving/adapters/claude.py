@@ -39,7 +39,7 @@ from .claude_format import (
     convert_messages,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
     report_usage_so_far,
 )
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -113,7 +113,7 @@ class ClaudeAdapter(BaseAdapter):
             raise RuntimeError(f"Upstream API error: {error_msg}")
 
         content, tool_calls = parse_response_content(data.get("content", []))
-        usage = parse_usage(data.get("usage", {}))
+        usage = reply_usage(data, messages, payload.get("tools"))
         finish_reason = map_stop_reason(data.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -357,5 +357,11 @@ class ClaudeAdapter(BaseAdapter):
             "base_url": self.config.base_url,
             "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        for chunk in state.final_chunks(self, completion_id=completion_id, routing=routing):
+        for chunk in state.final_chunks(
+            self,
+            completion_id=completion_id,
+            messages=messages,
+            tools=payload.get("tools"),
+            routing=routing,
+        ):
             yield chunk

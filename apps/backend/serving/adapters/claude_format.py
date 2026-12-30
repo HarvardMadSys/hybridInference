@@ -27,9 +27,15 @@ from serving.protocols.structured_output import (
 )
 from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
+from serving.utils.tokens import estimate_text_tokens
 
 from .anthropic_translator import _normalize_tool_input
-from .base import ModelConfig, UsageInfo, converts_client_body
+from .base import (
+    ModelConfig,
+    UsageInfo,
+    converts_client_body,
+    estimate_request_prompt_tokens,
+)
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_usage
 
 if TYPE_CHECKING:
@@ -545,6 +551,34 @@ def parse_usage(usage_data: dict[str, Any] | None) -> UsageInfo:
     )
 
 
+def estimate_usage(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, output: str
+) -> UsageInfo:
+    """Estimate the usage of an answer whose upstream reported none."""
+    prompt_tokens = estimate_request_prompt_tokens(messages, tools)
+    completion_tokens = estimate_text_tokens(output)
+    return UsageInfo(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+
+
+def reply_usage(
+    reply: dict[str, Any], messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> UsageInfo:
+    """Return a whole reply's usage: what it reports, or an estimate if that is nothing."""
+    if reply.get("usage"):
+        return parse_usage(reply["usage"])
+    output = "".join(
+        (block.get("name") or "") + json.dumps(block.get("input") or {})
+        if block.get("type") == "tool_use"
+        else block.get("text") or block.get("thinking") or ""
+        for block in reply.get("content") or []
+    )
+    return estimate_usage(messages, tools, output)
+
+
 def map_stop_reason(claude_stop_reason: str) -> str:
     """Map Claude stop_reason to OpenAI finish_reason."""
     mapping = {
@@ -875,6 +909,10 @@ class ClaudeChatStreamState:
         self.finish_reason = "stop"
         self.saw_output = False
         self.saw_end = False
+        self.saw_usage = False
+        # What the stream generated before it reported any usage, thinking and
+        # tool calls included: all there is to estimate from if it never does.
+        self._uncounted: list[str] = []
 
     def usage_so_far(self) -> dict[str, Any]:
         """Return the OpenAI-shape usage dict accumulated so far."""
@@ -919,7 +957,14 @@ class ClaudeChatStreamState:
         if result.cache_write_tokens:
             self.cache_creation_input_tokens = result.cache_write_tokens
         if event.get("type") in USAGE_EVENTS:
+            if event.get("usage") or (event.get("message") or {}).get("usage"):
+                self.saw_usage = True
             report_usage_so_far(event, self.usage_so_far())
+        elif not self.saw_usage:
+            part = event.get("delta") or event.get("content_block") or {}
+            for key in ("name", "text", "thinking", "partial_json"):
+                if isinstance(part.get(key), str):
+                    self._uncounted.append(part[key])
 
         if result.finish_reason:
             self.finish_reason = result.finish_reason
@@ -939,9 +984,15 @@ class ClaudeChatStreamState:
         adapter: Any,
         *,
         completion_id: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
         routing: dict[str, Any] | None = None,
     ) -> list[StreamChunk]:
-        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel."""
+        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel.
+
+        *messages* and *tools*, those of the request, are what the prompt is
+        estimated from when the upstream reported no usage.
+        """
         chunks: list[StreamChunk] = []
         finish_reason = self.finish_reason
         completed_tools = self.accumulator.get_completed(finish_reason)
@@ -964,7 +1015,11 @@ class ClaudeChatStreamState:
             "created": int(time.time()),
             "model": adapter.config.id,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": self.usage_so_far(),
+            "usage": (
+                self.usage_so_far()
+                if self.saw_usage
+                else estimate_usage(messages, tools, "".join(self._uncounted)).to_dict()
+            ),
         }
         if routing is not None:
             final_chunk["_routing"] = routing

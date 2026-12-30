@@ -348,7 +348,7 @@ def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncate
 
     routing = {"provider": "vertex", "base_url": "https://v.example", "endpoint_id": "v:1"}
     tool_chunk, final_chunk, sentinel = state.final_chunks(
-        adapter, completion_id="chatcmpl-shared-id", routing=routing
+        adapter, completion_id="chatcmpl-shared-id", messages=[], tools=None, routing=routing
     )
     assert tool_chunk["id"] == "chatcmpl-shared-id"
     assert tool_chunk["tool_calls"][0]["function"]["arguments"] == '{"q": "hi'
