@@ -78,6 +78,7 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.storage.utils import calculate_cost
 from serving.utils.tokens import estimate_text_tokens
+from tests.fixtures.cost_increments import written_costs
 
 CLAUDE = "anthropic-route"
 #: Claude behind the adapter that has no Messages passthrough: it translates those too.
@@ -206,8 +207,7 @@ async def gateway(monkeypatch):
     )
 
     store = MagicMock()
-    store.increment_user_cost = AsyncMock()
-    store.increment_user_cost_amount = store.increment_user_cost
+    store.increment_user_costs = AsyncMock()
     pricing = PricingLookup(router=table)
     rows: list[dict[str, Any]] = []
     logger = CompletionsLogger(log_store=MagicMock())
@@ -236,10 +236,10 @@ async def gateway(monkeypatch):
 
     async def charged() -> float:
         for _ in range(300):
-            if rows and store.increment_user_cost.await_count:
+            if rows and store.increment_user_costs.await_count:
                 break
             await asyncio.sleep(0.01)
-        return sum(float(call.args[1]) for call in store.increment_user_cost.await_args_list)
+        return sum(cost.cost_usd for cost in written_costs(store))
 
     return SimpleNamespace(
         app=app,

@@ -62,7 +62,7 @@ stored value.
 
 ## Model and routing documents in the database
 
-When you upgrade from a release that read YAML files:
+When you upgrade from a release that read YAML files (`20261107.1` was the last):
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves

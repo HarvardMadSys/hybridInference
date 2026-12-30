@@ -400,6 +400,19 @@ def _normalized_headers(resp: httpx.Response) -> list[tuple[str, str]]:
     )
 
 
+def _normalized_body(body: bytes) -> bytes:
+    """Return *body* without what differs from one request to the next: its id and its second.
+
+    Only a ``created`` the gateway stamped now: one the upstream sent is compared.
+    """
+
+    def stamp(match: re.Match[bytes]) -> bytes:
+        return b'"created":<now>' if abs(int(match[1]) - time.time()) < 60 else match[0]
+
+    body = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", body)
+    return re.sub(rb'"created":(\d+)', stamp, body)
+
+
 async def _run_dual(
     monkeypatch: pytest.MonkeyPatch,
     fast_app: FastAPI,
@@ -494,8 +507,8 @@ def _assert_equivalent(fast_resp: httpx.Response, native_resp: httpx.Response) -
         if "content-length" in fast_resp.headers:
             assert int(fast_resp.headers["content-length"]) == len(fast_resp.content)
     elif fast_resp.headers.get("content-type", "").startswith("text/event-stream"):
-        norm_fast = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", fast_resp.content)
-        norm_native = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", native_resp.content)
+        norm_fast = _normalized_body(fast_resp.content)
+        norm_native = _normalized_body(native_resp.content)
         assert norm_fast == norm_native
     else:
         assert fast_resp.content == native_resp.content
@@ -887,7 +900,8 @@ async def test_equivalence_429_concurrency_and_quota(monkeypatch: pytest.MonkeyP
         for app in (fast_app, native_app):
             app.state.services.user_concurrency_limiter.release("user-free")
 
-    # 2. Daily spend quota exceeded -> 429
+    # 2. Daily spend quota exceeded -> 429, with one time to midnight for both.
+    monkeypatch.setattr("serving.quota.seconds_until_utc_midnight", lambda *_: 3600)
     fast_app, native_app = _build_app_pair()
     fast_resp, native_resp = await _run_dual(
         monkeypatch,
@@ -898,6 +912,7 @@ async def test_equivalence_429_concurrency_and_quota(monkeypatch: pytest.MonkeyP
     )
     _assert_equivalent(fast_resp, native_resp)
     assert fast_resp.status_code == 429
+    assert fast_resp.headers["retry-after"] == "3600"
 
 
 @pytest.mark.asyncio

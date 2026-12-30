@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import { Select } from '@/components/ui/Select';
 import { EyeIcon } from '@/components/ui/icons';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 
 export type McpAuthMode = 'none' | 'token' | 'headers';
 
@@ -22,9 +23,6 @@ const AUTH_OPTIONS: { value: McpAuthMode; label: string }[] = [
   { value: 'token', label: 'Access token / API key' },
   { value: 'headers', label: 'Custom headers' },
 ];
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * The request headers an auth choice sends. A bare token becomes a Bearer
@@ -116,10 +114,6 @@ export function McpConnectDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    urlRef.current?.focus();
-  }, []);
-
   const close = () => {
     if (!busy) onClose();
   };
@@ -142,30 +136,12 @@ export function McpConnectDialog({
     }
   };
 
-  // The dialog owns Escape and Tab: stopping them here keeps a panel behind
-  // it (the mobile configuration drawer) from closing or taking focus.
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      if (event.defaultPrevented) return; // a picker inside closed itself
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-      return;
-    }
-    if (event.key !== 'Tab' || !panelRef.current) return;
-    event.stopPropagation();
-    const items = [...panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)];
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
+  useDialogFocusTrap({
+    containerRef: panelRef,
+    escapeDisabled: busy,
+    getInitialFocus: () => urlRef.current,
+    onEscape: onClose,
+  });
 
   const fieldLabel = 'block text-[13px] font-medium text-gray-900';
   const hint = 'mt-0.5 text-xs text-gray-500';
@@ -185,7 +161,6 @@ export function McpConnectDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${ids}-title`}
-        onKeyDown={onKeyDown}
         className="w-full max-w-md rounded-2xl border border-gray-200 bg-white shadow-2xl"
       >
         <form onSubmit={(event) => void submit(event)}>

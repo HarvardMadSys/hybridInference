@@ -42,7 +42,7 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from serving.experiments.context import ExperimentFork
 
@@ -65,6 +65,12 @@ _LOG_WORKERS = 4
 # visibility delay; graceful shutdown drains synchronously via ``stop()``.
 _LOG_BATCH_MAX_SIZE = 64
 _LOG_BATCH_WINDOW_S = 0.020
+# A write the database was unavailable for is sent again after each of these
+# delays, whole (every INSERT skips a row already stored), unless
+# ``_LOG_RETRY_BUDGET_S`` would have passed since its first attempt: a database
+# that stays away must not hold the workers while the queue fills up.
+_LOG_RETRY_DELAYS_S: tuple[float, ...] = (0.1, 0.4)
+_LOG_RETRY_BUDGET_S = 2.0
 _UNAVAILABLE_SQLSTATE_CLASSES = frozenset({"08", "40", "53", "57", "58"})
 _LOG_DRAIN_TIMEOUT_S = 10.0
 _LOG_DROP_WARN_EVERY = 100
@@ -193,6 +199,8 @@ class CompletionsLogger:
         self._queue_loop: asyncio.AbstractEventLoop | None = None
         self._batch_lock: asyncio.Lock | None = None
         self._batch_wake: asyncio.Event | None = None
+        # Set by stop(), so that it ends a retry's back-off.
+        self._stopping: asyncio.Event | None = None
         self._batch_wake_threshold = _LOG_BATCH_MAX_SIZE
         self._workers: tuple[asyncio.Task[None], ...] | None = None
         self._in_flight = 0
@@ -322,6 +330,7 @@ class CompletionsLogger:
             self._queue_loop = loop
             self._batch_lock = asyncio.Lock()
             self._batch_wake = asyncio.Event()
+            self._stopping = asyncio.Event()
             self._workers = self._start_workers()
 
         # The producer's context, as a per-request task would have copied it:
@@ -484,13 +493,38 @@ class CompletionsLogger:
                 break
             self._in_flight += 1
 
+    async def _write_with_retries(self, write: Callable[[], Awaitable[None]]) -> None:
+        """Run *write*, again after a short back-off while the database is unavailable.
+
+        Raises the last attempt's error. While ``stop`` drains the queue the
+        attempts follow each other at once: a back-off would use up its limit.
+        """
+        start = time.monotonic()
+        for delay in _LOG_RETRY_DELAYS_S:
+            try:
+                await write()
+                return
+            except Exception as exc:
+                if (
+                    not _store_unavailable(exc)
+                    or _pool_closed(exc)
+                    or time.monotonic() - start + delay > _LOG_RETRY_BUDGET_S
+                ):
+                    raise
+                logger.warning(f"Background DB logging is sent again after an error: {exc}")
+            if self._lifecycle is _Lifecycle.RUNNING and self._stopping is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), delay)
+        await write()
+
     async def _log_to_db(self, request_id: str, log_data: dict[str, Any]) -> None:
         try:
             if isolation.breach(isolation.API_LOG):
                 return
             # In the row's own context (see _drain_loop): the request's
             # reservation, and what was charged to it by now.
-            await self._log_store.log_request(**_with_spend_reservation(log_data))
+            payload = _with_spend_reservation(log_data)
+            await self._write_with_retries(lambda: self._log_store.log_request(**payload))
             logger.debug(f"Background DB logging completed for request {request_id}")
         except Exception as exc:
             self._failed_count += 1
@@ -533,7 +567,7 @@ class CompletionsLogger:
         if not eligible:
             return
         try:
-            await self._log_store.log_requests(payloads)
+            await self._write_with_retries(lambda: self._log_store.log_requests(payloads))
         except Exception as exc:
             if _store_unavailable(exc):
                 self._failed_count += len(eligible)
@@ -642,6 +676,8 @@ class CompletionsLogger:
         self._lifecycle = _Lifecycle.STOPPING
         if self._batch_wake is not None:
             self._batch_wake.set()
+        if self._stopping is not None:
+            self._stopping.set()
         done: concurrent.futures.Future[None] = concurrent.futures.Future()
         self._stop_done = done
         workers, queue = self._workers, self._queue
@@ -902,6 +938,11 @@ def _store_unavailable(exc: Exception) -> bool:
         or sqlstate_class in _UNAVAILABLE_SQLSTATE_CLASSES
         or type(exc).__name__ in {"DatabaseBusyError", "PoolClosedError", "InterfaceError"}
     )
+
+
+def _pool_closed(exc: Exception) -> bool:
+    """Whether *exc* says the connection pool was closed, so no later attempt can succeed."""
+    return type(exc).__name__ == "PoolClosedError" or "pool is clos" in str(exc)
 
 
 def _status_or_none(value: Any) -> int | None:

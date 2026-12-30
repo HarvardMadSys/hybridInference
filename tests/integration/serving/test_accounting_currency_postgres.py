@@ -26,6 +26,7 @@ from serving.storage.base import CostIncrement
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
+from tests.fixtures.cost_increments import add_cost, add_native_cost
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-10-23", "test-fixture")
@@ -208,9 +209,9 @@ async def test_native_counter_increment_keeps_primary_precision():
         async with store_pool(name) as pool:
             store = PostgresOperationalStore(pool)
             for _ in range(3):
-                await store.increment_user_cost_amount("user", Decimal("0.00000001"))
+                await add_native_cost(store, "user", Decimal("0.00000001"))
             assert await store.get_user_cost_today_amount("user") == Decimal("0.00000003")
-            await store.increment_user_cost("user", 1)
+            await add_cost(store, "user", 1)
             assert await store.get_user_cost_today_amount("user") == Decimal("6.71800003")
             assert await conn.fetchval("SELECT requests FROM user_daily_cost") == 4
 
@@ -230,7 +231,7 @@ async def test_per_key_counter_is_native_and_derives_its_usd_equivalent():
             key = await store.create_key(key_hash="h", key_prefix="hyi-k", user_id="u")
             # Amounts whose USD equivalents do not fit numeric(12,6) exactly.
             for amount in ("0.0000001", "1.2345678", "0.33"):
-                await store.increment_user_cost_amount("u", Decimal(amount), api_key_id=key["id"])
+                await add_native_cost(store, "u", Decimal(amount), api_key_id=key["id"])
             row = await conn.fetchrow(
                 "SELECT cost_usd, cost_amount, accounting_currency, requests "
                 "FROM api_key_daily_cost WHERE key_id = $1",
@@ -282,7 +283,7 @@ async def test_key_budgets_and_spend_reach_the_gate_lookup_natively():
             assert before["budget_daily_amount"] is None
             assert after["budget_daily_amount"] == Decimal(5)
             assert after["budget_daily_usd"] == Decimal("0.7443")
-            await store.increment_user_cost_amount("u", Decimal("4.95"), api_key_id=key["id"])
+            await add_native_cost(store, "u", Decimal("4.95"), api_key_id=key["id"])
 
             joined = await store.get_auth_context_with_spend("h")
             assert joined["quota_daily_cost_amount"] == Decimal(100)
@@ -413,7 +414,7 @@ async def test_role_quota_one_cny_and_batch_native_usage_keep_precision():
             await store.update_key("user", quota_daily_cost_usd=POLICY.to_usd(2))
             assert await conn.fetchval("SELECT quota_daily_cost_amount FROM api_keys") == Decimal(2)
             for index in range(3):
-                await store.increment_user_cost_amount("user", Decimal("0.00000001"))
+                await add_native_cost(store, "user", Decimal("0.00000001"))
                 await conn.execute(
                     "INSERT INTO api_logs (request_id, model_id, provider, user_id, cost_amount) "
                     "VALUES ($1, 'm', 'p', 'user', 0.00000001)",
@@ -490,7 +491,7 @@ async def test_native_user_filters_sort_and_summary_keep_sub_usd_costs():
                     quota_daily_cost_usd=POLICY.to_usd(quota),
                     quota_daily_cost_amount=Decimal(quota),
                 )
-                await store.increment_user_cost_amount(uid, Decimal(amount))
+                await add_native_cost(store, uid, Decimal(amount))
                 # The auth hot path must join the native counter and quota;
                 # the legacy USD values have already rounded to zero here.
                 joined = await store.get_auth_context_with_spend(uid)
@@ -537,7 +538,7 @@ async def test_native_user_filters_sort_and_summary_keep_sub_usd_costs():
                 "UPDATE user_daily_cost SET cost_amount=0.93282 WHERE user_id='high'"
             )
             assert await store.query_users_at_daily_quota() == []
-            await store.increment_user_cost_amount("high", Decimal("0.00000001"))
+            await add_native_cost(store, "high", Decimal("0.00000001"))
             exhausted = await store.query_users_at_daily_quota()
             assert [row[0] for row in exhausted] == ["high"]
             assert exhausted[0][3] == 0.1489  # Legacy return value remains USD.

@@ -1621,7 +1621,7 @@ def run_protocol_suite(
     compare_full_content: bool = False,
     output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the PR 5 protocol suite against an isolated single-worker gateway and private PG15."""
+    """Run the PR 5 protocol suite against an isolated single-worker gateway and private PostgreSQL."""
     if db_mode not in ("private-tmpfs", "private-disk"):
         raise ConfigError(f"protocol suite requires private-tmpfs or private-disk, got {db_mode!r}")
     if accounting_mode not in ("local", "shared"):

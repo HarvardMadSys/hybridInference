@@ -19,6 +19,7 @@ import type {
   UsageActivityPeriod,
   UsageActivityTotals,
 } from '@/lib/api/user';
+import { share } from './share';
 
 // The chart carries the recharts bundle; the card shows its figures first.
 const SeriesChart = dynamic(() => import('@/components/features/console-shared/SeriesChart'), {
@@ -48,11 +49,6 @@ const TH_FIRST =
   'py-2 pl-4 pr-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 sm:pl-6';
 const TD = 'whitespace-nowrap px-3 py-2 text-right text-sm tabular-nums text-gray-700';
 const TD_FIRST = 'py-2 pl-4 pr-3 text-left text-sm text-gray-900 sm:pl-6';
-
-/** `part / whole` within [0, 1]; 0 when there is no whole. */
-function share(part: number, whole: number): number {
-  return whole > 0 ? Math.min(Math.max(part / whole, 0), 1) : 0;
-}
 
 /** A day's place on the axis and in the table: its UTC date, as "Dec 9". */
 function dayLabel(day: UsageActivityDay, fmt: Formatter): string {

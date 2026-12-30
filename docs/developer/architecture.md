@@ -407,6 +407,7 @@ trying factories from [backend extensions](backend-extensions.md) first.
 | --- | --- | --- |
 | `openai_compat.py` | `OpenAICompatAdapter` | Every OpenAI-compatible service, including local vLLM, SGLang and Ollama, which have no adapter of their own |
 | `openrouter.py` | `OpenRouterAdapter` | OpenRouter; see [OpenRouter routes](../operator/adding-models.md#openrouter-routes) |
+| `opencode_go.py` | `OpenCodeGoAdapter` | OpenCode Go; see [OpenCode Go routes](../operator/adding-models.md#opencode-go-routes) |
 | `anthropic.py` | `AnthropicAdapter` | The Anthropic Messages API directly |
 | `claude.py` | `ClaudeAdapter` | Claude served through Google Vertex |
 | `gemini.py` | `GeminiAdapter` | The Gemini API |
@@ -446,8 +447,7 @@ models until configured. Documents reference secret settings as `${NAME}`.
 Admin route edits apply across processes without a restart, with in-flight
 requests keeping their router and feedback; catalog, routing-policy and
 alert-rule changes need a restart. See
-[Configuration](../operator/configuration.md) and the
-{download}`accepted design <../agents/specs/2026-11-08-database-only-configuration.md>`.
+[Configuration](../operator/configuration.md).
 
 ## Storage
 

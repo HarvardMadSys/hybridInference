@@ -504,12 +504,3 @@ class BatchFileStore:
                 file_id,
             )
         return _rowcount(result) > 0
-
-    async def upload_exists(self, file_id: str) -> bool:
-        """Whether an upload's bytes are still stored (deleted-but-pinned included)."""
-        async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT TRUE FROM batch_files WHERE id = $1 AND kind = 'upload'", file_id
-                )
-            )

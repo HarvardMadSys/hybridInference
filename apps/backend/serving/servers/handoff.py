@@ -116,7 +116,6 @@ class Handoff:
     #: Wall-clock epoch seconds when the last request started; formatted lazily
     #: by :attr:`last_admitted_at` so the hot path avoids per-request ISO formatting.
     _last_admitted_ts: float | None = None
-    _last_admitted_at_override: str | None = None
     #: Requests refused because the process was sealed.
     refused_after_seal: int = 0
     draining_since: str | None = None
@@ -127,17 +126,9 @@ class Handoff:
     @property
     def last_admitted_at(self) -> str | None:
         """When the last request started (wall clock, ISO 8601), whatever the state."""
-        if self._last_admitted_at_override is not None:
-            return self._last_admitted_at_override
         if self._last_admitted_ts is None:
             return None
         return datetime.fromtimestamp(self._last_admitted_ts, tz=UTC).isoformat()
-
-    @last_admitted_at.setter
-    def last_admitted_at(self, value: str | None) -> None:
-        self._last_admitted_at_override = value
-        if value is None:
-            self._last_admitted_ts = None
 
     def enter(self, control: bool) -> None:
         """Count a request (or a control call) that is starting."""
@@ -148,7 +139,6 @@ class Handoff:
         self.admitted += 1
         if self.state is not State.SERVING:
             self.admitted_since_drain += 1
-        self._last_admitted_at_override = None
         self._last_admitted_ts = time.time()
 
     def leave(self, control: bool, streaming: bool) -> None:

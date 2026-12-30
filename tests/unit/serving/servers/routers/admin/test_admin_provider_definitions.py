@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from serving.adapters import provider_registry
+from serving.adapters import dynamic_keys, provider_registry
 from serving.exceptions import AdminConfirmationRequiredError
 from serving.routing_runtime.provider_specs import warn_of_custom_providers_under_reserved_names
 from serving.schemas_admin import (
@@ -16,7 +16,7 @@ from serving.schemas_admin import (
 )
 from serving.servers.routers.admin import provider_definitions
 from serving.servers.routers.admin.provider_definitions import _configured_provider_specs
-from serving.storage.base import ProviderDefinitionRow
+from serving.storage.base import ProviderDefinitionRow, ProviderKeyState
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.audit import ADMIN_ACTOR
 
@@ -493,6 +493,29 @@ async def test_update_custom_provider_display_name_without_probe(monkeypatch):
     assert item.display_name == "Acme Prod"
     assert item.default_base_url == "https://api.acme.test/v1"
     assert store.upserts[0]["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_providers_keys_makes_an_older_key_snapshot_stale():
+    """Published later, it would reserve the key again for a provider created anew."""
+    dynamic_keys.reset()
+    dynamic_keys.register_known_provider("custom")
+    state = ProviderKeyState({"secret"}, {"secret"}, set(), {}, {"secret": "admin"})
+    snapshot = dynamic_keys.DbKeysSnapshot(
+        snapshots={"custom": state},
+        judge_keyless=False,
+        serving_without_key=set(),
+        unread=None,
+        keyless_registered_by=None,
+        admin_key_changes=dynamic_keys.admin_key_change_marks(),
+    )
+    try:
+        await provider_definitions._delete_provider_keys(FakeProviderDefinitionStore(), "custom")
+        with pytest.raises(dynamic_keys.ProviderKeysChangedError):
+            dynamic_keys.commit_db_keys_snapshot(snapshot)
+        assert dynamic_keys.resolve_key_min_role("custom", "secret") == "free"
+    finally:
+        dynamic_keys.reset()
 
 
 @pytest.mark.asyncio

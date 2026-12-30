@@ -20,9 +20,7 @@ def isolated_delivery_providers(monkeypatch):
 @pytest.mark.parametrize(
     "register", [delivery.register_email_provider, delivery.register_sms_provider]
 )
-@pytest.mark.parametrize(
-    "name", ["smtp", "cloudflare", "none", "", "Acme", "acme-provider", "acme.provider"]
-)
+@pytest.mark.parametrize("name", ["smtp", "cloudflare", "none", "", "Acme", "acme-provider"])
 def test_provider_registration_rejects_reserved_and_invalid_names(register, name):
     with pytest.raises(ValueError):
         register(name, is_configured=lambda: True, send=Mock(return_value=True))

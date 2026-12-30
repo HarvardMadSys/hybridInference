@@ -475,11 +475,20 @@ def deploy(args: argparse.Namespace) -> None:
     try:
         _switch(args.compose, images)
         _wait(args)
+        replaced = _running_images(args.compose) != previous
     except BaseException as failure:  # Ctrl-C and a short read too: never leave it half-switched
         _restore_previous(args, previous, failure, images)
     # Only an accepted release becomes the one later commands start, and the
     # one before it what a rollback returns to; a failed attempt changes neither.
-    _write_json(args.state / "previous.json", previous)
+    if replaced:
+        _write_json(args.state / "previous.json", previous)
+    elif (args.state / "current.json").exists():
+        # The target already ran. If it is the accepted release, the earlier
+        # rollback target stands; if a deploy of it died before accepting it,
+        # the accepted release is the one to return to.
+        accepted = json.loads((args.state / "current.json").read_text())
+        if accepted not in (images, previous):
+            _write_json(args.state / "previous.json", accepted)
     _write_json(args.state / "current.json", images)
     _pin(args.state, images)
     print("Deployment accepted")

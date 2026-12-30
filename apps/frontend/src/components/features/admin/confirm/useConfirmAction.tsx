@@ -37,7 +37,7 @@ export interface ConfirmRequest {
  * One write made by the click that asks for it, with no confirmation: a save,
  * a create, or an action as easy to undo as it is to do.
  */
-export interface DirectWrite {
+interface DirectWrite {
   /** What the write saves, as for a confirmation: `savingKey` names it while it runs. */
   key?: string;
   run: () => Promise<void>;

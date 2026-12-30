@@ -66,6 +66,7 @@ def _call_args(name: str) -> tuple[list[Any], dict[str, Any]]:
         "get_user_cost_period": (["u1", "month"], {}),
         "session_is_live": (["u1", "sid"], {}),
         "get_key_spend": ([1], {}),
+        "get_key_spend_amount": ([1], {}),
     }.get(name, (["x"], {}))
 
 
@@ -1017,6 +1018,11 @@ def test_request_pool_callers_never_mutate_session_state():
             "PostgresOperationalStore.get_user_by_id",
             "f'SELECT {_USER_SELECT}, ut.tag_policies FROM users {_USER_TAGS_JOIN} WHERE id = $1'",
         ): "Pure SELECT interpolating _USER_SELECT and audited _USER_TAGS_JOIN constant (scanned statically).",
+    }
+    # As this Python writes them: patch releases of 3.12 quote an f-string differently.
+    audited_dynamic_sql = {
+        (rel_file, qualname, ast.unparse(ast.parse(expr_src, mode="eval"))): reason
+        for (rel_file, qualname, expr_src), reason in audited_dynamic_sql.items()
     }
 
     discovered_sites: list[str] = []

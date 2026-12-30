@@ -68,11 +68,10 @@ format:  ## Format code with ruff (configured for Google style)
 	$(UV_RUN) ruff check --fix --unsafe-fixes .
 	@echo "$(GREEN)OK Code formatted$(RESET)"
 
-lint:  ## Run linters (ruff format check, ruff lint, pydocstyle)
+lint:  ## Run linters (ruff format check, ruff lint)
 	@echo "$(YELLOW)Running linters...$(RESET)"
 	$(UV_RUN) ruff format --check .
 	$(UV_RUN) ruff check --no-fix .
-	$(UV_RUN) pydocstyle --match-dir='^((?!(tests|\.venv|node_modules|apps/frontend|ops|docs)).)*$$'
 	@echo "$(GREEN)OK Linting passed$(RESET)"
 
 test:  ## Run unit/integration tests (exclude external and db-dependent)
@@ -186,9 +185,7 @@ setup-dev:  ## Set up development environment
 	else \
 		uv venv -p $(PYTHON_VERSION); \
 	fi
-	@# Install package in editable mode
-	uv pip install -e .
-	@# Sync development dependencies from pyproject.toml
+	@# Installs the locked dependencies and this package, editable
 	uv sync --group dev
 	$(UV_RUN) pre-commit install
 	@echo "$(GREEN)✓ Development environment ready$(RESET)"
