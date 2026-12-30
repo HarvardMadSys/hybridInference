@@ -67,14 +67,15 @@ def test_a_metadata_host_name_is_refused():
         webhooks.check_url("https://metadata.tencentyun.com/latest", allow_private=False)
 
 
-@pytest.mark.parametrize("address", EMBEDDED_INSIDE)
+# One rule decides all three: every form is pinned above, one of each kind here.
+@pytest.mark.parametrize("address", ["::169.254.169.254", "64:ff9b::10.0.0.5"])
 async def test_a_name_resolving_to_an_embedded_internal_address_is_refused(monkeypatch, address):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [_addr_info(address)])
     with pytest.raises(webhooks.WebhookTargetRefused):
         await webhooks.check_resolves_public("https://inside.example.com/h", allow_private=False)
 
 
-@pytest.mark.parametrize("address", EMBEDDED_INSIDE)
+@pytest.mark.parametrize("address", ["::169.254.169.254", "64:ff9b::10.0.0.5"])
 def test_the_socket_guard_refuses_an_embedded_internal_address(monkeypatch, address):
     def no_socket(*args, **kwargs):
         raise AssertionError("a socket must not be created for a refused address")

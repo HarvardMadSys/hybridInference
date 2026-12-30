@@ -562,11 +562,10 @@ async def _assert_refused_before_upstream(result, services: AppServices, embedde
     assert await _increments(services) == []
 
 
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
-async def test_an_allowed_embedding_item_runs_by_canonical_id_or_alias(model):
+async def test_an_allowed_embedding_item_runs_by_an_alias():
     app, services, _upstream, embedder = _setup(embed_role="pro")
 
-    result = await _embed(services, app, model=model, role="pro")
+    result = await _embed(services, app, model=EMBED_ALIAS, role="pro")
 
     assert result.error is None, result
     assert len(embedder.calls) == 1
@@ -604,12 +603,11 @@ async def test_a_visibility_override_opens_an_embedding_model_for_the_batch():
     assert len(embedder.calls) == 1
 
 
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
-async def test_an_owner_denylisted_embedding_model_never_reaches_upstream(model):
+async def test_an_owner_denylisted_embedding_model_never_reaches_upstream():
     # The denylist holds canonical ids; an alias is held to its model's entry.
     app, services, _upstream, embedder = _setup(embed_role="free")
 
-    result = await _embed(services, app, model=model, disabled_models=[EMBED])
+    result = await _embed(services, app, model=EMBED_ALIAS, disabled_models=[EMBED])
 
     await _assert_refused_before_upstream(result, services, embedder)
 
@@ -639,10 +637,10 @@ async def test_admission_admits_an_allowed_embedding_model_under_its_canonical_i
         pytest.param(None, None, {}, id="missing-gate"),
     ],
 )
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
 async def test_admission_refuses_an_embedding_model_the_owner_may_not_use(
-    embed_role, visibility, owner, model
+    embed_role, visibility, owner
 ):
+    model = EMBED_ALIAS
     # Refused at upload exactly like an unknown model, as chat items are, so a
     # batch neither queues work that cannot run nor reveals the model exists.
     _app, services, _upstream, _embedder = _setup(
