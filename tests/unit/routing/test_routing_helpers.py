@@ -105,3 +105,37 @@ def test_has_non_empty_content_accepts_supported_delta_fields(delta):
 )
 def test_has_non_empty_content_is_conservative_for_unknown_or_invalid_chunks(chunk):
     assert has_non_empty_content(chunk) is True
+
+
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        (
+            b'data: {"type":"message\\u005fstart","message":{"id":"m1"}}\n\n',
+            False,
+        ),
+        (b'data: {"type":"message_stop"}\n\n', False),
+        (b'data: {"type":"ping"}\n\n', False),
+        (b'data: {"type":"error","error":{"type":"api_error","message":"boom"}}\n\n', False),
+        (
+            b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+            False,
+        ),
+        (
+            b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}\n\n',
+            False,
+        ),
+        (
+            b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n',
+            True,
+        ),
+        (
+            b'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"f"}}\n\n',
+            True,
+        ),
+        # OpenAI raw SSE bytes without event: stay conservatively True.
+        (b'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"hi"}}]}\n\n', True),
+    ],
+)
+def test_has_non_empty_content_classifies_data_only_anthropic_sse_chunks(chunk, expected):
+    assert has_non_empty_content(chunk) is expected
