@@ -188,6 +188,82 @@ it('writes only the edited field after another administrator changed the tag', a
   );
 });
 
+describe('model limits across tag refetches', () => {
+  async function editLab(allowedModels: UserTag['allowed_models']) {
+    vi.mocked(listUserTags).mockResolvedValueOnce({
+      tags: [{ ...lab, allowed_models: allowedModels }],
+      currency: 'USD',
+    });
+    vi.mocked(listModelVisibility).mockResolvedValue({
+      models: [
+        {
+          model_id: 'model-b',
+          baseline_required_role: 'free',
+          override_required_role: null,
+          effective_required_role: 'free',
+          reserved_for: [],
+        },
+      ],
+      applications: [],
+    });
+    vi.mocked(updateUserTag).mockResolvedValue(lab);
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage tags' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    return client;
+  }
+
+  async function refetch(client: QueryClient, allowedModels: UserTag['allowed_models']) {
+    vi.mocked(listUserTags).mockResolvedValue({
+      tags: [{ ...lab, allowed_models: allowedModels, quota_daily_cost: 50 }],
+      currency: 'USD',
+    });
+    await act(() => client.invalidateQueries({ queryKey: USER_TAGS_QUERY_KEY }));
+    await screen.findByDisplayValue('50');
+  }
+
+  it('saves the local selection when another administrator allows every model', async () => {
+    const client = await editLab(['model-a']);
+    fireEvent.click(await screen.findByLabelText('Allow model-b'));
+
+    await refetch(client, null);
+    expect.soft(screen.getByLabelText('Only these models')).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByTestId('user-tag-editor')).not.toBeInTheDocument());
+    expect(updateUserTag).toHaveBeenCalledExactlyOnceWith('lab-a', {
+      allowed_models: ['model-a', 'model-b'],
+    });
+  });
+
+  it('follows the server again after the checkbox edit is undone', async () => {
+    const client = await editLab(['model-a']);
+    const model = await screen.findByLabelText('Allow model-b');
+    fireEvent.click(model);
+    fireEvent.click(model);
+    fireEvent.change(screen.getByLabelText('Tag description'), { target: { value: 'Lab A' } });
+
+    await refetch(client, null);
+    expect(screen.getByLabelText('Every model the member may use')).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(updateUserTag).toHaveBeenCalledExactlyOnceWith('lab-a', { description: 'Lab A' }),
+    );
+  });
+
+  it('follows the server again after returning to every model', async () => {
+    const client = await editLab(null);
+    fireEvent.click(screen.getByLabelText('Only these models'));
+    fireEvent.click(await screen.findByLabelText('Allow model-b'));
+    fireEvent.click(screen.getByLabelText('Every model the member may use'));
+
+    await refetch(client, ['model-a']);
+    expect(screen.getByLabelText('Allow model-a')).toBeChecked();
+    expect(screen.getByLabelText('Allow model-b')).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(updateUserTag).not.toHaveBeenCalled();
+  });
+});
+
 it.each(['Daily quota', 'Monthly quota', 'Max concurrent requests'])(
   'refuses a %s that is not a number instead of saving no limit',
   async (label) => {
