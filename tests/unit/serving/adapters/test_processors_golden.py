@@ -516,6 +516,22 @@ class TestQwenCoderProcessor:
         tc = _get_tool_calls(flushed)
         assert tc[0]["function"]["name"] == "search"
 
+    def test_pre_tool_text_keeps_the_space_after_the_previous_fragment(self):
+        """Pre-tool text split across chunks reads as one sentence; only its tail is trimmed."""
+        proc = QwenCoderProcessor()
+        emitted, _ = _feed_stream(
+            proc,
+            [
+                _make_stream_chunk("Let me check", model="qwen3-coder"),
+                _make_stream_chunk(
+                    " the weather.\n\n<tool_call>\n<function=search>\n"
+                    "<parameter=q>test</parameter>\n</function>\n</tool_call>",
+                    model="qwen3-coder",
+                ),
+            ],
+        )
+        assert _concat_content(emitted) == "Let me check the weather."
+
     def test_q16_no_choices(self):
         """Q-16: Stream chunk with no choices — returned unchanged (passthrough)."""
         proc = QwenCoderProcessor()
