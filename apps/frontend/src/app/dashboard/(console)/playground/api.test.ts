@@ -126,6 +126,30 @@ describe('parseStreamEvent', () => {
     });
   });
 
+  it('reads the reasoning tokens inside the output count', () => {
+    const chat = (usage: Record<string, unknown>) =>
+      parseStreamEvent('chat', { choices: [], usage })?.reasoningTokens;
+    const counts = { prompt_tokens: 5, completion_tokens: 12, total_tokens: 17 };
+    expect(chat({ ...counts, reasoning_tokens: 9 })).toBe(9);
+    expect(chat({ ...counts, completion_tokens_details: { reasoning_tokens: 9 } })).toBe(9);
+    // A provider that counts reasoning beside the output says so in the total.
+    expect(chat({ ...counts, total_tokens: 26, reasoning_tokens: 9 })).toBeUndefined();
+    expect(
+      parseStreamEvent('responses', {
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          usage: {
+            input_tokens: 5,
+            output_tokens: 12,
+            output_tokens_details: { reasoning_tokens: 9 },
+            total_tokens: 17,
+          },
+        },
+      })?.reasoningTokens,
+    ).toBe(9);
+  });
+
   it('reads Anthropic text and thinking deltas, stop reason and usage', () => {
     expect(
       parseStreamEvent('messages', {
