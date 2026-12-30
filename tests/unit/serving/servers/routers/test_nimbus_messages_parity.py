@@ -4191,6 +4191,12 @@ async def test_auto_mode_preserves_body_and_hides_model_on_long_openings_and_esc
 # ---------------------------------------------------------------------------
 
 
+def _leading_extension() -> bytes:
+    # Standard fields first appear after 64 KiB. The leading field value starts
+    # with //, which the generic body probe also sees on non-SSE streams.
+    return b"x-trace://mock/path\nx-trace-extra: " + b"P" * 70_100 + b"\n"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "case"),
@@ -4198,6 +4204,8 @@ async def test_auto_mode_preserves_body_and_hides_model_on_long_openings_and_esc
         ("fixed", "plus_long"),
         ("fixed", "plus_long_unsplit"),
         ("fixed", "dash_long"),
+        ("fixed", "leading_extension"),
+        ("fixed", "leading_extension_unsplit"),
         ("routewise", "plus_long"),
     ],
 )
@@ -4218,8 +4226,14 @@ async def test_native_sse_extension_fields_with_plus_preserve_auto_body(
         large = start.replace(b"\ndata:", b"\n" + field + b": sample\ndata:").replace(
             b'"content":[]', b'"content":[],"extra":"' + b"X" * 70_000 + b'"'
         )
+        if case.startswith("leading_extension"):
+            large = _leading_extension() + start
         if "unsplit" in case:
             yield large
+        elif case == "leading_extension":
+            yield large[:67_000]
+            yield large[67_000:-10]
+            yield large[-10:]
         else:
             for pos in range(0, len(large), 4096):
                 yield large[pos : pos + 4096]
@@ -4292,7 +4306,7 @@ async def test_native_sse_extension_fields_with_plus_preserve_auto_body(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["simple", "plus", "long"])
+@pytest.mark.parametrize("case", ["simple", "plus", "long", "leading_extension"])
 async def test_native_sse_heartbeat_never_splices_into_large_extension_field_start(
     monkeypatch, case: str
 ) -> None:
@@ -4305,7 +4319,7 @@ async def test_native_sse_heartbeat_never_splices_into_large_extension_field_sta
     async def _native(body, **kw):
         del body, kw
         ant.calls += 1
-        field = {"simple": b"x-trace", "plus": b"x+trace", "long": b"x" * 65}[case]
+        field = {"plus": b"x+trace", "long": b"x" * 65}.get(case, b"x-trace")
         first = (
             b"event: message_start\n"
             + field
@@ -4313,6 +4327,10 @@ async def test_native_sse_heartbeat_never_splices_into_large_extension_field_sta
             + b"A" * 70_000
             + b'"}}\n\n'
         )
+        if case == "leading_extension":
+            prefix = _leading_extension()
+            yield prefix[:67_000]
+            first = prefix[67_000:] + first
         yield first[:67_000]
         await asyncio.sleep(0.065)
         yield first[67_000:]
@@ -4448,11 +4466,11 @@ async def test_native_sse_idle_timeout_drains_eager_cr_events_across_modes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["eof", "read_error", "idle", "cancel"])
-async def test_native_sse_split_crlf_boundary_across_eof_error_idle_and_cancel(
+@pytest.mark.parametrize("ending", ["eof", "read_error", "idle"])
+async def test_native_sse_split_crlf_boundary_across_eof_error_and_idle(
     monkeypatch, ending: str
 ) -> None:
-    """Split \\r\\n\\r + \\n across reads preserves exact CRLF framing across EOF, errors, idle, cancel."""
+    """Split \\r\\n\\r + \\n across reads preserves exact CRLF framing across EOF, read error, and idle."""
     from unittest.mock import patch
 
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -4482,9 +4500,6 @@ async def test_native_sse_split_crlf_boundary_across_eof_error_idle_and_cancel(
         ant.calls += 1
         try:
             yield start_split_1
-            if ending == "cancel":
-                yield b"\n"
-                await asyncio.Event().wait()
             yield delta_split_1
             if ending == "eof":
                 yield stop_tail
@@ -4517,62 +4532,233 @@ async def test_native_sse_split_crlf_boundary_across_eof_error_idle_and_cancel(
                 patch.object(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.2),
                 patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
             ):
-                if ending == "cancel":
-                    payload = {
-                        "model": MODEL,
-                        "max_tokens": 16,
-                        "stream": True,
-                        "messages": [{"role": "user", "content": "hi"}],
-                    }
-                    async with client.stream("POST", "/v1/messages", json=payload) as resp:
-                        assert resp.status_code == 200
-                        first_bytes = b""
-                        async for chunk in resp.aiter_bytes():
-                            first_bytes += chunk
-                            if b"message_start" in first_bytes:
-                                break
-                    await asyncio.sleep(0.05)
-                    assert len(closed) == 1
-                else:
-                    status, _body, raw = await _send_messages(client, stream=True)
-                    assert status == 200
-                    assert len(closed) == 1
-                    events = [
-                        name
-                        for name, _data in anthropic_messages._MessagesSSEParser().feed(
-                            raw.encode()
-                        )
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                assert len(closed) == 1
+                events = [
+                    name
+                    for name, _data in anthropic_messages._MessagesSSEParser().feed(raw.encode())
+                ]
+                assert "split-ok" in raw
+                if ending == "eof":
+                    assert events == [
+                        "message_start",
+                        "content_block_start",
+                        "content_block_delta",
+                        "content_block_stop",
+                        "message_delta",
+                        "message_stop",
                     ]
-                    assert "split-ok" in raw
-                    if ending == "eof":
-                        assert events == [
-                            "message_start",
-                            "content_block_start",
-                            "content_block_delta",
-                            "content_block_stop",
-                            "message_delta",
-                            "message_stop",
-                        ]
-                        assert log_spy.call_args.kwargs.get("status_code") == 200
-                    elif ending == "read_error":
-                        assert events == [
-                            "message_start",
-                            "content_block_start",
-                            "content_block_delta",
-                            "error",
-                        ]
-                        assert log_spy.call_args.kwargs.get("status_code") == 502
-                    else:
-                        assert events == [
-                            "message_start",
-                            "content_block_start",
-                            "content_block_delta",
-                            "error",
-                        ]
-                        assert log_spy.call_args.kwargs.get("status_code") == 504
+                    assert log_spy.call_args.kwargs.get("status_code") == 200
+                elif ending == "read_error":
+                    assert events == [
+                        "message_start",
+                        "content_block_start",
+                        "content_block_delta",
+                        "error",
+                    ]
+                    assert log_spy.call_args.kwargs.get("status_code") == 502
+                else:
+                    assert events == [
+                        "message_start",
+                        "content_block_start",
+                        "content_block_delta",
+                        "error",
+                    ]
+                    assert log_spy.call_args.kwargs.get("status_code") == 504
     finally:
         await logger.stop()
         await rw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["cancel_after_lf", "cancel_before_lf"])
+async def test_native_sse_split_crlf_live_cancellation_releases_slot_and_logs_499(
+    monkeypatch, case: str
+) -> None:
+    """Live stream cancellation before/after split \\n releases concurrency slot, closes upstream, logs 499."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    start_split_1 = (
+        b'event: message_start\r\ndata: {"type":"message_start","message":{"id":"split",'
+        b'"type":"message","role":"assistant","model":"glm-5.3-flash","content":[],'
+        b'"usage":{"input_tokens":4,"output_tokens":0}}}\r\n\r'
+    )
+    payload = {
+        "model": MODEL,
+        "max_tokens": 16,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    ant = _NativeAnthropicStub("ant-split-cancel", limited=True)
+    waiting = asyncio.Event()
+    closed: list[int] = []
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        try:
+            yield start_split_1
+            if case == "cancel_after_lf":
+                yield b"\n"
+            waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.append(1)
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    pool = rw._resolve_concurrency_pool(next(iter(rw.concurrency_pools)))
+    log_store = AsyncMock()
+    op_store = AsyncMock()
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=op_store
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        with patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy:
+            ctx = ExecutionContext(
+                user_ctx=read_only(
+                    {"user_id": "test-user", "role": "internal", "authenticated": True}
+                ),
+                origin=ClientOrigin.for_batch(
+                    path="/v1/messages",
+                    ip=ClientIpInfo(
+                        client_ip="127.0.0.1",
+                        peer_ip="127.0.0.1",
+                        source="peer",
+                        trusted_proxy_headers=False,
+                        resolved=True,
+                    ),
+                    user_agent="pytest",
+                ),
+                admission=admission_from(None),
+                batch=None,
+                timeout_probe=None,
+            )
+            services = anthropic_messages.MessagesServices(
+                router=table,
+                log_store=log_store,
+                op_store=op_store,
+                visibility=None,
+                completions_logger=logger,
+                app_services=app.state.services,
+            )
+            out = await anthropic_messages.execute_messages(
+                dict(payload), ctx, services, anthropic_messages.MessagesConstraints.online()
+            )
+            task = asyncio.create_task(anext(out.frames))
+            await asyncio.wait_for(waiting.wait(), 2.0)
+            if case == "cancel_after_lf":
+                first = await asyncio.wait_for(task, 2.0)
+                assert first == start_split_1 + b"\n"
+                assert len(closed) == 0
+                assert pool.active == 1
+            else:
+                assert not task.done()
+                assert len(closed) == 0
+                assert pool.active == 1
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await out.aclose()
+            assert pool.active == 0
+            assert len(closed) == 1
+            assert ant.calls == 1
+            assert log_spy.call_count == 1
+            assert log_spy.call_args.kwargs.get("status_code") == 499
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "routewise"])
+@pytest.mark.parametrize("case", ["literal", "escaped", "normal_error"])
+async def test_auto_mode_conceals_escaped_error_disguised_under_ping_event(
+    monkeypatch, mode: str, case: str
+) -> None:
+    """Escaped e\\u0072ror payloads under event: ping are concealed on both Fixed and RouteWise."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("native-ping-err")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        yield b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        tag = b"ping" if case != "normal_error" else b"error"
+        err_token = b"e\\u0072ror" if case != "literal" else b"error"
+        data = b'{"type":"@","@":{"type":"api_@","message":"Model glm-5.3-flash unavailable"}}'.replace(
+            b"@", err_token
+        )
+        yield b"event: " + tag + b"\ndata: " + data + b"\n\n"
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    cfg: dict[str, Any] = {"budget_alpha": 0.0} if mode == "routewise" else {}
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(
+                    client, stream=True, model="auto-intelligence"
+                )
+                assert status == 200
+                parser = anthropic_messages._MessagesSSEParser()
+                events = [json.loads(d) for _, d in (parser.feed(raw.encode()) + parser.flush())]
+                assert [
+                    e["message"]["model"] for e in events if e.get("type") == "message_start"
+                ] == ["auto-intelligence"]
+                assert events[-1].get("type") == "error"
+                err_msg = events[-1]["error"]["message"]
+                assert err_msg
+                assert MODEL not in raw
+                if mode == "fixed":
+                    assert "auto-intelligence" in err_msg
+                assert log_spy.call_count == 1
+                assert log_spy.call_args.kwargs.get("status_code") == 500
+                assert log_spy.call_args.kwargs.get("charge") is False
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()
 
 
 @pytest.mark.asyncio
@@ -4664,3 +4850,239 @@ async def test_auto_mode_allows_deeply_nested_escaped_ping_after_message_start(
         await logger.stop()
         if mode != "fixed":
             await router.stop()
+
+
+# ---------------------------------------------------------------------------
+# 16. Real AnthropicAdapter + loopback HTTP tests: Content-Type SSE gating,
+#     mislabelled octet-stream under Auto, Auto MAX_FRAME_CHARS fail-closed,
+#     and non-SSE >64 KiB JSON passthrough vs Auto concealment
+# ---------------------------------------------------------------------------
+
+
+async def _run_real_anthropic_loopback(
+    handler,
+    *,
+    request_model: str,
+    keepalive_interval: float | None = None,
+) -> tuple[int, str, Any]:
+    """Send one streaming /v1/messages call through real AnthropicAdapter to a loopback server."""
+    from unittest.mock import patch
+
+    from aiohttp import web
+
+    from serving.adapters.anthropic import AnthropicAdapter
+    from serving.http import AsyncHTTPClient
+
+    site = web.Application()
+    site.router.add_post("/v1/messages", handler)
+    runner = web.AppRunner(site)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    port = runner.addresses[0][1]
+    ant = AnthropicAdapter(
+        ModelConfig(
+            id=MODEL,
+            name=MODEL,
+            provider="anthropic",
+            endpoint_id=f"{MODEL}:native-http",
+            provider_model_id=MODEL,
+            base_url=f"http://127.0.0.1:{port}",
+            api_key="dummy-itest",
+            deployment_type="provider_api",
+            max_output_length=1024,
+            context_length=32768,
+            supports_tools=True,
+            pricing={"prompt": "0.1", "completion": "0.2"},
+        )
+    )
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    reg = ModelRouterRegistry(
+        {MODEL: {"router": "fixed", "router_params": {}}},
+        shared_fixed_router=table,
+    )
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=reg, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    http = AsyncHTTPClient()
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(AsyncHTTPClient, "shared", return_value=http),
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(
+                    anthropic_messages,
+                    "_KEEPALIVE_INTERVAL",
+                    keepalive_interval
+                    if keepalive_interval is not None
+                    else anthropic_messages._KEEPALIVE_INTERVAL,
+                ),
+            ):
+                status, _body, raw = await _send_messages(client, stream=True, model=request_model)
+                return status, raw, log_spy
+    finally:
+        await http.close()
+        await logger.stop()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "case", "request_model"),
+    [
+        ("text/event-stream", "split_multiline", "auto-intelligence"),
+        ("text/event-stream", "heartbeat_multiline", "auto-intelligence"),
+        ("text/event-stream", "heartbeat_multiline", MODEL),
+        ("application/octet-stream", "split_multiline", "auto-intelligence"),
+        ("application/octet-stream", "split_single_line", "auto-intelligence"),
+        ("application/octet-stream", "heartbeat_multiline", "auto-intelligence"),
+        ("application/octet-stream", "heartbeat_multiline", MODEL),
+    ],
+)
+async def test_real_anthropic_adapter_leading_extension_event_stream_and_octet_stream(
+    monkeypatch, content_type: str, case: str, request_model: str
+) -> None:
+    """Real AnthropicAdapter + loopback HTTP preserves Auto concealment and heartbeat boundaries."""
+    from aiohttp import web
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    start_tail = (
+        b'event: message_start\ndata: {"type":"message_start","message":{"id":"mock_0",'
+        b'"type":"message","role":"assistant","model":"glm-5.3-flash","content":[],'
+        b'"usage":{"input_tokens":4,"output_tokens":0},"extra":"' + b"A" * 64 + b'"}}\n\n'
+    )
+    if case == "split_single_line":
+        first = b"x-trace://" + b"P" * 70_100 + b"\n" + start_tail
+    else:
+        first = _leading_extension() + start_tail
+    rest = (
+        b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"expected-body"}}\n\n'
+        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n'
+        b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+    )
+    pause = case.startswith("heartbeat")
+
+    async def _serve(req):
+        await req.read()
+        resp = web.StreamResponse(headers={"Content-Type": content_type})
+        await resp.prepare(req)
+        await resp.write(first[:67_000])
+        await asyncio.sleep(0.01)
+        await resp.write(first[67_000:-10])
+        await asyncio.sleep(0.065 if pause else 0.01)
+        await resp.write(first[-10:] + rest)
+        await resp.write_eof()
+        return resp
+
+    status, raw, log_spy = await _run_real_anthropic_loopback(
+        _serve,
+        request_model=request_model,
+        keepalive_interval=0.015 if pause else None,
+    )
+    assert status == 200
+    parser = anthropic_messages._MessagesSSEParser()
+    events = parser.feed(raw.encode()) + parser.flush()
+    starts = [json.loads(d)["message"] for n, d in events if n == "message_start"]
+    assert len(starts) == 1
+    assert starts[0]["extra"] == "A" * 64
+    assert "A: keepalive" not in raw
+    assert "expected-body" in raw
+    assert len(events) == 6
+    assert log_spy.call_count == 1
+    assert log_spy.call_args.kwargs.get("status_code") == 200
+    assert log_spy.call_args.kwargs.get("charge") is True
+    if request_model == "auto-intelligence":
+        assert starts[0]["model"] == "auto-intelligence"
+        assert MODEL not in raw
+    else:
+        assert starts[0]["model"] == MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["text/event-stream", "application/octet-stream"])
+async def test_real_anthropic_adapter_auto_memory_ceiling_fails_closed(
+    monkeypatch, content_type: str
+) -> None:
+    """An unclosed Auto frame exceeding MAX_FRAME_CHARS fails closed with 502 and zero model leak."""
+    from aiohttp import web
+
+    from serving.servers import sse as sse_mod
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setattr(sse_mod, "MAX_FRAME_CHARS", 8192)
+    monkeypatch.setattr(anthropic_messages, "MAX_FRAME_CHARS", 8192)
+
+    unclosed = (
+        b'event: message_start\ndata: {"type":"message_start","message":{"id":"m_big",'
+        b'"model":"glm-5.3-flash","pad":"' + b"X" * 12_000 + b'"}}'
+    )
+
+    async def _serve(req):
+        await req.read()
+        resp = web.StreamResponse(headers={"Content-Type": content_type})
+        await resp.prepare(req)
+        await resp.write(unclosed[:5_000])
+        await asyncio.sleep(0.01)
+        await resp.write(unclosed[5_000:])
+        await resp.write_eof()
+        return resp
+
+    status, raw, log_spy = await _run_real_anthropic_loopback(
+        _serve, request_model="auto-intelligence"
+    )
+    assert status == 200
+    assert MODEL not in raw
+    assert raw.count("event: error") == 1
+    assert "api_error" in raw
+    assert log_spy.call_count == 1
+    assert log_spy.call_args.kwargs.get("status_code") == 502
+    assert log_spy.call_args.kwargs.get("charge") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_model", ["auto-intelligence", MODEL])
+async def test_real_anthropic_adapter_non_sse_json_fails_closed_under_auto_and_passes_through_direct(
+    monkeypatch, request_model: str
+) -> None:
+    """Non-SSE >64 KiB JSON fails closed under Auto (no leak) and passes through for direct callers."""
+    from aiohttp import web
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    document = json.dumps({"type": "message", "model": MODEL, "content": "x" * 70_000}).encode(
+        "utf-8"
+    )
+
+    async def _serve(req):
+        await req.read()
+        resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await resp.prepare(req)
+        await resp.write(document)
+        await resp.write_eof()
+        return resp
+
+    status, raw, log_spy = await _run_real_anthropic_loopback(_serve, request_model=request_model)
+    assert status == 200
+    assert log_spy.call_count == 1
+    assert log_spy.call_args.kwargs.get("status_code") == 502
+    assert log_spy.call_args.kwargs.get("charge") is False
+    assert raw.count("event: error") == 1
+    if request_model == "auto-intelligence":
+        assert MODEL not in raw
+        assert "x" * 1000 not in raw
+    else:
+        assert raw.startswith(document.decode("utf-8"))

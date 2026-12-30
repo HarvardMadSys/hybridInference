@@ -224,6 +224,16 @@ def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodi
         tail = b"ent: message_start\n\n"
         assert relay.feed(tail) == first_line + tail
 
+    # Multi-line extension headers starting with field:// followed by a sibling extension field stay buffered.
+    relay_ext = WholeEvents()
+    ext_head = b"x-trace://mock/path\nx-trace-extra: " + b"P" * 70_100 + b"\n"
+    assert relay_ext.feed(ext_head[:67_000]) == b""
+    assert not relay_ext.in_passthrough
+    assert relay_ext.feed(ext_head[67_000:]) == b""
+    assert not relay_ext.in_passthrough
+    assert relay_ext.feed(b"\n") == ext_head + b"\n"
+    assert not relay_ext.in_passthrough
+
     # Bare non-SSE token lists, JSON, URLs, HTML, and prose still pass through past 64 KiB.
     for non_sse in (
         b'{"type":"message","content":"' + b"x" * 70_000 + b'"}',
@@ -233,7 +243,9 @@ def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodi
         b"Hello world: " + b"a" * 70_000,
     ):
         relay_non = WholeEvents()
+        assert not relay_non.in_passthrough
         assert relay_non.feed(non_sse) == non_sse
+        assert relay_non.in_passthrough
 
     # Explicit opening_limit=MAX_FRAME_CHARS holds arbitrary opening bytes up to MAX_FRAME_CHARS.
     explicit = WholeEvents(opening_limit=MAX_FRAME_CHARS)
