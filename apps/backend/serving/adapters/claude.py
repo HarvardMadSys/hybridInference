@@ -32,14 +32,14 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
-from .base import BaseAdapter
+from .base import BaseAdapter, estimate_request_prompt_tokens
 from .claude_format import (
     ClaudeChatStreamState,
     chat_fields,
     convert_messages,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
     report_usage_so_far,
 )
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -113,7 +113,7 @@ class ClaudeAdapter(BaseAdapter):
             raise RuntimeError(f"Upstream API error: {error_msg}")
 
         content, tool_calls = parse_response_content(data.get("content", []))
-        usage = parse_usage(data.get("usage", {}))
+        usage = reply_usage(data, messages, payload.get("tools"))
         finish_reason = map_stop_reason(data.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -278,6 +278,10 @@ class ClaudeAdapter(BaseAdapter):
                         )
 
                     finish_reason = map_stop_reason(chunk_data.get("stop_reason", "end_turn"))
+                    tool_text = "".join(
+                        (call["function"]["name"] or "") + call["function"]["arguments"]
+                        for call in tool_calls_list
+                    )
 
                     if tool_calls_list:
                         yield self.format_tool_chunk(
@@ -292,8 +296,11 @@ class ClaudeAdapter(BaseAdapter):
                     yield make_final_usage_chunk(
                         model=self.config.id,
                         messages=messages,
-                        total_content=total_content,
-                        prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
+                        total_content=total_content + tool_text,
+                        prompt_tokens_override=(
+                            prompt_tokens
+                            or estimate_request_prompt_tokens(messages, payload.get("tools"))
+                        ),
                         completion_tokens_override=(
                             state.output_tokens if state.output_tokens > 0 else None
                         ),
@@ -350,5 +357,11 @@ class ClaudeAdapter(BaseAdapter):
             "base_url": self.config.base_url,
             "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        for chunk in state.final_chunks(self, completion_id=completion_id, routing=routing):
+        for chunk in state.final_chunks(
+            self,
+            completion_id=completion_id,
+            messages=messages,
+            tools=payload.get("tools"),
+            routing=routing,
+        ):
             yield chunk
