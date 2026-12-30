@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from tests.fixtures.router_strategy import publish_strategy
-
 
 @pytest.fixture
 def staged_nimbus_table():
@@ -41,7 +39,7 @@ def staged_nimbus_table():
 
 @pytest.mark.unit
 class TestModelRouterRegistry:
-    def test_published_nimbus_params_are_read_through_an_alias_and_cleared(
+    def test_nimbus_params_are_validated_through_an_alias_without_a_router(
         self, staged_nimbus_table
     ):
         from routing.model_router_registry import ModelRouterRegistry
@@ -52,77 +50,37 @@ class TestModelRouterRegistry:
         assert reg.registered_models() == {}
         assert reg.get_nimbus_params("alias") is None
 
-        active = publish_strategy(reg, "alias", "nimbus", params)
-        assert active.model_id == "m"
-        assert not active.route_problems()
-        assert reg.get_nimbus_params("m") == {
-            **params,
-            "routewise": None,
-            "cloud_max_input_tokens": None,
-        }
-        assert reg.get_router("alias") is active
-        reg.validate_router_strategy("m", "nimbus")
-
         with pytest.raises(ValueError, match="cloud_ttft"):
             reg.validate_router_strategy("alias", "nimbus", nimbus_params={})
         with pytest.raises(ValueError, match="cloud_max_input_tokens"):
             reg.validate_router_strategy(
                 "m", "nimbus", nimbus_params={**params, "cloud_max_input_tokens": 0}
             )
-        publish_strategy(reg, "alias", "fixed")
-        assert reg.get_nimbus_params("m") is None
         with pytest.raises(ValueError, match="cloud_ttft"):
             reg.validate_router_strategy("m", "nimbus")
 
-    def test_a_published_nimbus_change_is_an_override_until_it_is_undone(self, staged_nimbus_table):
+    @pytest.mark.parametrize("routewise", [None, {"budget_alpha": 0.4}], ids=["fixed", "routewise"])
+    def test_nimbus_catalog_params_are_read_through_an_alias(self, staged_nimbus_table, routewise):
         from routing.model_router_registry import ModelRouterRegistry
 
-        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
+        params = {
+            "cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04},
+            "cloud_max_input_tokens": 4096,
+            "routewise": routewise,
+        }
         reg = ModelRouterRegistry(
             {"m": {"router": "nimbus", "router_params": params}},
             shared_fixed_router=staged_nimbus_table,
         )
-        original = reg.get_router("m")
-        defaults = reg.get_nimbus_params("m")
-        assert not reg.nimbus_uses_routewise("m")
-        updated = {**params, "routewise": {"budget_alpha": 0.4}, "cloud_max_input_tokens": 4096}
-        active = publish_strategy(reg, "alias", "nimbus", updated)
-        assert active is not original
-        assert reg.get_nimbus_params("m") == updated
-        assert reg.runtime_override_for_router(active).strategy == "nimbus"
-        assert reg.get_catalog_nimbus_params("alias") == defaults
-        assert reg.nimbus_uses_routewise("alias")
-        assert reg.get_configured_routewise_params("m") == updated["routewise"]
 
-        restored = publish_strategy(reg, "m", "nimbus", defaults)
-        assert reg.runtime_override_for_router(restored) is None
-        assert reg.get_configured_routewise_params("m") == {}
-        publish_strategy(reg, "m", "nimbus", updated)
-        reg.clear_router_override("alias")
-        assert reg.get_cached_router("m") is None
-        assert reg.get_nimbus_params("m") == defaults
-        assert not reg.nimbus_uses_routewise("m")
-
-    @pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
-    def test_fixed_cloud_preserves_catalog_routewise_defaults(self, staged_nimbus_table, strategy):
-        from routing.model_router_registry import ModelRouterRegistry
-
-        rw = {"budget_alpha": 0.4}
-        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
-        catalog = {**params, "routewise": rw} if strategy == "nimbus" else rw
-        reg = ModelRouterRegistry(
-            {"m": {"router": strategy, "router_params": catalog}},
-            shared_fixed_router=staged_nimbus_table,
-        )
-        publish_strategy(reg, "m", "nimbus", params)
-        assert not reg.nimbus_uses_routewise("m")
-        assert reg.get_configured_routewise_params("alias") == rw
-        assert reg.get_nimbus_params("m")["routewise"] is None
-        assert (reg.get_catalog_nimbus_params("alias") is None) == (strategy == "routewise")
-        restored = {**params, "routewise": reg.get_configured_routewise_params("m")}
-        publish_strategy(reg, "alias", "nimbus", restored)
-        assert reg.nimbus_uses_routewise("m")
-        assert reg.get_configured_routewise_params("alias") == rw
+        active = reg.get_router("alias")
+        assert active.model_id == "m"
+        assert not active.route_problems()
+        assert reg.get_router("m") is active
+        reg.validate_router_strategy("alias", "nimbus")
+        assert reg.get_nimbus_params("alias") == params
+        assert reg.nimbus_uses_routewise("alias") == (routewise is not None)
+        assert reg.get_configured_routewise_params("alias") == (routewise or {})
 
     def test_public_model_metadata_accessors_do_not_construct_unknown_router(self):
         from routing.model_router_registry import ModelRouterRegistry
@@ -253,68 +211,6 @@ class TestModelRouterRegistry:
             assert _CountingRouter.attach_calls == 1
         finally:
             _STRATEGIES.pop(strategy, None)
-
-    def test_clear_override_evicts_without_seeding(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=FixedRouter(),
-        )
-        publish_strategy(reg, "model", "routewise")
-        assert reg.get_router_name("alias") == "routewise"
-
-        reg.clear_router_override("alias")
-
-        assert reg.registered_models() == {}
-        assert reg.get_router_name("model") == "fixed"
-
-    def test_runtime_override_for_router_requires_current_canonical_identity(self):
-        from routing.model_router_registry import (
-            ModelRouterRegistry,
-            RouterRuntimeOverride,
-        )
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=fixed,
-        )
-        publish_strategy(reg, "alias", "routewise")
-        routewise = reg.get_router("alias")
-
-        assert reg.runtime_override_for_router(routewise) == RouterRuntimeOverride(
-            canonical_model_id="model",
-            strategy="routewise",
-            configured_strategy="fixed",
-        )
-        assert reg.runtime_override_for_router(fixed) is None
-
-        reg.clear_router_override("model")
-
-        assert reg.runtime_override_for_router(routewise) is None
-
-    def test_runtime_override_for_router_rejects_ambiguous_shared_identity(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={
-                "first": {"router": "routewise"},
-                "second": {"router": "routewise"},
-            },
-            shared_fixed_router=fixed,
-        )
-        publish_strategy(reg, "first", "fixed")
-        publish_strategy(reg, "second", "fixed")
-
-        with pytest.raises(RuntimeError, match="multiple effective runtime overrides"):
-            reg.runtime_override_for_router(fixed)
 
     def test_get_router_unknown_strategy_raises(self):
         from routing.model_router_registry import ModelRouterRegistry

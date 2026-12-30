@@ -28,7 +28,7 @@ from serving.routing_runtime import (
     specs as runtime_specs,
 )
 from serving.routing_runtime.errors import BaseUrlNotResolvedError
-from serving.routing_runtime.refresh import _reload_effective_route_state
+from serving.routing_runtime.refresh import _reload_resolver
 from serving.servers import bootstrap
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
@@ -1065,6 +1065,57 @@ async def test_failed_publish_does_not_undo_a_newer_strategy_write(workers, monk
     assert _live_strategy(reader) == "routewise"
 
 
+async def test_the_first_resource_route_of_a_nimbus_model_with_routewise_can_be_edited(
+    workers, missing_hosts, monkeypatch
+):
+    """The route a runtime model is built from follows its remote pool, as its other routes do."""
+    (worker, _), store, _ = workers
+    monkeypatch.setattr(provider_routes, "_verify_provider_route", AsyncMock())
+    await store.add_provider_key(
+        provider="featherless", api_key="featherless-fixture-key", label=None, created_by=None
+    )
+    first = f"{MODEL}:first"
+    base_url = provider_routes._target_for_provider("featherless").default_base_url
+    await store.upsert_provider_route_candidate(
+        MODEL,
+        first,
+        "concurrency",
+        "featherless",
+        None,
+        base_url,
+        None,
+        MODEL,
+        None,
+        4,
+        1.0,
+        {"prompt": "0", "completion": "0"},
+        None,
+        None,
+        deployment_type="provider_api",
+    )
+    await store.delete_provider_route_candidate_with_config(MODEL, f"{MODEL}:local-9001")
+    await store.set_setting(f"model_router_strategy:{MODEL}", "routewise", "str", None)
+    await dynamic_keys.reconcile_db_keys(store)
+    assert await worker.routing_sync.refresh()
+    async with _client(worker, provider_routes.router) as client:
+        saved = await _save(client, remote="routewise")
+        assert saved.status_code == 200, saved.text
+        assert _live_strategy(worker) == "nimbus"
+        assert _live_route(worker).raw_adapters[0][2] == first
+
+        edited = await client.patch(
+            f"/admin/routing/provider-route-candidates/{MODEL}/{first}",
+            json={
+                "upstream_provider": "featherless",
+                "base_url": base_url,
+                "provider_model_id": "renamed-upstream",
+            },
+        )
+
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["provider_model_id"] == "renamed-upstream"
+
+
 async def test_strategy_patch_drops_deleted_canary_from_live_router(workers, missing_hosts):
     (reader, writer), store, _ = workers
     await _add_canary(store, weight=1.0)
@@ -1268,7 +1319,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
     await store.upsert_weight_override(MODEL, CANARY, 1.0, None)
     assert await reader.routing_sync.refresh()
     resolver = reader.weight_override_resolver
-    await _reload_effective_route_state(resolver, reader.model_router_registry)
+    await _reload_resolver(resolver)
     ready, release = asyncio.Event(), asyncio.Event()
     original = store.list_all_weight_overrides
 
@@ -1282,9 +1333,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
     monkeypatch.setattr(store, "list_all_weight_overrides", load)
     async with _client(reader) as a, _client(writer) as b:
         before = await _snapshot(a)
-        poll = asyncio.create_task(
-            _reload_effective_route_state(resolver, reader.model_router_registry)
-        )
+        poll = asyncio.create_task(_reload_resolver(resolver))
         try:
             await asyncio.wait_for(ready.wait(), timeout=5)
             await store.upsert_weight_override(MODEL, CANARY, 1 / 99, None)
@@ -1296,7 +1345,7 @@ async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, mis
             release.set()
             await poll
         assert await _snapshot(b) == before
-        await _reload_effective_route_state(resolver, reader.model_router_registry)
+        await _reload_resolver(resolver)
         assert resolver.get_snapshot_for_model(MODEL)[CANARY] == pytest.approx(1 / 99)
 
 
@@ -1408,6 +1457,49 @@ async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, mo
         gone = await client.delete("/admin/provider-definitions/sglang")
         assert gone.status_code == 200, gone.text
         assert gone.json()["deleted_keys"] == 1
+
+
+async def test_deleting_a_built_in_provider_takes_its_models_stored_state_with_it(
+    workers, monkeypatch
+):
+    (worker, _), store, pool = workers
+    monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
+    model_id = "catalog-model"
+    spec = provider_definitions.ConfigProviderSpec(
+        provider="chutes",
+        adapter_kind="chutes",
+        default_base_url="",
+        model_ids=frozenset([model_id]),
+    )
+    monkeypatch.setattr(
+        provider_definitions, "_configured_provider_specs", lambda: {"chutes": spec}
+    )
+    catalog = json.dumps(
+        {"models": [{"id": model_id, "provider": "chutes", "base_url": "https://one.example/v1"}]}
+    )
+    config = AppConfigStore(pool)
+    await config.write([ConfigRow("MODEL_CATALOG", catalog)])
+    await app_config.load(config, bootstrap=False)
+    app_config.attach(config)
+    strategy_key = f"model_router_strategy:{model_id}"
+    await store.set_setting(strategy_key, "fixed", "str", None)
+    await _add_canary(store, model_id=model_id)
+    path = "/admin/provider-definitions/chutes"
+
+    async with _client(worker, provider_definitions.router) as client:
+        refused = await client.delete(path)
+        assert refused.status_code == 409, refused.text
+        assert model_id in refused.json()["detail"]
+        assert (await config.fetch_all())["MODEL_CATALOG"].value == catalog
+        assert await store.list_disabled_providers() == []
+
+        await store.delete_provider_route_candidate_with_config(model_id, f"{model_id}:canary")
+        deleted = await client.delete(path)
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["removed_models"] == 1
+    assert model_id not in (await config.fetch_all())["MODEL_CATALOG"].value
+    assert await store.get_setting(strategy_key) is None
 
 
 @pytest.mark.parametrize("meanwhile", ["delete", "rename", "route"])

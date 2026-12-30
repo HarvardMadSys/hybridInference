@@ -26,7 +26,7 @@ for candidate in (str(REPO_ROOT / "apps" / "backend"), str(REPO_ROOT)):
         sys.path.insert(0, candidate)
 
 BENCH_DB_HOST = "127.0.0.1"
-BENCH_DB_PORT = int(os.environ.get("TEST_DB_LOCAL_PORT") or "54329")
+BENCH_DB_PORT = int(os.environ.get("TEST_DB_LOCAL_PORT") or "54330")
 BENCH_DB_USER, BENCH_DB_PASSWORD = "postgres", "postgres"
 BENCH_MODEL_ID, BENCH_UPSTREAM_MODEL = "bench-chat", "bench-upstream"
 BENCH_UPSTREAM_KEY = "bench-upstream-local-key"

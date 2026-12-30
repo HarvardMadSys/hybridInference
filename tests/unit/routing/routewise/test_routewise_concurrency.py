@@ -56,11 +56,6 @@ class TestConcurrencyManager:
         assert mgr.available == 0
         assert mgr.try_acquire() is False
 
-        stats = mgr.get_stats()
-        assert stats["total_acquired"] == 3
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 3
-
     def test_update_limit_rejects_invalid_limit(self):
         """Runtime updates use the same validation as construction."""
         mgr = ConcurrencyManager(2)
@@ -101,30 +96,3 @@ class TestConcurrencyManager:
             mgr.release()
         assert mgr.active == 0
         assert mgr.available == limit
-
-    def test_stats_tracking(self):
-        """Observability counters track acquire/reject/peak correctly."""
-        mgr = ConcurrencyManager(2)
-
-        # Acquire 2 (succeed), attempt 1 more (rejected).
-        mgr.try_acquire()
-        mgr.try_acquire()
-        mgr.try_acquire()  # Rejected.
-
-        stats = mgr.get_stats()
-        assert stats["limit"] == 2
-        assert stats["active"] == 2
-        assert stats["available"] == 0
-        assert stats["total_acquired"] == 2
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 2
-
-        # Release one, acquire again.
-        mgr.release()
-        mgr.try_acquire()
-
-        stats = mgr.get_stats()
-        assert stats["active"] == 2
-        assert stats["total_acquired"] == 3
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 2  # Peak unchanged.

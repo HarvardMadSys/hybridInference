@@ -1,4 +1,4 @@
-"""Isolated PostgreSQL lifecycle management for shared-local and private PG15 runs."""
+"""Isolated PostgreSQL lifecycle management for shared-local and private container runs."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def managed_database(
 
     if shutil.which("docker") is None:
         raise ConfigError(
-            f"db_mode={db_mode!r} requires 'docker' on PATH for private PostgreSQL 15 containers"
+            f"db_mode={db_mode!r} requires 'docker' on PATH for private PostgreSQL containers"
         )
 
     password = secrets.token_hex(24)
@@ -186,7 +186,7 @@ def managed_database(
         docker_cmd.extend(["--tmpfs", "/var/lib/postgresql/data:rw,size=4g"])
     docker_cmd.extend(
         [
-            "postgres:15",
+            "postgres:16.16",
             "-c",
             "shared_preload_libraries=pg_stat_statements",
             "-c",
