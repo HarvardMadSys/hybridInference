@@ -37,6 +37,7 @@ from serving.spend_ledger import (
     utc_day,
 )
 from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
+from serving.utils import context as req_ctx
 
 pytestmark = pytest.mark.asyncio
 
@@ -616,6 +617,52 @@ async def test_recorded_costs_count_a_write_confirmed_after_the_read(clock):
     clock.now += 1
     # A read taken after the write landed has the cost in the counters already.
     assert ledger.recorded_costs(_check(ledger, read_at=clock.now)) == (0.0,) * 6
+
+
+async def test_recorded_costs_of_a_long_stream_keep_every_write_since_its_read(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    ledger.record("u1", 9.0)  # in what the stream's gate reads
+    assert await ledger.flush()
+    clock.now += 1
+    stream = _check(
+        ledger, key_id=7, project_id="proj_a", account_quota_usd=100.0, read_at=clock.now
+    )
+    reservation, _ = stream.admit()
+    clock.now += 1
+    with req_ctx.push(**{req_ctx.PROJECT_ID: "proj_a"}):
+        ledger.record("u1", 0.5, api_key_id=7)
+    ledger.record("u1", 0.25)
+    ledger.record("someone-else", 9.0)
+    assert await ledger.flush()
+
+    clock.now += LANDED_WINDOW_SECONDS + 1
+    ledger.record("u1", 0.125)
+    assert await ledger.flush()
+
+    assert len(ledger._landed) == 1  # the writes themselves are not kept for it
+    assert ledger.recorded_costs(stream) == (0.875, 0.875, 0.5, 0.5, 0.5, 0.5)
+    # A request admitted now has them in the counters it read.
+    assert ledger.recorded_costs(_check(ledger, read_at=clock.now + 1)) == (0.0,) * 6
+    reservation.release()
+    assert ledger._open_reads == {}
+
+
+async def test_requests_admitted_on_one_read_keep_its_costs_until_the_last_ends(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    check = _check(ledger, read_at=clock.now)
+    first, _ = check.admit()
+    second, _ = check.admit()
+    ledger.record("u1", 0.5)
+    assert await ledger.flush()
+    clock.now += LANDED_WINDOW_SECONDS + 1
+
+    first.release()
+
+    assert ledger.recorded_costs(check)[0] == 0.5
+    second.release()
+    assert ledger._open_reads == {}
 
 
 async def test_post_write_burst_coalesces_and_flush_wakes_immediately(monkeypatch):

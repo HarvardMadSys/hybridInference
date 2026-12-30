@@ -52,11 +52,11 @@ async def test_sse_stream_obeys_stream_timeout() -> None:
     assert not any(m.get("body") == b"data: too-late\n\n" for m in sent)
 
 
-async def test_the_stream_mark_in_the_scope_extends_a_json_stream() -> None:
+async def test_scope_state_stream_marker_extends_json_stream() -> None:
     """Forced non-stream-client streaming returns JSON but still uses stream timeout."""
 
     async def force_streaming_app(scope, receive, send) -> None:
-        scope.setdefault("state", {})[STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
+        scope["state"][STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
         await send(
             {
                 "type": "http.response.start",
@@ -78,5 +78,6 @@ async def test_the_stream_mark_in_the_scope_extends_a_json_stream() -> None:
     starts = [m for m in sent if m["type"] == "http.response.start"]
     assert len(starts) == 1
     assert starts[0]["status"] == 200
+    assert starts[0]["headers"] == [(b"content-type", b"application/json")]
     bodies = [m for m in sent if m["type"] == "http.response.body"]
     assert any(m.get("body") == b"{}" for m in bodies)

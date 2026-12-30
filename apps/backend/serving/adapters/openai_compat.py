@@ -18,6 +18,7 @@ from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
+from serving.protocols.json_codec import JSON_DECODE_ERRORS, loads_json
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -2448,7 +2449,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         break
 
                     try:
-                        data = json.loads(data_str)
+                        data = loads_json(data_str)
                         if text_completion:
                             data = chat_chunk_from_engine(data)
 
@@ -2548,7 +2549,7 @@ class OpenAICompatAdapter(BaseAdapter):
                             if formatted:
                                 yield formatted
 
-                    except (json.JSONDecodeError, RecursionError):
+                    except JSON_DECODE_ERRORS:
                         data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 

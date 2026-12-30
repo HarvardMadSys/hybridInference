@@ -607,6 +607,7 @@ export function ExperimentsTab() {
           initial={editing.experiment}
           startRunning={editing.startRunning ?? false}
           limits={data.limits}
+          globalMaxInFlight={data.settings.max_in_flight}
           routes={routes}
           routesError={routesError}
           visibility={visibility}
