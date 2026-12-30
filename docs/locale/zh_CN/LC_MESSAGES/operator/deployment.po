@@ -38,8 +38,8 @@ msgid "What the stack is"
 msgstr "服务栈的组成"
 
 #: ../operator/deployment.md:8
-msgid "`make up` starts three containers from `deploy/docker/docker-compose.yml`:"
-msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动三个容器："
+msgid "`make up` starts these containers from `deploy/docker/docker-compose.yml`:"
+msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动以下容器："
 
 #: ../operator/deployment.md:10
 msgid "Service"
@@ -86,6 +86,22 @@ msgstr ""
 #: ../operator/deployment.md:14
 msgid "`postgres:16.16`"
 msgstr ""
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager`"
+msgstr "`nimbus-manager`"
+
+#: ../operator/deployment.md:14
+msgid "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+msgstr "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+
+#: ../operator/deployment.md:14
+msgid "not published"
+msgstr "不发布"
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager` runs the Nimbus engines you enable in Admin and starts none by itself. `make up` leaves it out with `NIMBUS_MANAGER=0`, with a distribution and with pinned images; see [Managing Nimbus in Admin](routing.md#managing-nimbus-in-admin)."
+msgstr "`nimbus-manager` 运行你在管理后台启用的 Nimbus 引擎，自身不会启动任何引擎。设置 `NIMBUS_MANAGER=0`、使用发行版或固定镜像时，`make up` 不启动它，见[在管理后台管理 Nimbus](routing.md#managing-nimbus-in-admin)。"
 
 #: ../operator/deployment.md:14
 #, python-brace-format
@@ -708,10 +724,8 @@ msgstr ""
 "会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
 
 #: ../operator/deployment.md:258
-msgid ""
-"`make rollback` starts the recorded previous images without running their"
-" migrations."
-msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。"
+msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the accepted release again leaves that record alone."
+msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。重新部署已验收的版本不会改动这份记录。"
 
 #: ../operator/deployment.md:260
 msgid ""

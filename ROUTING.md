@@ -105,7 +105,7 @@ There are two ways to run it:
 - **From the console, without a restart:** follow
   [Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin).
 - **Your own process:** install the MIT-licensed
-  [`llm-nimbus[server]==0.3.0`](https://pypi.org/project/llm-nimbus/) on the
+  [`llm-nimbus[server]>=0.4.0,<0.5`](https://pypi.org/project/llm-nimbus/) on the
   gateway host, and start it with your engine's profile and a socket directory
   the gateway can access:
 
