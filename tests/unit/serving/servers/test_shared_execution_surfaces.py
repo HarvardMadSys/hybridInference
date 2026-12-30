@@ -12,8 +12,10 @@ header), and the bytes of a stream are unchanged.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import re
+import traceback
 from typing import Any
 
 import pytest
@@ -1213,6 +1215,29 @@ async def test_await_while_connected_preserves_outer_timeout_and_tolerates_recei
     with anyio.move_on_after(0.02) as outer_deadline:
         await await_while_connected(req, asyncio.sleep(10))
     assert outer_deadline.cancelled_caught is True
+
+
+@pytest.mark.asyncio
+async def test_a_finished_wait_leaves_no_error_holding_the_callers_frames():
+    """An error raised here holds every frame up to the route's, and so the request's body."""
+    from starlette.requests import Request
+
+    from serving.servers.surface_http import await_while_connected
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []}, receive)
+
+    await await_while_connected(request, asyncio.sleep(0))
+
+    held = [error for error in gc.get_objects() if isinstance(error, asyncio.CancelledError)]
+    frames = [
+        frame.f_code.co_name
+        for error in held
+        for frame, _line in traceback.walk_tb(error.__traceback__)
+    ]
+    assert "await_while_connected" not in frames
 
 
 @pytest.mark.asyncio

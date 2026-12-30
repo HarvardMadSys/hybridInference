@@ -9,7 +9,6 @@ later -- whether ``TimeoutMiddleware``'s deadline has fired -- into a probe.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import TYPE_CHECKING, TypeVar
 
 import anyio
@@ -60,8 +59,11 @@ async def await_while_connected(request: Request, awaitable: Awaitable[_T]) -> _
             return await awaitable
     finally:
         watcher.cancel()
-        with anyio.CancelScope(shield=True), suppress(asyncio.CancelledError):
-            await watcher
+        # Not ``await watcher``: that raises its CancelledError here, whose
+        # traceback holds every frame up to the route's, the request's body
+        # included, until this task next waits.
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait({watcher})
     assert waiting.cancelled_caught
     raise ClientDisconnectedError
 
