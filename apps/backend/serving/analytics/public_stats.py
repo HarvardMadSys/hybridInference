@@ -964,15 +964,13 @@ def merge_language_weeks(
     unsampled: list[date] = []
     from_checkpoint = 0
 
-    def _take_live(week: date, *, checkpoint: bool) -> None:
+    def _take_live(week: date) -> None:
         nonlocal total
         languages = _hashed_languages(sample.by_week.get(week, {}))
         count = sample.messages_by_week.get(week, 0)
         if languages:
             merged[week] = languages
         total += count
-        if not checkpoint:
-            return
         replace.append(week)
         message_rows.append((week, count))
         for key, langs in languages.items():
@@ -993,7 +991,7 @@ def merge_language_weeks(
         if _prefer_live_languages(
             coverage, sampled, sample.messages_by_week.get(week, 0), bool(retained), prompts_stored
         ):
-            _take_live(week, checkpoint=True)
+            _take_live(week)
             continue
         if retained:
             merged[week] = {key: set(languages) for key, languages in retained.items()}
@@ -1001,7 +999,7 @@ def merge_language_weeks(
             from_checkpoint += 1
             continue
         if coverage == "partial" and sampled:
-            _take_live(week, checkpoint=True)
+            _take_live(week)
 
     has_language = any(languages for accounts in merged.values() for languages in accounts.values())
     if not has_language and total == 0:

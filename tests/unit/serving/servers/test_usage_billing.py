@@ -151,7 +151,7 @@ class _BlockedStore:
     def __init__(self) -> None:
         self.gate = asyncio.Event()
 
-    async def increment_user_cost(self, *args: Any, **kwargs: Any) -> None:
+    async def increment_user_costs(self, *args: Any, **kwargs: Any) -> None:
         await self.gate.wait()
 
 

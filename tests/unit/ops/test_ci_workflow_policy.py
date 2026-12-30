@@ -937,7 +937,6 @@ def test_every_registry_login_stays_in_a_docker_config_of_its_own() -> None:
 
 
 def test_publish_jobs_do_not_recreate_the_retired_backend_package() -> None:
-    """The package was deleted; a publish under its name would bring it back."""
     for workflow, name, job, defaults in _jobs():
         permissions = job.get("permissions", defaults.get("permissions"))
         if isinstance(permissions, dict) and permissions.get("packages") == "write":

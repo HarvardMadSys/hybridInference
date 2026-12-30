@@ -4,7 +4,7 @@ import { useState } from 'react';
 
 import { EXPORT_DAYS, exportOpenInfra, type ExportDays } from '@/lib/api/openinfra';
 import { getErrorMessage } from '@/lib/utils/errors';
-import { saveFile } from './download';
+import { saveFile } from '@/lib/utils/saveFile';
 import type { InfraFormat } from './format';
 import { grainLabel } from './GrainControl';
 import { InfraDialog, smallButton } from './InfraDialog';
@@ -52,7 +52,7 @@ export function ExportControl({ f, grain }: { f: InfraFormat; grain: number | nu
     setError(null);
     try {
       const { filename, blob } = await exportOpenInfra(days, spacing);
-      saveFile(filename, blob, 'application/json');
+      saveFile(filename, blob);
       setOpen(false);
     } catch (err) {
       setError(getErrorMessage(err));

@@ -374,7 +374,6 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
         """Return ``(is_fresh, epoch_changed)`` against PostgreSQL right before publishing."""
         store = self._connected_store(config_store)
@@ -444,7 +443,6 @@ class RoutingReconciler:
             snapshot,
             services=self.services,
             live_table=self.live_table,
-            security_gate=self.security_gate,
             catalog_seeds=self._catalog_seeds,
             op_store=op_store,
             strict=strict,
@@ -468,8 +466,6 @@ class RoutingReconciler:
             snapshot,
             services=self.services,
             live_table=self.live_table,
-            security_gate=self.security_gate,
-            catalog_seeds=self._catalog_seeds,
             op_store=op_store,
             strict=strict,
             required_route_ids=required_route_ids,
@@ -889,7 +885,6 @@ class RoutingReconciler:
         self,
         model_id: str,
         *,
-        config_store: Any | None = None,
         op_store: Any | None = None,
         already_locked: bool = False,
     ) -> PublishedModelBundle | None:
@@ -899,13 +894,11 @@ class RoutingReconciler:
             if already_locked:
                 return await self.reconcile_model_locked(
                     canonical_id,
-                    config_store=config_store,
                     op_store=op_store,
                     raise_on_unresolved=False,
                 )
             return await self.reconcile_model(
                 canonical_id,
-                config_store=config_store,
                 op_store=op_store,
                 raise_on_unresolved=False,
             )
@@ -939,12 +932,9 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        strict: bool = False,
-        required_route_ids: Sequence[str] = (),
         max_retries: int = 4,
         start_managed: bool = True,
         raise_on_unresolved: bool = True,
-        openrouter_payload_fetcher: Any | None = None,
     ) -> PublishedModelBundle | None:
         """Acquire the model transition lock, reconcile *model_id*, and publish atomically."""
         canonical_id = self.canonical_model_id(model_id)
@@ -953,12 +943,9 @@ class RoutingReconciler:
                 canonical_id,
                 config_store=config_store,
                 op_store=op_store,
-                strict=strict,
-                required_route_ids=required_route_ids,
                 max_retries=max_retries,
                 start_managed=start_managed,
                 raise_on_unresolved=raise_on_unresolved,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
             )
 
     async def reconcile_model_locked(
@@ -1020,7 +1007,6 @@ class RoutingReconciler:
                     canonical_id,
                     config_store=config_store,
                     op_store=operational,
-                    expected_bound_db_key_ids=snapshot.bound_db_key_ids,
                 )
                 if epoch_changed:
                     raise EpochChangedError(snapshot.stamp.epoch, "changed")
@@ -1252,7 +1238,6 @@ class RoutingReconciler:
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        strict: bool = False,
         start_managed: bool = True,
         is_cold_start: bool = False,
         raise_on_error: bool = False,
@@ -1325,7 +1310,6 @@ class RoutingReconciler:
                     canonical,
                     config_store=config_store,
                     op_store=operational,
-                    strict=strict,
                     start_managed=start_managed,
                 )
             except EpochChangedError:
@@ -1334,7 +1318,6 @@ class RoutingReconciler:
                         canonical,
                         config_store=config_store,
                         op_store=operational,
-                        strict=strict,
                         start_managed=start_managed,
                     )
                 except Exception as exc:

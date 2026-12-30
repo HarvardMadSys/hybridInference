@@ -1,4 +1,4 @@
-"""Fixed-arrival request benchmark. Run on Linux with a private disposable PG15.
+"""Fixed-arrival request benchmark. Run on Linux with a private disposable PostgreSQL.
 
 Example: uv run python -m benchmark.throughput.run --output reports --block /sys/block/vda/stat --cpus 2,4,6,8,10,12,14
 CPU order: gateway, mock pair, generator pair, PostgreSQL pair. Use distinct physical cores.
@@ -251,7 +251,7 @@ def _parse_cpu_csv(raw: str | None) -> tuple[int, ...]:
 
 @contextmanager
 def private_db(args):
-    """Provision a disposable private PG15 container via ``common.database.managed_database``."""
+    """Provision a disposable private PostgreSQL container via ``common.database.managed_database``."""
     db_mode = "private-disk" if args.disk else "private-tmpfs"
     with managed_database(
         db_mode,

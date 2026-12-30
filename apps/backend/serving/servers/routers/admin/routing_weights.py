@@ -30,6 +30,7 @@ from serving.servers.routers.admin._common import (
     is_canonical_model,
     nimbus_engine,
     raw_route_entries,
+    require_canonical_route,
 )
 from serving.servers.routers.admin.strategy_snapshot import (
     require_config_store,
@@ -154,24 +155,6 @@ def _route_row(
     )
 
 
-def _validate_canonical_route(services, model_id: str):
-    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
-    if active_table is not None:
-        bundle = active_table.resolve(model_id)
-        if (
-            bundle is None
-            or bundle.model_type == "embedding"
-            or bundle.model_id != model_id
-            or active_table.is_model_retired(bundle.model_id)
-        ):
-            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
-        return bundle.route
-    route = services.router.routes.get(model_id)
-    if route is None or not is_canonical_model(model_id, route):
-        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
-    return route
-
-
 def _split_model_endpoint_path(services, model_endpoint_path: str):
     routes = _canonical_chat_routes(services)
     for model_id in sorted(routes, key=len, reverse=True):
@@ -237,7 +220,7 @@ async def list_route_weights(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    route = _validate_canonical_route(services, model_id)
+    route = require_canonical_route(services, model_id)
     overrides = await _overrides_for_model(op_store, model_id)
     return ListRouteWeightsResponse(
         model_id=model_id,

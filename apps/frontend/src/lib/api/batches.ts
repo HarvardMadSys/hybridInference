@@ -1,5 +1,6 @@
 import { fetchWithAuth, jsonOrThrow, uploadWithAuth, type UploadProgress } from './client';
 import { config } from '@/config/env';
+import { saveFile } from '@/lib/utils/saveFile';
 
 const API_BASE = config.apiBase;
 
@@ -263,16 +264,7 @@ async function saveDownload(path: string, filename: string): Promise<void> {
     await jsonOrThrow<never>(resp);
     return;
   }
-  const blob = await resp.blob();
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  saveFile(filename, await resp.blob());
 }
 
 /** Download a finished batch's results as a JSONL file the browser saves. */

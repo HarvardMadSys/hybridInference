@@ -33,7 +33,7 @@ from serving.storage.batch_store import (
     terminal_event,
 )
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -343,7 +343,7 @@ async def test_a_create_racing_a_collection_that_already_chose_the_input_is_refu
         assert (await collection)["collected"] == 1
         with pytest.raises(BatchInputUnavailable):
             await create
-    assert not await files.upload_exists(file_id)
+    assert not await batch_rows.upload_exists(files, file_id)
     assert await store.list_batches(user_id=owner, limit=5) == []
 
 
@@ -364,7 +364,7 @@ async def test_a_collection_with_a_stale_choice_leaves_an_accepted_batchs_input(
     # A collection whose choice predates the batch re-checks after locking.
     assert await files.collect_upload(file_id) is False
     assert (await files.collect_garbage())["collected"] == 0
-    assert await files.upload_exists(file_id)
+    assert await batch_rows.upload_exists(files, file_id)
     assert len(await files.read_chunks(file_id)) == 1
 
 
@@ -377,10 +377,10 @@ async def test_an_input_stays_pinned_until_every_validating_batch_is_done(pool, 
     assert await files.delete_file(file_id, user_id=owner)
     for batch in (first, second):
         assert (await files.collect_garbage())["collected"] == 0
-        assert await files.upload_exists(file_id)
+        assert await batch_rows.upload_exists(files, file_id)
         assert await store.fail_validation(batch_id=batch["id"], worker_id=None, errors={})
     assert (await files.collect_garbage())["collected"] == 1
-    assert not await files.upload_exists(file_id)
+    assert not await batch_rows.upload_exists(files, file_id)
 
 
 async def test_a_deleted_or_expired_input_cannot_start_a_batch(pool, users):
@@ -434,9 +434,9 @@ async def test_pinned_and_leased_uploads_do_not_starve_collection(pool, users, m
                 float(position),
             )
     await files.collect_garbage()
-    assert not await files.upload_exists(target)
+    assert not await batch_rows.upload_exists(files, target)
     for file_id in needed:
-        assert await files.upload_exists(file_id)
+        assert await batch_rows.upload_exists(files, file_id)
     # Once nothing needs them they go too, two a round.
     for batch in batches:
         assert await store.fail_validation(batch_id=batch["id"], worker_id=None, errors={})
@@ -449,4 +449,4 @@ async def test_pinned_and_leased_uploads_do_not_starve_collection(pool, users, m
     for _ in range(2):
         await files.collect_garbage()
     for file_id in needed:
-        assert not await files.upload_exists(file_id)
+        assert not await batch_rows.upload_exists(files, file_id)

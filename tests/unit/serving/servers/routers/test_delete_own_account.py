@@ -396,7 +396,6 @@ async def test_cookie_rotated_by_another_tab_is_left_alone(setup):
         browser_id,
         current_secret_hash=auth_routes.hash_refresh_token(cookie),
         new_secret_hash=auth_routes.hash_refresh_token("rotated-by-another-tab"),
-        expires_at=None,
     )
     response = Response()
     await delete(
