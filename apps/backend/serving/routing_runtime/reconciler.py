@@ -7,8 +7,7 @@ import contextlib
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from routing.dependencies import RouterBuildDependencies
 from routing.observability import noop_task_tracker
@@ -71,12 +70,9 @@ from .snapshot import (
     _read_scope,
     model_required_role_setting_key,
 )
-from .view import (
-    CatalogModelBaselineView,
-    CatalogRouteBaselineView,
-    ReadOnlyRoutingSnapshot,
-    build_catalog_baseline_view,
-)
+
+if TYPE_CHECKING:
+    from .view import ReadOnlyRoutingSnapshot
 
 logger = get_logger(__name__)
 
@@ -202,17 +198,8 @@ class RoutingReconciler:
         return self._catalog_seeds
 
     def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
-        """Return an adapter-free immutable snapshot of live bundles and catalog baselines."""
-        return self.live_table.readonly_snapshot(catalog_seeds=dict(self._catalog_seeds))
-
-    def catalog_baseline_views(self) -> Mapping[str, CatalogModelBaselineView]:
-        """Return adapter-free immutable catalog baseline views keyed by canonical model id."""
-        return MappingProxyType(
-            {
-                mid: build_catalog_baseline_view(seed)
-                for mid, seed in list(self._catalog_seeds.items())
-            }
-        )
+        """Return an adapter-free immutable snapshot of live bundles."""
+        return self.live_table.readonly_snapshot()
 
     def release_catalog_seeds_for_shutdown(self) -> None:
         """Drop strong references to catalog baseline seeds and inputs during process shutdown."""
@@ -221,19 +208,6 @@ class RoutingReconciler:
         self._explicit_alias_to_catalog.clear()
         if self._explicit_catalog_inputs is not None:
             self._explicit_catalog_inputs.clear()
-
-    def catalog_route_baseline(
-        self, model_id: str, route_id: str
-    ) -> CatalogRouteBaselineView | None:
-        """Return the immutable boot baseline view for one catalog route, if present."""
-        seed = self._catalog_seeds.get(model_id)
-        if seed is None:
-            return None
-        model_view = build_catalog_baseline_view(seed)
-        for route_view in model_view.routes:
-            if route_view.route_id == route_id:
-                return route_view
-        return None
 
     def known_canonical_models(self) -> set[str]:
         """Return all published, seeded, and unretired explicit-catalog canonical model ids."""

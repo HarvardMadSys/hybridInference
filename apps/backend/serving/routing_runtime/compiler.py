@@ -1678,7 +1678,7 @@ async def compile_candidate_bundle_with_creds(
                 else:
                     catalog_np = {}
             else:
-                get_cat_np = getattr(registry, "get_catalog_nimbus_params", None)
+                get_cat_np = getattr(registry, "get_nimbus_params", None)
                 catalog_np = (get_cat_np(model_id) if callable(get_cat_np) else None) or {}
             if isinstance(catalog_np, Mapping):
                 remote_routewise = catalog_np.get("routewise") is not None
