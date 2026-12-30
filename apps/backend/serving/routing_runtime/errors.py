@@ -14,6 +14,7 @@ __all__ = [
     "RoutesNotResolvedError",
     "RoutingBadGatewayError",
     "RoutingBadRequestError",
+    "RoutingBuildRacedError",
     "RoutingConflictError",
     "RoutingRuntimeError",
     "RoutingUnavailableError",
@@ -53,7 +54,11 @@ class RoutingConflictError(RoutingRuntimeError):
         super().__init__(detail, status_code=409)
 
 
-class EpochChangedError(RoutingConflictError):
+class RoutingBuildRacedError(RoutingConflictError):
+    """The model's stored or live state moved while its bundle was built; a new build can pass."""
+
+
+class EpochChangedError(RoutingBuildRacedError):
     """Raised when the database routing epoch changed mid-build, requiring full resync."""
 
     def __init__(self, expected_epoch: str, observed_epoch: str) -> None:

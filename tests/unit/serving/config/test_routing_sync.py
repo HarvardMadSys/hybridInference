@@ -17,12 +17,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, OffloadPolicy
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import app_config, live, revisions
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.offload_routes import encode_offload_policy, offload_route_setting_key
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.weight_overrides import WeightOverrideResolver
@@ -703,6 +704,28 @@ async def test_a_provider_disabled_elsewhere_leaves_the_routewise_candidates(wor
         db.bump(PROVIDERS)
         assert await sync.refresh()
         assert providers() == left
+
+
+async def test_a_stored_conflict_is_reported_as_a_failure_until_it_is_fixed(world, caplog):
+    """Two stored settings that contradict each other do not resolve by waiting."""
+    db = world.db
+    sync = await _boot(world)
+    db.settings[offload_route_setting_key("cfg-model")] = encode_offload_policy(
+        OffloadPolicy(route_id="cfg-model:offload", wait_seconds=2.0)
+    )
+    db.settings["model_router_strategy:cfg-model"] = "routewise"
+    db.bump("cfg-model")
+
+    assert not await sync.refresh()
+
+    assert sync.state == "failed" and sync.failed == {"cfg-model"} and not sync.deferred
+    assert live.COORDINATOR.reporter.set_group.call_args.args[1]["error_keys"] == ["cfg-model"]
+    assert "cannot switch to routewise while an offload route is set" in caplog.text
+
+    del db.settings[offload_route_setting_key("cfg-model")]
+    db.bump("cfg-model")
+    assert await sync.refresh()
+    assert sync.state == "applied" and _live_strategy(world, "cfg-model") == "routewise"
 
 
 @pytest.mark.parametrize(
