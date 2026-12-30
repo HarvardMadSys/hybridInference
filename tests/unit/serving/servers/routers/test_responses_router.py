@@ -359,24 +359,25 @@ async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_co
 
 
 @pytest.mark.asyncio
-async def test_the_dropped_tools_warning_names_a_few_short_types(responses_client, caplog):
-    """A request may send any number of hosted tools, of any type: the warning stays short."""
+async def test_the_dropped_tools_line_names_a_few_short_types(responses_client, caplog):
+    """A request may send any number of hosted tools, of any type: the line stays short."""
     tools = [{"type": f"hosted_{i}"} for i in range(20)]
     tools += [{"type": "x" * 100_000}, {"type": [0] * 10_000}]
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         r = await responses_client.post(
             "/v1/responses",
             json={"model": TEXT_MODEL, "input": "hello", "tools": tools},
             headers=_auth(),
         )
     assert r.status_code == 200
-    [warning] = [
-        record.getMessage()
+    [line] = [
+        record
         for record in caplog.records
         if record.getMessage().startswith("Dropped unsupported hosted tool types")
     ]
     # 22 names: the 20 hosted_<i>, <string> and <array>; the first 8 sorted.
-    assert warning == (
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == (
         "Dropped unsupported hosted tool types for Responses request: "
         "['<array>', '<string>', 'hosted_0', 'hosted_1', 'hosted_10', 'hosted_11', "
         "'hosted_12', 'hosted_13'] and 14 more"

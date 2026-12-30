@@ -9,6 +9,8 @@ on-demand model's "queued, retry later" must not turn into a generic error.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from fastapi import HTTPException
 
@@ -50,3 +52,19 @@ async def test_a_code_that_is_not_an_http_status_becomes_a_500():
         await _drain(_chunks())
 
     assert caught.value.status_code == 500
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "level"), [(400, logging.INFO), (422, logging.INFO), (502, logging.ERROR)]
+)
+async def test_only_a_failure_that_is_not_the_callers_is_logged_as_an_error(caplog, status, level):
+    async def _chunks():
+        yield _error_frame(message="refused", code=status)
+
+    with caplog.at_level(logging.INFO), pytest.raises(HTTPException):
+        await _drain(_chunks())
+
+    [line] = [r for r in caplog.records if r.getMessage().startswith("Upstream error in stream")]
+    assert line.levelno == level

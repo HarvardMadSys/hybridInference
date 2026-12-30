@@ -157,7 +157,11 @@ from serving.stream import (
 )
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
-from serving.utils.errors import format_exception_for_db, summarize_validation_error
+from serving.utils.errors import (
+    format_exception_for_db,
+    is_caller_error_status,
+    summarize_validation_error,
+)
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
@@ -846,7 +850,12 @@ async def _streaming_response_with_keepalive(
             frame_error = _pre_commit_error(chunk_json) if isinstance(error, dict) else None
             if frame_error is not None:
                 status_code, message = frame_error
-                logger.error(f"Upstream error in stream: {error}", extra={"request_id": request_id})
+                # The caller's own fault is no fault of the gateway, as in the stream itself.
+                logger.log(
+                    logging.INFO if is_caller_error_status(status_code) else logging.ERROR,
+                    f"Upstream error in stream: {error}",
+                    extra={"request_id": request_id},
+                )
                 # The session already scrubbed the frame's message for the user, and
                 # the streaming path relays it: a "queued, retry later" has to reach
                 # a non-streaming caller too, not a generic server error.
