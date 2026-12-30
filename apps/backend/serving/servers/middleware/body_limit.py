@@ -67,8 +67,9 @@ DEFAULT_MAX_BODY_MB = 32
 MAXIMUM_MAX_BODY_MB = 256
 _MIB = 1024 * 1024
 
-#: Routes that stream an upload into storage and enforce their own, larger
-#: limit (``BATCH_MAX_BODY_MB``, plus multipart framing) as the bytes arrive.
+#: Routes that enforce their own, larger limit (``BATCH_MAX_BODY_MB``, plus
+#: multipart framing) as the bytes arrive. The file uploads stream into storage;
+#: ``/v1/batches`` buffers its body, under one of the caller's create slots.
 #: Capping them here too would make that setting unable to raise their limit.
 EXEMPT_PATHS: frozenset[str] = frozenset({"/v1/files", "/v1/batches", "/user/batch-files"})
 
