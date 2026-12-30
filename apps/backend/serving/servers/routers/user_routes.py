@@ -1033,14 +1033,8 @@ async def delete_api_key(
             status_code=409, detail="Only active or revoked API keys can be deleted"
         )
 
-    disconnected = False
     if result.status == "revoked":
         action, message = "revoke_key", "API key revoked."
-        # An application that made or was linked to this account would ask for
-        # another key: revoking the one it has ends that as well.
-        disconnected = await op_store.disconnect_application_account(
-            user_id=account_id, key_prefix=key_prefix
-        )
     else:
         action, message = "delete_key", "Revoked API key removed."
     logger.info("API key %s for user: %s key_prefix=%s", result.status, account_id, key_prefix)
@@ -1050,7 +1044,7 @@ async def delete_api_key(
         details={
             "actor": "user",
             "key_prefix": key_prefix,
-            **({"disconnected_application": True} if disconnected else {}),
+            **({"disconnected_application": True} if result.disconnected_application else {}),
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(account_id),

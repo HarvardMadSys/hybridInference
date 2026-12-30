@@ -86,9 +86,9 @@ You can only take away what the operator allows, never add.
   models the operator allows, which are the ones you can turn off. For
   protected accounts it returns 409.
 - **API keys.** You can revoke a member's key, as its owner can. It stays
-  revoked; the member can create another. `key_id` is the key's `id` in the
-  panel, which lists keys the account had as a member, not keys revoked before
-  it joined.
+  revoked; the member can create another. An application the key was made for is
+  disconnected from the account. `key_id` is the key's `id` in the panel, which
+  lists keys the account had as a member, not keys revoked before it joined.
 
 ### Remove and restore a member
 

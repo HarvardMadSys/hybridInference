@@ -1298,7 +1298,6 @@ class CachedOperationalStore(OperationalStore):
     unopened_application_account = _forward(OperationalStore.unopened_application_account)
     link_application_account = _forward(OperationalStore.link_application_account)
     unlink_application_account = _forward(OperationalStore.unlink_application_account)
-    disconnect_application_account = _forward(OperationalStore.disconnect_application_account)
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int

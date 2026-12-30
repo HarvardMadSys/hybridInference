@@ -515,6 +515,25 @@ def test_an_account_whose_keys_have_expired_gets_none_and_keeps_its_key(client, 
     assert store.keys == before
 
 
+def test_a_key_made_while_the_owner_disconnects_the_application_does_not_stay(
+    client, store, monkeypatch
+) -> None:
+    _ask(client)
+    owner = _bound(store)
+    create_key = store.create_key
+
+    async def disconnected_meanwhile(**kwargs: Any) -> dict[str, Any]:
+        store.bindings.clear()
+        return await create_key(**kwargs)
+
+    monkeypatch.setattr(store, "create_key", disconnected_meanwhile)
+    response = _ask(client)
+
+    assert response.status_code == 409
+    assert response.json()["error"] == "account_changed"
+    assert store.active(owner) == []
+
+
 def test_the_key_ceiling_applies(client, store, monkeypatch) -> None:
     monkeypatch.setattr(user_routes, "MAX_ACTIVE_API_KEYS_PER_ACCOUNT", 1)
     assert _ask(client).status_code == 200
@@ -620,8 +639,12 @@ def signs_in(monkeypatch) -> None:
     identity_keys.reset_cache()
 
 
-def _token(user_id: str = MEMBER["id"], scope: str | None = "api_key") -> str:
-    return identity_tokens.mint_identity_token(user_id=user_id, scope=scope)
+def _token(
+    user_id: str = MEMBER["id"], scope: str | None = "api_key", application: str = APP
+) -> str:
+    return identity_tokens.mint_identity_token(
+        user_id=user_id, scope=scope, redirect_uri=f"https://{application}/sign-in/provider"
+    )
 
 
 def _link(
@@ -676,7 +699,9 @@ def test_only_a_request_that_says_so_forgets_the_linked_account(client, store, s
 def test_a_link_needs_the_owners_permission_and_the_applications_secret(
     client, store, signs_in
 ) -> None:
-    for token in (None, "", "not-a-token", _token(scope=None)):
+    # Another application's callback may be listed for the same identity client.
+    others = _token(application="other.example.org")
+    for token in (None, "", "not-a-token", _token(scope=None), others):
         refused = _link(client, token)
         assert refused.status_code == 400
         assert refused.json()["error"] == "invalid_grant"

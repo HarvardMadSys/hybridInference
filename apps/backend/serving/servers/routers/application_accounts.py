@@ -81,6 +81,7 @@ _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
 _ALREADY_OPEN = "The user of this account signs in to it already."
 _NO_ACCOUNT = "This handle has no account yet. Ask for a key first."
 _UNAVAILABLE = "This account may not create API keys."
+_CHANGED = "The handle's account changed while the key was made. Ask again."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
 
@@ -216,7 +217,8 @@ async def application_account_key(
         HTTPException: 400 ``invalid_request`` for a malformed handle; 401
             ``invalid_client`` for an application not allowed here or a wrong
             secret; 403 ``access_denied`` for an account that may not create
-            keys; 404 ``not_configured``; 409 ``key_limit_reached``; 429
+            keys; 404 ``not_configured``; 409 ``key_limit_reached`` or
+            ``account_changed``; 429
             ``rate_limited`` or ``account_limit_reached``; 503 while first-run
             setup is pending, as sign-up answers.
     """
@@ -272,6 +274,15 @@ async def application_account_key(
         revoked = await store.revoke_older_application_keys(
             user_id=user["id"], application=application, newer_than=issued.key_id
         )
+        # The owner may have disconnected the application since the handle was
+        # looked up: a key made before that is revoked with it, so what is left is
+        # one made after, which must not outlive it.
+        bound = await store.application_account_user(application=application, handle_hash=digest)
+        if bound != user["id"]:
+            await store.revoke_older_application_keys(
+                user_id=user["id"], application=application, newer_than=issued.key_id + 1
+            )
+            raise _error(status.HTTP_409_CONFLICT, "account_changed", _CHANGED)
 
     logger.info(
         f"API key created for an account {application} made",
@@ -327,7 +338,7 @@ async def link_application_account(
     client_id = client_of(application)
     try:
         user_id = (
-            account_allowing_keys(body.identity_token, client_id=client_id)
+            account_allowing_keys(body.identity_token, client_id=client_id, application=application)
             if client_id is not None and body.identity_token
             else None
         )

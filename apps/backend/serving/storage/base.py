@@ -114,6 +114,8 @@ class AccountKeyDeleteResult(NamedTuple):
 
     status: Literal["revoked", "deleted", "not_found", "holds_account_limits", "invalid_status"]
     key_owner: str | None = None
+    #: Whether revoking the key undid the account's binding to the application it was for.
+    disconnected_application: bool = False
 
 
 class CostIncrement(NamedTuple):
@@ -1510,6 +1512,10 @@ class OperationalStore(ABC):
     ) -> AccountKeyDeleteResult:
         """Revoke an active key or remove a revoked one under the account's key lock.
 
+        Revoking the key an application received ends its binding to the account
+        too, in the same transaction: the application's handle then stands for no
+        account here, so it gets no further key on this one.
+
         Keep the last key if it carries stricter limits than a new key would inherit.
         """
 
@@ -2273,15 +2279,6 @@ class OperationalStore(ABC):
     @abstractmethod
     async def unlink_application_account(self, *, application: str, handle_hash: str) -> None:
         """Forget the account an owner linked to *application*'s handle, if any."""
-
-    @abstractmethod
-    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
-        """Undo every binding of the account to the application its key is for.
-
-        For a key of the account's an application received; any other undoes
-        nothing. The application's handle then stands for no account here, so it
-        gets no further key on this one. Whether a binding was undone.
-        """
 
     @abstractmethod
     async def revoke_older_application_keys(
