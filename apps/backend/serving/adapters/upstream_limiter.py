@@ -1020,7 +1020,7 @@ class UpstreamConcurrencyLimiter:
         """Return how long this dispatch may queue, and whether its deadline binds.
 
         The acquire timeout is the ceiling, counted once for all the keys a
-        pooled request tries (``req_ctx.UPSTREAM_SLOT_WAIT_UNTIL``) unless the
+        pooled request tries (``req_ctx.UPSTREAM_SLOT_WAIT_LEFT``) unless the
         dispatch carries its own deadline. That deadline can only bring the end
         of a key's wait forward: one further out than the timeout is ignored, and
         the wait then ends as plain saturation. A dispatch that may not wait (``req_ctx.UPSTREAM_NO_WAIT``)
@@ -1034,10 +1034,10 @@ class UpstreamConcurrencyLimiter:
             lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
         )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
-            until = context.get(req_ctx.UPSTREAM_SLOT_WAIT_UNTIL)
-            if until is None:
+            left = context.get(req_ctx.UPSTREAM_SLOT_WAIT_LEFT)
+            if left is None:
                 return self._acquire_timeout, False
-            return min(self._acquire_timeout, until - time.monotonic()), False
+            return min(self._acquire_timeout, left), False
         remaining = float(deadline) - time.monotonic()
         if remaining < self._acquire_timeout:
             return remaining, True

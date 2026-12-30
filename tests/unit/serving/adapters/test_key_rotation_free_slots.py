@@ -12,8 +12,10 @@ import asyncio
 import time
 from typing import Any
 
+import aiohttp
 import pytest
 
+from serving.adapters import openai_compat, upstream_limiter
 from serving.adapters.base import ModelConfig
 from serving.adapters.key_pool import KeyPool
 from serving.adapters.openai_compat import OpenAICompatAdapter
@@ -179,6 +181,62 @@ async def test_with_every_key_full_a_request_waits_the_timeout_once_not_per_key(
         await asyncio.gather(*running)
     finally:
         reset_upstream_limiter(None)
+
+
+class _SlowlyRefusedHTTP:
+    """Key A answers 429 after a minute, by :attr:`elapsed`; key B answers at once."""
+
+    def __init__(self) -> None:
+        self.elapsed = 0.0
+        self.keys: list[str] = []
+
+    def _send(self, headers: dict[str, str]) -> None:
+        self.keys.append(headers["Authorization"][-1])
+        if self.keys[-1] == "A":
+            self.elapsed += 60.0
+            raise aiohttp.ClientResponseError(None, (), status=429, message="slow down")
+
+    async def json_post(self, url: str, *, headers: dict[str, str], **_kw: Any):
+        self._send(headers)
+        return {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+
+    async def stream_post(self, url: str, *, headers: dict[str, str], **_kw: Any):
+        self._send(headers)
+        yield 'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}'
+        yield "data: [DONE]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_time_spent_upstream_is_no_part_of_the_wait_for_a_slot(limiter, monkeypatch, stream):
+    """A request that queued for key A may still queue for key B after A's slow refusal."""
+    adapter, _ = _adapter(["key-A", "key-B"])
+    adapter.http = http = _SlowlyRefusedHTTP()
+
+    class Clock:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return time.monotonic() + http.elapsed
+
+    for module in (openai_compat, upstream_limiter):
+        monkeypatch.setattr(module, "time", Clock())
+
+    def waiting(key: str) -> int:
+        return limiter.snapshot()[(PROVIDER, key_fingerprint(key))]["waiting"]
+
+    held = {
+        key: await limiter.acquire(PROVIDER, key, base_url=REMOTE) for key in ("key-A", "key-B")
+    }
+    request = asyncio.create_task(_call(adapter, stream, "caller"))
+    await _until(lambda: waiting("key-A") == 1)
+    held["key-A"].release()
+    await _until(lambda: request.done() or waiting("key-B") == 1)
+    held["key-B"].release()
+
+    await request
+    assert http.keys == ["A", "B"]
 
 
 # ---------------------------------------------------------------- the key pool

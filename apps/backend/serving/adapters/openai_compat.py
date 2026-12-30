@@ -725,6 +725,17 @@ class _OwnedKeyLease:
     api_key: str
 
 
+@dataclass
+class _SlotWait:
+    """How long one request may still queue for a slot, whichever keys it queues on.
+
+    Only queueing counts, not the time an attempt spends upstream. None until
+    the first wait, which starts from the acquire timeout.
+    """
+
+    remaining: float | None = None
+
+
 class OpenAICompatAdapter(BaseAdapter):
     """Generic adapter for OpenAI-compatible APIs.
 
@@ -1221,15 +1232,21 @@ class OpenAICompatAdapter(BaseAdapter):
             deployment_type=self.config.deployment_type,
         )
 
-    async def _wait_for_pooled_slot(self, api_key: str, wait_until: float) -> UpstreamSlot:
-        """Take a slot for one of a request's pooled keys, waiting until *wait_until* at most.
+    async def _wait_for_pooled_slot(self, api_key: str, wait: _SlotWait) -> UpstreamSlot:
+        """Take a slot for one of a request's pooled keys, waiting *wait*'s remainder at most.
 
         Raises:
             UpstreamSaturated: no slot was free by then. A key tried after that
                 gets a slot only if one is free at once.
         """
-        with req_ctx.push(**{req_ctx.UPSTREAM_SLOT_WAIT_UNTIL: wait_until}):
-            return await self._acquire_upstream_slot(api_key)
+        if wait.remaining is None:
+            wait.remaining = get_upstream_limiter().acquire_timeout
+        started = time.monotonic()
+        try:
+            with req_ctx.push(**{req_ctx.UPSTREAM_SLOT_WAIT_LEFT: wait.remaining}):
+                return await self._acquire_upstream_slot(api_key)
+        finally:
+            wait.remaining -= time.monotonic() - started
 
     def _try_upstream_slot(self, api_key: str | None) -> UpstreamSlot | None:
         """Take an outbound slot for *api_key* if one is free now; None otherwise."""
@@ -1300,7 +1317,7 @@ class OpenAICompatAdapter(BaseAdapter):
         request (see ``upstream_limiter``). In the pooled branch a saturated key
         rotates like any other key-specific failure — a sibling key may have
         room — and only a request that finds every usable key saturated fails
-        with ``UpstreamSaturated``, after one acquire timeout for all of them.
+        with ``UpstreamSaturated``, after one acquire timeout's queueing for all of them.
 
         ``max_body_bytes``, when given, bounds the response body read (see
         ``AsyncHTTPClient.json_post``); otherwise the client's default applies.
@@ -1308,9 +1325,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
-        # When this request has waited long enough for a slot, whichever keys it
-        # waited on; set by its first wait.
-        slot_wait_until: float | None = None
+        slot_wait = _SlotWait()
         for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
@@ -1405,12 +1420,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 slot_released = False
                 try:
                     if slot is None:
-                        if slot_wait_until is None:
-                            slot_wait_until = (
-                                time.monotonic() + get_upstream_limiter().acquire_timeout
-                            )
                         try:
-                            slot = await self._wait_for_pooled_slot(api_key, slot_wait_until)
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
@@ -1592,9 +1603,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 ),
             )
 
-        # When this request has waited long enough for a slot, whichever keys it
-        # waited on; set by its first wait.
-        slot_wait_until: float | None = None
+        slot_wait = _SlotWait()
         for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
@@ -1685,12 +1694,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 slot_released = False
                 try:
                     if slot is None:
-                        if slot_wait_until is None:
-                            slot_wait_until = (
-                                time.monotonic() + get_upstream_limiter().acquire_timeout
-                            )
                         try:
-                            slot = await self._wait_for_pooled_slot(api_key, slot_wait_until)
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
