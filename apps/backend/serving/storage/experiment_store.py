@@ -297,10 +297,18 @@ _WINDOW = (
 )
 
 
+def _decode_window_ms(arm: str) -> str:
+    """Time after the first token. On fallback only TTFT restarts, not latency."""
+    return (
+        f"({arm}_latency_ms - "
+        f"COALESCE((metadata ->> '{arm}_ttft_from_entry_ms')::integer, {arm}_ttft_ms))"
+    )
+
+
 def _decodes(arm: str) -> str:
     """Whether *arm*'s stream ran long enough for its output speed to mean anything."""
     return (
-        f"{arm}_ttft_ms > 0 AND {arm}_latency_ms - {arm}_ttft_ms >= {DECODE_MIN_WINDOW_MS} "
+        f"{arm}_ttft_ms > 0 AND {_decode_window_ms(arm)} >= {DECODE_MIN_WINDOW_MS} "
         f"AND {arm}_completion_tokens >= {DECODE_MIN_TOKENS}"
     )
 
@@ -316,7 +324,7 @@ def _decode_tps(arm: str) -> str:
     return (
         f"(CASE WHEN stream AND {_decodes('primary')} AND {_decodes('shadow')} "
         f"THEN ({arm}_completion_tokens - 1)::float8 * 1000.0 "
-        f"/ ({arm}_latency_ms - {arm}_ttft_ms) END)"
+        f"/ {_decode_window_ms(arm)} END)"
     )
 
 
@@ -559,6 +567,8 @@ class ArmOutcome:
     served_model_id: str | None = None
     latency_ms: int | None = None
     ttft_ms: int | None = None
+    #: First token from request entry when it differs from the serving attempt's TTFT.
+    ttft_from_entry_ms: int | None = field(default=None, kw_only=True)
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
@@ -853,12 +863,13 @@ class ExperimentStore:
             "prompt": (
                 _bounded(sample.prompt_text, LOGGED_CONTENT_MAX_CHARS) if keep_text else None
             ),
-            "metadata": json.dumps(
-                strip_null_bytes(dict(sample.metadata)), default=str, separators=(",", ":")
-            ),
         }
+        metadata = dict(sample.metadata)
         for arm, outcome in (("primary", sample.primary), ("shadow", sample.shadow)):
             outcome = outcome or _NO_ARM
+            # Separate keys so a later write of one arm leaves the other's clock alone.
+            if (entry_ms := clamp_int32(outcome.ttft_from_entry_ms)) is not None:
+                metadata[f"{arm}_ttft_from_entry_ms"] = entry_ms
             text = outcome.response_text
             values.update(
                 {
@@ -897,6 +908,9 @@ class ExperimentStore:
                 "shadow_status_code": clamp_int32(shadow.status_code),
                 "shadow_error_class": _label(shadow.error_class),
                 "shadow_started_after_ms": clamp_int32(shadow.started_after_ms),
+                "metadata": json.dumps(
+                    strip_null_bytes(metadata), default=str, separators=(",", ":")
+                ),
             }
         )
         return values
