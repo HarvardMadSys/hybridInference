@@ -356,6 +356,7 @@ async def _resolve(
             fixed = execution.bundle.strategy == "fixed"
         elif fixed and model_router_registry is not None:
             fixed = model_router_registry.get_router_name(canonical) == "fixed"
+        native_document = fixed and media_body is not None and has_unreadable_document(media_body)
         adapter = _pick_dispatch_adapter(
             model_id,
             canonical,
@@ -368,7 +369,7 @@ async def _resolve(
             endpoint_scope=endpoint_scope,
             modalities=modalities,
             fixed=fixed,
-            native_document=fixed and media_body is not None and has_unreadable_document(media_body),
+            native_document=native_document,
         )
     require_source_pricing(adapter.config)
     return canonical, route, adapter
