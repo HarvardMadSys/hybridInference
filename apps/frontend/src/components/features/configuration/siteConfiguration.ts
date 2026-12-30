@@ -9,9 +9,10 @@
  * - `site.public_base_url` and `site.support_email`: what the public pages and
  *   backend-produced content show, unless the `SITE_*` settings override them.
  * - `features.*`: switches. `public_signup`, `rag` and `organizations` are on
- *   unless set to `false`; `rag_public`, `public_stats` and `openinfra` are off
- *   unless set to `true`. A switch at its default leaves the key out, or keeps the explicit
- *   default the document already had.
+ *   unless set to `false`; `rag_public`, `public_stats`, `openinfra` and
+ *   `experiments` default to off. A deployment can opt in to experiments.
+ *   A switch at its default leaves
+ *   the key out, or keeps the explicit default the document already had.
  * - `accounting.currency`: the ledger currency the gateway expects. The backend
  *   refuses a change the ledger has not been migrated for.
  * - `deployment.target`: an informational label.
@@ -45,7 +46,8 @@ export type FeatureKey =
   | 'rag'
   | 'rag_public'
   | 'public_stats'
-  | 'openinfra';
+  | 'openinfra'
+  | 'experiments';
 
 export const FEATURES: readonly FeatureDefinition[] = [
   {
@@ -84,6 +86,12 @@ export const FEATURES: readonly FeatureDefinition[] = [
     defaultOn: false,
     hint: 'Publishes the GPU fleet and engine metrics OpenInfra reporters collect at /openinfra. Collecting needs only OPENINFRA_INGEST_TOKEN.',
   },
+  {
+    key: 'experiments',
+    label: 'Experiments',
+    defaultOn: false,
+    hint: 'Admin → Experiments, the research experiment API and request shadow sampling. Off makes their routes answer 404 and stops sampling, whatever the experiments switch in Admin → Experiments says.',
+  },
 ];
 
 export interface SiteForm {
@@ -115,6 +123,10 @@ export function featureFieldId(key: FeatureKey): string {
 
 const SECTIONS = ['distribution', 'site', 'features', 'deployment', 'accounting'] as const;
 
+function defaultOn(feature: FeatureDefinition, experimentsDefaultOn: boolean): boolean {
+  return feature.key === 'experiments' ? experimentsDefaultOn : feature.defaultOn;
+}
+
 /** The string at `section.key`, '' when absent, or null when it is not a string. */
 function stringAt(document: JsonObject, section: string, key: string): string | null {
   const block = document[section];
@@ -129,7 +141,7 @@ function stringAt(document: JsonObject, section: string, key: string): string | 
  * that is not an object, or a value the form edits that is not of its type.
  * Blank text is an empty document.
  */
-export function siteForm(text: string): SiteForm | null {
+export function siteForm(text: string, experimentsDefaultOn = false): SiteForm | null {
   const document = parseDocument(text);
   if (document === null || !keepsItsValues(text)) return null;
   for (const section of SECTIONS) {
@@ -149,7 +161,8 @@ export function siteForm(text: string): SiteForm | null {
   const features = {} as Record<FeatureKey, boolean>;
   for (const feature of FEATURES) {
     const value = block[feature.key];
-    if (value === undefined || value === null) features[feature.key] = feature.defaultOn;
+    if (value === undefined || value === null)
+      features[feature.key] = defaultOn(feature, experimentsDefaultOn);
     else if (typeof value === 'boolean') features[feature.key] = value;
     else return null;
   }
@@ -201,9 +214,14 @@ const text = (value: string) => value.trim() || undefined;
  * What a feature's key holds: `undefined` (left out) at the switch's default,
  * unless the document already said so explicitly, which it keeps.
  */
-function featureValue(base: JsonObject, feature: FeatureDefinition, on: boolean) {
+function featureValue(
+  base: JsonObject,
+  feature: FeatureDefinition,
+  on: boolean,
+  experimentsDefaultOn: boolean,
+) {
   const current = isJsonObject(base.features) ? base.features[feature.key] : undefined;
-  if (on !== feature.defaultOn) return on;
+  if (on !== defaultOn(feature, experimentsDefaultOn)) return on;
   return current === on ? on : undefined;
 }
 
@@ -212,7 +230,11 @@ function featureValue(base: JsonObject, feature: FeatureDefinition, on: boolean)
  * does not edit stays where it was. Fields whose text the backend would refuse
  * are named in `errors`; the document holds what was typed regardless.
  */
-export function siteFromForm(base: JsonObject, form: SiteForm): SiteResult {
+export function siteFromForm(
+  base: JsonObject,
+  form: SiteForm,
+  experimentsDefaultOn = false,
+): SiteResult {
   const errors: Record<string, string> = {};
   let document = base;
   document = withSectionKey(document, 'distribution', 'display_name', text(form.displayName));
@@ -225,7 +247,7 @@ export function siteFromForm(base: JsonObject, form: SiteForm): SiteResult {
       document,
       'features',
       feature.key,
-      featureValue(base, feature, form.features[feature.key]),
+      featureValue(base, feature, form.features[feature.key], experimentsDefaultOn),
     );
   }
   const baseCurrency = isJsonObject(base.accounting) ? base.accounting.currency : undefined;

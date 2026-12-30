@@ -522,12 +522,12 @@ async def _response_events(
     try:
         if frames is not None:
             async for chunk in frames:
-                for event in translator.feed(chunk):
-                    yield event.encode()
+                for raw in translator.iter_feed_bytes(chunk):
+                    yield raw
         # Build the terminal events, then persist *before* emitting them so a
         # client that issues GET / previous_response_id immediately after
         # ``response.completed`` cannot race the store write and 404.
-        closing = list(translator.finalize())
+        closing = list(translator.iter_finalize_bytes())
         finished = True
         if (
             store
@@ -545,8 +545,8 @@ async def _response_events(
                 model=model,
             )
         persisted = True
-        for event in closing:
-            yield event.encode()
+        for raw in closing:
+            yield raw
     finally:
         # These events own *frames*. Leaving the loop above -- the client gone,
         # the request cancelled, an error -- does not close it, and its close

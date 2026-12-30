@@ -16,8 +16,12 @@ from serving.protocols.json_codec import (
     dumps_json_bytes,
     dumps_json_str,
     format_sse_data_bytes,
+    format_sse_event_bytes,
     loads_json,
 )
+from serving.protocols.responses_translator import ResponsesStreamTranslator
+from serving.servers.routers.completions import ChatStream
+from serving.servers.routers.responses import _response_events
 from serving.servers.sse import SSEParser
 from serving.stream import (
     AnnotatedSSEBytes,
@@ -25,6 +29,7 @@ from serving.stream import (
     FramingSSEBytes,
     format_sse_bytes,
 )
+from tests.fixtures.completions import _make_session
 
 pytestmark = pytest.mark.unit
 
@@ -170,3 +175,152 @@ def test_line_separators_escaped_for_httpx_iter_lines_and_sse_parser(
         sse_msgs = SSEParser().feed(raw)
         assert sse_msgs
         assert all(isinstance(json.loads(msg.data), dict) for msg in sse_msgs)
+
+
+def test_format_sse_event_bytes_and_annotated_frames() -> None:
+    """Typed SSE event encoder formats compact UTF-8 event+data frames with content flags."""
+    payload = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "text_delta", "text": "ok"},
+    }
+    raw = format_sse_event_bytes("content_block_delta", payload)
+    assert raw.startswith(b"event: content_block_delta\ndata: {") and raw.endswith(b"\n\n")
+
+    translator = OpenAIToAnthropicStreamTranslator(model="demo", input_tokens_estimate=5)
+    frames = list(
+        translator.feed(
+            {
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+            }
+        )
+    )
+    assert frames
+    assert all(isinstance(f, AnnotatedSSEBytes) and type(f).__slots__ == () for f in frames)
+    assert any(f.has_content for f in frames)
+
+
+@pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
+def test_responses_stream_translator_iter_bytes_and_line_separators(marker: str) -> None:
+    """ResponsesStreamTranslator iter_feed_bytes/iter_finalize_bytes emit per-event UTF-8 bytes."""
+    t_str = ResponsesStreamTranslator(
+        response_id="resp_1",
+        created_at=1700000000,
+        model="demo",
+        request_body={},
+        store=False,
+    )
+    t_bytes = ResponsesStreamTranslator(
+        response_id="resp_1",
+        created_at=1700000000,
+        model="demo",
+        request_body={},
+        store=False,
+    )
+    c1 = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"a{marker}b"}}],
+    }
+    c2 = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": " tail"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+    }
+    byte_events = [
+        *t_bytes.iter_feed_bytes(c1),
+        *t_bytes.iter_feed_bytes(c2),
+        *t_bytes.iter_finalize_bytes(),
+    ]
+    joined_wire = b"".join(byte_events)
+    assert b"\xe2\x80\xa8" not in joined_wire
+    assert b"\xe2\x80\xa9" not in joined_wire
+    assert b"\xc2\x85" not in joined_wire
+    if marker == "界":
+        assert marker.encode("utf-8") in joined_wire
+
+    resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=joined_wire)
+    data_lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
+    parsed = [json.loads(line[6:]) for line in data_lines]
+    assert any(p.get("delta") == f"a{marker}b" for p in parsed)
+    assert parsed[-1]["type"] == "response.completed"
+
+    # Per-event yield count and structure match string feed()/finalize() 1-to-1.
+    str_events = [*t_str.feed(c1), *t_str.feed(c2), *t_str.finalize()]
+    assert len(str_events) == len(byte_events) == len(parsed)
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_delivers_preceding_text_when_same_burst_has_malformed_tool_call() -> (
+    None
+):
+    """Same-burst text followed by non-str tool arguments delivers hello-prefix and stops before tail."""
+    burst = [
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "hello-prefix"}, "finish_reason": None}],
+        },
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "fn", "arguments": {"bad": 1}},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "after-error"}, "finish_reason": "stop"}],
+        },
+    ]
+
+    async def burst_stream():
+        for chunk in burst:
+            yield chunk
+
+    session = _make_session()
+    stream = ChatStream(
+        session=session,
+        adapter_chunks=burst_stream(),
+        buffered=False,
+        request_id="req-resp-p1",
+        model="demo",
+        request_headers={},
+        provider_header=None,
+    )
+    await stream.prime()
+    delivered: list[bytes] = []
+    with pytest.raises(TypeError, match="arguments delta is dict"):
+        async for wire in _response_events(
+            stream.chunks(),
+            response_store=None,
+            body={},
+            model="demo",
+            response_id="resp_p1",
+            created_at=1700000000,
+            previous_response_id=None,
+            store=False,
+            convo_messages=[],
+            user_id="u-1",
+        ):
+            delivered.append(wire)
+    await stream.aclose()
+
+    delivered_text = b"".join(delivered).decode("utf-8")
+    assert "hello-prefix" in delivered_text
+    assert "after-error" not in delivered_text
+    assert session._final_text == "hello-prefix"

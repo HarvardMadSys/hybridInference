@@ -3,6 +3,7 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
 
 import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyles';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { Select } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
@@ -63,7 +64,8 @@ export function SiteConfigurationEditor({
   disabled?: boolean;
 }) {
   const text = String(currentInput(entry, draft));
-  const form = useMemo(() => siteForm(text), [text]);
+  const { experimentsDefaultOn = false } = useSiteConfig();
+  const form = useMemo(() => siteForm(text, experimentsDefaultOn), [text, experimentsDefaultOn]);
   const [view, setView] = useState<View>(() => (form !== null ? 'form' : 'json'));
   const shown: View = view === 'form' && form !== null ? 'form' : 'json';
 
@@ -113,6 +115,8 @@ export function SiteConfigurationEditor({
       </div>
       {shown === 'form' ? (
         <SiteCard
+          key={String(experimentsDefaultOn)}
+          experimentsDefaultOn={experimentsDefaultOn}
           entry={entry}
           draft={draft}
           onChange={onChange}
@@ -139,10 +143,19 @@ interface Session {
   form: SiteForm;
 }
 
-function startSession(entry: ConfigEntry, draft: ConfigDraft | undefined): Session {
+function startSession(
+  entry: ConfigEntry,
+  draft: ConfigDraft | undefined,
+  experimentsDefaultOn: boolean,
+): Session {
   const base = String(currentInput(entry, draft));
   // The card is only shown for a document it can show.
-  return { draft, saved: String(currentInput(entry, undefined)), base, form: siteForm(base)! };
+  return {
+    draft,
+    saved: String(currentInput(entry, undefined)),
+    base,
+    form: siteForm(base, experimentsDefaultOn)!,
+  };
 }
 
 function problemSummary(errors: Record<string, string>): string {
@@ -152,6 +165,7 @@ function problemSummary(errors: Record<string, string>): string {
 }
 
 function SiteCard({
+  experimentsDefaultOn,
   entry,
   draft,
   onChange,
@@ -160,6 +174,7 @@ function SiteCard({
   serverError,
   disabled,
 }: {
+  experimentsDefaultOn: boolean;
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
   onChange: (key: string, draft: ConfigDraft | undefined) => void;
@@ -170,21 +185,26 @@ function SiteCard({
 }) {
   const baseId = useId();
   const savedText = String(currentInput(entry, undefined));
-  const [session, setSession] = useState<Session>(() => startSession(entry, draft));
+  const [session, setSession] = useState<Session>(() =>
+    startSession(entry, draft, experimentsDefaultOn),
+  );
   let current = session;
   // Changed somewhere else -- Discard, the JSON view, a save, a reload -- or,
   // with nothing unsaved here, a newer saved document: the card starts again
   // from the document as it is now.
   if (session.draft !== draft || (draft === undefined && session.saved !== savedText)) {
-    current = startSession(entry, draft);
+    current = startSession(entry, draft, experimentsDefaultOn);
     setSession(current);
   }
   const { form } = current;
   const base = useMemo(() => parseDocument(current.base) ?? {}, [current.base]);
-  const errors = useMemo(() => siteFromForm(base, form).errors, [base, form]);
+  const errors = useMemo(
+    () => siteFromForm(base, form, experimentsDefaultOn).errors,
+    [base, form, experimentsDefaultOn],
+  );
 
   const update = (next: SiteForm) => {
-    const result = siteFromForm(base, next);
+    const result = siteFromForm(base, next, experimentsDefaultOn);
     const saved = parseDocument(savedText);
     const invalid = Object.keys(result.errors).length > 0;
     let nextDraft: ConfigDraft | undefined;
