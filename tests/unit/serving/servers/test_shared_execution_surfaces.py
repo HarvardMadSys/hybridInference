@@ -1241,6 +1241,29 @@ async def test_a_finished_wait_leaves_no_error_holding_the_callers_frames():
 
 
 @pytest.mark.asyncio
+async def test_client_disconnect_does_not_stop_a_finished_response_from_being_stored(gateway):
+    """The answer is billed by then, so a follow-up may still name it."""
+    storing, leave, stored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class _SlowStore:
+        persist_enabled = True
+
+        async def save(self, **_kwargs: Any) -> None:
+            storing.set()
+            await leave.wait()
+            stored.set()
+
+    gateway.app.state.services.responses_store = _SlowStore()
+    body = {"model": MID, "input": "hi", "store": True}
+
+    sent = await _post_and_leave(gateway.app, "/v1/responses", body, storing)
+
+    assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [499]
+    leave.set()
+    await asyncio.wait_for(stored.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_unprimed_chat_stream_frames_fail_fast():
     """Iterating ``ChatStream.frames()`` without priming fails immediately instead of silently."""
     stream = completions.ChatStream(
