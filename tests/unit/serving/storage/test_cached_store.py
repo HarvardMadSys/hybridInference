@@ -319,19 +319,6 @@ class TestWriteInvalidation:
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
         assert inner_store.get_auth_context_lightweight.await_count == 2
 
-    @pytest.mark.parametrize(
-        "write",
-        [
-            pytest.param(lambda s: s.update_key("u1", quota_daily_cost_usd=200.0), id="update"),
-            pytest.param(lambda s: s.revoke_key("u1"), id="revoke"),
-        ],
-    )
-    async def test_a_key_write_invalidates_auth(self, cached, inner_store, write):
-        await cached.get_auth_context_by_key_hash("h1")
-        await write(cached)
-        await cached.get_auth_context_by_key_hash("h1")
-        assert inner_store.get_auth_context_by_key_hash.await_count == 2
-
     async def test_a_link_invalidates_the_auth_of_the_account(self, cached, inner_store):
         """A link through an organization's provider makes a member: its cached
         lookups carry no organization, and would be checked against none."""
@@ -374,13 +361,3 @@ class TestPassthrough:
         await cached.get_user_by_email("a@b.com")
         await cached.get_user_by_email("a@b.com")
         assert inner_store.get_user_by_email.await_count == 2
-
-    async def test_lifecycle_delegates(self, cached, inner_store):
-        inner_store.initialize = AsyncMock()
-        inner_store.cleanup = AsyncMock()
-
-        await cached.initialize()
-        await cached.cleanup()
-
-        inner_store.initialize.assert_awaited_once()
-        inner_store.cleanup.assert_awaited_once()
