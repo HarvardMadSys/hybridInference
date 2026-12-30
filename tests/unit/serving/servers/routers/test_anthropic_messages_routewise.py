@@ -1175,3 +1175,107 @@ async def test_messages_routewise_lowers_xhigh_only_where_every_route_takes_high
     assert "from-other" in resp.text
     [params] = dispatched
     assert params.get("reasoning_effort") == sent
+
+
+@pytest.mark.parametrize(
+    ("limit", "reserved", "backup", "status"),
+    [
+        (-1, False, False, 400),
+        (0, False, False, 400),
+        (True, False, False, 400),
+        (1.5, False, False, 400),
+        (64, True, False, 429),
+        (64, True, False, 503),
+        (64, True, True, 200),
+        (64, False, False, 200),
+    ],
+)
+@pytest.mark.asyncio
+async def test_messages_quota_requires_a_valid_budget_and_a_usable_key(
+    monkeypatch, limit, reserved, backup, status
+):
+    from serving.adapters import OpenAICompatAdapter
+    from serving.http import AsyncHTTPClient
+    from serving.utils import context as req_ctx
+    from tests.fixtures.routewise import _quota_pool, _seed_quota_snapshots, _warm_envelope
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    route = OpenAICompatAdapter(
+        ModelConfig(
+            id=MODEL,
+            name=MODEL,
+            endpoint_id=f"{MODEL}:quota",
+            provider="chutes",
+            base_url="https://quota.test/v1",
+            api_keys=["only"],
+            provider_type="quota",
+            quota={"limit": 100},
+            quota_source={
+                "provider": "chutes",
+                "usage_label": "Daily requests",
+                "unit": "requests",
+            },
+            pricing={"prompt": "0.5", "completion": "1"},
+            max_output_length=1024,
+        )
+    )
+    if status == 503:
+        route.ensure_key_pool().remove_key("only")
+    elif reserved:
+        route.ensure_key_pool().set_key_min_role("only", "admin")
+    calls = AsyncMock(
+        return_value={
+            "id": "c",
+            "choices": [
+                {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+        }
+    )
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", calls)
+    routes = [(route, 1.0)]
+    if backup:
+        other, backup_calls = _make_or_adapter(
+            endpoint_id=f"{MODEL}:backup",
+            pin=None,
+            prompt_price="3",
+            completion_price="5",
+            served_subprovider="backup",
+            upstream_cost=0.001,
+            reply_text="backup",
+        )
+        routes.append((other, 1.0))
+    table = FixedRouter()
+    table.register_route(MODEL, routes)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    _warm_envelope(router, model_id=MODEL, lower=0.0000001, upper=0.001)
+    _seed_quota_snapshots(router, used=10)
+    pool = _quota_pool(router)
+    app, log, _ = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    try:
+        with req_ctx.push(**{req_ctx.USER_ROLE: "internal"}):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    "/v1/messages",
+                    json={
+                        "model": MODEL,
+                        "max_tokens": limit,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+        charged = status == 200 and not backup
+        assert pool.remaining == (89 if charged else 90)
+        assert response.status_code == status
+        assert calls.await_count == int(charged)
+        if backup:
+            assert backup_calls["count"] == 1
+    finally:
+        await log.stop()

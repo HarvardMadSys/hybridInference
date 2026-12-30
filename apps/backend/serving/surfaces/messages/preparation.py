@@ -424,7 +424,7 @@ def _small_reasoning_call(
     return (
         _SMALL_MAXTOK_THRESHOLD > 0
         and isinstance(max_tokens, int)
-        and max_tokens <= _SMALL_MAXTOK_THRESHOLD
+        and 0 < max_tokens <= _SMALL_MAXTOK_THRESHOLD
         and canonical != _SMALL_MAXTOK_REROUTE_TARGET
         and any(_is_reasoning_model(adapter) for adapter in adapters)
         and not _is_tool_safety_check(body)

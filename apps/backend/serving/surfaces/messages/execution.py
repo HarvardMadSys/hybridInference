@@ -499,6 +499,12 @@ async def _execute_messages_entry(
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
+    # Native Messages permits zero for cache pre-warming. Reject malformed
+    # budgets before routing or a small-call rewrite can turn them into work.
+    limit = body["max_tokens"]
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        return _messages_error(400, "Invalid field: max_tokens must be a non-negative integer")
+
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
     except InvalidReasoning as exc:
