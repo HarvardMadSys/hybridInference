@@ -724,8 +724,8 @@ msgstr ""
 "会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
 
 #: ../operator/deployment.md:258
-msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the running images again leaves that record alone."
-msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。重新部署正在运行的镜像不会改动这份记录。"
+msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the accepted release again leaves that record alone."
+msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。重新部署已验收的版本不会改动这份记录。"
 
 #: ../operator/deployment.md:260
 msgid ""

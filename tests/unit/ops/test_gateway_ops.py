@@ -83,6 +83,13 @@ def test_deploying_the_running_release_again_keeps_the_rollback_target(tmp_path,
     ops.deploy(args)
     assert json.loads((args.state / "previous.json").read_text()) == OLD
 
+    # An attempt that died between switching and accepting left the accepted
+    # release in current.json: a retry must return to that one.
+    accepted = {name: f"example/{name}@sha256:" + "9" * 64 for name in new}
+    ops._write_json(args.state / "current.json", accepted)
+    ops.deploy(args)
+    assert json.loads((args.state / "previous.json").read_text()) == accepted
+
 
 @pytest.mark.parametrize(
     "failure",

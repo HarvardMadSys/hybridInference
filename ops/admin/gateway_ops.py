@@ -480,10 +480,15 @@ def deploy(args: argparse.Namespace) -> None:
         _restore_previous(args, previous, failure, images)
     # Only an accepted release becomes the one later commands start, and the
     # one before it what a rollback returns to; a failed attempt changes neither.
-    # Deploying the running release again replaces nothing, so the earlier
-    # rollback target stands.
     if replaced:
         _write_json(args.state / "previous.json", previous)
+    elif (args.state / "current.json").exists():
+        # The target already ran. If it is the accepted release, the earlier
+        # rollback target stands; if a deploy of it died before accepting it,
+        # the accepted release is the one to return to.
+        accepted = json.loads((args.state / "current.json").read_text())
+        if accepted not in (images, previous):
+            _write_json(args.state / "previous.json", accepted)
     _write_json(args.state / "current.json", images)
     _pin(args.state, images)
     print("Deployment accepted")

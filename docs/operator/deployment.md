@@ -266,7 +266,7 @@ make restore-check BACKUP=/private/path/gateway.dump
   failure after the switch, interruption included, restores the previous
   images and re-runs acceptance on them.
 - `make rollback` starts the recorded previous images without running their
-  migrations. Deploying the running images again leaves that record alone.
+  migrations. Deploying the accepted release again leaves that record alone.
 - The record lives in `.ops/<distribution>/` (`.ops/none/` without a
   distribution, under a `COMPOSE_PROJECT_NAME` subdirectory if the shell sets
   it): `images.env` pins the images, `previous.json` and `current.json`
