@@ -708,7 +708,6 @@ models:
         registry_instance.get_cached_router.side_effect = registry_instance._cache.get
         registry_instance.get_router_name.return_value = "routewise"
         registry_instance.managed_routers.return_value = []
-        registry_instance.runtime_override_for_router.return_value = None
 
         with (
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
@@ -984,7 +983,6 @@ models:
         registry_b.canonical_model_id.side_effect = lambda mid: mid
         registry_b.has_model.side_effect = lambda mid: mid in cache_b
         registry_b.get_configured_routewise_params.return_value = {}
-        registry_b.runtime_override_for_router.return_value = None
 
         db_pools = _mock_db_pools()
         pg_store = AsyncMock()
@@ -1280,7 +1278,6 @@ models:
         registry_instance.get_cached_router.side_effect = registry_instance._cache.get
         registry_instance.get_router_name.return_value = "routewise"
         registry_instance.managed_routers.return_value = []
-        registry_instance.runtime_override_for_router.return_value = None
 
         with (
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
@@ -1317,14 +1314,13 @@ models:
         info.router = "routewise"
         info.router_params = None
 
-        override = SimpleNamespace(canonical_model_id="m", configured_strategy="fixed")
         registry = MagicMock()
         registry._cache = {"m": managed_router}
         registry.get_router = MagicMock(return_value=managed_router)
         registry.get_cached_router.side_effect = registry._cache.get
         registry.get_router_name.return_value = "routewise"
         registry.managed_routers.return_value = []
-        registry.runtime_override_for_router.return_value = override
+        registry.get_configured_router_name.return_value = "fixed"
 
         with (
             patch("serving.servers.bootstrap._init_db_pools", return_value=None),
@@ -1343,7 +1339,6 @@ models:
         ):
             await bootstrap.initialize()
 
-        registry.runtime_override_for_router.assert_called_once_with(managed_router)
         mock_logger.error.assert_called_once_with(
             "Runtime RouteWise override failed envelope calibration for "
             "model=%s; refusing unsafe fallback to strategy=%s",

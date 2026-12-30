@@ -1,4 +1,4 @@
-"""Unit tests for ``PublishedModelView`` and ``CatalogModelBaselineView`` projection caching."""
+"""Unit tests for ``PublishedModelView`` projection caching."""
 
 from __future__ import annotations
 
@@ -18,11 +18,9 @@ from serving.config.route_states import RouteStateResolver
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.routing_runtime import view as view_mod
-from serving.routing_runtime.seeding import CatalogModelSeed, CatalogRouteSeed
 from serving.routing_runtime.snapshot import RoutingModelSnapshot, SnapshotStamp
 from serving.routing_runtime.view import (
     _FrozenModelConfig,
-    build_catalog_baseline_view,
     build_readonly_routing_snapshot,
     resolve_readonly_model_view,
 )
@@ -363,81 +361,6 @@ def test_embedding_view_cache_and_invalidation(monkeypatch: pytest.MonkeyPatch) 
     assert redact_calls == 2
 
 
-def test_catalog_baseline_view_cache_and_capability_baseline_guard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``build_catalog_baseline_view`` caches clean seeds and bypasses cache for mutable baselines."""
-    adapter = make_test_route_adapter("seed-model", "r1", 15421, provider="prov-seed")
-    seed = CatalogModelSeed(
-        model_id="seed-model",
-        model_type="chat",
-        aliases=("seed-alias",),
-        required_role="free",
-        configured_strategy="fixed",
-        router_params={},
-        routes=(
-            CatalogRouteSeed(
-                route_id="r1",
-                endpoint_id=adapter.config.endpoint_id,
-                yaml_weight=1.0,
-                adapter=adapter,
-            ),
-        ),
-    )
-
-    redact_calls = 0
-    orig_redact = view_mod._redacted_model_config
-
-    def _counting_redact(cfg: Any) -> Any:
-        nonlocal redact_calls
-        redact_calls += 1
-        return orig_redact(cfg)
-
-    monkeypatch.setattr(view_mod, "_redacted_model_config", _counting_redact)
-
-    b1 = build_catalog_baseline_view(seed)
-    b2 = build_catalog_baseline_view(seed)
-    assert b1 is b2
-    assert redact_calls == 1
-
-    # Seed carrying a legacy capability_baseline marker must not cache prematurely.
-    legacy_adapter = make_test_route_adapter("legacy-seed", "r1", 15422, provider="prov-seed")
-    legacy_adapter.config.context_length = 4096
-    legacy_adapter.config.route_metadata = {
-        **legacy_adapter.config.route_metadata,
-        "capability_baseline": {"context_length": 16384},
-    }
-    legacy_seed = CatalogModelSeed(
-        model_id="legacy-seed",
-        model_type="chat",
-        aliases=(),
-        required_role="free",
-        configured_strategy="fixed",
-        router_params={},
-        routes=(
-            CatalogRouteSeed(
-                route_id="r1",
-                endpoint_id=legacy_adapter.config.endpoint_id,
-                yaml_weight=1.0,
-                adapter=legacy_adapter,
-            ),
-        ),
-    )
-
-    lb1 = build_catalog_baseline_view(legacy_seed)
-    assert lb1.routes[0].config.context_length == 4096
-    # Simulate compiler.py restoring capability_baseline and popping the marker.
-    legacy_adapter.config.context_length = 16384
-    restored_meta = dict(legacy_adapter.config.route_metadata)
-    restored_meta.pop("capability_baseline")
-    legacy_adapter.config.route_metadata = restored_meta
-
-    lb2 = build_catalog_baseline_view(legacy_seed)
-    lb3 = build_catalog_baseline_view(legacy_seed)
-    assert lb2.routes[0].config.context_length == 16384
-    assert lb2 is lb3
-
-
 def test_frozen_model_config_matches_model_config_fields_exactly() -> None:
     """``_FrozenModelConfig`` must mirror every field of ``ModelConfig`` without drift."""
     assert {f.name for f in fields(ModelConfig)} == {f.name for f in fields(_FrozenModelConfig)}
@@ -601,8 +524,8 @@ def test_cached_view_config_is_deeply_immutable_and_isolated_across_requests() -
     assert view_disabled.endpoints[0].config.extra_body["nested"]["flag"] is True
 
 
-def test_embedding_and_catalog_baseline_configs_and_router_params_are_frozen() -> None:
-    """Embedding backend configs, catalog baseline configs, and baseline router_params reject mutation."""
+def test_embedding_backend_configs_are_frozen() -> None:
+    """Embedding backend configs reject mutation."""
     services, _db, _op_store, _ = make_default_world()
     emb_model = "embed-frozen"
     emb1 = make_test_route_adapter(
@@ -625,27 +548,7 @@ def test_embedding_and_catalog_baseline_configs_and_router_params_are_frozen() -
     )
     services.live_routing_table.publish(bundle, services=services)
 
-    seed = CatalogModelSeed(
-        model_id=emb_model,
-        model_type="embedding",
-        aliases=("embed-frozen-alias",),
-        required_role="free",
-        configured_strategy="fixed",
-        router_params={"hybrid_composition": False, "nested": {"threshold": 2}},
-        routes=(
-            CatalogRouteSeed(
-                route_id="emb-r1",
-                endpoint_id=emb1.config.endpoint_id,
-                yaml_weight=1.0,
-                adapter=emb1,
-            ),
-        ),
-    )
-
     view = resolve_readonly_model_view(services, emb_model, services.router)
-    snap = build_readonly_routing_snapshot(
-        services.live_routing_table, catalog_seeds={emb_model: seed}
-    )
     assert view is not None
     emb_cfg = view.embedding_backend_configs[0]
     assert isinstance(emb_cfg, _FrozenModelConfig)
@@ -656,19 +559,6 @@ def test_embedding_and_catalog_baseline_configs_and_router_params_are_frozen() -
     with pytest.raises(TypeError):
         emb_cfg.route_metadata["nested"]["x"] = [2]
     assert effective_pricing(emb_cfg) == {"prompt": "0.05", "completion": "0"}
-
-    baseline = snap.catalog_baselines[emb_model]
-    base_cfg = baseline.routes[0].config
-    assert isinstance(base_cfg, _FrozenModelConfig)
-    with pytest.raises(FrozenInstanceError):
-        base_cfg.context_length = 1  # type: ignore[misc]
-    with pytest.raises(TypeError):
-        base_cfg.pricing["prompt"] = "999"  # type: ignore[index]
-    assert isinstance(baseline.router_params, MappingProxyType)
-    with pytest.raises(TypeError):
-        baseline.router_params["hybrid_composition"] = True  # type: ignore[index]
-    with pytest.raises(TypeError):
-        baseline.router_params["nested"]["threshold"] = 99
 
 
 def test_view_dataclasses_avoid_python311_mappingproxy_direct_defaults() -> None:
