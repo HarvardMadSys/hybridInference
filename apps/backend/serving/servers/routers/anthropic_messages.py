@@ -170,6 +170,7 @@ from serving.servers.surface_http import (
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.surfaces.messages import preparation as _messages_preparation
 from serving.surfaces.messages.models import (
     PreparedMessagesRequest,  # noqa: F401
     snapshot_locked_body,
@@ -178,9 +179,6 @@ from serving.surfaces.messages.preparation import (
     _FORWARDED_HEADERS,  # noqa: F401
     _REASONING_PARAMS,  # noqa: F401
     _REROUTE_SETTING_KEY,  # noqa: F401
-    _SMALL_MAXTOK_FLOOR,  # noqa: F401
-    _SMALL_MAXTOK_REROUTE_TARGET,  # noqa: F401
-    _SMALL_MAXTOK_THRESHOLD,  # noqa: F401
     _TOOL_SAFETY_SIGNATURES,  # noqa: F401
     _extract_forwarded_headers,  # noqa: F401
     _is_reasoning_model,  # noqa: F401
@@ -248,6 +246,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
+
+_SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
+_SMALL_MAXTOK_THRESHOLD = _messages_preparation._SMALL_MAXTOK_THRESHOLD
+_SMALL_MAXTOK_FLOOR = _messages_preparation._SMALL_MAXTOK_FLOOR
 
 # Streaming keepalive. Anthropic clients (e.g. Claude Code) drop a streaming
 # request after ~30s of silence, but slow upstream backends can take longer to
