@@ -1526,7 +1526,7 @@ class OperationalStore(ABC):
         too, in the same transaction: the application's handle then stands for no
         account here, so it gets no further key on this one.
 
-        Keep the last key if it carries stricter limits than a new key would inherit.
+        Keep the last key if it alone holds stricter limits than a new key would inherit.
         """
 
     @abstractmethod

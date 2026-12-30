@@ -3496,8 +3496,9 @@ class PostgresOperationalStore(
             if status != "revoked":
                 return AccountKeyDeleteResult("invalid_status")
 
-            # A revoked key can still carry an administrator's limits for the
-            # next key. Do not discard them while there is no other live key.
+            # Without another live key, a revoked key can still be the only place
+            # that has an administrator's limits: what ``account_quotas`` does
+            # not record, the next key takes from it (ACCOUNT_QUOTA_SOURCE_SQL).
             deleted = await conn.fetchrow(
                 """
                 DELETE FROM api_keys AS k
@@ -3507,8 +3508,15 @@ class PostgresOperationalStore(
                       SELECT 1 FROM api_keys AS live
                       WHERE live.user_id = k.user_id AND live.status <> 'revoked'
                     )
+                    OR EXISTS (
+                      SELECT 1 FROM account_quotas AS q
+                      WHERE q.user_id = k.user_id AND q.quota_daily_cost_usd IS NOT NULL
+                    )
                     OR (
-                      k.quota_monthly_cost_usd IS NULL
+                      (
+                        k.quota_monthly_cost_usd IS NULL
+                        OR EXISTS (SELECT 1 FROM account_quotas AS q WHERE q.user_id = k.user_id)
+                      )
                       AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
                     )
                   )
