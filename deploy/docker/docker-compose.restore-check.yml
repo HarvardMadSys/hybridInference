@@ -40,7 +40,9 @@ services:
     networks:
       - restore-check
 
-  # Only the one-off backend that migrates the restored database joins it.
+  # Only the one-off backend that migrates the restored database joins it. Compose
+  # adds this to the base file's networks, so that backend is on the deployment's
+  # network too: DB_HOST is what sends its migration here.
   backend:
     networks:
       - restore-check
@@ -50,7 +52,7 @@ volumes:
     name: ${RESTORE_CHECK_NAME:?set by gateway_ops restore-check}
 
 networks:
-  # Internal: neither the restored copy nor the migration reaches out.
+  # Internal: the restored copy reaches nothing but the backend above.
   restore-check:
     name: ${RESTORE_CHECK_NAME:?set by gateway_ops restore-check}
     internal: true

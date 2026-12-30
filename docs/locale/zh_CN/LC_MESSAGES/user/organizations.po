@@ -402,12 +402,13 @@ msgstr ""
 #: ../user/organizations.md:88
 msgid ""
 "**API keys.** You can revoke a member's key, as its owner can. It stays "
-"revoked; the member can create another. `key_id` is the key's `id` in the"
-" panel, which lists keys the account had as a member, not keys revoked "
+"revoked; the member can create another. An application the key was made "
+"for is disconnected from the account. `key_id` is the key's `id` in the "
+"panel, which lists keys the account had as a member, not keys revoked "
 "before it joined."
 msgstr ""
-"**API key**。你可以作废成员的 key，和 key 的主人一样。作废的 key 不会恢复；成员可以新建一把。`key_id` "
-"是面板中那把 key 的 `id`，面板列出账号作为成员期间拥有的 key，不列出它加入之前就已作废的 key。"
+"**API key**。你可以作废成员的 key，和 key 的主人一样。作废的 key 不会恢复；成员可以新建一把。如果这把 key "
+"是为某个应用创建的，该应用会与账号断开连接。`key_id` 是面板中那把 key 的 `id`，面板列出账号作为成员期间拥有的 key，不列出它加入之前就已作废的 key。"
 
 #: ../user/organizations.md:93
 msgid "Remove and restore a member"
