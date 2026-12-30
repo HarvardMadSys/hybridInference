@@ -66,7 +66,6 @@ import contextlib
 import dataclasses
 import random
 import time
-import uuid
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +83,7 @@ from serving.shared_spend.store import (
     SettlementResult,
     SharedSpendStore,
     SpendSnapshot,
+    new_receipt_id,
     quantized_amount,
 )
 from serving.storage.pools import REQUEST_ACQUIRE_TIMEOUT_SEC, DatabaseBusyError
@@ -623,7 +623,7 @@ class SharedSpendLedger:
         )
         request = AdmissionRequest(
             reservation_id=(
-                existing.reservation_id if existing is not None else f"sr_{uuid.uuid4().hex}"
+                existing.reservation_id if existing is not None else f"sr_{new_receipt_id()}"
             ),
             instance_id=self._instance_id,
             user_id=check.user_id,

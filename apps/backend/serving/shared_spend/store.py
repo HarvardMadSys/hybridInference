@@ -46,6 +46,8 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import secrets
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
@@ -1293,6 +1295,18 @@ class Member:
         ]
 
 
+def new_receipt_id() -> str:
+    """A fresh id for a reservation or a settlement batch: 32 hex digits that sort by time.
+
+    The milliseconds since 1970, then 80 random bits, so ids made at the same
+    moment by any number of processes stay apart. Both are primary keys, and
+    every request writes them: a random id lands on an index page of its own,
+    which is read from disk and then logged whole after each checkpoint, while
+    ids in time order share the last few pages. Nothing relies on the order.
+    """
+    return f"{time.time_ns() // 1_000_000:012x}{secrets.token_hex(10)}"
+
+
 @dataclass(frozen=True, slots=True)
 class SettlementBatch:
     """A batch: its id, its frozen members and plain increments, and their digest."""
@@ -1313,8 +1327,6 @@ class SettlementBatch:
         batch_id: str | None = None,
     ) -> SettlementBatch:
         """A new batch with a fresh id (or *batch_id*) and its digest computed."""
-        import uuid
-
         members = tuple(sorted(members, key=lambda m: m.reservation_id))
         increments = tuple(increments)
         payload = {
@@ -1323,7 +1335,7 @@ class SettlementBatch:
             "increments": [line.canonical() for line in increments],
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        return cls(batch_id or uuid.uuid4().hex, instance_id, members, increments, digest)
+        return cls(batch_id or new_receipt_id(), instance_id, members, increments, digest)
 
     def inconsistency(self) -> str | None:
         """Why the batch's own payload cannot be applied, or None."""

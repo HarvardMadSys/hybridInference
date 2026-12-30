@@ -17,6 +17,7 @@ from serving.shared_spend.store import (
     CostLine,
     Member,
     SettlementBatch,
+    new_receipt_id,
     quantized_amount,
 )
 from serving.spend_ledger import SpendCheck, SpendLedger, ledger_for, utc_day
@@ -801,3 +802,15 @@ async def test_a_handoff_sees_a_refused_plain_increment_as_unconfirmed():
     report = ledger.handoff_report()
     assert report["unconfirmed_increments"] == 1
     assert (report["finished"], report["confirmed"]) == (True, False)
+
+
+def test_receipt_ids_sort_by_time_and_stay_apart_within_a_moment(monkeypatch):
+    moment = 1_800_000_000_000_000_000
+    monkeypatch.setattr("serving.shared_spend.store.time.time_ns", lambda: moment)
+    first = [new_receipt_id() for _ in range(1000)]
+    moment += 1_000_000
+    later = new_receipt_id()
+
+    assert len(set(first)) == 1000
+    assert max(first) < later
+    assert all(len(rid) == 32 and int(rid, 16) for rid in [*first, later])

@@ -80,7 +80,7 @@ after `status` shows no open reservation.
 One short transaction per admission on the request pool, never held during
 inference.
 
-1. Mint a random `reservation_id` before the first attempt.
+1. Mint a `reservation_id` (the time, then random bits) before the first attempt.
 2. `BEGIN`, set `lock_timeout` and `statement_timeout` to the remaining budget.
    Statement A returns `txid_current()` and takes, in one fixed order, the shared
    erasure-fence lock of the account and then the exclusive transaction-level
@@ -153,7 +153,7 @@ A batch attempt whose charge could not be told is recorded by the batch itself
 Costs recorded with no open reservation (no check, or after the reservation was
 queued) are plain increments.
 
-Each settlement batch has a random `batch_id`, frozen membership and a payload
+Each settlement batch has a `batch_id` made the same way, frozen membership and a payload
 digest. A batch that lists a reservation twice, or carries a member cost
 attributed to another account, key or project than the member, is refused whole
 (`invalid`). Otherwise one transaction does:
