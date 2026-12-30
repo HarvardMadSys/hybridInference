@@ -73,6 +73,19 @@ async def test_a_call_serving_a_request_gives_up_on_a_busy_pool(call, args, kwar
     assert loop.time() - started < 1
 
 
+@pytest.mark.parametrize("response_id", ["resp_\x00", "resp_\ud800"])
+async def test_an_id_postgres_text_cannot_hold_names_no_response(response_id):
+    """No row can have it, and asked for one the driver raises: a 500, not a 404."""
+    pool = _Pool(free_after=0)
+    store = ResponseStore(pool)
+
+    assert await store.get_response(response_id, user_id="u1") is None
+    assert await store.get_conversation(response_id, user_id="u1") is None
+    assert await store.conversation_size(response_id, user_id="u1") is None
+    assert await store.delete(response_id, user_id="u1") is False
+    assert pool.conn.mock_calls == []
+
+
 async def test_a_free_connection_serves_the_call():
     pool = _Pool(free_after=0)
 

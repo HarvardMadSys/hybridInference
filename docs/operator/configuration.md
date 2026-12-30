@@ -235,6 +235,11 @@ catalog-owned providers, and providers with environment keys such as
 One added under such a name before the rule keeps loading with a startup
 warning; re-add it under another name, move its routes and delete it.
 
+Deleting a built-in provider removes its routes from the model catalog, along
+with any model left without a catalog route and that model's stored settings. The
+delete is refused with 409 while such a model has a route on another provider or
+a Nimbus engine.
+
 ##### Renaming a provider and changing its Base URL
 
 - A built-in provider (declared by the catalog or gateway, or used only by

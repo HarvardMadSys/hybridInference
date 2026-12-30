@@ -654,9 +654,9 @@ async def admin_provider_token_usage(
         range: one of "1h", "24h", "7d", "30d". Defaults to "24h".
 
     The window is hour-truncated; `from = floor(now, hour) - <range>`,
-    `to = floor(now, hour)`. Rows are sorted by total token sum
-    (input + output + cached + reasoning) descending. Totals are
-    summed in Python from the same rows to avoid a second DB hit.
+    `to = floor(now, hour)`. Rows are sorted by tokens descending:
+    input (which holds the cached tokens) plus the larger of output and
+    reasoning. Totals are summed in Python from the same rows to avoid a second DB hit.
     """
     del request
     if pool is None:

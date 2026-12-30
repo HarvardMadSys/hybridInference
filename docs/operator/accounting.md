@@ -17,7 +17,7 @@ CNY amounts are never converted to USD and back; `*_usd` equivalents are derived
 
 ## Model prices
 
-`pricing` and `pricing_schedule` are in the model's or route's `pricing_currency` (default `USD`): tokens per million, `request` per request, `image` per image. Ledger-currency prices are charged as written, USD prices on a CNY ledger are converted at the fixed rate, and anything else is refused.
+`pricing` and `pricing_schedule` are in the model's or route's `pricing_currency` (default `USD`), per million tokens. Only tokens are charged: `request` and `image` prices never apply. Ledger-currency prices are charged as written, USD prices on a CNY ledger are converted at the fixed rate, and anything else is refused.
 
 Automatic DeepSeek prices are never converted: a USD ledger reads the [English pricing page](https://api-docs.deepseek.com/quick_start/pricing/), a CNY ledger the [Chinese one](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/), and a snapshot in another currency is refused. See [Automatic DeepSeek prices](adding-models.md#automatic-deepseek-prices).
 
