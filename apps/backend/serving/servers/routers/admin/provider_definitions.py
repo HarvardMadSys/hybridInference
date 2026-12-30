@@ -232,8 +232,9 @@ async def _refuse_dropping_models_with_other_routes(
 ) -> None:
     """Refuse to drop models that Admin routes still serve without *provider_slug*.
 
-    The catalog does not list those routes, so a model whose last catalog route
-    goes would leave it and stop serving on them too.
+    The catalog does not list those routes, nor the provider an edit moved one of
+    its own to, so a model whose last catalog route goes would leave it and stop
+    serving on them too.
 
     Raises:
         HTTPException: 409 naming the models that keep a stored route on another
@@ -246,14 +247,25 @@ async def _refuse_dropping_models_with_other_routes(
             provider_slug == "openrouter" and _credential_owner(provider) == provider_slug
         )
 
+    async def served_elsewhere(model_id: str) -> bool:
+        removed = {
+            row["route_id"]
+            for row in await op_store.list_provider_route_states_for_model(model_id)
+            if row["removed"]
+        }
+        edits = await op_store.list_provider_route_configs_for_model(model_id)
+        return any(
+            not is_own(str(row["provider"]))
+            for row in (
+                *await op_store.list_provider_route_candidates_for_model(model_id),
+                *(row for row in edits if row["route_id"] not in removed),
+            )
+        )
+
     kept = [
         model_id
         for model_id in model_ids
-        if model_id in engines
-        or any(
-            not is_own(str(row["provider"]))
-            for row in await op_store.list_provider_route_candidates_for_model(model_id)
-        )
+        if model_id in engines or await served_elsewhere(model_id)
     ]
     if kept:
         raise HTTPException(
