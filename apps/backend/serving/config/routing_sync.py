@@ -21,7 +21,7 @@ from serving.config import live, nimbus_routes, revisions
 from serving.routing_runtime.errors import (
     EpochChangedError,
     RoutesNotResolvedError,
-    RoutingConflictError,
+    RoutingBuildRacedError,
 )
 from serving.routing_runtime.provider_specs import (
     config_managed_provider_names,
@@ -488,7 +488,7 @@ class RoutingSynchronizer:
                 deferred.update(models[idx - 1 :])
                 epoch_aborted = True
                 break
-            except RoutingConflictError:
+            except RoutingBuildRacedError:
                 deferred.add(model_id)
             except Exception as exc:
                 failed.add(model_id)
