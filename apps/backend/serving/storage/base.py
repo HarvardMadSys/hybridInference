@@ -1356,7 +1356,7 @@ class OperationalStore(ABC):
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
-                revokes every key, so none is made after it.
+                revokes every active key, so none is made after it.
             KeyOwnerDeletedError: The account is deleted, likewise (a
                 :class:`KeyOwnerSuspendedError`).
             AccountKeysSuspendedError: The account's keys are suspended (a
