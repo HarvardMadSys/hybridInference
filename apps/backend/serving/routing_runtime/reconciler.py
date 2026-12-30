@@ -45,7 +45,7 @@ from .credentials import (
 from .errors import (
     EpochChangedError,
     RoutesNotResolvedError,
-    RoutingConflictError,
+    RoutingBuildRacedError,
     RoutingUnavailableError,
 )
 from .fence import RoutingSecurityGate
@@ -1033,7 +1033,7 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Routing snapshot for model {canonical_id!r} changed concurrently during build"
                     )
 
@@ -1103,7 +1103,7 @@ class RoutingReconciler:
                     newly_created = []
                     if attempt + 1 < max(1, max_retries):
                         continue
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Routing state for model {canonical_id!r} changed concurrently before start"
                     )
                 if (
@@ -1187,10 +1187,10 @@ class RoutingReconciler:
                     if attempt + 1 < max(1, max_retries):
                         continue
                     if state_contended:
-                        raise RoutingConflictError(
+                        raise RoutingBuildRacedError(
                             f"Routing state for model {canonical_id!r} changed concurrently before commit"
                         )
-                    raise RoutingConflictError(
+                    raise RoutingBuildRacedError(
                         f"Provider credentials for model {canonical_id!r} changed concurrently before commit"
                     )
             except BaseException:
