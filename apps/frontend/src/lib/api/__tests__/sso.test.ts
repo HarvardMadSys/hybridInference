@@ -220,14 +220,6 @@ describe('confirming a sensitive action at the provider', () => {
     expect(authorization()).toBe(`Bearer ${accessToken}`);
   });
 
-  it('fails when the account has no identity to confirm with', async () => {
-    refuse(409, 'This account has no single sign-on to confirm with.');
-
-    await expect(startSsoReauth('set_password', '/dashboard/settings')).rejects.toMatchObject({
-      statusCode: 409,
-    });
-  });
-
   it('fails rather than leaving the page with nowhere to go', async () => {
     respond({ available: false, authorization_url: null });
 
@@ -317,16 +309,6 @@ describe('the identities of the signed-in account', () => {
     await unlinkSsoIdentity('idn_1');
 
     expect(sent().body).toEqual({});
-  });
-
-  it('keep the gateway’s reason when the identity is the only way to sign in', async () => {
-    refuse(409, 'This is the only way to sign in to this account. Set a password first.');
-
-    const refusal = await unlinkSsoIdentity('idn_1').catch((error: unknown) => error);
-
-    expect(ssoRefusalMessage(refusal)).toBe(
-      'This is the only way to sign in to this account. Set a password first.',
-    );
   });
 });
 

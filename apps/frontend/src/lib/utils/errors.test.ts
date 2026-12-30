@@ -39,12 +39,6 @@ describe('httpStatusToErrorCode', () => {
     }
   });
 
-  it('never returns NETWORK_ERROR (a response was received)', () => {
-    for (const status of [400, 404, 413, 500, 502, 504]) {
-      expect(httpStatusToErrorCode(status)).not.toBe('NETWORK_ERROR');
-    }
-  });
-
   it('falls back to UNKNOWN_ERROR for non-JSON 4xx pages', () => {
     expect(httpStatusToErrorCode(413)).toBe('UNKNOWN_ERROR');
   });

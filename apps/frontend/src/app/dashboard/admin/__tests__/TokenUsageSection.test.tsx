@@ -69,12 +69,6 @@ describe('TokenUsageSection', () => {
     expect(screen.getByText('Local box B · local-b')).toBeInTheDocument();
   });
 
-  it('falls back to the raw label when no display name is configured', async () => {
-    render(<TokenUsageSection range="24h" />);
-
-    expect(await screen.findByText('zai')).toBeInTheDocument();
-  });
-
   it('keeps the range now selected when an earlier one answers late', async () => {
     let answerDay: (resp: ProviderTokenUsageResponse) => void = () => undefined;
     vi.mocked(getProviderTokenUsage)

@@ -17,23 +17,15 @@ vi.mock('@/lib/api/admin', async () => {
     ...actual,
     // SettingsTab's other sections read these on mount; unmocked they would
     // reach the real gateway (see vitest.setup.ts).
-    listModelVisibility: vi.fn(async () => ({ models: [] })),
-    listModelConcurrency: vi.fn(async () => ({ models: [] })),
     listProviderRoutes: vi.fn(async () => ({ provider_options: [], routes: [] })),
     listBatchModelLimits: vi.fn(async () => ({ default_concurrency: 4, models: [] })),
     listRoutewiseSettings: vi.fn(async () => ({ settings: [] })),
-    listRouteWeights: vi.fn(async () => []),
     getAlertSnooze: vi.fn(async () => ({
       snoozed: false,
       snooze_until: null,
       seconds_remaining: 0,
     })),
     listAlertMutes: vi.fn(async () => ({ types: [] })),
-    getUsageInsightsSettings: vi.fn(async () => ({
-      configured: false,
-      api_key_hint: null,
-      model: 'gpt-4o-mini',
-    })),
     listSignupAllowedDomains: vi.fn(async () => ({ domains: [] })),
     listRuntimeSettings: vi.fn(async () => ({
       settings: [

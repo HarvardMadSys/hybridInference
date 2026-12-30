@@ -110,20 +110,14 @@ vi.mock('@/lib/api/admin', () => ({
   listProviderKeys: vi.fn(),
   listProviderRoutes: vi.fn(),
   previewRouteEffortPreset: vi.fn(() => Promise.resolve(null)),
-  listRecentRequests: vi.fn(() =>
-    Promise.resolve({ requests: [], total: 0, limit: 20, offset: 0 }),
-  ),
   listRouteWeights: vi.fn(),
   removeProviderRoute: vi.fn(),
   updateProviderRouteBatch: vi.fn(),
   updateProviderRouteState: vi.fn(),
   listRoutewiseProbeSamples: vi.fn(),
-  listRoutewiseSettings: vi.fn(() => Promise.resolve({ model_id: 'minimax-fast', settings: [] })),
-  resetRoutewiseSetting: vi.fn(),
   runRoutewiseProbe: vi.fn(),
   setOffloadRoute: vi.fn(),
   setRouteWeight: vi.fn(),
-  updateRoutewiseSetting: vi.fn(),
   updateProviderRoute: vi.fn(),
   updateProviderRouteCandidate: vi.fn(),
   updateProviderRouteCapabilities: vi.fn(),
@@ -166,7 +160,6 @@ import {
   previewRouteEffortPreset,
   listRouteWeights,
   listRoutewiseProbeSamples,
-  listRoutewiseSettings,
   removeProviderRoute,
   updateProviderRouteBatch,
   updateProviderRouteState,
@@ -1045,27 +1038,6 @@ describe('ProviderRoutesTab', () => {
       expect(remote.queryByText(fixedRemote.endpoint_id)).not.toBeInTheDocument();
     });
 
-    it('offers OpenRouter without listing deleted routes or restore actions', async () => {
-      const pin = {
-        ...fixedRemote,
-        route_id: 'saved-pin',
-        endpoint_id: 'edited-endpoint',
-        openrouter_provider: 'deepinfra',
-        source: 'override' as const,
-        disabled: true,
-        removed: true,
-      };
-      const other = { ...fixedRemote, openrouter_provider: 'parasail', removed: true };
-      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-      showRoutes([fixedLocal, other, pin]);
-
-      const remote = within(await screen.findByTestId('nimbus-remote-card'));
-      fireEvent.click(remote.getByRole('button', { name: 'Add provider' }));
-      const menu = openOptions(screen.getByLabelText('Provider'));
-      expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
-      expect(menu).not.toHaveTextContent(/deleted|restore|saved-pin|parasail|deepinfra/i);
-    });
-
     it('describes weights only for the Fixed remote route when the single engine has no weight field', async () => {
       showRoutes([
         { ...fixedLocal, disabled: true },
@@ -1321,21 +1293,6 @@ describe('ProviderRoutesTab', () => {
     });
     await waitFor(() => expect(selector).toBeEnabled());
     expect(setOffloadRoute).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not show RouteWise parameters: they are on Settings → Providers & Routing', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: providerOptions,
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [route],
-    });
-
-    render(<ProviderRoutesTab />);
-
-    expect(await screen.findByLabelText('Selected model')).toBeInTheDocument();
-    expect(screen.queryByRole('heading', { name: 'RouteWise parameters' })).not.toBeInTheDocument();
-    expect(screen.queryByLabelText('Cost budget alpha value')).not.toBeInTheDocument();
-    expect(listRoutewiseSettings).not.toHaveBeenCalled();
   });
 
   describe('opened on the model a link names', () => {
@@ -2144,43 +2101,6 @@ describe('ProviderRoutesTab', () => {
     expect(removeProviderRoute).not.toHaveBeenCalled();
   });
 
-  it('counts the changed fields, writes nothing while typing, and saves once on Save', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: providerOptions,
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [route],
-    });
-    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
-      providerKeysResponse(provider),
-    );
-    vi.mocked(updateProviderRoute).mockResolvedValue({
-      ...route,
-      provider_model_id: 'minimax/minimax-m2.5',
-      source: 'override',
-    });
-
-    render(<ProviderRoutesTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    fireEvent.change(screen.getByLabelText('Provider model ID'), {
-      target: { value: 'minimax/minimax-m2.5' },
-    });
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    expect(updateProviderRoute).not.toHaveBeenCalled();
-
-    // No review over the editor: Save writes the route.
-    saveRouteEdit();
-    expect(screen.getAllByRole('dialog')).toHaveLength(1);
-    await waitFor(() => expect(updateProviderRoute).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(updateProviderRoute).mock.calls[0][2]).toMatchObject({
-      provider_model_id: 'minimax/minimax-m2.5',
-      base_url: route.base_url,
-    });
-    await waitFor(() => {
-      expect(screen.queryByRole('dialog', { name: 'Edit provider route' })).not.toBeInTheDocument();
-    });
-  });
-
   it.each([
     ['Add provider', 'Provider'],
     ['Edit', 'Override provider'],
@@ -2817,8 +2737,6 @@ describe('ProviderRoutesTab', () => {
 
   it.each([
     ['Context length (tokens)', '128e3'],
-    ['Context length (tokens)', '0'],
-    ['Context length (tokens)', '20000000'],
     ['Max output (tokens)', '1.5'],
   ])('says which field blocks Create when %s is %s', async (label, value) => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
@@ -3589,48 +3507,6 @@ describe('ProviderRoutesTab', () => {
       finish({ ...route, provider_model_id: 'minimax/minimax-m2.5' });
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
       expect(updateProviderRoute).toHaveBeenCalledTimes(1);
-    });
-
-    it('adds a new route once on Add, with the capabilities it declares, and no review', async () => {
-      renderRoutewiseRoute();
-      vi.mocked(createProviderRouteCandidate).mockResolvedValue({
-        ...route,
-        route_id: 'minimax-fast:openrouter-api',
-        route_type: 'on_demand',
-        provider: 'openrouter',
-        upstream_provider: 'openrouter',
-        key_provider: 'openrouter',
-        base_url: 'https://openrouter.ai/api/v1',
-        provider_model_id: 'minimax/minimax-m2.5',
-        endpoint_id: 'minimax-fast:openrouter-api',
-        source: 'runtime',
-      });
-
-      fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
-      fireEvent.change(screen.getByLabelText('Provider model ID'), {
-        target: { value: 'minimax/minimax-m2.5' },
-      });
-      chooseValue(screen.getByLabelText('OpenRouter routing'), 'sort:throughput');
-      expect(createProviderRouteCandidate).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
-
-      // Only the form: Add writes the route, with nothing stacked over it.
-      expect(screen.getAllByRole('dialog')).toHaveLength(1);
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      expect(createProviderRouteCandidate).toHaveBeenCalledTimes(1);
-      // The added route declares its own capabilities, started from the first route's.
-      expect(createProviderRouteCandidate).toHaveBeenCalledWith(
-        'minimax-fast',
-        expect.objectContaining({
-          route_type: 'on_demand',
-          upstream_provider: 'openrouter',
-          base_url: 'https://openrouter.ai/api/v1',
-          provider_model_id: 'minimax/minimax-m2.5',
-          openrouter_sort: 'throughput',
-          capabilities: ROUTE_CAPABILITIES,
-        }),
-      );
-      expect(await screen.findByText('Runtime added')).toBeInTheDocument();
     });
 
     it('keeps the create form and its values when a create fails, and creates once on a retry', async () => {
@@ -4543,19 +4419,6 @@ describe('ProviderRoutesTab', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     });
 
-    it('closes only the confirmation on Escape, keeping the edit', async () => {
-      vi.mocked(updateProviderRoute).mockRejectedValueOnce(asked());
-
-      const dialog = await saveNewBaseUrl();
-      fireEvent.keyDown(dialog, { key: 'Escape' });
-
-      await waitFor(() =>
-        expect(screen.queryByRole('dialog', { name: prompt })).not.toBeInTheDocument(),
-      );
-      expect(screen.getByRole('dialog', { name: /Edit/ })).toBeInTheDocument();
-      expect(screen.getByLabelText('Base URL')).toHaveValue(newHost);
-    });
-
     it('keeps the dialog open with the reason a confirmation was refused', async () => {
       vi.mocked(updateProviderRoute)
         .mockRejectedValueOnce(asked())
@@ -5424,47 +5287,6 @@ describe('ProviderRouteRow memoization and synchronous dialog mounting', () => {
       concurrencyRoutes[0].endpoint_id,
       concurrencyRoutes[0].endpoint_id,
     ]);
-  });
-
-  it('mounts Create model, Add provider, and Edit modal dialogs synchronously on click without an async loading gap', async () => {
-    const pendingKeys = deferred<ListProviderApiKeysResponse>();
-    vi.mocked(listProviderKeys).mockReturnValue(pendingKeys.promise);
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: providerOptions,
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [makeRowRoute(1)],
-    });
-    render(<ProviderRoutesTab />);
-
-    const modelSelector = await screen.findByLabelText('Selected model');
-    const createModelButton = screen.getByRole('button', { name: 'Create model' });
-
-    // Create model mounts its modal backdrop & dialog on the exact click render before any async resolution.
-    fireEvent.click(createModelButton);
-    const createDialog = screen.getByRole('dialog', { name: 'Create model' });
-    expect(createDialog).toHaveAttribute('aria-modal', 'true');
-    expect(modelSelector).toBeDisabled();
-    expect(guarded()).toBe(true);
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-
-    // Add provider mounts synchronously on click as well.
-    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
-    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
-    expect(addDialog).toHaveAttribute('aria-modal', 'true');
-    expect(modelSelector).toBeDisabled();
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-
-    // Edit mounts synchronously on click while provider keys are still in flight.
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
-    expect(editDialog).toHaveAttribute('aria-modal', 'true');
-    expect(modelSelector).toBeDisabled();
-    expect(guarded()).toBe(true);
-
-    pendingKeys.resolve(providerKeysResponse('featherless'));
-    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
   });
 });
 

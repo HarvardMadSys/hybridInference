@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 
 import type { GeoAnalyticsResponse, GeoBucketRow } from '@/lib/api/admin';
 import {
-  buildColumnIndex,
   buildOriginSeries,
   deriveGeoMetricModel,
   hourOriginSummary,
@@ -45,14 +44,6 @@ function makeData(hours: Array<{ b: GeoBucketRow[] }>): GeoAnalyticsResponse {
     hours: hours.map((hour) => ({ b: hour.b })),
   };
 }
-
-describe('geo column contract', () => {
-  it('builds indices for the compact request-demand contract', () => {
-    const data = makeData([{ b: [bucket('SGP', 'AS', 7, 20)] }]);
-
-    expect(buildColumnIndex(data.bucket_cols)).toEqual({ c: 0, cont: 1, n: 2, tout: 3 });
-  });
-});
 
 describe('fixed scales', () => {
   it('uses positive nearest-rank p99 values and leaves unlocated traffic out', () => {

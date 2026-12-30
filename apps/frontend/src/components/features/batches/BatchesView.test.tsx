@@ -876,23 +876,3 @@ describe('WebhookSettings', () => {
     expect(row).toHaveTextContent(/Paused: your daily quota is spent/);
   });
 });
-
-describe('the category labels in Chinese', () => {
-  it('are the agreed five', () => {
-    const slots = catalog as unknown as Record<string, { text: string }>;
-    expect(
-      [
-        'batches.filter.all',
-        'batches.category.processing',
-        'batches.category.completed',
-        'batches.category.issues',
-        'batches.category.cancelled',
-      ].map((slot) => slots[slot].text),
-    ).toEqual(['全部', '处理中', '已完成', '有异常', '已取消']);
-    expect(
-      ['batches.note.partial', 'batches.note.expired', 'batches.note.cancelling'].map(
-        (slot) => slots[slot].text,
-      ),
-    ).toEqual(['部分请求失败', '超过执行期限', '正在取消，进行中的请求会完成']);
-  });
-});

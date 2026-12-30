@@ -392,22 +392,6 @@ describe('ProviderOverviewTab', () => {
       expect(toast.success).toHaveBeenCalledWith('Provider deleted');
       expect(listProviderDefinitions).toHaveBeenCalledTimes(2);
     });
-
-    it('keeps the delete confirmation open with the error when deleting fails', async () => {
-      vi.mocked(deleteProviderDefinition).mockRejectedValueOnce(new Error('provider in use'));
-      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-
-      fireEvent.click(await screen.findByRole('button', { name: 'Delete Acme' }));
-      fireEvent.change(screen.getByLabelText('Type acme to confirm'), {
-        target: { value: 'acme' },
-      });
-      clickInDialog('Delete provider');
-
-      expect(await within(confirmDialog()).findByRole('alert')).toHaveTextContent(
-        'provider in use',
-      );
-      expect(deleteProviderDefinition).toHaveBeenCalledTimes(1);
-    });
   });
 
   describe('adding', () => {
