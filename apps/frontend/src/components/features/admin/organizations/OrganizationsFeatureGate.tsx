@@ -7,7 +7,7 @@ import { NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 
 /** Where the switch that turns organizations on is: the site configuration, on General. */
-const SITE_FEATURES_HREF = '/dashboard/admin/settings?tab=general#SITE_CONFIGURATION';
+export const SITE_FEATURES_HREF = '/dashboard/admin/settings?tab=general#SITE_CONFIGURATION';
 
 /**
  * Admin's pages of organizations, while the deployment offers them
