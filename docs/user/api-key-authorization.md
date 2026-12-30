@@ -158,8 +158,7 @@ through the same steps again; an account stands behind one handle of your
 application at a time. When your user unlinks their account, add
 `"unlink": true` to the next key request, and the handle goes back to the
 account made for it. A user who revokes your application's key in the console
-also disconnects their account, which revokes any other key your application
-has on it: your next request gets another account.
+also disconnects their account: your next request gets another account.
 
 A `400` with `invalid_grant` means the token
 expired, was issued for another application, or came from a sign-in without
@@ -174,8 +173,8 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
 | 401 | `invalid_client` | The application is not listed, or the secret is wrong |
 | 403 | `access_denied` | The account may not create keys, for example because it was suspended |
 | 404 | `not_configured` | No application is listed |
+| 409 | `account_changed` | The user disconnected or relinked the account during the request. Ask again |
 | 409 | `key_limit_reached` | The account already has as many active API keys as it may |
-| 409 | `no_account` | The user disconnected the account during the request. Ask again |
 | 429 | `account_limit_reached` | The application made as many accounts this hour as it may |
 | 429 | `rate_limited` | Too many failed requests came from this address. Wait as long as `Retry-After` says |
 

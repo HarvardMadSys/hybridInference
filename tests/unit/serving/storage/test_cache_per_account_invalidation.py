@@ -39,7 +39,6 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         {},
     ),
     ("update_user_fields", ("u1",), {"role": "pro"}),
-    ("disconnect_application_account", (), {"user_id": "u1", "key_prefix": "pfx"}),
     ("update_user_fields", ("u1",), {"max_concurrent_requests": 1}),
     (
         "promote_listed_account",

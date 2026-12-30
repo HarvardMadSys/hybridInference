@@ -37,7 +37,6 @@ from serving.exceptions import (
     AmbiguousAPIKeyError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
-    ApplicationAccountUnboundError,
     HardDeleteStateChanged,
     KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
@@ -47,6 +46,10 @@ from serving.exceptions import (
     SelfDeleteRefused,
 )
 from serving.storage import user_usage_rollup
+from serving.storage.application_bindings import (
+    disconnect_application,
+    lock_application_accounts,
+)
 from serving.storage.audit_schema import (
     SELECT_COLUMNS as AUDIT_SELECT_COLUMNS,
     insert_audit_row,
@@ -949,37 +952,6 @@ _UNOPENED_SQL = (
     "(u.email IS NULL AND u.phone IS NULL "
     "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id))"
 )
-
-
-async def _lock_application_accounts(conn: Any, application: str) -> None:
-    """Hold *application*'s bindings until the transaction ends.
-
-    Taken before :func:`_lock_account_keys` by a transaction that needs both.
-    """
-    await conn.execute(
-        "SELECT pg_advisory_xact_lock("
-        "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
-        application,
-    )
-
-
-async def _revoke_application_keys(
-    conn: asyncpg.Connection, user_id: str, application: str, *, newer_than: int | None = None
-) -> int:
-    """Revoke the account's active keys for *application*, or those older than *newer_than*.
-
-    The caller holds the account lock (:func:`_lock_account_keys`).
-    """
-    revoked = await conn.execute(
-        "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-        "WHERE user_id = $1 AND status = 'active' AND ($3::bigint IS NULL OR id < $3) "
-        "AND metadata->>'created_by' = 'api_key_authorization' "
-        "AND metadata->>'callback_host' = $2",
-        user_id,
-        application,
-        newer_than,
-    )
-    return _parse_command_tag_count(revoked)
 
 
 async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
@@ -3024,7 +2996,6 @@ class PostgresOperationalStore(
         name: str | None = None,
         max_active_keys: int | None = None,
         project_id: str | None = None,
-        bound_to: tuple[str, str] | None = None,
     ) -> Row:
         """Insert a new API key. Returns the inserted row.
 
@@ -3045,16 +3016,10 @@ class PostgresOperationalStore(
         and a quota, status or expiry written to the account meanwhile reaches
         the new key.
 
-        With ``bound_to``, an application and the hash of its handle, the key is
-        made only while the handle stands for the account, under the lock
-        :meth:`disconnect_application_account` takes.
-
         Returns the row's ``id``, ``created_at`` and the ``expires_at`` it was
         given.
 
         Raises:
-            ApplicationAccountUnboundError: The handle of ``bound_to`` stands for
-                another account, or for none.
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
@@ -3066,10 +3031,6 @@ class PostgresOperationalStore(
                 unrevoked keys has passed.
         """
         async with self._pool.acquire() as conn, conn.transaction():
-            if bound_to is not None:
-                await _lock_application_accounts(conn, bound_to[0])
-                if await conn.fetchval(_APPLICATION_ACCOUNT_SQL, *bound_to) != user_id:
-                    raise ApplicationAccountUnboundError
             return await _insert_key(
                 conn,
                 key_hash=key_hash,
@@ -3500,7 +3461,13 @@ class PostgresOperationalStore(
                 key_prefix,
             )
             if revoked is not None:
-                return AccountKeyDeleteResult("revoked", revoked["user_id"] or account_id)
+                # The application this key was for would ask for another one.
+                disconnected = await disconnect_application(
+                    conn, user_id=account_id, key_prefix=key_prefix
+                )
+                return AccountKeyDeleteResult(
+                    "revoked", revoked["user_id"] or account_id, disconnected
+                )
 
             status = await conn.fetchval(
                 "SELECT status FROM api_keys WHERE account_id = $1 AND key_prefix = $2",
@@ -4488,7 +4455,7 @@ class PostgresOperationalStore(
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
-            await _lock_application_accounts(conn, application)
+            await lock_application_accounts(conn, application)
             bound = await conn.fetchval(
                 _APPLICATION_ACCOUNT_SQL,
                 application,
@@ -4541,7 +4508,7 @@ class PostgresOperationalStore(
     ) -> str | None:
         """Bind *application*'s handle to an account its owner linked."""
         async with self._pool.acquire() as conn, conn.transaction():
-            await _lock_application_accounts(conn, application)
+            await lock_application_accounts(conn, application)
             before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
             await conn.execute(
                 "DELETE FROM application_account_links "
@@ -4568,41 +4535,23 @@ class PostgresOperationalStore(
                 handle_hash,
             )
 
-    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
-        """Undo the account's bindings to the application its key is for, and revoke its keys."""
-        async with self._pool.acquire() as conn, conn.transaction():
-            application = await conn.fetchval(
-                "SELECT metadata->>'callback_host' FROM api_keys "
-                "WHERE user_id = $1 AND key_prefix = $2 "
-                "AND metadata->>'created_by' = 'api_key_authorization'",
-                user_id,
-                key_prefix,
-            )
-            if application is None:
-                return False
-            await _lock_application_accounts(conn, application)
-            # Before the bindings' rows: a delete of the account takes them under it.
-            await _lock_account_keys(conn, user_id)
-            undone = 0
-            for table in ("application_account_links", "application_accounts"):
-                deleted = await conn.execute(
-                    f"DELETE FROM {table} WHERE user_id = $1 AND application = $2",
-                    user_id,
-                    application,
-                )
-                undone += _parse_command_tag_count(deleted)
-            if undone:
-                # A request under way may have made one since the owner's revocation.
-                await _revoke_application_keys(conn, user_id, application)
-        return undone > 0
-
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*."""
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
-            return await _revoke_application_keys(conn, user_id, application, newer_than=newer_than)
+            revoked = await conn.execute(
+                "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 AND id >= $4 "
+                "AND metadata->>'created_by' = 'api_key_authorization' "
+                "AND metadata->>'callback_host' = $2",
+                user_id,
+                application,
+                newer_than,
+                oldest,
+            )
+        return _parse_command_tag_count(revoked)
 
     # -- inference grants ----------------------------------------------------
 

@@ -570,7 +570,6 @@ async def issue_account_key(
     project_id: str | None = None,
     notes: str | None = None,
     metadata: dict[str, Any] | None = None,
-    bound_to: tuple[str, str] | None = None,
 ) -> IssuedKey:
     """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
 
@@ -580,12 +579,9 @@ async def issue_account_key(
     :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept encrypted so its owner
     can reveal it later. API key authorization creates its keys here too, so a
     key an application receives is the same kind of key as one its owner made
-    by hand. Callers check who may create a key. With *bound_to*, an
-    application and the hash of its handle, the key is made only while the
-    handle stands for the account.
+    by hand. Callers check who may create a key.
 
     Raises:
-        ApplicationAccountUnboundError: The handle of *bound_to* no longer does.
         ProjectNotFoundError: The project is not an active one of the account's.
         APIKeyLimitReachedError: The account already holds the most active keys it may.
         KeyOwnerSuspendedError: The account was suspended, also while the key waited
@@ -623,7 +619,6 @@ async def issue_account_key(
         project_id=project["id"],
         notes=notes,
         metadata=json.dumps(metadata) if metadata is not None else None,
-        bound_to=bound_to,
     )
     created_at = row.get("created_at") if isinstance(row, dict) else None
     return IssuedKey(
@@ -1038,14 +1033,8 @@ async def delete_api_key(
             status_code=409, detail="Only active or revoked API keys can be deleted"
         )
 
-    disconnected = False
     if result.status == "revoked":
         action, message = "revoke_key", "API key revoked."
-        # An application that made or was linked to this account would ask for
-        # another key: revoking the one it has ends that as well.
-        disconnected = await op_store.disconnect_application_account(
-            user_id=account_id, key_prefix=key_prefix
-        )
     else:
         action, message = "delete_key", "Revoked API key removed."
     logger.info("API key %s for user: %s key_prefix=%s", result.status, account_id, key_prefix)
@@ -1055,7 +1044,7 @@ async def delete_api_key(
         details={
             "actor": "user",
             "key_prefix": key_prefix,
-            **({"disconnected_application": True} if disconnected else {}),
+            **({"disconnected_application": True} if result.disconnected_application else {}),
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(account_id),
