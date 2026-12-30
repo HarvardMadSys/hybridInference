@@ -705,6 +705,43 @@ async def test_a_provider_disabled_elsewhere_leaves_the_routewise_candidates(wor
         assert providers() == left
 
 
+@pytest.mark.parametrize(
+    ("upstream_id", "status", "retried"),
+    [("vendor/gone", 404, False), ("no-vendor", 200, False), ("vendor/model", 503, True)],
+)
+async def test_a_price_lookup_is_repeated_only_while_it_can_succeed(
+    world, monkeypatch, upstream_id, status, retried
+):
+    """A model OpenRouter does not list is not rebuilt by every refresh."""
+    response = SimpleNamespace(
+        status=status, reason="", text=AsyncMock(return_value=""), json=AsyncMock(return_value={})
+    )
+    session = SimpleNamespace(get=Mock(return_value=Context(response)))
+    monkeypatch.setattr(
+        runtime_specs.aiohttp, "ClientSession", lambda *_args, **_kwargs: Context(session)
+    )
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    world.db.keys["k1"] = ("openrouter", "openrouter-db-key-1234567890", "active")
+    world.db.put_runtime_model("rt-model", "fixed")
+    world.db.put_candidate(
+        "rt-model",
+        8001,
+        provider="openrouter[deepinfra]",
+        base_url="https://openrouter.ai/api/v1",
+        provider_model_id=upstream_id,
+        api_key_id="k1",
+    )
+    sync = await _boot(world)
+    assert _has_live_model(world, "rt-model")
+    await sync.refresh()
+
+    reconcile = AsyncMock(wraps=world.services.routing_reconciler.reconcile_model)
+    monkeypatch.setattr(world.services.routing_reconciler, "reconcile_model", reconcile)
+    assert await sync.refresh()
+
+    assert reconcile.await_count == int(retried)
+
+
 async def test_a_route_pinning_a_deleted_key_stalls_neither_models_nor_revocation(world):
     db = world.db
     db.keys["k1"] = ("chutes", "chutes-deleted-key-1234567890", "active")

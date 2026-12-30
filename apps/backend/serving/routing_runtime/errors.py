@@ -83,10 +83,14 @@ class BaseUrlNotResolvedError(RoutingValidationError):
 
 
 class RoutingBadGatewayError(RoutingRuntimeError):
-    """Upstream discovery failure while resolving provider endpoint metadata (HTTP 502)."""
+    """Upstream discovery failure while resolving provider endpoint metadata (HTTP 502).
 
-    def __init__(self, detail: str) -> None:
+    ``retryable`` is False when asking again gives the same answer.
+    """
+
+    def __init__(self, detail: str, *, retryable: bool = True) -> None:
         """Initialize a 502 bad gateway error."""
+        self.retryable = retryable
         super().__init__(detail, status_code=502)
 
 
