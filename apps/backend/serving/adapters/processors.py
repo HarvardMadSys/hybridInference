@@ -121,7 +121,7 @@ class GLMProcessor(BaseProcessor):
         if fr:
             self.upstream_finish_reason = fr
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
         content = delta.get("content", "")
 
         # If content is None (e.g. internal keepalive), handle gracefully
@@ -386,7 +386,7 @@ class QwenCoderProcessor(BaseProcessor):
         if fr:
             self.upstream_finish_reason = fr
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
 
         # Pass through native tool_calls untouched (but ignore null/empty)
         if delta.get("tool_calls"):
@@ -529,8 +529,13 @@ class QwenCoderProcessor(BaseProcessor):
                 blocks = [xml_text]
             else:
                 return None
+        else:
+            # The last parallel call may lack its closing tag (stream cut off).
+            _, unclosed, tail = xml_text.rpartition("</tool_call>")[2].partition("<tool_call>")
+            if unclosed:
+                blocks.append(tail)
 
-        for i, block in enumerate(blocks):
+        for block in blocks:
             function = _qwen_function(block)
             if function is None:
                 continue
@@ -562,7 +567,7 @@ class QwenCoderProcessor(BaseProcessor):
 
             tool_calls.append(
                 {
-                    "index": i,
+                    "index": len(tool_calls),
                     "id": f"call_qwen_{uuid.uuid4().hex[:24]}",
                     "type": "function",
                     "function": {"name": func_name, "arguments": json.dumps(args)},
@@ -583,7 +588,7 @@ class QwenCoderProcessor(BaseProcessor):
         if not content or not isinstance(content, str):
             return response
 
-        if "<tool_call>" in content:
+        if "<tool_call>" in content and not message.get("tool_calls"):
             tool_calls = self._parse_qwen_tool_xml(content)
             if tool_calls:
                 # Extract text before the first <tool_call> as content
@@ -633,7 +638,7 @@ class ThinkBlockProcessor(BaseProcessor):
         if not choices:
             return [chunk]
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
 
         # Pass through native tool_calls and reasoning fields untouched (but ignore null/empty).
         # This processor only strips literal <think> blocks embedded in content.
@@ -802,7 +807,7 @@ class ReasoningExtractProcessor(BaseProcessor):
         if not choices:
             return [chunk]
 
-        delta = choices[0].get("delta", {})
+        delta = choices[0].get("delta") or {}
 
         # Pass through native tool_calls and already-structured reasoning fields
         # untouched (ignoring null/empty). This processor only lifts literal
@@ -1003,7 +1008,7 @@ def _clone_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
         new_chunk["choices"] = [c.copy() for c in chunk["choices"]]
         for _i, c in enumerate(new_chunk["choices"]):
             if "delta" in c:
-                c["delta"] = c["delta"].copy()
+                c["delta"] = dict(c["delta"] or {})
     return new_chunk
 
 

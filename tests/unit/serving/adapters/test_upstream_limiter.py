@@ -323,17 +323,16 @@ async def test_429_right_after_a_probe_reverts_it():
     assert _state(limiter)["successes_since_probe"] == 0
 
 
-async def test_a_429_at_the_maximum_takes_back_no_probe():
-    """At ``max_limit`` a due probe raises nothing, so the 429 after it has nothing to revert."""
-    limiter = _limiter(initial_limit=4, max_limit=4, probe_success_interval=2)
+async def test_a_429_at_the_ceiling_takes_back_no_probe():
+    """At ``max_limit`` nothing was probed, so the wait before the next probe stays."""
+    limiter = _limiter(initial_limit=2, max_limit=2, probe_success_interval=1)
 
-    for _ in range(2):
-        (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["probing"] is False
-
+    (await _acquire(limiter)).release(status_code=200)
     (await _acquire(limiter)).release(status_code=429)
-    [bucket] = limiter._buckets.values()
-    assert (bucket.limit, bucket.probe_backoff) == (3, 1)
+
+    (bucket,) = limiter._buckets.values()
+    assert bucket.limit == 1
+    assert bucket.probe_backoff == 1
 
 
 async def test_exactly_one_hundred_successes_trigger_a_probe_at_the_default():

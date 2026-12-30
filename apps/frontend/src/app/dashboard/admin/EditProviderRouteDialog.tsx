@@ -247,14 +247,12 @@ export function EditProviderRouteDialog({
       (form.upstreamProvider === 'openrouter' &&
         (selectedOpenRouterProvider ?? OPENROUTER_PROVIDER_AUTO) !==
           routeOpenRouterProvider(route)));
-  const parsedQuotaLimit = editsLocalQuota ? Number.parseInt(form.quotaLimit, 10) : null;
+  const parsedQuotaLimit = editsLocalQuota ? Number(form.quotaLimit) : null;
   const quotaLimitValid =
     !editsLocalQuota ||
     (parsedQuotaLimit !== null && Number.isInteger(parsedQuotaLimit) && parsedQuotaLimit > 0);
   const editsConcurrencyLimit = route.route_type === 'concurrency';
-  const parsedConcurrencyLimit = editsConcurrencyLimit
-    ? Number.parseInt(form.concurrencyLimit, 10)
-    : null;
+  const parsedConcurrencyLimit = editsConcurrencyLimit ? Number(form.concurrencyLimit) : null;
   const concurrencyLimitValid =
     !editsConcurrencyLimit ||
     (parsedConcurrencyLimit !== null &&

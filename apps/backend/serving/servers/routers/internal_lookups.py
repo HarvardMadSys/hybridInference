@@ -38,8 +38,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 
 from serving import organizations
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
-from serving.model_access import disabled_models_of
-from serving.model_catalog import agent_model_reasoning, agent_visible_models
+from serving.model_catalog import agent_model_reasoning, agent_owner_context, agent_visible_models
 from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.deps import (
     get_model_visibility_resolver,
@@ -51,7 +50,6 @@ from serving.servers.routers.internal_auth import (
     require_dispatch_token,
     require_store as _require_store,
 )
-from serving.user_tags import TAG_ALLOWED_MODELS_KEY
 
 if TYPE_CHECKING:
     from serving.routing_runtime.view import ReadOnlyRoutingSnapshot
@@ -79,12 +77,11 @@ def _aliases_for(
     each pointing at the same config, so an entry is an alias exactly when its
     key is not the canonical id it resolves to.
 
-    Two entries are dropped rather than returned, because a consumer resolves
-    with ``aliases.get(name, name)`` and either would make that lie:
+    An alias whose canonical this user cannot see is dropped rather than
+    returned: a consumer resolves with ``aliases.get(name, name)``, so it would
+    resolve to a model the catalog does not list, and the caller would be
+    refused a moment later with nothing to explain it.
 
-    * an alias whose canonical this user cannot see — it would resolve to a
-      model the catalog does not list, and the caller would be refused a
-      moment later with nothing to explain it;
     An alias spelled the same as a model this catalog lists is not dropped but
     **refused**: see the comment at the raise. Ordinary inference is untouched
     either way — it keeps routing exactly as the route table says.
@@ -191,20 +188,7 @@ async def model_catalog(
     models = await agent_visible_models(
         catalog_router,
         visibility_resolver=visibility_resolver,
-        user_ctx={
-            "role": user.get("role") or "free",
-            "user_id": user["id"],
-            # Without this the resolver's denylist check reads an absent
-            # key and passes, so a model the owner disabled is offered by
-            # the composer — and the grant minted from that choice carries it.
-            "disabled_models": disabled_models_of(user),
-            # Likewise a user tag's model allowlist (serving.user_tags).
-            **(
-                {TAG_ALLOWED_MODELS_KEY: user[TAG_ALLOWED_MODELS_KEY]}
-                if user.get(TAG_ALLOWED_MODELS_KEY) is not None
-                else {}
-            ),
-        },
+        user_ctx=await agent_owner_context(store, user),
         **snapshot_kwargs,
     )
     efforts, defaults = agent_model_reasoning(catalog_router, models, **snapshot_kwargs)

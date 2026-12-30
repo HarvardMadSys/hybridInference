@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/Button';
 import { useT } from '@/components/providers/useT';
@@ -8,6 +8,7 @@ import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   deleteSourceFile,
   listSourceFiles,
+  MAX_LISTED_SOURCE_FILES,
   type BatchSourceFile,
   type BatchSourceFileList,
 } from '@/lib/api/batches';
@@ -16,6 +17,9 @@ import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 import { formatBytes, formatTime } from './batchText';
+
+/** How many files are listed at first, and added by each "Show more". */
+const PAGE = 100;
 
 /**
  * The user's uploaded source files, to free storage: list and delete, nothing else.
@@ -40,12 +44,20 @@ export function SourceFilesPanel({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
+  // How many files to ask for, read when `load` runs: a deletion that finishes
+  // after "Show more" must ask for the longer listing too.
+  const wanted = useRef(PAGE);
+  const latest = useRef(0);
   const load = useCallback(async () => {
+    // A slow answer to a shorter listing must not replace a later one.
+    const mine = ++latest.current;
     try {
-      setList(await listSourceFiles());
+      const answer = await listSourceFiles(wanted.current);
+      if (mine !== latest.current) return;
+      setList(answer);
       setError(null);
     } catch (err) {
-      setError(getErrorMessage(err));
+      if (mine === latest.current) setError(getErrorMessage(err));
     }
   }, []);
 
@@ -150,6 +162,30 @@ export function SourceFilesPanel({
           ))}
         </ul>
       )}
+      {list?.has_more &&
+        (list.data.length < MAX_LISTED_SOURCE_FILES ? (
+          <Button
+            className="mt-3"
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              wanted.current = Math.min(list.data.length + PAGE, MAX_LISTED_SOURCE_FILES);
+              void load();
+            }}
+          >
+            {t('batches.more', 'Show more')}
+          </Button>
+        ) : (
+          <p className="mt-3 text-sm text-gray-500">
+            {fill(
+              t(
+                'batches.files.newest_only',
+                'Only your newest {count} files are listed. Delete some of them to see older ones.',
+              ),
+              { count: fmt.number(list.data.length) },
+            )}
+          </p>
+        ))}
     </section>
   );
 }

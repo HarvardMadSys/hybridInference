@@ -62,7 +62,7 @@ describe('opening an account an application made', () => {
 
     expect(await screen.findByText('Confirm your email')).toBeInTheDocument();
     expect(openAccount).toHaveBeenCalledWith('one-time', 'Valid1234');
-    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234');
+    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234', { keepPage: true });
     expect(giveResearchConsent).not.toHaveBeenCalled();
     expect(bindEmail).toHaveBeenCalledWith({ email: 'me@example.org', password: 'Valid1234' });
     expect(window.location.search).toBe('');

@@ -184,3 +184,150 @@ def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
         assert relay.feed(b"\n") == b""
         assert relay.feed(b"\ndata: 2") == b"data: 1\n\n"
         assert relay.flush() == b"data: 2"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        b"event: error\ndata: ",
+        b"\xef\xbb\xbfevent: message_start\ndata: ",
+        b"data: ",
+        b": comment\ndata: ",
+        b"\nevent: message_start\ndata: ",
+        b"\r\nevent: message_start\r\ndata: ",
+        b"\revent: message_start\rdata: ",
+        b"x-trace: sample\nevent: message_start\ndata: ",
+        b"event: message_start\nx+trace: sample\ndata: ",
+        b"event: message_start\n" + b"x" * 65 + b": sample\ndata: ",
+        b"\xef\xbb\xbf\n: keepalive\nx-trace: sample\nevent: message_start\ndata: ",
+    ],
+)
+def test_whole_events_holds_opening_sse_frame_past_64kib(prefix):
+    """Opening SSE frames above 64 KiB stay buffered until their blank line up to MAX_FRAME_CHARS."""
+    relay = WholeEvents()
+    head = prefix + b"x" * (70 * 1024)
+    for pos in range(0, len(head), 4096):
+        assert relay.feed(head[pos : pos + 4096]) == b""
+    assert relay.feed(b"\n\n") == head + b"\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodies():
+    """Line-structured SSE opening check holds mid-field cuts and passes non-SSE through at 64 KiB."""
+    from serving.servers.sse import MAX_FRAME_CHARS
+
+    # Split mid-field-name after a 70 KiB data: line or comment line.
+    for first_line in (b"data: " + b"x" * 70_000 + b"\nev", b": " + b"x" * 70_000 + b"\nev"):
+        relay = WholeEvents()
+        assert relay.feed(first_line) == b""
+        tail = b"ent: message_start\n\n"
+        assert relay.feed(tail) == first_line + tail
+
+    # Multi-line extension headers starting with field:// followed by a sibling extension field stay buffered.
+    relay_ext = WholeEvents()
+    ext_head = b"x-trace://mock/path\nx-trace-extra: " + b"P" * 70_100 + b"\n"
+    assert relay_ext.feed(ext_head[:67_000]) == b""
+    assert not relay_ext.in_passthrough
+    assert relay_ext.feed(ext_head[67_000:]) == b""
+    assert not relay_ext.in_passthrough
+    assert relay_ext.feed(b"\n") == ext_head + b"\n"
+    assert not relay_ext.in_passthrough
+
+    # Bare non-SSE token lists, JSON, URLs, HTML, and prose still pass through past 64 KiB.
+    for non_sse in (
+        b'{"type":"message","content":"' + b"x" * 70_000 + b'"}',
+        b"token\n" * 12_000,
+        b"https://example.com/" + b"a" * 70_000,
+        b"<html><body>" + b"a" * 70_000,
+        b"Hello world: " + b"a" * 70_000,
+    ):
+        relay_non = WholeEvents()
+        assert not relay_non.in_passthrough
+        assert relay_non.feed(non_sse) == non_sse
+        assert relay_non.in_passthrough
+
+    # Explicit opening_limit=MAX_FRAME_CHARS holds arbitrary opening bytes up to MAX_FRAME_CHARS.
+    explicit = WholeEvents(opening_limit=MAX_FRAME_CHARS)
+    payload = b"\n" + b"x" * (70 * 1024)
+    assert explicit.feed(payload) == b""
+    assert explicit.feed(b"\n\n") == payload + b"\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_take_completed_cr_only_returns_completed_cr_blank_lines():
+    """take_completed_cr releases buffered \\r\\r and \\n\\r frames, leaving partial/passthrough untouched."""
+    for frame in (
+        b'event: ping\rdata: {"ok":true}\r\r',
+        b'event: message_start\r\ndata: {"ok":true}\r\n\r',
+        b'event: message_start\ndata: {"ok":true}\n\r',
+    ):
+        relay = WholeEvents()
+        assert relay.feed(frame) == b""
+        assert relay.take_completed_cr() == frame
+        assert relay.take_completed_cr() == b""
+        assert relay.flush() == b""
+
+    # Single trailing CR or single CRLF is not a blank line.
+    for incomplete in (b"event: a\rdata: 1\r", b"event: a\r\ndata: 1\r\n"):
+        relay_inc = WholeEvents()
+        assert relay_inc.feed(incomplete) == b""
+        assert relay_inc.take_completed_cr() == b""
+
+    # Passthrough mode (_limit == 0) must never release already-sent bytes.
+    relay_pass = WholeEvents()
+    raw = b"x" * (64 * 1024 + 2) + b"\r\r"
+    assert relay_pass.feed(raw) == raw
+    assert relay_pass.take_completed_cr() == b""
+
+
+@pytest.mark.unit
+def test_whole_events_flush_complete_releases_trailing_cr_and_drops_partial_tail():
+    """flush_complete releases CR-terminated frames without re-emitting partial or sent bytes."""
+    relay = WholeEvents()
+    frame = b'event: ping\rdata: {"ok":true}\r\r'
+    assert relay.feed(frame) == b""
+    assert relay.flush_complete() == frame
+    assert relay.flush() == b""
+
+    relay_lf_cr = WholeEvents()
+    lf_cr = b'event: message_start\ndata: {"type":"message_start"}\n\r'
+    assert relay_lf_cr.feed(lf_cr) == b""
+    assert relay_lf_cr.flush_complete() == lf_cr
+
+    relay_partial = WholeEvents()
+    assert relay_partial.feed(b'event: delta\rdata: {"partial":\r') == b""
+    assert relay_partial.flush_complete() == b""
+
+    # Passthrough mode (>64 KiB non-SSE ending with \r\r) must not re-emit already-sent bytes.
+    relay_pass = WholeEvents()
+    raw = b"x" * (64 * 1024 + 2) + b"\r\r"
+    assert relay_pass.feed(raw) == raw
+    assert relay_pass.flush_complete() == b""
+
+
+@pytest.mark.unit
+def test_sse_parser_resolve_trailing_cr_emits_only_completed_frames():
+    """resolve_trailing_cr emits completed bare-CR/LF+CR events and leaves truncated lines pending."""
+    from serving.servers.sse import SSEMessage
+
+    for raw in (
+        b'event: ping\rdata: {"n":1}\r\r',
+        b'event: ping\ndata: {"n":1}\n\r',
+        b'event: ping\r\ndata: {"n":1}\r\n\r',
+    ):
+        parser = SSEParser()
+        assert parser.feed(raw) == []
+        assert parser.resolve_trailing_cr() == [SSEMessage(data='{"n":1}', event="ping")]
+        assert parser.resolve_trailing_cr() == []
+
+    # A single trailing CR ends a line, not an event.
+    incomplete = SSEParser()
+    assert incomplete.feed(b'event: delta\rdata: {"partial":\r') == []
+    assert incomplete.resolve_trailing_cr() == []
+
+    # Discard mode resolves trailing CR without emitting discarded bytes.
+    discard = SSEParser(max_frame_chars=16, on_frame_too_large="discard")
+    assert discard.feed(b"data: " + b"x" * 32 + b"\r\r") == []
+    assert discard.resolve_trailing_cr() == []
+    assert discard.feed(b'data: {"ok":true}\n\n') == [SSEMessage(data='{"ok":true}')]

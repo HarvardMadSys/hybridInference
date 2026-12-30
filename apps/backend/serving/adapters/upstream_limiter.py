@@ -597,8 +597,8 @@ class _Bucket:
         self.last_change = now
         old = self.limit
         self.limit = min(self.max_limit, self.limit + 1)
-        # At the maximum nothing was probed, so a later 429 has no probe to undo.
-        self.probing = self.limit != old
+        # At max_limit there is no headroom to probe for: a 429 then takes nothing back.
+        self.probing = self.limit > old
         if self.probing:
             self._log_limit_change(old, "probe")
 

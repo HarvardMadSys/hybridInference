@@ -466,8 +466,10 @@ def register_report_job(scheduler: Any, pool: Any, config: DailyReport | None = 
         args=[pool, config],
         id="daily_alert_report",
         replace_existing=True,
-        # A process that was down at the hour still sends the day's report
-        # when it comes back within a few hours; MIN_INTERVAL keeps it to one.
+        # A running process that reaches the hour late (its event loop held up)
+        # still sends the day's report; MIN_INTERVAL keeps it to one. The jobs are
+        # kept in memory, so a process that was down at the hour sends none
+        # and the next day's report covers both days.
         misfire_grace_time=6 * 3600,
         coalesce=True,
         max_instances=1,

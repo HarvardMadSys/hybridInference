@@ -16,8 +16,9 @@ import aiohttp
 
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
-from serving.exceptions import UpstreamStreamIdleError
+from serving.exceptions import UpstreamStreamIdleError, mark_lost_answer
 from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
+from serving.protocols.json_codec import JSON_DECODE_ERRORS, loads_json
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -45,7 +46,6 @@ from serving.utils.messages import (
 from serving.utils.tokens import (
     default_output_limit,
     dispatched_output_cap,
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,
 )
 
@@ -53,6 +53,7 @@ from . import attempt_context
 from .base import (
     BaseAdapter,
     UsageInfo,
+    estimate_request_prompt_tokens,
     key_pool_provider_label as _key_pool_provider_label,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
@@ -659,15 +660,20 @@ def unpack_first_choice(
         The first choice and its message object.
 
     Raises:
+        UpstreamStreamError: The body carries an error instead of a choice; with
+            the status it names, as a stream's error frame is raised.
         ValueError: The body carries no usable choice.
     """
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         upstream_error = response.get("error")
-        detail = f": {upstream_error}" if upstream_error else ""
-        raise ValueError(
-            f"{provider} returned a 200 with no choices{detail} (keys: {sorted(response)})"
-        )
+        if upstream_error:
+            raise UpstreamStreamError(
+                f"{provider} returned a 200 with no choices: {upstream_error}",
+                _stream_error_status(upstream_error),
+                refusal_text(upstream_error),
+            )
+        raise ValueError(f"{provider} returned a 200 with no choices (keys: {sorted(response)})")
     choice = choices[0]
     if not isinstance(choice, dict):
         raise ValueError(f"{provider} returned a non-object choice: {type(choice).__name__}")
@@ -1488,6 +1494,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         outcome = lease_pool.release(lease, status_code=status, tried=tried)
                         lease_released = True
                         if outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1500,6 +1507,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     else:
@@ -1767,6 +1775,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         )
                         lease_released = True
                         if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1780,6 +1789,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     except (TimeoutError, aiohttp.ClientError):
@@ -1986,7 +1996,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         text = params.get(TEXT_COMPLETION_PARAM)
         if text is not None:
-            return await self._text_completion(text, params)
+            return await self._text_completion(text, messages, params)
 
         # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
@@ -2044,6 +2054,9 @@ class OpenAICompatAdapter(BaseAdapter):
         response = await self._post_with_pool(
             url, payload, **({"request_headers": extra} if extra else {})
         )
+
+        # Before the processor, which may drop text the upstream generated.
+        self._estimate_missing_usage(response, cleaned_messages, payload.get("tools"))
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -2206,7 +2219,7 @@ class OpenAICompatAdapter(BaseAdapter):
         return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
     async def _text_completion(
-        self, text: TextCompletion, params: dict[str, Any]
+        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> dict[str, Any]:
         """Serve a text completion, answered in the chat shape the execution reads.
 
@@ -2215,6 +2228,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         payload = self._text_completion_payload(text, params, stream=False)
         response = await self._post_with_pool(self._build_completions_url(), payload)
+        self._estimate_missing_usage(response, self._prepare_messages(messages))
         return self._parse_completion_response(response)
 
     async def _stream_text_completion(
@@ -2313,7 +2327,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if not choices:
                 return None
 
-            delta = choices[0].get("delta", {})
+            delta = choices[0].get("delta") or {}
 
             # Capture finish_reason FIRST (before any early returns)
             fr = choices[0].get("finish_reason")
@@ -2469,7 +2483,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         break
 
                     try:
-                        data = json.loads(data_str)
+                        data = loads_json(data_str)
                         if text_completion:
                             data = chat_chunk_from_engine(data)
 
@@ -2569,7 +2583,7 @@ class OpenAICompatAdapter(BaseAdapter):
                             if formatted:
                                 yield formatted
 
-                    except (json.JSONDecodeError, RecursionError):
+                    except JSON_DECODE_ERRORS:
                         data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
@@ -2701,6 +2715,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 total_content=content_text.text,
                 prompt_tokens_override=prompt_tokens_override,
                 tool_text=tool_text.text,
+                tools=payload.get("tools"),
             )
         final_chunk = self._build_final_chunk(
             usage=final_usage,
@@ -2854,6 +2869,41 @@ class OpenAICompatAdapter(BaseAdapter):
         """Parse usage information from response using the adapter's profile."""
         return self._usage_normalizer(usage_data or {})
 
+    def _estimate_missing_usage(
+        self, response: dict[str, Any], messages: list[dict[str, Any]], tools: Any = None
+    ) -> None:
+        """Give a reply without ``usage`` the estimate a stream without it gets.
+
+        Billed as it was, a finished answer would count no tokens at all.
+        """
+        choices = response.get("choices")
+        if response.get("usage") or not isinstance(choices, list) or not choices:
+            return
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {"content": choice.get("text")}
+        content = message.get("content")
+        calls = message.get("tool_calls")
+        functions = [
+            call["function"]
+            for call in (calls if isinstance(calls, list) else ())
+            if isinstance(call, dict) and isinstance(call.get("function"), dict)
+        ]
+        response["usage"] = self._build_fallback_usage(
+            messages=messages,
+            total_content=(content if isinstance(content, str) else "")
+            + (extract_reasoning_text(message) or ""),
+            prompt_tokens_override=None,
+            tool_text="".join(
+                part
+                for function in functions
+                for part in (function.get("name"), function.get("arguments"))
+                if isinstance(part, str)
+            ),
+            tools=tools,
+        )
+
     def _build_fallback_usage(
         self,
         *,
@@ -2861,13 +2911,14 @@ class OpenAICompatAdapter(BaseAdapter):
         total_content: str,
         prompt_tokens_override: int | None,
         tool_text: str = "",
+        tools: Any = None,
     ) -> dict[str, int]:
         # Bounded: this runs on the event loop at the end of the stream, and the
         # prompt is the caller's size. Exact up to the inline bound, sampled past it.
         prompt_tokens = (
             int(prompt_tokens_override)
             if prompt_tokens_override is not None and prompt_tokens_override > 0
-            else int(estimate_prompt_tokens_bounded(messages))
+            else estimate_request_prompt_tokens(messages, tools)
         )
         # The tool-text estimate intentionally skews low: it counts only the
         # function name + arguments text, not the per-call function-calling
