@@ -48,10 +48,16 @@ from .claude_format import (
     map_stop_reason,
     parse_response_content,
     parse_usage,
+    stream_error,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
-from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
+from .upstream_limiter import (
+    UpstreamSlot,
+    refusal_status,
+    refusal_text,
+    single_key_upstream_slot,
+)
 
 
 def _feed(parser: SSEParser, raw: bytes) -> list[SSEMessage]:
@@ -199,6 +205,25 @@ def _may_hold_an_error(messages: list[SSEMessage], unfinished: str) -> bool:
     return bool(unfinished) and not any(
         start.startswith(unfinished[: len(start)]) for start in _ANSWER_EVENT_STARTS
     )
+
+
+def _error_status(message: SSEMessage) -> int | None:
+    """Return the status one passthrough event counts as for the slot, or None if no error.
+
+    An error's own (:func:`stream_error`), as the limiter reads it
+    (:func:`refusal_status`).
+    """
+    if not message.data or message.event in _ANSWER_EVENTS:
+        return None
+    for payload in (message.data, *_data_lines(message)):
+        try:
+            event = json.loads(payload)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            status = getattr(stream_error(event.get("error")), "status", 0)
+            return refusal_status(status, refusal_text(event))
+    return None
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
@@ -1240,6 +1265,10 @@ class AnthropicAdapter(BaseAdapter):
                         if not reasoning_reported and _opens_reasoning(message):
                             reasoning_reported = True
                             report_hidden_reasoning(output_cap)
+                        # Released here, not when the body ends: a client that
+                        # leaves on the error would hide it from the limiter.
+                        if (status := _error_status(message)) is not None:
+                            slot.release(status_code=status)
 
                 async for chunk in resp.content.iter_any():
                     # Read before the bytes go on, not when the caller next pulls:
