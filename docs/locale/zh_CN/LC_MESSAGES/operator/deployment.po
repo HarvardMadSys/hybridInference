@@ -715,13 +715,17 @@ msgstr "为需要认证的推理检查设置 `GATEWAY_API_KEY`。如果发行版
 
 #: ../operator/deployment.md:254
 msgid ""
-"`make deploy` records what's running, pulls the pinned images, migrates "
-"with the new gateway image, switches over and runs the acceptance smoke. "
-"Any failure after the switch, interruption included, restores the "
-"previous images and re-runs acceptance on them."
+"`make deploy` pulls the pinned images, migrates with the new gateway image, "
+"switches over and runs the acceptance smoke. If the switch or smoke fails, "
+"it restores the last accepted pair and checks it again. While images are "
+"pinned, `current.json` identifies that pair even if an interrupted deploy "
+"left one or both services on new images. The first deploy and a deploy "
+"after returning to source builds use the running pair."
 msgstr ""
-"`make deploy` "
-"会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
+"`make deploy` 拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。"
+"如果切换或验收失败，就恢复上一次通过验收的前后端镜像并重新验收。固定镜像期间，即使部署中断，"
+"导致一个或两个服务已切到新镜像，也以 `current.json` 记录的已验收镜像为准。"
+"首次部署或切回源码构建后再部署时，以正在运行的镜像为恢复目标。"
 
 #: ../operator/deployment.md:258
 msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the accepted release again leaves that record alone."

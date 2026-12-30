@@ -261,10 +261,12 @@ make restore-check BACKUP=/private/path/gateway.dump
 
 - Set `GATEWAY_API_KEY` for authenticated inference checks. `make smoke` runs
   the distribution's own `smoke.py` if it has one.
-- `make deploy` records what's running, pulls the pinned images, migrates with
-  the new gateway image, switches over and runs the acceptance smoke. Any
-  failure after the switch, interruption included, restores the previous
-  images and re-runs acceptance on them.
+- `make deploy` pulls the pinned images, migrates with the new gateway image,
+  switches over and runs the acceptance smoke. If the switch or smoke fails,
+  it restores the last accepted pair and checks it again. While images are
+  pinned, `current.json` identifies that pair even if an interrupted deploy
+  left one or both services on new images. The first deploy and a deploy
+  after returning to source builds use the running pair.
 - `make rollback` starts the recorded previous images without running their
   migrations. Deploying the accepted release again leaves that record alone.
 - The record lives in `.ops/<distribution>/` (`.ops/none/` without a
