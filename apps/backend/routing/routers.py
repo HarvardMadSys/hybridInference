@@ -1154,8 +1154,8 @@ class _DispatchReport:
 class FixedRouter:
     """Weighted random routing with automatic fallback.
 
-    Drop-in replacement for FixedRouter. Selects adapters via weighted
-    random selection and tries remaining adapters on failure.
+    Selects an adapter by weighted random draw and tries the remaining ones on
+    failure.
 
     Args:
         params: Optional Pydantic ``FixedParams`` (passed by the strategy

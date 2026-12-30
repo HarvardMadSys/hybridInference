@@ -295,18 +295,6 @@ class ModelRouterRegistry:
             params = self.get_nimbus_params(model_id) if nimbus_params is None else nimbus_params
         validate_router_config(strategy, params, dependencies=self._dependencies)
 
-    def clear_router_override(self, model_id: str) -> None:
-        """Remove an override and cached router without constructing a fallback.
-
-        For a model being retired: constructing and caching the configured
-        fallback would resurrect a route that no longer exists. A change of
-        strategy is published as a bundle instead (``LiveRoutingTable.publish``).
-        """
-        canonical_model_id = self.canonical_model_id(model_id)
-        self._router_overrides.pop(canonical_model_id, None)
-        self._nimbus_overrides.pop(canonical_model_id, None)
-        self._invalidate_router_cache(canonical_model_id)
-
     def runtime_override_for_router(
         self,
         router: RouterProtocol,

@@ -1009,7 +1009,7 @@ class TestHedgedAdapterStreaming:
             hedged._stream_backup_gen = _empty_backup()
             raise RuntimeError("race failed")
 
-        async def _close_raises_cancelled(gen: AsyncGenerator[Any, None]) -> None:
+        async def _close_raises_cancelled(gen: AsyncGenerator[Any, None], **_: Any) -> None:
             raise asyncio.CancelledError
 
         monkeypatch.setattr(hedged, "_race_streams", _race_raises)
@@ -1656,7 +1656,10 @@ class TestRouterHedgeMode:
             await asyncio.sleep(0.2)
             return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
 
+        slots_held = []
+
         async def _fast_backup(messages, **params):
+            slots_held.append(_conc_pool(router).active)
             return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
 
         api.chat_completion = _slow_primary
@@ -1670,7 +1673,7 @@ class TestRouterHedgeMode:
         assert resp["source"] == "backup"
         assert len(router.concurrency_pools) == 1
         assert _conc_pool(router).active == 0
-        assert _conc_pool(router).get_stats()["total_acquired"] == 1
+        assert slots_held == [1]
         routewise = resp["_routing"]["routewise"]
         assert routewise["backup_provider"] == "test-model:concurrency-b"
         assert routewise["backup_provider_type"] == "concurrency"

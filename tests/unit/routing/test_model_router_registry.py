@@ -97,11 +97,6 @@ class TestModelRouterRegistry:
         restored = publish_strategy(reg, "m", "nimbus", defaults)
         assert reg.runtime_override_for_router(restored) is None
         assert reg.get_configured_routewise_params("m") == {}
-        publish_strategy(reg, "m", "nimbus", updated)
-        reg.clear_router_override("alias")
-        assert reg.get_cached_router("m") is None
-        assert reg.get_nimbus_params("m") == defaults
-        assert not reg.nimbus_uses_routewise("m")
 
     @pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
     def test_fixed_cloud_preserves_catalog_routewise_defaults(self, staged_nimbus_table, strategy):
@@ -254,23 +249,6 @@ class TestModelRouterRegistry:
         finally:
             _STRATEGIES.pop(strategy, None)
 
-    def test_clear_override_evicts_without_seeding(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=FixedRouter(),
-        )
-        publish_strategy(reg, "model", "routewise")
-        assert reg.get_router_name("alias") == "routewise"
-
-        reg.clear_router_override("alias")
-
-        assert reg.registered_models() == {}
-        assert reg.get_router_name("model") == "fixed"
-
     def test_runtime_override_for_router_requires_current_canonical_identity(self):
         from routing.model_router_registry import (
             ModelRouterRegistry,
@@ -294,7 +272,7 @@ class TestModelRouterRegistry:
         )
         assert reg.runtime_override_for_router(fixed) is None
 
-        reg.clear_router_override("model")
+        publish_strategy(reg, "model", "fixed")
 
         assert reg.runtime_override_for_router(routewise) is None
 

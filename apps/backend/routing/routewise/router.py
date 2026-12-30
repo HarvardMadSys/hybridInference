@@ -970,7 +970,6 @@ class RouteWiseRouter:
             if self._runtime_state.latency_history_priors_ms
             else dict(self._latency_history_priors_ms)
         )
-        self.classified = {}
         self.route_candidates = {}
         self._model_routewise_pools = {}
         self._endpoint_adapter = {}
