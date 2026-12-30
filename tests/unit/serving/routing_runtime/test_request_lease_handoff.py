@@ -83,6 +83,7 @@ from tests.fixtures.routing_runtime import (
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ROUTERS_DIR = REPO_ROOT / "apps" / "backend" / "serving" / "servers" / "routers"
+SURFACES_DIR = REPO_ROOT / "apps" / "backend" / "serving" / "surfaces"
 
 
 def _origin(path: str = "/v1/chat/completions") -> ClientOrigin:
@@ -497,29 +498,38 @@ def test_http_routers_have_no_raw_bundle_lease_handling() -> None:
         "_release_messages_bundle_lease",
         "_release_lease",
     }
-    for filename in ("completions.py", "anthropic_messages.py", "embeddings.py"):
-        path = ROUTERS_DIR / filename
+    surface_paths = sorted(SURFACES_DIR.rglob("*.py"))
+    assert surface_paths, f"expected surface modules under {SURFACES_DIR}"
+    guarded_paths = [
+        *(
+            ROUTERS_DIR / name
+            for name in ("completions.py", "anthropic_messages.py", "embeddings.py")
+        ),
+        *surface_paths,
+    ]
+    for path in guarded_paths:
+        label = path.relative_to(REPO_ROOT / "apps" / "backend").as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 func = node.func
                 if isinstance(func, ast.Name) and func.id in forbidden_calls:
-                    pytest.fail(f"{filename}:{node.lineno} calls raw lease helper {func.id!r}")
+                    pytest.fail(f"{label}:{node.lineno} calls raw lease helper {func.id!r}")
                 if isinstance(func, ast.Attribute) and func.attr in forbidden_calls:
-                    pytest.fail(f"{filename}:{node.lineno} calls raw lease method {func.attr!r}")
+                    pytest.fail(f"{label}:{node.lineno} calls raw lease method {func.attr!r}")
                 if (
                     isinstance(func, ast.Attribute)
                     and func.attr == "acquire"
                     and isinstance(func.value, ast.Name)
                     and func.value.id == "live_table"
                 ):
-                    pytest.fail(f"{filename}:{node.lineno} calls live_table.acquire directly")
+                    pytest.fail(f"{label}:{node.lineno} calls live_table.acquire directly")
             elif (
                 isinstance(node, ast.ImportFrom) and node.module == "serving.routing_runtime.bundle"
             ):
                 imported = {a.name for a in node.names}
                 assert "wrap_stream_with_bundle_lease" not in imported, (
-                    f"{filename}:{node.lineno} imports wrap_stream_with_bundle_lease directly"
+                    f"{label}:{node.lineno} imports wrap_stream_with_bundle_lease directly"
                 )
 
 

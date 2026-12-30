@@ -3711,7 +3711,7 @@ async def _execute_messages_entry(
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
     except InvalidReasoning as exc:
-        return _messages_error(400, f"invalid_reasoning: {exc}")
+        return _messages_error(400, exc.messages_detail)
 
     if intent.is_explicit:
         # The fast model for tiny requests need not implement these controls.
@@ -3795,7 +3795,7 @@ async def _execute_messages_entry(
             )
             del prompt_messages, prompt_tools, features
         except ReasoningRefusal as exc:
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         except AutoModelUnavailable as exc:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3814,7 +3814,7 @@ async def _execute_messages_entry(
                 prompt=body.get("messages") or "",
             )
             if exc.reasoning is not None:
-                return _messages_error(exc.status_code, f"{exc.reasoning.code}: {exc.reasoning}")
+                return _messages_error(exc.status_code, exc.reasoning.messages_detail)
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
@@ -3934,7 +3934,7 @@ async def _execute_messages_bound(
         )
     except (HTTPException, ReasoningRefusal) as exc:
         if isinstance(exc, ReasoningRefusal):
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         if isinstance(exc.__cause__, BatchRoutesPaused):
             # Not an answer for the caller: the batch worker gives the item
             # back to wait for a lab machine (serving.batch.dispatch).
