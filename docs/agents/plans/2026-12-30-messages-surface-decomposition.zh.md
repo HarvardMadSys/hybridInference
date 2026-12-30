@@ -45,3 +45,9 @@
 | **PR 3** | `serving/surfaces/messages/dispatch.py` | 整理 Nimbus 本地准入、`_SpillCarry` 转云生命周期（消除 `_serve_on_cloud` 22 变量闭包）与 `MessagesDispatchBinding` |
 | **PR 4** | `serving/protocols/anthropic/sse_parser.py`、`accumulator.py`、`serving/surfaces/messages/streaming.py`、`settlement.py` | 拆分流式生成器（以 `MessagesStreamLedger` 消除 `_run_messages_stream_gen` 46 变量闭包）、SSE 帧聚合与结算日志 |
 | **PR 5** | `serving/surfaces/messages/execution.py`、[anthropic_messages.py](../../../apps/backend/serving/servers/routers/anthropic_messages.py) | HTTP 路由入口与 `execute_messages` 正式分离，消除 `batch` 与 `experiments` 对 HTTP 路由层的反向依赖 |
+
+## 4. 经负责人批准的行为例外
+
+“零行为变更”仅有以下一项例外，由负责人在评审中明确批准，属于错误脱敏收紧，不改变状态码、选路或计费：
+
+- **PR 1：RouteWise 预预留定价校验的 `ValueError`**。`validate_and_narrow_for_routewise` 在 `require_source_pricing` / `require_reference_pricing` 抛出 `ValueError`（例如定价币种与记账币种不兼容、定价字段无法解析）时，`dev` 原先把 `str(exc)` 原样作为 400 错误正文返回给客户端，其中可能包含端点 ID 等内部定价配置文本。PR 1 改为先以 `logger.warning` 为运维记录原始异常，再返回 `scrub_error_for_user(exc, request_id, 400)`：状态码仍为 400，`rejection_error_code` 仍为 `None`，客户端只看到通用的 400 说明与请求 ID。[test_error_redaction.py](../../../tests/unit/serving/servers/middleware/test_error_redaction.py) 的 AST 门禁据此覆盖 `RouteWiseGateRefusal` / `_refused_plan` 的 `detail`，以及 `_messages_error` / `MessagesError` / `error_factory` / `_error_frame` 的 `message` 与 `error_type`。
