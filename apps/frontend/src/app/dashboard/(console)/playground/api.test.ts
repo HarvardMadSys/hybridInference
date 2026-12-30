@@ -312,7 +312,6 @@ describe('buildCode', () => {
 const TOOL = {
   serverId: 'mcp-1',
   serverUrl: 'https://mcp.example/mcp',
-  serverHeaders: {},
   tool: {
     name: 'search web',
     description: 'Find pages',

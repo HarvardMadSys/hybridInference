@@ -625,12 +625,9 @@ describe('RequestsTab client disconnect classification', () => {
 
     chooseOption('Filter by outcome', 'Client disconnects');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(
-      screen.getByLabelText(/Start date/i) ?? screen.getByLabelText('Start date (UTC)'),
-      {
-        target: { value: '2026-06-01' },
-      },
-    );
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-06-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
