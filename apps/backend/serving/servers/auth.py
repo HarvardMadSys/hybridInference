@@ -7,7 +7,7 @@ import time
 import weakref
 from base64 import urlsafe_b64encode
 from collections import OrderedDict
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
@@ -952,11 +952,11 @@ async def _authenticate_by_api_key(
             # issues its own query, so a flood turns one expiry into a herd
             # against the shared pool — the same cost this whole path is trying
             # not to reintroduce.
-            # No ``user`` yet — the caller is identified only below, and only
-            # when this says the row would be kept. Passing None means a
-            # probe-marked request is treated as loggable here; the definitive
-            # probe-trust decision happens in log_rejection with the resolved
-            # caller, so the marker still cannot suppress a scanner's row.
+            # The caller is identified only below, and only when this says the
+            # row would be kept, so a probe-marked request is treated as
+            # loggable here; the definitive probe-trust decision happens in
+            # log_rejection with the resolved caller, so the marker still
+            # cannot suppress a scanner's row.
             enabled = await bounded_enrichment(
                 rejection_logging_enabled(request, status_code=429), default=False
             )
@@ -1710,6 +1710,8 @@ async def authenticate_stored_key(
         key_hash: ``api_keys.key_hash`` of the key the work was stored under,
             or ``None`` when it was stored while user auth was disabled.
         op_store: The operational store.
+        check_quota: ``False`` skips the cost quotas, for work that spends
+            nothing (validating a batch's input).
 
     Returns:
         The user context :func:`verify_api_key` would return for the key now.
@@ -1725,9 +1727,6 @@ async def authenticate_stored_key(
             account its daily or monthly cost quota.
         Exception: Whatever the store raised, unchanged: the answer is unknown,
             not no. Also raised without an operational store to ask.
-
-    ``check_quota`` False skips the cost quotas, for work that spends
-    nothing (validating a batch's input).
     """
     if not is_user_auth_enabled():
         return _anonymous_context()
@@ -1877,43 +1876,15 @@ async def verify_batch_management_identity(
 _BUDGET_REFUSAL_KEY = "budget_refusal"
 
 
-def _daily_refusal_from_context(user_ctx: dict[str, Any]) -> quota.BudgetRefusal:
-    """The account's daily refusal for a context that did not record its refusal.
-
-    On a non-USD ledger the context's native ``quota_daily_cost`` and
-    ``spent_today`` are the amounts reported; their USD equivalents follow.
-    """
-    policy = get_accounting_policy()
-    limit_amount = user_ctx.get("quota_daily_cost")
-    spent_amount = user_ctx.get("spent_today")
-    if not policy.native or limit_amount is None or spent_amount is None:
-        return quota.BudgetRefusal(
-            "account",
-            "day",
-            float(user_ctx.get("quota_daily_cost_usd") or 0.0),
-            float(user_ctx.get("spent_today_usd") or 0.0),
-        )
-    limit_amount, spent_amount = money_decimal(limit_amount), money_decimal(spent_amount)
-    return quota.BudgetRefusal(
-        "account",
-        "day",
-        float(policy.to_usd(limit_amount)),
-        float(policy.to_usd(spent_amount)),
-        limit_amount=limit_amount,
-        spent_amount=spent_amount,
-    )
-
-
 def enforce_daily_quota(request: Request, user_ctx: dict[str, Any]) -> None:
     """Refuse with the budget 429 when a management identity has spent a limit."""
     if not user_ctx.get("quota_exceeded"):
         return
-    refusal = user_ctx.get(_BUDGET_REFUSAL_KEY) or _daily_refusal_from_context(user_ctx)
     raise _quota_exceeded(
         request,
         user_id=user_ctx.get("user_id") or "anonymous",
         role=user_ctx.get("role") or "free",
-        refusal=refusal,
+        refusal=user_ctx[_BUDGET_REFUSAL_KEY],
     )
 
 
@@ -2073,12 +2044,6 @@ async def optional_verify_api_key(
         # come from it: its key, with its secret (serving.reserved_models).
         **({KEY_APPLICATION_KEY: application} if application is not None else {}),
     }
-
-
-def _next_utc_midnight() -> datetime:
-    """Return the next UTC midnight timestamp."""
-    now = datetime.now(UTC)
-    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 async def log_admin_action(

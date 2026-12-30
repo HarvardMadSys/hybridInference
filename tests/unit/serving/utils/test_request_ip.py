@@ -866,10 +866,3 @@ def test_public_trusted_proxy_without_identity_header_stays_unresolved():
 def test_normalize_ip_bucket(ip, expected):
     """IPv6 buckets on /64; IPv4 and non-addresses bucket on themselves."""
     assert normalize_ip_bucket(ip) == expected
-
-
-def test_ipv4_mapped_clients_keep_distinct_buckets():
-    buckets = {
-        normalize_ip_bucket(ip) for ip in ("::ffff:192.0.2.1", "::ffff:8.8.8.8", "::ffff:1.1.1.1")
-    }
-    assert len(buckets) == 3

@@ -202,7 +202,7 @@ def test_pricing_lookup_follows_an_adapter_replaced_under_the_same_endpoint_id(o
 @pytest.fixture
 def op_store():
     op = MagicMock()
-    op.increment_user_cost = AsyncMock()
+    op.increment_user_costs = AsyncMock()
     return op
 
 
@@ -227,7 +227,7 @@ async def test_cost_tracker_zero_cost_does_not_schedule_increment(op_store, empt
     assert enriched.upstream_cost_usd is None
     for _ in range(10):
         await asyncio.sleep(0)
-    op_store.increment_user_cost.assert_not_awaited()
+    op_store.increment_user_costs.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

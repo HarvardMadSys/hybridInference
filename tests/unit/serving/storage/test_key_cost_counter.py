@@ -15,6 +15,7 @@ import pytest
 from serving.storage import postgres_operational
 from serving.storage.base import CostWriteOutcomeUnknown
 from serving.storage.postgres_operational import COST_INCREMENTS_SQL, PostgresOperationalStore
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = pytest.mark.asyncio
 
@@ -66,7 +67,7 @@ def _store(conn: _Conn, status_conn: AsyncMock | None = None) -> PostgresOperati
 async def test_one_statement_writes_the_account_and_the_key_counter():
     conn = _Conn()
 
-    await _store(conn).increment_user_cost("u1", 0.5, day="2026-11-02", api_key_id=7)
+    await add_cost(_store(conn), "u1", 0.5, day="2026-11-02", api_key_id=7)
 
     [call] = conn.fetchval.await_args_list
     sql, users, days, keys, costs, requests, _projects = call.args
@@ -81,7 +82,7 @@ async def test_one_statement_writes_the_account_and_the_key_counter():
 async def test_a_request_without_a_key_passes_no_key():
     conn = _Conn()
 
-    await _store(conn).increment_user_cost("u1", 0.5, day="2026-11-02")
+    await add_cost(_store(conn), "u1", 0.5, day="2026-11-02")
 
     [call] = conn.fetchval.await_args_list
     assert call.args[3] == [None]
@@ -93,7 +94,7 @@ async def test_a_failed_statement_applies_nothing_and_raises():
     conn.fetchval.side_effect = RuntimeError("relation does not exist")
 
     with pytest.raises(RuntimeError):
-        await _store(conn).increment_user_cost("u1", 0.5, day="2026-11-02", api_key_id=7)
+        await add_cost(_store(conn), "u1", 0.5, day="2026-11-02", api_key_id=7)
 
     assert conn.committed == 0
     assert conn.rolled_back == 1
@@ -106,7 +107,7 @@ async def test_a_lost_commit_answer_that_committed_counts_once(monkeypatch):
     status = AsyncMock()
     status.fetchval = AsyncMock(return_value="committed")
 
-    await _store(conn, status).increment_user_cost("u1", 0.5, day="2026-11-02")
+    await add_cost(_store(conn, status), "u1", 0.5, day="2026-11-02")
 
     status.fetchval.assert_awaited_once_with("SELECT txid_status($1)", 12345)
 
@@ -119,7 +120,7 @@ async def test_a_lost_commit_answer_that_aborted_raises_the_failure(monkeypatch)
     status.fetchval = AsyncMock(return_value="aborted")
 
     with pytest.raises(ConnectionResetError):
-        await _store(conn, status).increment_user_cost("u1", 0.5, day="2026-11-02")
+        await add_cost(_store(conn, status), "u1", 0.5, day="2026-11-02")
 
 
 async def test_an_untold_outcome_is_reported_as_unknown(monkeypatch):
@@ -130,7 +131,7 @@ async def test_an_untold_outcome_is_reported_as_unknown(monkeypatch):
     status.fetchval = AsyncMock(side_effect=[OSError("down"), "in progress"])
 
     with pytest.raises(CostWriteOutcomeUnknown) as caught:
-        await _store(conn, status).increment_user_cost("u1", 0.5, day="2026-11-02")
+        await add_cost(_store(conn, status), "u1", 0.5, day="2026-11-02")
 
     assert caught.value.xid == 12345
     assert status.fetchval.await_count == 2

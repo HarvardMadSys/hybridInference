@@ -421,7 +421,7 @@ export function ProviderQuotasSection({
  * with the switch that takes it out of routing for every model. The registry
  * shows it beside each provider; a switch on a quota card is reported here.
  */
-export function useProviderRouting(): ProviderRouting & {
+function useProviderRouting(): ProviderRouting & {
   /** Each provider's switch, by provider name, for the quota cards. */
   routedOff: ReadonlyMap<string, boolean>;
   /** A provider switched elsewhere on the page. */
@@ -485,7 +485,7 @@ function revealSection(id: string) {
 }
 
 /** The provider registry. "Manage keys" shows that provider's keys, further down the page. */
-export function ProviderOverviewSection({
+function ProviderOverviewSection({
   routing,
   refreshKey,
   onRegistryChange,
@@ -509,7 +509,7 @@ export function ProviderOverviewSection({
 }
 
 /** Keys: a provider's keys, and the upstream concurrency of every key the gateway calls. */
-export function ProviderKeysSection({
+function ProviderKeysSection({
   refreshKey,
   onKeysChange,
 }: {

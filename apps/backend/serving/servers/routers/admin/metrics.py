@@ -50,7 +50,6 @@ from serving.servers.deps import (
 from serving.servers.routers.admin import request_volume
 from serving.servers.routers.admin._common import (
     REQUEST_OUTCOME_FILTERS,
-    _escape_ilike_substring_term,
     _round_or_none,
     accounts_named,
     planned_reads,
@@ -63,7 +62,7 @@ from serving.servers.routers.admin._common import (
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
 from serving.storage import account_rows, admin_view_results, perf_metrics_index
 from serving.storage.pools import DatabaseBusyError
-from serving.storage.utils import coerce_json_object
+from serving.storage.utils import coerce_json_object, like_escape
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -853,7 +852,7 @@ def _build_recent_requests_filters(
         params.append(model_id)
         clauses.append(f"l.model_id = ${len(params)}")
     elif model_id:
-        params.append(_escape_ilike_substring_term(model_id))
+        params.append(like_escape(model_id))
         clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     if status_code is not None:

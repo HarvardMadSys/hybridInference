@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from typing import Any
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -38,6 +38,7 @@ from serving.servers.routers import anthropic_messages, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.spend_ledger import ledger_for
+from tests.fixtures.cost_increments import written_costs
 
 MODEL = "glm-5.3-flash"
 
@@ -303,8 +304,12 @@ async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_
     assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     assert "upstream_cost_usd" not in row["metadata"]
     # Caller billed at cheap route's pricing: 100 * 0.5/1e6 + 50 * 1.0/1e6 = 0.0001.
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0001), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0001),
+        None,
+        1,
     )
     # Online learning profile received the /v1/messages observation:
     # timed TTFT sample for streaming, untimed success for non-streaming.
@@ -421,8 +426,12 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
     assert row["upstream_cost_usd"] == pytest.approx(0.000095)
     assert row["metadata"]["openrouter_provider"] == "Z.AI"
     assert "upstream_cost_usd" not in row["metadata"]
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0002),
+        None,
+        1,
     )
 
 
@@ -1017,15 +1026,15 @@ async def test_messages_nimbus_fixed_cancel(monkeypatch, sent, fallback, timeout
     assert row["status_code"] == (504 if timeout else 499)
     assert table.endpoint_health_registry.snapshot()[target.config.endpoint_id]["availability"] == 1
     if not sent:
-        op.increment_user_cost.assert_not_awaited()
+        op.increment_user_costs.assert_not_awaited()
         return
     assert row["provider"] == "openrouter"
     assert row["metadata"]["endpoint_id"] == target.config.endpoint_id
     assert row["pricing"]["prompt"] == "2"
     if fallback:
         assert row["metadata"]["failed_attempts"][0]["endpoint_id"] == first.config.endpoint_id
-    op.increment_user_cost.assert_awaited_once()
-    assert op.increment_user_cost.await_args.args[1] == pytest.approx(
+    op.increment_user_costs.assert_awaited_once()
+    assert written_costs(op)[-1].cost_usd == pytest.approx(
         row["usage"]["prompt_tokens"] * 2 / 1_000_000
     )
 

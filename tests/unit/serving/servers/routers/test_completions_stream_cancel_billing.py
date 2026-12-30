@@ -42,9 +42,12 @@ from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from serving.storage.base import CostIncrement
 
 PRICING = {"prompt": "2", "completion": "8"}
 MESSAGES = [
@@ -128,7 +131,7 @@ class _Harness:
         routes: dict[str, Any] | None = None,
     ) -> None:
         self.op_store = MagicMock()
-        self.op_store.increment_user_cost = AsyncMock()
+        self.op_store.increment_user_costs = AsyncMock()
         self.tracker = CostTracker(
             op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes=routes or {}))
         )
@@ -197,13 +200,10 @@ class _Harness:
                 break
         await gen.aclose()
 
-    async def charged(self) -> list[tuple[str, float, dict[str, Any]]]:
+    async def charged(self) -> list[CostIncrement]:
         for task in list(self.tracker._background_tasks):
             await task
-        return [
-            (c.args[0], c.args[1], c.kwargs)
-            for c in self.op_store.increment_user_cost.call_args_list
-        ]
+        return written_costs(self.op_store)
 
     def row(self) -> dict[str, Any]:
         self.logger.schedule_log.assert_called_once()
@@ -238,8 +238,10 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
 
     expected = calculate_cost({"prompt_tokens": 1200, "completion_tokens": 30}, PRICING)
     charged = await harness.charged()
-    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
-    assert charged[0][2]["api_key_id"] == 41
+    assert [(cost.user_id, cost.cost_usd) for cost in charged] == [
+        ("user-1", pytest.approx(expected))
+    ]
+    assert charged[0].api_key_id == 41
     row = harness.row()
     assert row["status_code"] == 499
     assert "usage_estimated" not in row["metadata"]
@@ -269,7 +271,7 @@ async def test_a_stream_only_the_context_names_is_billed_as_its_row_says():
     assert row["provider"] == "deepseek"
     cost = calculate_cost(row["usage"], row["pricing"])
     assert cost
-    assert [charge[1] for charge in await harness.charged()] == [pytest.approx(cost)]
+    assert [charge.cost_usd for charge in await harness.charged()] == [pytest.approx(cost)]
 
 
 @pytest.mark.asyncio
@@ -353,7 +355,7 @@ async def test_a_closed_stream_is_billed_for_tool_calls_and_reasoning():
 
     usage = harness.row()["usage"]
     assert usage["prompt_tokens"] >= 2 * estimate_text_tokens(text)
-    assert [charge[1] for charge in await harness.charged()] == [
+    assert [charge.cost_usd for charge in await harness.charged()] == [
         pytest.approx(calculate_cost(usage, PRICING))
     ]
 
@@ -463,7 +465,7 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
     prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
     charged = await harness.charged()
     assert len(charged) == 1
-    assert charged[0][1] == pytest.approx(
+    assert charged[0].cost_usd == pytest.approx(
         calculate_cost({"prompt_tokens": prompt, "completion_tokens": 0}, PRICING)
     )
     assert harness.row()["metadata"]["usage_estimated"] is True

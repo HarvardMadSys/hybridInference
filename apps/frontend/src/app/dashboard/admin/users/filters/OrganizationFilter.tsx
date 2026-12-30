@@ -4,7 +4,7 @@ import { Select } from '@/components/ui/Select';
 import type { AdminOrganization } from '@/lib/api/admin';
 
 /** The value that keeps the accounts that are members of no organization. */
-export const NO_ORGANIZATION = 'none';
+const NO_ORGANIZATION = 'none';
 
 interface Props {
   organizations: AdminOrganization[];

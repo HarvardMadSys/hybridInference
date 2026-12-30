@@ -331,7 +331,7 @@ async def test_a_restore_refuses_a_route_deleted_after_its_plan(stores, monkeypa
 def restore_bundle(stores, monkeypatch):
     _, op_store, batch_store = stores
     services = SimpleNamespace(batch_store=batch_store)
-    monkeypatch.setattr(config_backup, "_confirm_administrator", AsyncMock())
+    monkeypatch.setattr(config_backup, "confirm_administrator", AsyncMock())
     monkeypatch.setattr(config_backup, "log_admin_action", AsyncMock())
     monkeypatch.setattr(config_backup, "_refresh_live_caches", AsyncMock())
     monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")

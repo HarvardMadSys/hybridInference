@@ -930,6 +930,8 @@ class PrefillLoadTracker:
             affinity_key: Caller identity, when known.
             fingerprint: Conversation identity, carried on the lease and stored
                 with the hint when prefill completes.
+            anchor: The prompt's length and tail digest (:func:`prompt_anchor`),
+                stored with that hint.
             dispatched: Whether the request is already on its way to the
                 endpoint. A caller that learns when the request leaves the
                 gateway passes False and reports it through

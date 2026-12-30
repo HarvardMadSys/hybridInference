@@ -14,6 +14,7 @@ __all__ = [
     "RoutesNotResolvedError",
     "RoutingBadGatewayError",
     "RoutingBadRequestError",
+    "RoutingBuildRacedError",
     "RoutingConflictError",
     "RoutingRuntimeError",
     "RoutingUnavailableError",
@@ -53,7 +54,11 @@ class RoutingConflictError(RoutingRuntimeError):
         super().__init__(detail, status_code=409)
 
 
-class EpochChangedError(RoutingConflictError):
+class RoutingBuildRacedError(RoutingConflictError):
+    """The model's stored or live state moved while its bundle was built; a new build can pass."""
+
+
+class EpochChangedError(RoutingBuildRacedError):
     """Raised when the database routing epoch changed mid-build, requiring full resync."""
 
     def __init__(self, expected_epoch: str, observed_epoch: str) -> None:
@@ -83,10 +88,14 @@ class BaseUrlNotResolvedError(RoutingValidationError):
 
 
 class RoutingBadGatewayError(RoutingRuntimeError):
-    """Upstream discovery failure while resolving provider endpoint metadata (HTTP 502)."""
+    """Upstream discovery failure while resolving provider endpoint metadata (HTTP 502).
 
-    def __init__(self, detail: str) -> None:
+    ``retryable`` is False when asking again gives the same answer.
+    """
+
+    def __init__(self, detail: str, *, retryable: bool = True) -> None:
         """Initialize a 502 bad gateway error."""
+        self.retryable = retryable
         super().__init__(detail, status_code=502)
 
 

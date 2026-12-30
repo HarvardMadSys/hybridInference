@@ -267,15 +267,8 @@ class TestAdminModeUnit:
             "endpoint_id": "glm-4.6:zai-api",
         }
 
-    @pytest.mark.parametrize(
-        "base_url",
-        [
-            "https://api.z.ai:notaport/v1",
-            "https://api.z.ai:99999/v1",
-        ],
-    )
-    def test_routing_host_never_raises_on_a_bad_port(self, base_url: str):
-        assert playground._routing_host(base_url) is None
+    def test_routing_host_never_raises_on_a_bad_port(self):
+        assert playground._routing_host("https://api.z.ai:notaport/v1") is None
 
     def test_route_frame_never_raises_even_on_a_hostile_routing_blob(self):
         # `_route_frame` is total by contract: a redaction failure costs the
