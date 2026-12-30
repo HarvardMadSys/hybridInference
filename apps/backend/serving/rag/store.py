@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
+from operator import mul
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,13 +23,18 @@ INDEX_VERSION = 1
 
 @dataclass
 class Record:
-    """One stored chunk plus its embedding."""
+    """One stored chunk plus its embedding, which is not changed afterwards."""
 
     id: str
     text: str
     source: str
     title: str
     embedding: list[float]
+    #: The embedding's Euclidean norm, kept for :meth:`VectorStore.search`.
+    norm: float = dataclass_field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.norm = _norm(self.embedding)
 
 
 _REQUIRED_RECORD_FIELDS = ("id", "text", "source", "title", "embedding")
@@ -136,18 +142,18 @@ def index_document_problem(data: Any) -> str | None:
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     """Cosine similarity of two equal-length vectors (0.0 on degenerate input)."""
-    if not a or not b or len(a) != len(b):
+    return _cosine(a, _norm(a), b, _norm(b))
+
+
+def _norm(vector: list[float]) -> float:
+    return math.sqrt(sum(map(mul, vector, vector)))
+
+
+def _cosine(a: list[float], norm_a: float, b: list[float], norm_b: float) -> float:
+    """:func:`cosine_similarity` of two vectors whose norms are known."""
+    if len(a) != len(b) or norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    dot = 0.0
-    norm_a = 0.0
-    norm_b = 0.0
-    for x, y in zip(a, b, strict=False):
-        dot += x * y
-        norm_a += x * x
-        norm_b += y * y
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+    return sum(map(mul, a, b)) / (norm_a * norm_b)
 
 
 class VectorStore:
@@ -173,8 +179,9 @@ class VectorStore:
 
     def search(self, query_embedding: list[float], top_k: int) -> list[tuple[Record, float]]:
         """Return the ``top_k`` records most similar to ``query_embedding``."""
+        query_norm = _norm(query_embedding)
         scored = [
-            (record, cosine_similarity(query_embedding, record.embedding))
+            (record, _cosine(query_embedding, query_norm, record.embedding, record.norm))
             for record in self.records
         ]
         scored.sort(key=lambda pair: pair[1], reverse=True)
