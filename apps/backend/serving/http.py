@@ -644,7 +644,7 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
     ``Authorization`` on a redirect to another origin) -- wherever the upstream
     pointed, an address on the gateway's own network included, which nothing
     validated. So no session an adapter reaches the network through follows
-    one (:func:`_refusing_redirects`): the shared session and an admin's probe
+    one (:func:`_wrap_no_redirect_session`): the shared session and an admin's probe
     (:func:`probe_session`) raise this instead.
 
     A ``ClientResponseError`` with status 502: a redirect is no answer the
@@ -665,37 +665,14 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
         self.redirect_status = redirect_status
 
 
-async def _refuse_redirect(
-    _session: aiohttp.ClientSession, _ctx: Any, params: aiohttp.TraceRequestRedirectParams
-) -> None:
-    # Raised before the redirect is followed; aiohttp closes the response, so
-    # its connection is not returned to the pool half read.
-    raise UpstreamRedirectRefused(
-        request_info=params.response.request_info,
-        redirect_status=params.response.status,
-    )
-
-
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-
-
-def _refusing_redirects() -> aiohttp.TraceConfig:
-    """Return a trace that raises :class:`UpstreamRedirectRefused` instead of following a redirect.
-
-    A session-wide refusal, so it holds for every request made through the
-    session, including those an adapter sends through the session itself
-    rather than through :class:`AsyncHTTPClient`.
-    """
-    trace = aiohttp.TraceConfig()
-    trace.on_request_redirect.append(_refuse_redirect)
-    return trace
 
 
 def _wrap_no_redirect_session(session: aiohttp.ClientSession) -> aiohttp.ClientSession:
     """Refuse upstream redirects on *session* without per-request ``TraceConfig`` overhead.
 
-    Enforces the exact redirect refusal contract of :func:`_refusing_redirects`
-    across every request sent through *session* (including adapters calling
+    Raises :class:`UpstreamRedirectRefused` before a redirect is followed, for
+    every request sent through *session* (including adapters calling
     ``session.post`` directly), while keeping a plain ``ClientSession`` instance
     and avoiding per-request ``Trace`` / ``aiosignal`` dispatch across all 8
     aiohttp lifecycle signals.
