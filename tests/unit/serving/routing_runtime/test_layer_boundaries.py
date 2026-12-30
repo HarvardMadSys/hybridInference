@@ -490,6 +490,7 @@ def test_routing_imports_load_no_upper_serving_layers_or_config_listeners_in_cle
         "routing",
         "routing.config",
         "routing.endpoint_health",
+        "routing.feedback",
         "routing.prefill_load",
         "routing.routers",
         "routing.nimbus",
@@ -533,3 +534,19 @@ if app_config is not None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_routing_feedback_module_imports_zero_serving_or_http_modules() -> None:
+    """``routing.feedback`` must stay pure domain code with zero ``serving`` imports."""
+    feedback_path = ROUTING_DIR / "feedback.py"
+    assert feedback_path.is_file(), "expected apps/backend/routing/feedback.py"
+    violations = [
+        f"routing/feedback.py:{lineno} imports {target!r}"
+        for lineno, target in _import_targets(feedback_path)
+        if target == "serving"
+        or target.startswith("serving.")
+        or target.split(".", 1)[0] in FORBIDDEN_HTTP_PACKAGES
+    ]
+    assert not violations, (
+        "routing/feedback.py must not import serving or HTTP modules:\n" + "\n".join(violations)
+    )
