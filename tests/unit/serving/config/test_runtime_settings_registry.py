@@ -1,0 +1,17 @@
+"""Registry-shape tests for runtime settings."""
+
+from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY
+
+
+def test_per_role_daily_quota_entries_are_well_formed():
+    for role, expected_default in (
+        ("free", 100.00),
+        ("pro", 100.00),
+        ("internal", 1000.00),
+        ("admin", 1000.00),
+    ):
+        entry = RUNTIME_SETTINGS_REGISTRY[f"user_daily_quota_{role}"]
+        assert entry["type"] == "float"
+        assert entry["default"] == expected_default
+        assert entry["min"] == 0.0
+        assert entry.get("description")

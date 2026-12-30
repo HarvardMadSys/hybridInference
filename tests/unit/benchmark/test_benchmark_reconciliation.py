@@ -18,7 +18,6 @@ import pytest
 
 from benchmark.common.cluster import EngineInfo
 from benchmark.common.config import preset_run_spec, validate_run_spec
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.reconcile import UsageContract, reconcile_trial
 from benchmark.common.report import (
     build_manifest,
@@ -26,6 +25,7 @@ from benchmark.common.report import (
     build_throughput_trial_record,
     write_run_bundle,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -179,7 +179,7 @@ def _fake_engine_info() -> EngineInfo:
 @pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
 def test_go_engine_mock_per_attempt_events_and_non_destructive_cursor(tmp_path: Path) -> None:
     """Mock tracks every upstream attempt independently and exposes non-destructive cursor reads."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=0, frames=2) as mock_url:
         _http_json(f"{mock_url}/__mock__/reset", method="POST")
 
@@ -227,7 +227,7 @@ def test_go_engine_mock_per_attempt_events_and_non_destructive_cursor(tmp_path: 
 @pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
 def test_go_engine_load_unified_id_headers_records_and_cross_t0_window(tmp_path: Path) -> None:
     """Go load sends X-Request-ID/User-Agent, writes per-request records, and tracks cross-T0."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     records_file = tmp_path / "records.json"
     mock_events_file = tmp_path / "mock-events.json"
 
@@ -321,7 +321,7 @@ def test_go_engine_load_unified_id_headers_records_and_cross_t0_window(tmp_path:
             self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderCapture)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         subprocess.check_output(
             [
@@ -607,21 +607,7 @@ def test_reconcile_catches_duplicates_tail_frame_drops_leaks_and_id_mismatch() -
     )
     assert no_done["accounted"] is False and no_done["issues"]["missing_stream_done"] == 1
 
-    # 2. Duplicate or stray log row + server request_id mismatch.
-    stray = reconcile_trial(
-        requests=[req_ok],
-        logs=[log_ok, {**log_ok, "request_id": "srv-stray", "client": "someone-else"}],
-        samples=samples_ok,
-        owners=owners,
-        before_counters={},
-        after_counters=after_ok,
-        contract=contract,
-        upstream=upstream_ok,
-        drain_state=_clean_drain_state(),
-    )
-    assert stray["accounted"] is False
-    assert stray["issues"]["unexpected"] == 1
-
+    # 2. Duplicate log row + server request_id mismatch.
     dup = reconcile_trial(
         requests=[req_ok],
         logs=[log_ok, {**log_ok, "request_id": "srv-wrong"}],
@@ -941,6 +927,32 @@ def test_strict_vs_legacy_verdict_counterexamples_and_negative_ttft(tmp_path: Pa
     assert rec_gap["verdict"]["target_pass"] is False
     assert any("target_avg_active" in r for r in rec_gap["verdict"]["reasons"])
     assert any("target_delivered_fps" in r for r in rec_gap["verdict"]["reasons"])
+
+    # 2. Exact 0.1% error rate (5 / 5000) does NOT satisfy strict `< 0.1%`.
+    exact_err_load = {
+        **slot_gap_load,
+        "concurrency": 1024,
+        "avg_active_streams": 1005.0,
+        "delivered_frames_per_sec": 40_200.0,
+        "error_count": 5,
+        "window_error_count": 5,
+        "error_rate": 5 / 5000,
+        "window_error_rate": 5 / 5000,
+    }
+    rec_err = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=exact_err_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss={"avg_mb": 200.0, "peak_mb": 210.0, "end_mb": 205.0, "steady_sample_count": 10},
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+    )
+    assert rec_err["verdict"]["delivery_pass"] is False
+    assert rec_err["verdict"]["target_pass"] is False
 
     # 3. Actual measured duration insufficient (3595s < 3600s) fails strict target_pass.
     short_dur = {
@@ -1559,7 +1571,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     async def _run_tp_entrypoint(
         *,
         post_tel: dict[str, Any],
-        probe_samples: dict[str, Any] | None,
+        probe_samples: dict[str, Any],
         mock_events: list[dict[str, Any]],
         request_probe: str = "detail",
     ) -> dict[str, Any]:
@@ -1585,8 +1597,6 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
                     return good_win_tel
                 return post_tel
             if url.endswith("/__bench__/samples"):
-                if probe_samples is None:
-                    raise TimeoutError("samples")
                 return {
                     **probe_samples,
                     "timeline": [],
@@ -1727,14 +1737,6 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     assert tp_missing_tel["accounted"] is None
     assert "missing_upstream_http_acquired" in tp_missing_tel["audit"]["missing_evidence"]
 
-    # Throughput entrypoint: a failure while draining leaves no evidence to account with.
-    tp_drain_error = asyncio.run(
-        _run_tp_entrypoint(post_tel=good_post_tel, probe_samples=None, mock_events=[tp_attempt_ok])
-    )
-    assert "drain_error" in tp_drain_error
-    assert tp_drain_error["accounted"] is False
-    assert tp_drain_error["complete"] is False
-
 
 @pytest.mark.unit
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
@@ -1744,7 +1746,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
     """Findings 4, 5, 8, 9 + SSE coalesced/split marker reassembly against live HTTP servers."""
     from benchmark.throughput.run import load_stats
 
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
 
     # 1. Finding 4 & 9: 4-frame x 25ms short streaming separates FirstContent TTFT from E2E & emits Go meta.
     with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=25, frames=4) as mock_url:
@@ -1846,7 +1848,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                 self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _CustomHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         # 2a. Coalesced + split marker SSE reassembly succeeds on BOTH load and requests!
@@ -2316,6 +2318,10 @@ def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Findings 6, 7 and incremental d278c84c7 edges A-D (midnight/month boundary, swapped user/project, timeout-200, mock total_requests, empty ledgers, explicit empty events)."""
+    import asyncio
+    from argparse import Namespace
+
+    from benchmark.throughput import run as throughput_run
 
     contract = UsageContract.standard_synthetic(frames=0, price_per_million="1")
     owners = [("alice", 8, "proj-a"), ("bob", 9, "proj-b")]
@@ -2638,12 +2644,271 @@ def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
     )
     assert empty_ledger_zero["accounted"] is True
 
+    # --- Incremental Edge D: Real Go mock /__mock__/drain emits explicit `"events": []` on 0 attempts ---
+    if shutil.which("go") is not None:
+        binary = go_engine()
+        with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=5, frames=2) as mock_url:
+            drained_zero = _http_json(f"{mock_url}/__mock__/drain")
+            assert "events" in drained_zero and drained_zero["events"] == []
+            assert "dropped_events" in drained_zero and drained_zero["dropped_events"] == 0
+            assert drained_zero["total_requests"] == 0
+
+            # Also verify an unlabeled request increments total_requests without adding a bench_id event!
+            _http_json(
+                f"{mock_url}/v1/chat/completions",
+                method="POST",
+                body={
+                    "model": "bench-upstream",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "unlabeled request"}],
+                },
+            )
+            drained_unlabeled = _http_json(f"{mock_url}/__mock__/drain")
+            assert drained_unlabeled["total_requests"] == 1
+            assert drained_unlabeled["events"] == []
+
+    # --- Finding 7 + Edge D through real throughput_run.trial: unlabeled extra DB row & explicit empty events ---
+    class _FakeProc:
+        def __init__(self, stdout_file: Any, payload: list[dict[str, Any]]) -> None:
+            self.returncode: int | None = None
+            stdout_file.write(json.dumps(payload).encode("utf-8"))
+            stdout_file.flush()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeRss:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {"steady_rss_mb": 100.0}
+
+        def timeline(self) -> list[Any]:
+            return []
+
+    seen_sql: list[str] = []
+
+    class _FakeDbExtraRow:
+        def __init__(self, extra_rows: list[dict[str, Any]]) -> None:
+            self._rows = extra_rows
+
+        async def fetchval(self, sql: str, *_a: Any) -> int:
+            return 0
+
+        async def fetch(self, sql: str, *_a: Any) -> list[dict[str, Any]]:
+            if "FROM api_logs" in sql:
+                seen_sql.append(sql)
+                return self._rows
+            return []
+
+    async def _run_tp_edge(
+        *,
+        rows: list[dict[str, Any]],
+        db_logs: list[dict[str, Any]],
+        drained_resp: dict[str, Any],
+        probe_samples: dict[str, Any],
+        after_ctrs: dict[Any, tuple[int, int]],
+    ) -> dict[str, Any]:
+        async def _fake_exec(*_cmd: str, **kw: Any) -> _FakeProc:
+            return _FakeProc(kw["stdout"], rows)
+
+        async def _fake_get(url: str, method: str = "GET") -> dict[str, Any]:
+            if url.endswith("/__bench__/begin"):
+                return {"mode": "local"}
+            if url.endswith("/__bench__/progress"):
+                return {
+                    "reserved": 0,
+                    "scheduled": len(rows),
+                    "logs": {"finished": True},
+                    "ledgers": [{"confirmed": True, "finished": True}],
+                }
+            if url.endswith("/__bench__/telemetry"):
+                return {
+                    "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0},
+                    "upstream_http": {"acquired": 0},
+                    "db_pools": {"request_pool": {"in_use": 0}},
+                }
+            if url.endswith("/__bench__/samples"):
+                return {**probe_samples, "timeline": [], "us": {}}
+            if url.endswith("/__mock__/drain"):
+                return drained_resp
+            return {}
+
+        called = {"n": 0}
+
+        async def _fake_counters(_db: Any, *, bucketed: bool = True) -> dict[Any, tuple[int, int]]:
+            called["n"] += 1
+            return {} if called["n"] == 1 else after_ctrs
+
+        async def _fake_snapshot(_mon: Any, _db: str) -> dict[str, int]:
+            return {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0}
+
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float, result: Any = None) -> Any:
+            await orig_sleep(0)
+            return result
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr(throughput_run, "get", _fake_get)
+        monkeypatch.setattr(throughput_run, "snapshot", _fake_snapshot)
+        monkeypatch.setattr(throughput_run, "snapshot_counters", _fake_counters)
+        monkeypatch.setattr(
+            throughput_run,
+            "db_stats",
+            lambda *_a: {"xact_commit": 1, "tup_inserted": 1, "tup_updated": 1, "wal": 0},
+        )
+        monkeypatch.setattr(throughput_run.base, "_RssPoller", _FakeRss)
+        monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
+
+        args = Namespace(
+            frames=0,
+            frame_interval_ms=0.0,
+            size=64,
+            store_full_content=False,
+            price_per_million="1",
+            request_probe="detail",
+            slo_ms=200.0,
+            mode="local",
+            db="bench_test",
+            analytics=0,
+            limit=100,
+            keys=tmp_path / "keys.txt",
+            pid=1234,
+            block=None,
+            load_cpu="",
+            shared_cpus=False,
+            output=tmp_path,
+        )
+        fake_db = _FakeDbExtraRow(db_logs)
+        return await throughput_run.trial(
+            args,
+            Path("/bin/true"),
+            "http://127.0.0.1:9998",
+            1.0,
+            1.0,
+            "tp",
+            gw="http://127.0.0.1:9999",
+            db=fake_db,
+            mon=fake_db,
+            owners=owners,
+        )
+
+    # Edge D in throughput_run.trial: explicit `"events": []` for confirmed pre-upstream 503 passes!
+    tp_pre_refusal = asyncio.run(
+        _run_tp_edge(
+            rows=[
+                {
+                    "ID": "tp-0",
+                    "Account": 0,
+                    "Result": "service is busy",
+                    "Status": 503,
+                    "Plan": 0,
+                    "Dispatch": 5,
+                    "Sent": 10,
+                    "End": 100,
+                    "Finish": 100,
+                    "Active": 1,
+                }
+            ],
+            db_logs=[],
+            drained_resp={
+                "active_streams": 0,
+                "total_requests": 0,
+                "dropped_timings": 0,
+                "dropped_events": 0,
+                "timings_us": {},
+                "events": [],
+            },
+            probe_samples={
+                "detail_enabled": True,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+                "busy": ["tp-0"],
+                "cancelled": {},
+            },
+            after_ctrs={},
+        )
+    )
+    assert tp_pre_refusal["accounted"] is True
+
+    # Finding 7 in throughput_run.trial: SQL has NO LIKE filter, and an unlabeled stray api_logs row fails as unexpected!
+    assert seen_sql and "LIKE" not in seen_sql[-1]
+    tp_stray = asyncio.run(
+        _run_tp_edge(
+            rows=[
+                {
+                    "ID": "tp-0",
+                    "Account": 0,
+                    "Result": "service is busy",
+                    "Status": 503,
+                    "Plan": 0,
+                    "Dispatch": 5,
+                    "Sent": 10,
+                    "End": 100,
+                    "Finish": 100,
+                    "Active": 1,
+                }
+            ],
+            db_logs=[
+                {
+                    "request_id": "srv-stray",
+                    "user_id": "alice",
+                    "kid": "8",
+                    "project_id": "proj-a",
+                    "client": None,
+                    "status_code": 200,
+                    "amount": 17,
+                    "prompt_tokens": 16,
+                    "completion_tokens": 1,
+                    "estimated": False,
+                    "has_content": False,
+                    "spend_charged_days": None,
+                    "logged_day": "2026-12-25",
+                }
+            ],
+            drained_resp={
+                "active_streams": 0,
+                "total_requests": 0,
+                "dropped_timings": 0,
+                "dropped_events": 0,
+                "timings_us": {},
+                "events": [],
+            },
+            probe_samples={
+                "detail_enabled": True,
+                "charges": {},
+                "writes": {},
+                "request_id_map": {},
+                "busy": ["tp-0"],
+                "cancelled": {},
+            },
+            after_ctrs={},
+        )
+    )
+    assert tp_stray["accounted"] is False
+    assert tp_stray["audit"]["issues"]["unexpected"] == 1
+
 
 @pytest.mark.unit
 def test_strict_verdict_boundaries_raw_event_separation_and_warmup_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Findings 10, 11, 12: strict target verdict boundaries, compact manifest/report, and auditable warmup/drain."""
+    import asyncio
+    from argparse import Namespace
+
+    from benchmark.streaming import run as streaming_run
+    from benchmark.throughput import run as throughput_run
 
     zero_integrity = {
         "missing_frames": 0,
@@ -2816,6 +3081,220 @@ def test_strict_verdict_boundaries_raw_event_separation_and_warmup_drain(
     assert bundle_uncal["verdict"]["target_pass"] is False
     assert "target_requires_direct_calibration" in bundle_uncal["verdict"]["reasons"]
 
+    # Finding 11: Raw events stripped from load_stats["mock"] and manifest["calibration"].
+    from benchmark.throughput.run import load_stats
+
+    big_events = [
+        {
+            "bench_id": f"e-{i}",
+            "attempt_seq": 1,
+            "endpoint_alias": "primary",
+            "status": 200,
+            "outcome": "ok",
+            "first_content_us": 5000,
+            "end_us": 5000,
+        }
+        for i in range(50)
+    ]
+    rows_50 = [
+        {
+            "ID": f"e-{i}",
+            "Account": 0,
+            "Plan": i * 1000,
+            "Dispatch": i * 1000 + 10,
+            "Sent": i * 1000 + 20,
+            "FirstContent": i * 1000 + 6000,
+            "End": i * 1000 + 6000,
+            "Finish": i * 1000 + 6000,
+            "Status": 200,
+            "Result": "ok",
+            "Active": 1,
+        }
+        for i in range(50)
+    ]
+    ls = load_stats(
+        rows_50,
+        {
+            "timings_us": {f"e-{i}": 5000 for i in range(50)},
+            "events": big_events,
+            "total_requests": 50,
+        },
+        1,
+        500,
+        meta={"measured_window_sec": 1.0},
+    )
+    assert "events" not in ls["mock"] and "timings_us" not in ls["mock"]
+    assert ls["mock"]["events_count"] == 50
+
+    # Defensively sanitized even if raw events are passed directly into build_manifest.
+    manifest_san = build_manifest(
+        spec=spec_acc,
+        allocation=alloc,
+        engine=_fake_engine_info(),
+        database={"mode": "private-tmpfs"},
+        calibration={
+            "ok": 50,
+            "scheduled": 50,
+            "mock": {"events": big_events, "total_requests": 50},
+        },
+    )
+    assert "events" not in manifest_san["calibration"]["mock"]
+    assert manifest_san["calibration"]["mock"]["events_count"] == 50
+
+    # Finding 12a: streaming _wait_idle does NOT return idle when logs.finished=False or reserved>0 even if qsize=0;
+    # _require_idle_or_record writes auditable warmup_drain_failure.json on timeout!
+    def _fake_http_busy(url: str, **_kw: Any) -> dict[str, Any]:
+        if url.endswith("/__mock__/stats"):
+            return {"active_streams": 0}
+        if url.endswith("/__bench__/progress"):
+            return {"reserved": 2, "logs": {"finished": False}, "ledgers": [{"finished": False}]}
+        return {
+            "log_queue": {"qsize": 0},
+            "db_pools": {"request_pool": {"in_use": 0}},
+            "upstream_http": {"acquired": 0},
+        }
+
+    monkeypatch.setattr(streaming_run.harness, "_http_json", _fake_http_busy)
+    warm_fail_dir = tmp_path / "warm_fail"
+    with pytest.raises(RuntimeError, match="warmup failed to reach idle state"):
+        streaming_run._require_idle_or_record(
+            "http://127.0.0.1:9998",
+            "http://127.0.0.1:9999",
+            stage="warmup",
+            output_dir=warm_fail_dir,
+            timeout_sec=0.15,
+        )
+    fail_json = json.loads(
+        (warm_fail_dir / "warmup_drain_failure.json").read_text(encoding="utf-8")
+    )
+    assert fail_json["idle"] is False and fail_json["timed_out"] is True
+    assert fail_json["last_progress"]["reserved"] == 2
+
+    # Finding 12b + 11b: throughput_run.trial writes standalone mock_events file AND preserves partial report on drain error!
+    class _FakeProcOk:
+        def __init__(self, stdout_file: Any) -> None:
+            self.returncode: int | None = None
+            stdout_file.write(json.dumps(rows_50[:1]).encode("utf-8"))
+            stdout_file.flush()
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeDbMinimal:
+        async def fetchval(self, _sql: str, *_a: Any) -> int:
+            return 0
+
+        async def fetch(self, _sql: str, *_a: Any) -> list[Any]:
+            return []
+
+    class _FakeRssMinimal:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self, **_kw: Any) -> dict[str, Any]:
+            return {"steady_rss_mb": 100.0}
+
+        def timeline(self) -> list[Any]:
+            return []
+
+    async def _run_tp_drain_fail() -> dict[str, Any]:
+        async def _fake_exec(*_cmd: str, **kw: Any) -> _FakeProcOk:
+            return _FakeProcOk(kw["stdout"])
+
+        async def _fake_get_fail(url: str, method: str = "GET") -> dict[str, Any]:
+            if url.endswith("/__bench__/begin"):
+                return {"mode": "local"}
+            if url.endswith("/__bench__/progress"):
+                raise OSError("gateway probe connection reset during drain")
+            if url.endswith("/__bench__/telemetry"):
+                return {"log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 0}}
+            if url.endswith("/__mock__/drain"):
+                return {
+                    "active_streams": 0,
+                    "total_requests": 1,
+                    "dropped_timings": 0,
+                    "dropped_events": 0,
+                    "timings_us": {"e-0": 5000},
+                    "events": big_events[:1],
+                }
+            return {}
+
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_s: float, result: Any = None) -> Any:
+            await orig_sleep(0)
+            return result
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr(throughput_run, "get", _fake_get_fail)
+        monkeypatch.setattr(
+            throughput_run,
+            "snapshot",
+            lambda *_a: asyncio.sleep(
+                0, result={"xact_commit": 0, "tup_inserted": 0, "tup_updated": 0, "wal": 0}
+            ),
+        )
+        monkeypatch.setattr(
+            throughput_run, "snapshot_counters", lambda *_a, **_kw: asyncio.sleep(0, result={})
+        )
+        monkeypatch.setattr(
+            throughput_run,
+            "db_stats",
+            lambda *_a: {"xact_commit": 0, "tup_inserted": 0, "tup_updated": 0, "wal": 0},
+        )
+        monkeypatch.setattr(throughput_run.base, "_RssPoller", _FakeRssMinimal)
+        monkeypatch.setattr(throughput_run.asyncio, "sleep", _fast_sleep)
+
+        tp_out = tmp_path / "tp_drain_fail"
+        tp_out.mkdir()
+        args = Namespace(
+            frames=0,
+            frame_interval_ms=0.0,
+            size=64,
+            store_full_content=False,
+            price_per_million="1",
+            request_probe="detail",
+            slo_ms=200.0,
+            mode="local",
+            db="bench_test",
+            analytics=0,
+            limit=100,
+            keys=tmp_path / "keys.txt",
+            pid=1234,
+            block=None,
+            load_cpu="",
+            shared_cpus=False,
+            output=tp_out,
+        )
+        res = await throughput_run.trial(
+            args,
+            Path("/bin/true"),
+            "http://127.0.0.1:9998",
+            1.0,
+            1.0,
+            "run_fail",
+            gw="http://127.0.0.1:9999",
+            db=_FakeDbMinimal(),
+            mon=_FakeDbMinimal(),
+            owners=[("alice", 8, "p")],
+        )
+        assert (tp_out / "run_fail.json").is_file()
+        assert (tp_out / "run_fail_mock_events.json").is_file()
+        return res
+
+    drain_fail_res = asyncio.run(_run_tp_drain_fail())
+    assert "drain_error" in drain_fail_res
+    assert drain_fail_res["accounted"] is False and drain_fail_res["complete"] is False
+    assert "events" not in drain_fail_res["load"]["mock"]
+    assert drain_fail_res["evidence"]["mock_events_file"] == "run_fail_mock_events.json"
+
 
 @pytest.mark.unit
 def test_probe_install_records_full_ledger_charge_attribution(
@@ -2912,6 +3391,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
 
     from benchmark.common import probe
     from benchmark.common.reconcile import estimate_cancelled_usage
+    from benchmark.streaming.run import _evaluate_trial as legacy_stream_eval
     from benchmark.throughput.run import load_stats
     from serving import spend_ledger
     from serving.servers import auth
@@ -3309,7 +3789,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
 
     # --- Item 5: Early [DONE] followed by frame+usage AND wrong prompt_tokens (17/4 vs 16/4) fail Go engine ---
     if shutil.which("go") is not None:
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         srv_mode = {"kind": "early_done"}
 
         class _ProtoFaultHandler(BaseHTTPRequestHandler):
@@ -3346,7 +3826,9 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
                     self.wfile.flush()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProtoFaultHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         base_url = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
             ld_early = json.loads(
@@ -3536,6 +4018,59 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
     assert ambig_res["accounted"] is None
     assert "ambiguous_charge_day_boundary" in ambig_res["missing_evidence"]
 
+    # --- Item 7: legacy_pass matches original streaming/run.py::_evaluate_trial exactly ---
+    # 7a. All multi-attempt with ttft_cnt=0: legacy _evaluate_trial fails -> unified legacy_pass MUST also be False!
+    all_multi_load = {
+        **good_stream,
+        "multi_attempt_count": 5000,
+        "added_ttft_ms": {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0},
+    }
+    legacy_reasons, _ = legacy_stream_eval(
+        all_multi_load, _stream_telemetry(wall_sec=3600.0), 50.0, 0.001, 0.98, 0.98
+    )
+    assert len(legacy_reasons) > 0
+    rec_all_multi = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=all_multi_load,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 0, 0],
+    )
+    assert rec_all_multi["verdict"]["legacy_pass"] is False
+    assert rec_all_multi["verdict"]["target_pass"] is False
+
+    # 7b. Post-drain log failure (window clean, post_drain failed=1): legacy_pass stays True, strict accounted/target_pass FAIL!
+    legacy_win_reasons, _ = legacy_stream_eval(
+        good_stream, _stream_telemetry(wall_sec=3600.0), 50.0, 0.001, 0.98, 0.98
+    )
+    assert legacy_win_reasons == []
+    rec_post_fail = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry=_stream_telemetry(wall_sec=3600.0),
+        post_drain_telemetry={
+            "log_queue": {"qsize": 0, "dropped_window": 0, "failed_window": 1},
+        },
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0],
+    )
+    assert rec_post_fail["verdict"]["legacy_pass"] is True
+    assert rec_post_fail["verdict"]["delivery_pass"] is True
+    assert rec_post_fail["verdict"]["accounted"] is False
+    assert rec_post_fail["verdict"]["target_pass"] is False
+
     # --- Incremental convergence regressions (estimated cancel prefix frames, cumulative log drops, fallback secondary port) ---
     # 1. Estimated cancellation with chars=8 (1 frame) MUST FAIL when Mock only recorded frames_sent=0, first_content_us=-1 (frame-0 write fail)
     #    and chars=16 (2 frames) MUST FAIL when Mock only sent 1 frame, while frames_sent=2 passes!
@@ -3641,6 +4176,112 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
         ],
     )
     assert res_cancel2_ok["accounted"] is True and not res_cancel2_ok["issues"]
+
+    # 2. P2: Cumulative dropped_window / failed_window snapshots from same reset baseline use max (not sum!).
+    rec_drop_once = build_streaming_trial_record(
+        trial_id="c1024-r1",
+        repeat_index=1,
+        load=good_stream,
+        telemetry={
+            **_stream_telemetry(wall_sec=3600.0),
+            "log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0},
+        },
+        post_drain_telemetry={
+            "log_queue": {"qsize": 0, "dropped_window": 1, "failed_window": 0},
+        },
+        rss=rss_ok,
+        warmup_idle_rss_mb=100.0,
+        check_mode="acceptance",
+        configured_window_s=3600.0,
+        audit=clean_audit,
+        request_probe="detail",
+        queue_depth_samples=[0, 1, 0],
+    )
+    assert "log_drops=1" in rec_drop_once["verdict"]["reasons"]
+    assert "log_drops=2" not in rec_drop_once["verdict"]["reasons"]
+
+    # 3. Mock secondary loopback listener gives bench-fallback two distinct endpoint_ids and shares counters/events.
+    if shutil.which("go") is not None:
+        from serving.servers.registry import _make_provider_id
+
+        binary = go_engine()
+        p_addr = tmp_path / "m_pri.addr"
+        s_addr = tmp_path / "m_sec.addr"
+        m_proc = subprocess.Popen(
+            [
+                str(binary),
+                "mock",
+                "--addr",
+                "127.0.0.1:0",
+                "--addr-file",
+                str(p_addr),
+                "--secondary-addr",
+                "127.0.0.1:0",
+                "--secondary-addr-file",
+                str(s_addr),
+                "--ttft-ms",
+                "5",
+                "--frame-interval-ms",
+                "5",
+                "--frames",
+                "2",
+                "--expected-model",
+                "bench-upstream",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while (
+                not p_addr.exists()
+                or not p_addr.read_text(encoding="utf-8").strip()
+                or not s_addr.exists()
+                or not s_addr.read_text(encoding="utf-8").strip()
+            ):
+                assert m_proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            pri_url = f"http://{p_addr.read_text(encoding='utf-8').strip()}"
+            sec_url = f"http://{s_addr.read_text(encoding='utf-8').strip()}"
+            assert pri_url != sec_url
+            assert _make_provider_id(
+                "bench-fallback", "openai_compat", pri_url
+            ) != _make_provider_id("bench-fallback", "openai_compat", sec_url)
+            # Hit primary with fault-fallback-0 (503) then secondary (200) -> 2 attempts in shared mock events!
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                _http_json(
+                    f"{pri_url}/v1/chat/completions",
+                    method="POST",
+                    body={
+                        "model": "bench-primary",
+                        "stream": False,
+                        "messages": [
+                            {"role": "user", "content": "[bench_id:fault-fallback-0] test"}
+                        ],
+                    },
+                )
+            assert exc_info.value.code == 503
+            sec_resp = _http_json(
+                f"{sec_url}/v1/chat/completions",
+                method="POST",
+                body={
+                    "model": "bench-secondary",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "[bench_id:fault-fallback-0] test"}],
+                },
+            )
+            assert sec_resp["choices"][0]["message"]["content"] == "[000000]"
+            drained_fb = _http_json(f"{pri_url}/__mock__/drain")
+            assert drained_fb["total_requests"] == 2
+            assert [
+                (e["endpoint_alias"], e["status"], e["attempt_seq"]) for e in drained_fb["events"]
+            ] == [
+                ("primary", 503, 1),
+                ("secondary", 200, 2),
+            ]
+        finally:
+            m_proc.terminate()
+            m_proc.wait(timeout=5)
 
 
 @pytest.mark.unit
@@ -3908,7 +4549,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
 
     # 3. Go runLoad pollMockOnce treats dropped_events as a cumulative high-water mark.
     if shutil.which("go"):
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         events_polls = 0
         lock = threading.Lock()
         recorded: list[dict[str, Any]] = []
@@ -4007,7 +4648,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
                 self.end_headers()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}"

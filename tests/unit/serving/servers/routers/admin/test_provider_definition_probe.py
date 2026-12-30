@@ -74,7 +74,7 @@ async def upstream(monkeypatch) -> AsyncIterator[Upstream]:
     app = web.Application()
     app.router.add_post("/v1/chat/completions", fake._chat)
     app.router.add_route("*", "/internal/chat/completions", fake._elsewhere)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -429,9 +429,10 @@ async def test_a_base_url_that_already_names_the_endpoint_is_refused(upstream):
 _QUERY_OR_FRAGMENT = "base_url must not include a query or fragment"
 
 
-async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream):
+@pytest.mark.parametrize("suffix", ["?", "#"])
+async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream, suffix):
     """``/v1?`` would post to ``/v1?/chat/completions``: ``/v1``, with the path as its query."""
-    refused = await _refused(upstream, default_base_url=upstream.base_url + "?")
+    refused = await _refused(upstream, default_base_url=upstream.base_url + suffix)
 
     assert (refused.status_code, refused.detail) == (422, _QUERY_OR_FRAGMENT)
     assert upstream.requests == []

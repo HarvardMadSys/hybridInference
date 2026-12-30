@@ -674,6 +674,11 @@ def test_the_flush_interval_must_be_positive(monkeypatch, capsys):
     assert "positive" in capsys.readouterr().err
 
 
+def test_flushes_are_one_second_apart_and_logged_once_a_minute_by_default(monkeypatch):
+    args = _parse(monkeypatch, OPENINFRA_URL="https://g.example.org")
+    assert (args.flush_interval, args.log_interval) == (1.0, 60.0)
+
+
 def test_a_repeating_failure_is_reported_once_per_interval(monkeypatch, capsys):
     clock = iter([0.0, 1.0, 2.0, 61.0])
     monkeypatch.setattr(reporter.time, "monotonic", lambda: next(clock))
@@ -1451,7 +1456,9 @@ def truncating_server():
             pass
 
     server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"
     finally:

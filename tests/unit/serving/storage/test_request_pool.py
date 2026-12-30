@@ -294,6 +294,19 @@ async def test_request_path_lookups_use_the_request_pool(name):
     assert (request.acquired, general.acquired) == (1, 0)
 
 
+async def test_a_request_path_lookup_does_not_wait_behind_the_general_pool():
+    """Every general connection held by slow work: a request is still served."""
+    general, request = _Pool("general", size=1), _Pool("request")
+    store = PostgresOperationalStore(general, request_pool=request)
+    args, kwargs = _call_args("session_is_live")
+
+    async with general.acquire():
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(store.session_is_live(*args, **kwargs), timeout=1.0)
+
+    assert request.acquired == 1
+
+
 async def test_background_and_fire_and_forget_work_stays_on_the_general_pool():
     general, request = _Pool("general"), _Pool("request")
     store = PostgresOperationalStore(general, request_pool=request)

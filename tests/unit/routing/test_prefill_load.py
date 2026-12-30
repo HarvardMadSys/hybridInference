@@ -1141,6 +1141,33 @@ def test_anchor_rejects_an_edited_middle_with_matching_length_and_tail():
 
 
 @pytest.mark.unit
+def test_anchor_notices_a_replaced_attachment():
+    # Text-only evidence would miss this: the conversation reads identically
+    # while the image that invalidates the prefix has been swapped.
+    def convo(url: str):
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what changed in this screenshot?"},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ],
+            }
+        ]
+
+    original = convo("data:image/png;base64," + "A" * 5_000)
+    replaced = convo("data:image/png;base64," + "B" * 5_000)
+    anchor = prefill_load.prompt_anchor(original)
+
+    assert not prefill_load._anchor_holds(replaced, anchor)
+    # The same attachment resent unchanged still matches, and a later turn extends it.
+    assert prefill_load._anchor_holds(original, anchor)
+    assert prefill_load._anchor_holds(
+        [*original, {"role": "assistant", "content": "the button moved"}], anchor
+    )
+
+
+@pytest.mark.unit
 def test_anchor_holds_across_a_long_appending_conversation():
     # The property that has to survive all this strictness: a normal agentic
     # session keeps its discount turn after turn.
@@ -1236,13 +1263,8 @@ def test_attachment_identity_covers_the_whole_payload():
     original = convo("M" * 5_000)
     tampered = convo("N" * 5_000)  # same length, same first/last 64 chars
 
-    anchor = prefill_load.prompt_anchor(original)
-    assert not prefill_load._anchor_holds(tampered, anchor)
-    # The same attachment resent unchanged still matches, and a later turn extends it.
-    assert prefill_load._anchor_holds(original, anchor)
-    assert prefill_load._anchor_holds(
-        [*original, {"role": "assistant", "content": "a button"}], anchor
-    )
+    assert not prefill_load._anchor_holds(tampered, prefill_load.prompt_anchor(original))
+    assert prefill_load._anchor_holds(original, prefill_load.prompt_anchor(original))
 
 
 @pytest.mark.unit
@@ -1334,24 +1356,14 @@ async def test_router_forgets_hints_when_a_dispatch_fails():
     ("raw", "expected"),
     [
         ("false", False),
-        ("off", False),
-        ("no", False),
-        ("0", False),
-        ("FALSE", False),
-        (" off ", False),
-        ("n", False),
-        ("f", False),
         ("true", True),
-        ("on", True),
-        ("yes", True),
-        ("1", True),
         (None, True),
     ],
 )
 def test_prefill_aware_enabled_flag_parsing(
     monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool
 ) -> None:
-    """Boolean flag parsing handles word forms in both lookup and standalone env loading."""
+    """Both loaders read the flag; test_session_affinity has every word form."""
     lookup_settings = prefill_load.load_prefill_settings_from_lookup(
         {"ROUTING_PREFILL_AWARE_ENABLED": raw}.get
     )

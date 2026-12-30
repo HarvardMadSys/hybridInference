@@ -42,6 +42,23 @@ def test_keypool_constructor_rejects_empty_keys():
         KeyPool(keys=[], provider_label="test")
 
 
+def test_same_user_keeps_same_key_within_ttl(monkeypatch):
+    """Same affinity_key returns the same index for 5 minutes."""
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+
+    # Freeze time at t0
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    k1, _ = pool.acquire("user-A")
+    fake_now[0] += 60  # +60s
+    k2, _ = pool.acquire("user-A")
+    fake_now[0] += 200  # +200s — still within 300s
+    k3, _ = pool.acquire("user-A")
+
+    assert k1 == k2 == k3
+
+
 @pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, status_code):
     """Key-specific / transient failures (and the network sentinel 0) mute for 20s.
@@ -67,6 +84,24 @@ def test_release_transient_error_does_not_mute_sole_key(status_code):
     outcome = pool.release(lease, status_code=status_code)
     assert outcome is ReleaseOutcome.PROPAGATE
     assert pool._keys[0].cooldown_until == 0.0
+
+
+def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch):
+    """Quota/auth/payment failures get free passes on the sole key before muting.
+
+    There's nowhere to rotate to, so a single blip must not cost a mute at all
+    — only a sustained streak past SOLE_KEY_BACKOFF_THRESHOLD starts muting
+    (see test_release_key_specific_error_backs_off_sole_key_exponentially).
+    """
+    pool = KeyPool(keys=["only"], provider_label="test")
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    _, lease = pool.acquire("user-A")
+    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
+        assert pool.release(lease, status_code=403) is ReleaseOutcome.PROPAGATE
+        assert pool._keys[0].cooldown_until == 0.0
+        _, lease = pool.acquire("user-A")
 
 
 def test_release_key_specific_error_backs_off_sole_key_exponentially(monkeypatch):
@@ -225,6 +260,34 @@ def test_affinity_sweep_drops_expired_entries(monkeypatch):
     assert "trigger-sweep" in pool._affinity
 
 
+def test_concurrent_acquires_all_use_the_first_key():
+    """Many threads acquiring as new users all concentrate on k0, no race."""
+    import threading
+
+    NUM_KEYS = 4
+    NUM_USERS = 400
+
+    pool = KeyPool(keys=[f"k{i}" for i in range(NUM_KEYS)], provider_label="test")
+
+    results: list[int] = []
+    lock = threading.Lock()
+
+    def worker(uid: int) -> None:
+        _, lease = pool.acquire(f"user-{uid}")
+        with lock:
+            results.append(lease.key_index)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(NUM_USERS)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # Every acquire landed on the first key.
+    assert len(results) == NUM_USERS
+    assert all(idx == 0 for idx in results)
+
+
 # --- rotate first, mute as a last resort -----------------------------------
 
 
@@ -284,10 +347,7 @@ def _refused(pool: KeyPool, caller: str, status_code: int) -> ReleaseOutcome:
 
 
 @pytest.mark.parametrize("keys", [["k0"], ["k0", "k1"]], ids=["one-key", "two-keys"])
-@pytest.mark.parametrize("status_code", [402, 403])
-def test_refusals_only_one_caller_has_met_mute_the_keys_for_it_alone(
-    monkeypatch, status_code, keys
-):
+def test_refusals_only_one_caller_has_met_mute_the_keys_for_it_alone(monkeypatch, keys):
     """Its requests may be at fault, so everyone else keeps the keys.
 
     The keys may be at fault too, so it leaves them after as many requests as for a
@@ -300,7 +360,7 @@ def test_refusals_only_one_caller_has_met_mute_the_keys_for_it_alone(
 
     while limited.can_serve_role(caller="alice"):
         assert pool.can_serve_role(caller="alice")
-        assert _refused(pool, "alice", status_code) is _refused(limited, "alice", 429)
+        assert _refused(pool, "alice", 403) is _refused(limited, "alice", 429)
     assert not pool.can_serve_role(caller="alice")
     with pytest.raises(KeyPoolExhausted):
         pool.acquire("alice", caller="alice")

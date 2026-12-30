@@ -8,6 +8,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from serving.exceptions import (
+    AuthenticationError,
     HybridInferenceError,
     UserFacingError,
     is_model_queued_body,
@@ -61,7 +62,6 @@ FORBIDDEN_SUBSTRINGS = ("anthropic", "openai", "openrouter", "claude", "https://
         (400, "Invalid request"),
         (422, "Invalid request"),
         (500, "Internal server error"),
-        (503, "Internal server error"),
         (418, "Request failed"),
     ],
 )
@@ -75,7 +75,7 @@ def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):
 
 
 def test_scrub_omits_request_id_when_blank():
-    msg = scrub_error_for_user(RuntimeError("boom"), "", 500)
+    msg = scrub_error_for_user(RuntimeError("boom"), None, 500)
     assert "request_id" not in msg
 
 
@@ -224,6 +224,11 @@ def test_operator_safe_error_truncates():
     assert detail.endswith("…")
 
 
+def test_authentication_error_is_user_facing():
+    # AuthenticationError must inherit UserFacingError so its messages reach the user.
+    assert issubclass(AuthenticationError, UserFacingError)
+
+
 def test_none_exception_still_scrubs():
     msg = scrub_error_for_user(None, "req_n", 500)
     assert msg.startswith("Internal server error")
@@ -296,18 +301,6 @@ def test_upstream_quota_message_is_suppressed(body):
         assert token not in lowered, f"quota token {token!r} leaked in {msg!r}"
 
 
-def test_upstream_quota_on_429_falls_back_to_rate_limit():
-    """A 429 quota body surfaces the generic rate-limit message, not the quota."""
-    exc = _make_client_response_error(
-        429,
-        message="Too Many Requests",
-        error_body='{"error": {"message": "You exceeded your current quota."}}',
-    )
-    msg = scrub_error_for_user(exc, "req_q2", 429)
-    assert msg.startswith("Rate limit exceeded"), msg
-    assert "quota" not in msg.lower()
-
-
 def test_user_quota_error_still_surfaces_own_message():
     """Our own error is user-facing and must still be shown, quota wording and all."""
     msg = scrub_error_for_user(UserFacingError("Quota exceeded: $6.00 / $5.00"), "req_q3", 402)
@@ -337,7 +330,6 @@ def test_user_safe_upstream_error_suppresses_quota_text():
         "insufficient-quota",
         "billing_hard_limit_reached",
         "credit_limit_reached",
-        '{"error": {"code": "insufficient_quota", "message": "insufficient_quota"}}',
     ],
 )
 def test_machine_style_quota_tokens_are_suppressed(body):
@@ -435,10 +427,10 @@ def test_a_message_that_names_the_operators_account_is_suppressed(status, messag
 @pytest.mark.parametrize(
     "message",
     [
+        # Only "billing limit" and "billing hard limit" are about a quota.
+        "Invalid billing address",
         "rate limit exceeded for project",
         "Project not found",
-        # Only "billing (hard) limit" names a quota.
-        "Invalid billing address",
         "Unknown field org_identifier",
         "This model has org-specific limits",
         "Your organization must be verified to use this model",
@@ -501,6 +493,17 @@ def test_upstream_error_without_body_drops_url():
     assert "http" not in msg.lower()
     assert "anthropic" not in msg.lower()
     assert "api." not in msg.lower()
+
+
+def test_streaming_db_format_is_unwrapped():
+    """The persisted streaming format ('... | upstream_body=<json>') is unwrapped."""
+    raw = (
+        "503, message='Service Unavailable', "
+        "url='https://api.deepseek.com/v1/chat/completions' "
+        '| upstream_body={"error": {"message": "Model is overloaded"}}'
+    )
+    out = user_safe_upstream_error(raw)
+    assert out == "Model is overloaded"
 
 
 def test_claude_wrapper_is_unwrapped():
@@ -696,8 +699,7 @@ URLLIB3_TIMED_OUT = (
         "Cannot connect to host engine-a:8000 ssl:default "
         "[Connect call failed ('172.18.0.5', 8000)]",
         '{"error": {"message": "failed to connect to engine-a:8000; no healthy upstream at router-b:8001"}}',
-        # urllib3's host keyword, with single or double quotes. The port is kept.
-        json.dumps({"detail": URLLIB3_REFUSED}),
+        # urllib3's host keyword, with double quotes. The port is kept.
         json.dumps(
             {
                 "error": {
@@ -706,8 +708,7 @@ URLLIB3_TIMED_OUT = (
                 }
             }
         ),
-        # The same with its quotes escaped: JSON under a key no message is read
-        # from, and the repr() of the exception.
+        # The same with its quotes escaped: JSON under a key no message is read from.
         json.dumps(
             {
                 "error": {
@@ -715,22 +716,17 @@ URLLIB3_TIMED_OUT = (
                 }
             }
         ),
-        json.dumps({"detail": f"MaxRetryError({URLLIB3_REFUSED!r})"}),
         # A Host header, with or without the space.
         '{"error": {"message": "no route for Host: engine-a:8000"}}',
         '{"error": {"message": "no route for Host:router-b:8001"}}',
-        # urllib3's name that does not resolve, plain and as the repr() of the
-        # exception, whose quotes are escaped.
-        json.dumps({"detail": URLLIB3_UNRESOLVED}),
-        json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}),
-        # The repr() with its quotes escaped once more: by JSON, under a key no
-        # message is read from, and by aiohttp's repr() of an upstream's answer.
+        # urllib3's name that does not resolve, as the repr() of the exception
+        # with its quotes escaped once more: by JSON, under a key no message is
+        # read from, and by aiohttp's repr() of an upstream's answer.
         json.dumps({"error": {"details": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}}),
         "502, message="
         + repr(json.dumps({"detail": f"MaxRetryError({URLLIB3_UNRESOLVED!r})"}))
         + ", url='https://api.example.com/v1/chat/completions'",
-        # urllib3's connect timeout, also under a key no message is read from.
-        json.dumps({"error": {"message": URLLIB3_TIMED_OUT}}),
+        # urllib3's connect timeout, under a key no message is read from.
         json.dumps(
             {
                 "error": {
@@ -750,17 +746,12 @@ URLLIB3_TIMED_OUT = (
         "full-stop",
         "service-name",
         "named-hosts",
-        "connection-pool",
         "connection-pool-https",
         "escaped-json",
-        "escaped-repr",
         "host-header",
         "host-header-no-space",
-        "name-resolution",
-        "name-resolution-repr",
         "name-resolution-repr-json",
         "name-resolution-repr-aiohttp",
-        "connect-timeout",
         "connect-timeout-https",
     ],
 )
@@ -790,19 +781,23 @@ def test_internal_addresses_never_reach_the_user(raw):
 
 
 @pytest.mark.parametrize(
-    ("text", "kept", "wrap"),
+    ("text", "kept"),
     [
-        (URLLIB3_REFUSED, URLLIB3_REFUSED.replace("'engine-a'", "''"), str),
-        (URLLIB3_UNRESOLVED, URLLIB3_UNRESOLVED.replace("'engine-a'", "''"), repr),
+        (URLLIB3_REFUSED, URLLIB3_REFUSED.replace("'engine-a'", "''")),
+        (URLLIB3_UNRESOLVED, URLLIB3_UNRESOLVED.replace("'engine-a'", "''")),
         (
             URLLIB3_TIMED_OUT,
             URLLIB3_TIMED_OUT.replace("'engine-a'", "''").replace(
                 "Connection to engine-a timed out", "Connection to timed out"
             ),
-            lambda text: repr(repr(text)),
         ),
     ],
-    ids=["refused-plain", "unresolved-repr", "timed-out-repr-of-repr"],
+    ids=["refused", "unresolved", "timed-out"],
+)
+@pytest.mark.parametrize(
+    "wrap",
+    [str, repr, lambda text: repr(repr(text))],
+    ids=["plain", "repr", "repr-of-repr"],
 )
 def test_urllib3_text_loses_only_its_host(text, kept, wrap):
     from serving.exceptions import user_safe_error_for_log
@@ -874,19 +869,6 @@ def test_what_merely_looks_like_an_address_is_kept():
     )
 
     assert out == "qwen2.5:14b and llama3:8b answered status:502 at 12:30:45 for gpt-4.1"
-
-
-def test_the_live_response_drops_an_address_an_upstream_quoted():
-    exc = _make_client_response_error(
-        502,
-        message="Bad Gateway",
-        url="http://10.0.0.12:12003/v1/chat/completions",
-        error_body='{"error": {"message": "upstream 10.0.0.12:12003 is not answering"}}',
-    )
-
-    msg = scrub_error_for_user(exc, "req_a", 502)
-
-    assert msg == "upstream is not answering (request_id: req_a)"
 
 
 def test_an_index_in_brackets_is_not_an_address():

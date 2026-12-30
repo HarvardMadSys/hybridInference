@@ -110,14 +110,20 @@ vi.mock('@/lib/api/admin', () => ({
   listProviderKeys: vi.fn(),
   listProviderRoutes: vi.fn(),
   previewRouteEffortPreset: vi.fn(() => Promise.resolve(null)),
+  listRecentRequests: vi.fn(() =>
+    Promise.resolve({ requests: [], total: 0, limit: 20, offset: 0 }),
+  ),
   listRouteWeights: vi.fn(),
   removeProviderRoute: vi.fn(),
   updateProviderRouteBatch: vi.fn(),
   updateProviderRouteState: vi.fn(),
   listRoutewiseProbeSamples: vi.fn(),
+  listRoutewiseSettings: vi.fn(() => Promise.resolve({ model_id: 'minimax-fast', settings: [] })),
+  resetRoutewiseSetting: vi.fn(),
   runRoutewiseProbe: vi.fn(),
   setOffloadRoute: vi.fn(),
   setRouteWeight: vi.fn(),
+  updateRoutewiseSetting: vi.fn(),
   updateProviderRoute: vi.fn(),
   updateProviderRouteCandidate: vi.fn(),
   updateProviderRouteCapabilities: vi.fn(),
@@ -160,6 +166,7 @@ import {
   previewRouteEffortPreset,
   listRouteWeights,
   listRoutewiseProbeSamples,
+  listRoutewiseSettings,
   removeProviderRoute,
   updateProviderRouteBatch,
   updateProviderRouteState,
@@ -841,6 +848,146 @@ describe('ProviderRoutesTab', () => {
       );
     });
 
+    it('keeps a route change made while an engine edit reads the list again', async () => {
+      showRoutes([fixedRemote], {
+        ...emptyNimbus,
+        model: {
+          ...emptyNimbus.model,
+          active: true,
+          engines: [{ ...externalEngine, disabled: true }],
+        },
+      });
+      vi.mocked(listRouteWeights).mockResolvedValue([]);
+      const answers: ((value: Awaited<ReturnType<typeof listProviderRoutes>>) => void)[] = [];
+      const [engineSwitch] = await screen.findAllByRole('switch');
+      vi.mocked(listProviderRoutes).mockImplementation(
+        () => new Promise((resolve) => answers.push(resolve)),
+      );
+      fireEvent.click(engineSwitch);
+      await waitFor(() => expect(answers).toHaveLength(1));
+
+      const disabled = { ...fixedRemote, disabled: true };
+      vi.mocked(updateProviderRouteState).mockResolvedValue(disabled);
+      fireEvent.click(await screen.findByRole('button', { name: 'Disable' }));
+      expect(await screen.findByRole('button', { name: 'Enable' })).toBeInTheDocument();
+
+      const list = (routes: ProviderRoute[]) => ({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes,
+      });
+      await act(async () => answers[0](list([fixedRemote])));
+      expect(screen.getByRole('button', { name: 'Enable' })).toBeInTheDocument();
+
+      // Read again, so what the engine edit changed still arrives.
+      expect(answers).toHaveLength(2);
+      await act(async () => answers[1](list([{ ...disabled, provider_model_id: 'fresh-model' }])));
+      expect(screen.getByText(/fresh-model/)).toBeInTheDocument();
+    });
+
+    describe('list reads that answer out of order', () => {
+      const weights = (value: number) => [
+        {
+          model_id: fixedRemote.model_id,
+          strategy: 'nimbus',
+          endpoint_id: fixedRemote.endpoint_id,
+          provider: fixedRemote.provider,
+          base_url: fixedRemote.base_url,
+          yaml_weight: 1,
+          override_weight: value,
+          effective_weight: value,
+        },
+      ];
+      const routeList = (model: string, disabled = false) => ({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [{ ...fixedRemote, provider_model_id: model, disabled }],
+      });
+      type Routes = ReturnType<typeof routeList>;
+      type Weights = ReturnType<typeof weights>;
+
+      /** Shows the page, then holds every route list read; each switch click starts one. */
+      async function holdRouteReads() {
+        vi.mocked(listRouteWeights).mockResolvedValue(weights(1));
+        showRoutes([fixedRemote], {
+          ...emptyNimbus,
+          model: {
+            ...emptyNimbus.model,
+            active: true,
+            engines: [{ ...externalEngine, disabled: true }],
+          },
+        });
+        const reads: { answer: (list: Routes) => void; fail: (reason: Error) => void }[] = [];
+        const engineSwitch = await screen.findByRole('switch');
+        vi.mocked(listProviderRoutes).mockImplementation(
+          () => new Promise((answer, fail) => reads.push({ answer, fail })),
+        );
+        const editEngine = async () => {
+          const before = reads.length;
+          await waitFor(() => expect(engineSwitch).toBeEnabled());
+          fireEvent.click(engineSwitch);
+          await waitFor(() => expect(reads).toHaveLength(before + 1));
+        };
+        return { reads, editEngine };
+      }
+
+      it('shows the newest route list when an older one answers last', async () => {
+        const { reads, editEngine } = await holdRouteReads();
+        await editEngine();
+        await editEngine();
+
+        await act(async () => reads[1].answer(routeList('newer-model')));
+        await act(async () => reads[0].answer(routeList('older-model')));
+
+        expect(screen.getByText(/newer-model/)).toBeInTheDocument();
+        expect(screen.queryByText(/older-model/)).not.toBeInTheDocument();
+      });
+
+      it('shows an older route list when the newer read failed', async () => {
+        const { reads, editEngine } = await holdRouteReads();
+        await editEngine();
+        await editEngine();
+
+        await act(async () => reads[1].fail(new Error('gateway down')));
+        await act(async () => reads[0].answer(routeList('older-model')));
+
+        expect(screen.getByText(/older-model/)).toBeInTheDocument();
+      });
+
+      /** Disable a route during an engine edit's read, which is then made again. */
+      async function disableDuringRead(readWeights: () => Promise<Weights>) {
+        const { reads, editEngine } = await holdRouteReads();
+        await editEngine();
+        vi.mocked(updateProviderRouteState).mockResolvedValue({ ...fixedRemote, disabled: true });
+        vi.mocked(listRouteWeights)
+          .mockImplementationOnce(readWeights)
+          .mockResolvedValue(weights(5));
+        fireEvent.click(await screen.findByRole('button', { name: 'Disable' }));
+        await screen.findByRole('button', { name: 'Enable' });
+        await act(async () => reads[0].answer(routeList('test-model')));
+        await waitFor(() => expect(reads).toHaveLength(2));
+        await act(async () => reads[1].answer(routeList('test-model', true)));
+      }
+      const weightInput = () =>
+        screen.getByLabelText(`Runtime weight for ${fixedRemote.endpoint_id}`);
+
+      it('shows the weights read with the routes when the read after Disable fails', async () => {
+        await disableDuringRead(() => Promise.reject(new Error('gateway down')));
+
+        expect(weightInput()).toHaveValue(5);
+      });
+
+      it('keeps the newest weights when the read after Disable answers last', async () => {
+        let answer!: (value: Weights) => void;
+        await disableDuringRead(() => new Promise((resolve) => (answer = resolve)));
+        expect(weightInput()).toHaveValue(5);
+
+        await act(async () => answer(weights(1)));
+
+        expect(weightInput()).toHaveValue(5);
+      });
+    });
+
     it('saves Fixed remote and multi-engine local weights from a single bar', async () => {
       vi.mocked(setRouteWeight)
         .mockResolvedValueOnce({ ...fixedLocal, override_weight: 2, effective_weight: 2 })
@@ -1036,6 +1183,27 @@ describe('ProviderRoutesTab', () => {
       expect(remote.getByRole('button', { name: 'Add provider' })).toBeEnabled();
       expect(remote.queryByText('Candidate')).not.toBeInTheDocument();
       expect(remote.queryByText(fixedRemote.endpoint_id)).not.toBeInTheDocument();
+    });
+
+    it('offers OpenRouter without listing deleted routes or restore actions', async () => {
+      const pin = {
+        ...fixedRemote,
+        route_id: 'saved-pin',
+        endpoint_id: 'edited-endpoint',
+        openrouter_provider: 'deepinfra',
+        source: 'override' as const,
+        disabled: true,
+        removed: true,
+      };
+      const other = { ...fixedRemote, openrouter_provider: 'parasail', removed: true };
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
+      showRoutes([fixedLocal, other, pin]);
+
+      const remote = within(await screen.findByTestId('nimbus-remote-card'));
+      fireEvent.click(remote.getByRole('button', { name: 'Add provider' }));
+      const menu = openOptions(screen.getByLabelText('Provider'));
+      expect(within(menu).getByRole('option', { name: 'OpenRouter' })).toBeInTheDocument();
+      expect(menu).not.toHaveTextContent(/deleted|restore|saved-pin|parasail|deepinfra/i);
     });
 
     it('describes weights only for the Fixed remote route when the single engine has no weight field', async () => {
@@ -1293,6 +1461,21 @@ describe('ProviderRoutesTab', () => {
     });
     await waitFor(() => expect(selector).toBeEnabled());
     expect(setOffloadRoute).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not show RouteWise parameters: they are on Settings → Providers & Routing', async () => {
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [route],
+    });
+
+    render(<ProviderRoutesTab />);
+
+    expect(await screen.findByLabelText('Selected model')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'RouteWise parameters' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Cost budget alpha value')).not.toBeInTheDocument();
+    expect(listRoutewiseSettings).not.toHaveBeenCalled();
   });
 
   describe('opened on the model a link names', () => {
@@ -1638,6 +1821,54 @@ describe('ProviderRoutesTab', () => {
     // Both writes kept the weight positive.
     expect(listProviderRoutes).toHaveBeenCalledTimes(1);
     expect(listModelProviderRoutes).not.toHaveBeenCalled();
+  });
+
+  describe('a list read that a local write overtakes', () => {
+    const fixedRoute = { ...route, strategy: 'fixed' };
+    const weight = (value: number) => ({
+      model_id: route.model_id,
+      strategy: 'fixed',
+      endpoint_id: route.endpoint_id,
+      provider: route.provider,
+      base_url: route.base_url,
+      yaml_weight: 1,
+      override_weight: value,
+      effective_weight: value,
+    });
+    const routeList = (routes: ProviderRoute[]) => ({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes,
+    });
+
+    it('keeps a weight saved while the weights were being read', async () => {
+      vi.mocked(listProviderRoutes).mockResolvedValue(routeList([fixedRoute]));
+      vi.mocked(listRouteWeights).mockResolvedValue([weight(1)]);
+      vi.mocked(updateProviderRouteState).mockResolvedValue(fixedRoute);
+      vi.mocked(setRouteWeight).mockResolvedValue(weight(3));
+      render(<ProviderRoutesTab />);
+      const input = await screen.findByLabelText(`Runtime weight for ${route.endpoint_id}`);
+
+      // Disabling reads the weights again; the answer is slow.
+      let answer!: (value: ReturnType<typeof weight>[]) => void;
+      vi.mocked(listRouteWeights).mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+      await waitFor(() => expect(listRouteWeights).toHaveBeenCalledTimes(2));
+
+      await waitFor(() => expect(input).toBeEnabled());
+      fireEvent.change(input, { target: { value: '3' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+      expect(await screen.findByText('Catalog 1 · Effective 3')).toBeInTheDocument();
+
+      vi.mocked(listRouteWeights).mockResolvedValue([weight(3)]);
+      await act(async () => answer([weight(1)]));
+
+      expect(screen.getByText('Catalog 1 · Effective 3')).toBeInTheDocument();
+    });
   });
 
   it('edits a weight at full precision, so it can be set to its rounded value', async () => {
@@ -2099,6 +2330,43 @@ describe('ProviderRoutesTab', () => {
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(removeProviderRoute).not.toHaveBeenCalled();
+  });
+
+  it('counts the changed fields, writes nothing while typing, and saves once on Save', async () => {
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [route],
+    });
+    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
+      providerKeysResponse(provider),
+    );
+    vi.mocked(updateProviderRoute).mockResolvedValue({
+      ...route,
+      provider_model_id: 'minimax/minimax-m2.5',
+      source: 'override',
+    });
+
+    render(<ProviderRoutesTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByLabelText('Provider model ID'), {
+      target: { value: 'minimax/minimax-m2.5' },
+    });
+    expect(screen.getByText('1 unsaved change')).toBeVisible();
+    expect(updateProviderRoute).not.toHaveBeenCalled();
+
+    // No review over the editor: Save writes the route.
+    saveRouteEdit();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+    await waitFor(() => expect(updateProviderRoute).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(updateProviderRoute).mock.calls[0][2]).toMatchObject({
+      provider_model_id: 'minimax/minimax-m2.5',
+      base_url: route.base_url,
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Edit provider route' })).not.toBeInTheDocument();
+    });
   });
 
   it.each([
@@ -2737,6 +3005,8 @@ describe('ProviderRoutesTab', () => {
 
   it.each([
     ['Context length (tokens)', '128e3'],
+    ['Context length (tokens)', '0'],
+    ['Context length (tokens)', '20000000'],
     ['Max output (tokens)', '1.5'],
   ])('says which field blocks Create when %s is %s', async (label, value) => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
@@ -3507,6 +3777,48 @@ describe('ProviderRoutesTab', () => {
       finish({ ...route, provider_model_id: 'minimax/minimax-m2.5' });
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
       expect(updateProviderRoute).toHaveBeenCalledTimes(1);
+    });
+
+    it('adds a new route once on Add, with the capabilities it declares, and no review', async () => {
+      renderRoutewiseRoute();
+      vi.mocked(createProviderRouteCandidate).mockResolvedValue({
+        ...route,
+        route_id: 'minimax-fast:openrouter-api',
+        route_type: 'on_demand',
+        provider: 'openrouter',
+        upstream_provider: 'openrouter',
+        key_provider: 'openrouter',
+        base_url: 'https://openrouter.ai/api/v1',
+        provider_model_id: 'minimax/minimax-m2.5',
+        endpoint_id: 'minimax-fast:openrouter-api',
+        source: 'runtime',
+      });
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+      fireEvent.change(screen.getByLabelText('Provider model ID'), {
+        target: { value: 'minimax/minimax-m2.5' },
+      });
+      chooseValue(screen.getByLabelText('OpenRouter routing'), 'sort:throughput');
+      expect(createProviderRouteCandidate).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+
+      // Only the form: Add writes the route, with nothing stacked over it.
+      expect(screen.getAllByRole('dialog')).toHaveLength(1);
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(createProviderRouteCandidate).toHaveBeenCalledTimes(1);
+      // The added route declares its own capabilities, started from the first route's.
+      expect(createProviderRouteCandidate).toHaveBeenCalledWith(
+        'minimax-fast',
+        expect.objectContaining({
+          route_type: 'on_demand',
+          upstream_provider: 'openrouter',
+          base_url: 'https://openrouter.ai/api/v1',
+          provider_model_id: 'minimax/minimax-m2.5',
+          openrouter_sort: 'throughput',
+          capabilities: ROUTE_CAPABILITIES,
+        }),
+      );
+      expect(await screen.findByText('Runtime added')).toBeInTheDocument();
     });
 
     it('keeps the create form and its values when a create fails, and creates once on a retry', async () => {
@@ -4419,6 +4731,19 @@ describe('ProviderRoutesTab', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     });
 
+    it('closes only the confirmation on Escape, keeping the edit', async () => {
+      vi.mocked(updateProviderRoute).mockRejectedValueOnce(asked());
+
+      const dialog = await saveNewBaseUrl();
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: prompt })).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole('dialog', { name: /Edit/ })).toBeInTheDocument();
+      expect(screen.getByLabelText('Base URL')).toHaveValue(newHost);
+    });
+
     it('keeps the dialog open with the reason a confirmation was refused', async () => {
       vi.mocked(updateProviderRoute)
         .mockRejectedValueOnce(asked())
@@ -5287,6 +5612,47 @@ describe('ProviderRouteRow memoization and synchronous dialog mounting', () => {
       concurrencyRoutes[0].endpoint_id,
       concurrencyRoutes[0].endpoint_id,
     ]);
+  });
+
+  it('mounts Create model, Add provider, and Edit modal dialogs synchronously on click without an async loading gap', async () => {
+    const pendingKeys = deferred<ListProviderApiKeysResponse>();
+    vi.mocked(listProviderKeys).mockReturnValue(pendingKeys.promise);
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [makeRowRoute(1)],
+    });
+    render(<ProviderRoutesTab />);
+
+    const modelSelector = await screen.findByLabelText('Selected model');
+    const createModelButton = screen.getByRole('button', { name: 'Create model' });
+
+    // Create model mounts its modal backdrop & dialog on the exact click render before any async resolution.
+    fireEvent.click(createModelButton);
+    const createDialog = screen.getByRole('dialog', { name: 'Create model' });
+    expect(createDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Add provider mounts synchronously on click as well.
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+    const addDialog = screen.getByRole('dialog', { name: 'Add provider route' });
+    expect(addDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Edit mounts synchronously on click while provider keys are still in flight.
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const editDialog = screen.getByRole('dialog', { name: 'Edit provider route' });
+    expect(editDialog).toHaveAttribute('aria-modal', 'true');
+    expect(modelSelector).toBeDisabled();
+    expect(guarded()).toBe(true);
+
+    pendingKeys.resolve(providerKeysResponse('featherless'));
+    await waitFor(() => expect(within(editDialog).getByLabelText('API key')).toBeEnabled());
   });
 });
 

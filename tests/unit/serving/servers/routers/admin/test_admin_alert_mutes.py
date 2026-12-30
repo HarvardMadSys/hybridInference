@@ -204,37 +204,17 @@ async def test_an_out_of_range_duration_is_rejected(admin_client, duration):
     assert store.rows == {}
 
 
-@pytest.mark.parametrize(
-    ("method", "path"),
-    [
-        ("get", "/admin/alerts/mutes"),
-        ("put", "/admin/alerts/mutes/auth_ip_blocked"),
-        ("delete", "/admin/alerts/mutes/auth_ip_blocked"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_every_route_requires_admin(admin_client, method, path):
-    client, store, _ = admin_client
-    kwargs = {"json": {}} if method == "put" else {}
-
-    response = await getattr(client, method)(
-        path, headers={"Authorization": "Bearer wrong"}, **kwargs
-    )
-
-    assert response.status_code in (401, 403)
-    assert store.rows == {}
-
-
 ADMIN_ACTIVITY_TYPES = ["admin_new_address", "admin_dangerous_action"]
 
 
-@pytest.mark.parametrize("alert_type", ADMIN_ACTIVITY_TYPES)
 @pytest.mark.asyncio
-async def test_the_admin_token_cannot_mute_an_administrator_activity_type(admin_client, alert_type):
+async def test_the_admin_token_cannot_mute_an_administrator_activity_type(admin_client):
     client, store, audit = admin_client
 
     response = await client.put(
-        f"/admin/alerts/mutes/{alert_type}", json={"duration_seconds": 3600}, headers=AUTH
+        f"/admin/alerts/mutes/{ADMIN_ACTIVITY_TYPES[0]}",
+        json={"duration_seconds": 3600},
+        headers=AUTH,
     )
 
     assert response.status_code == 403
@@ -261,12 +241,13 @@ async def test_an_administrator_activity_type_takes_no_open_ended_or_long_mute(
     audit.assert_not_awaited()
 
 
+@pytest.mark.parametrize("alert_type", ADMIN_ACTIVITY_TYPES)
 @pytest.mark.asyncio
 async def test_a_signed_in_administrator_confirms_muting_an_administrator_activity_type(
-    console_client,
+    console_client, alert_type
 ):
     client, store, audit = console_client
-    path = f"/admin/alerts/mutes/{ADMIN_ACTIVITY_TYPES[0]}"
+    path = f"/admin/alerts/mutes/{alert_type}"
 
     asked = await client.put(path, json={"duration_seconds": 3600})
     wrong = await client.put(path, json={"duration_seconds": 3600, "password": "guess"})

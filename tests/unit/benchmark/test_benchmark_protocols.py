@@ -7,6 +7,7 @@ import contextlib
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -20,7 +21,6 @@ from benchmark.cli import _protocol_run_passed, main as bench_cli_main, parse_ar
 from benchmark.common import probe as bench_probe
 from benchmark.common.cluster import EngineInfo
 from benchmark.common.config import RunSpec, preset_run_spec
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.probe import _SamplePhaseObserver
 from benchmark.common.protocol_suite import (
     _transport_ok,
@@ -66,6 +66,7 @@ from serving.servers.routers.anthropic_messages import _estimate_request_input_t
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.storage.pools import DatabaseBusyError
 from serving.utils import context, tokens
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1911,6 +1912,51 @@ def test_cli_protocol_scope_isolation_multi_worker_gating_and_legacy_throughput(
     rendered = render_summary_markdown(ab_manifest, ab_trial["trials"], ab_trial["verdict"])
     assert "topology=`single_gateway_isolated`, workers=1" in rendered
 
+    # 4. Legacy benchmark.throughput.run.main --report-dir (SMT/cpuset-safe stub)
+    from benchmark.throughput import run as tp_run
+
+    out_tp, rep_tp = tmp_path / "legacy-tp-out", tmp_path / "legacy-tp-rep"
+    block_stat = tmp_path / "stat"
+    block_stat.write_text("0 0 0 0 0 0 0 0 0 0 0\n", encoding="utf-8")
+
+    async def _fake_tp_run(args: Any, tmp_dir: Path) -> None:
+        args._engine_info = _make_engine_info(tmp_dir / "engine")
+        args._direct_report = None
+        args._run_meta = {
+            "runtime": {"event_loop_class": "uvloop"},
+            "database_info": {"mode": "private-tmpfs", "private_container": True},
+            "run_reports": [],
+        }
+
+    monkeypatch.setattr(tp_run, "run", _fake_tp_run)
+    monkeypatch.setattr("benchmark.common.config.detect_allowed_cpus", lambda: tuple(range(16)))
+    monkeypatch.setattr("benchmark.common.config._default_sibling_reader", lambda cpu: str(cpu))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark.throughput.run",
+            "--rates",
+            "10",
+            "--warm",
+            "1",
+            "--seconds",
+            "2",
+            "--accounts",
+            "8",
+            "--cpus",
+            "0,1,2,3,4,5,6",
+            "--block",
+            str(block_stat),
+            "--output",
+            str(out_tp),
+            "--report-dir",
+            str(rep_tp),
+        ],
+    )
+    tp_run.main()
+    assert (rep_tp / "manifest.json").is_file() and (rep_tp / "trial.json").is_file()
+
 
 # ---------------------------------------------------------------------------
 # 7. Go engine loopback tests (real translator proxy + Go Mock + strict fault checks)
@@ -1922,7 +1968,7 @@ def go_engine_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Compile benchmark/common/engine.go once for loopback protocol tests."""
     if shutil.which("go") is None:
         pytest.skip("go toolchain not available")
-    return compile_go_engine(tmp_path_factory.mktemp("go_proto_bin"))
+    return go_engine()
 
 
 @contextlib.contextmanager
@@ -2050,7 +2096,7 @@ def _running_mock_and_messages_proxy(
                 return
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _TranslatingHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         yield mock_url, f"http://127.0.0.1:{srv.server_address[1]}"
     finally:
@@ -2472,7 +2518,7 @@ def test_go_engine_strict_stream_validation_and_disconnect_errors_loopback(
             self.wfile.write(out)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _FaultHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         # 1. Chat JSON bad finish_reason -> Result != ok

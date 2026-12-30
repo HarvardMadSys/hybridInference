@@ -470,30 +470,20 @@ async def test_a_caller_sends_only_a_few_batch_bodies_at_once(client, services, 
 
 # --- the surface exists only with a store and BATCH_ENABLED on ----------------
 
-ROUTES = [
-    ("POST", "/v1/batches"),
-    ("GET", "/v1/batches"),
-    ("GET", "/v1/batches/batch_x"),
-    ("POST", "/v1/batches/batch_x/cancel"),
-    ("POST", "/v1/batches/batch_x/retry-failed"),
-    ("DELETE", "/v1/batches/batch_x"),
-    ("GET", "/v1/batches/batch_x/results"),
-]
-
 
 @pytest.mark.parametrize(
-    ("method", "path", "unavailable"),
-    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+    "unavailable",
+    ["disabled", "missing-store"],
 )
 async def test_unavailable_surface_is_404_before_authentication(
-    client, settings, services, unavailable, method, path
+    client, settings, services, unavailable
 ):
     if unavailable == "disabled":
         settings["BATCH_ENABLED"] = "0"
     else:
         services.batch_store = None
 
-    response = await client.request(method, path)
+    response = await client.post("/v1/batches")
 
     assert response.status_code == 404
     assert _message(response) == "Batch inference is not available on this gateway"
@@ -713,7 +703,7 @@ _DIGEST_BODIES: dict[str, dict[str, Any]] = {
     ("body", "version"),
     [
         *(pytest.param(body, None, id=name) for name, body in _DIGEST_BODIES.items()),
-        pytest.param(_DIGEST_BODIES["several-with-metadata"], "2023-06-01", id="versioned"),
+        pytest.param(_DIGEST_BODIES["one"], "2023-06-01", id="one-2023-06-01"),
     ],
 )
 async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):

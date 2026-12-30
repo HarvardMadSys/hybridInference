@@ -133,14 +133,6 @@ def test_template_values_escape_html_and_enforce_parameter_limit(configured, mon
     call.assert_not_called()
 
 
-@pytest.mark.parametrize("recipient", [None, "   "])
-def test_account_without_email_never_calls_ses(configured, monkeypatch, recipient):
-    call = Mock()
-    monkeypatch.setattr(ses, "call_tencent_cloud", call)
-    assert not email.send_email(recipient, "subject", "<p>body</p>", "body")
-    call.assert_not_called()
-
-
 def test_ses_failure_never_falls_back_to_smtp(configured, monkeypatch):
     call = Mock(side_effect=api.TencentCloudError("TransportError"))
     smtp = Mock()

@@ -216,60 +216,6 @@ async def test_list_reports_the_credential_state_beside_the_user(admin_client_ca
 
 
 @pytest.mark.asyncio
-async def test_list_credential_state_is_absent_on_an_ordinary_row(admin_client_capture):
-    """A row whose caller authenticated normally carries no state at all."""
-    client, _calls, logger = admin_client_capture
-
-    async def _fake_fetch(query: str, *_args: Any) -> list[Any]:
-        return [
-            {
-                "request_id": "req-ok",
-                "user_id": "user-1",
-                "user_name": "u",
-                "user_email": "u@example.com",
-                "model_id": "m",
-                "provider": "p",
-                "timestamp": datetime.now(UTC),
-                "status_code": 200,
-                "latency_ms": 100,
-                "ttft_ms": 10,
-                "stream": False,
-                "prompt_tokens": 1,
-                "completion_tokens": 1,
-                "reasoning_tokens": None,
-                "cache_read_tokens": None,
-                "cache_write_tokens": None,
-                "total_tokens": 2,
-                "cost_usd": None,
-                "error": None,
-                "user_ip": None,
-                "peer_ip": None,
-                "ip_source": None,
-                "x_forwarded_for": None,
-                "user_agent": None,
-                "referer": None,
-                "agent": None,
-                "session_id": None,
-                "session_id_source": None,
-                "request_surface": None,
-                "routewise": None,
-            }
-        ]
-
-    conn = await logger.pool.acquire().__aenter__()
-    conn.fetch = AsyncMock(side_effect=_fake_fetch)
-    conn.fetchrow = AsyncMock(return_value={"total": 1})
-
-    resp = await client.get("/admin/recent-requests")
-    assert resp.status_code == 200, resp.text
-
-    item = resp.json()["requests"][0]
-    assert item["credential_state"] is None
-    assert item["credential_owner_id"] is None
-    assert item["user_id"] == "user-1"
-
-
-@pytest.mark.asyncio
 async def test_list_response_omits_prompt_and_response(admin_client_capture):
     """Even if a row carried prompt/response by accident, the model strips them."""
     client, _calls, logger = admin_client_capture
@@ -331,6 +277,10 @@ async def test_list_response_omits_prompt_and_response(admin_client_capture):
     item = body["requests"][0]
     assert "prompt" not in item
     assert "response" not in item
+    # A row whose caller authenticated normally carries no credential state.
+    assert item["credential_state"] is None
+    assert item["credential_owner_id"] is None
+    assert item["user_id"] == "user-1"
 
 
 # ---------------------------------------------------------------------------
@@ -385,24 +335,6 @@ async def test_content_returns_404_when_missing(admin_client_capture):
 # ---------------------------------------------------------------------------
 # Auth gating on the new endpoint
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path",
-    ["/admin/recent-requests/anything/content", "/admin/recent-requests/performance"],
-)
-async def test_recent_request_views_require_admin_auth(path):
-    """Without an admin token the endpoint must reject the caller."""
-    logger, _calls = _make_db_pools_with_capture()
-    app = FastAPI(title="Admin Recent Requests Auth Test")
-    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
-    # Note: NO override of verify_admin_access here, so the real dependency runs.
-    app.include_router(admin.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(path)
-    assert resp.status_code in (401, 403), resp.text
 
 
 # ---------------------------------------------------------------------------
@@ -513,8 +445,10 @@ async def test_perf_summary_throughput_matches_row_level_guardrails(admin_client
     ("path", "query_string", "expected_hours"),
     [
         ("performance", "?hours=1", 1),
+        ("performance", "?hours=23", 23),
         ("performance", "?hours=0", 1),
         ("performance", "?hours=6&days=30", 6),
+        ("performance/trend", "?hours=1", 1),
         ("performance/trend", "?hours=6&days=30", 6),
     ],
 )

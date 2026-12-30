@@ -529,7 +529,6 @@ def _priced(model_id: str, pricing, **fields) -> dict:
     ("pricing", "field", "on_route"),
     [
         ({"prompt": "$1", "completion": "2"}, "pricing.prompt", False),
-        ({"prompt": "$1", "completion": "2"}, "pricing.prompt", True),
         ({"prompt": "1", "completion": "1,5"}, "pricing.completion", False),
         ({"prompt": None, "completion": "2"}, "pricing.prompt", False),
         ({"prompt": -1, "completion": 2}, "pricing.prompt", False),
@@ -542,6 +541,7 @@ def _priced(model_id: str, pricing, **fields) -> dict:
         ),
         ("free", "pricing must be an object, not a string", False),
         (None, "pricing must be an object, not null", False),
+        ({"prompt": "$1", "completion": "2"}, "pricing.prompt", True),
         (None, "pricing must be an object, not null", True),
     ],
 )

@@ -74,7 +74,7 @@ async def upstream(monkeypatch) -> AsyncIterator[Upstream]:
     app = web.Application()
     app.router.add_get("/v1/models", fake._models)
     app.router.add_route("*", "/internal/models", fake._elsewhere)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -516,9 +516,10 @@ async def test_a_base_url_that_names_the_chat_endpoint_is_refused(upstream):
 
 
 @pytest.mark.asyncio
-async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream):
+@pytest.mark.parametrize("suffix", ["?", "#", "?x=1"])
+async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request(upstream, suffix):
     """``/v1?`` would ask for ``/v1?/models``: ``/v1``, with the path as its query."""
-    refused = await _refused(upstream, default_base_url=upstream.base_url + "?")
+    refused = await _refused(upstream, default_base_url=upstream.base_url + suffix)
 
     assert (refused.status_code, refused.detail) == (
         422,

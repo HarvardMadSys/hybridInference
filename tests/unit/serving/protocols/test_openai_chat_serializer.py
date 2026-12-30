@@ -121,7 +121,7 @@ def test_sanitize_keeps_empty_choices_chunk_when_usage_present():
 
 @pytest.mark.unit
 def test_sanitize_response_strict_removes_reasoning_content():
-    """Strict mode: non-stream response exposes reasoning under none of its names."""
+    """Strict mode: non-stream response exposes no reasoning field, whatever its name."""
     response = {
         "id": "resp-1",
         "choices": [

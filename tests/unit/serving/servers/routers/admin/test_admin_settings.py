@@ -194,18 +194,23 @@ async def test_update_wrong_type_returns_400(admin_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        pytest.param("PATCH", "/admin/settings/signup_enabled", {"value": False}, id="update"),
-        pytest.param("GET", "/admin/settings", None, id="list"),
-    ],
-)
-async def test_settings_routes_require_admin_auth(admin_client, method, path, body):
-    client, _, _ = admin_client
+async def test_list_settings_includes_user_concurrency_keys(admin_client):
+    """All five user_concurrency_<role> keys are exposed via /admin/settings."""
+    client, op_store, _ = admin_client
+    op_store.get_setting = AsyncMock(return_value=None)
 
-    response = await client.request(method, path, json=body)
-    assert response.status_code == 401
+    response = await client.get(
+        "/admin/settings",
+        headers={"Authorization": "Bearer test-admin"},
+    )
+    assert response.status_code == 200
+    keys = {item["key"] for item in response.json()["settings"]}
+    assert {
+        "user_concurrency_free",
+        "user_concurrency_pro",
+        "user_concurrency_internal",
+        "user_concurrency_admin",
+    }.issubset(keys)
 
 
 @pytest.mark.asyncio

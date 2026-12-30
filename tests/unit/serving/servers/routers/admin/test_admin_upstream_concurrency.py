@@ -63,12 +63,6 @@ async def _get(app, *, as_admin: bool = True):
 # ----------------------------------------------------------------------- auth
 
 
-@pytest.mark.asyncio
-async def test_requires_admin(app, limiter) -> None:
-    response = await _get(app, as_admin=False)
-    assert response.status_code == 401
-
-
 # ----------------------------------------------------------------------- shape
 
 

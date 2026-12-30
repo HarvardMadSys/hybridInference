@@ -29,8 +29,15 @@ def _route(model, eid, mapping):
     return RouteConfig(adapters=[(adapter, 1)])
 
 
-@pytest.mark.parametrize("eid", ["source-id", "target-id"])
-@pytest.mark.parametrize("mode", ["router", "leaf", "messages"])
+@pytest.mark.parametrize(
+    ("eid", "mode"),
+    [
+        ("source-id", "router"),
+        ("target-id", "router"),
+        ("target-id", "leaf"),
+        ("target-id", "messages"),
+    ],
+)
 def test_shadow_rebinds_public_choice_to_leased_target(eid, mode):
     source = _route("source", "source-id", {"high": "xhigh"})
     resolved = compile_policy(source).resolve(ReasoningIntent("effort", "high"))

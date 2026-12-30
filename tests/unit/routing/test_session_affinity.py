@@ -335,8 +335,18 @@ async def test_only_the_pinned_endpoints_failure_drops_the_pin(stream: bool, pin
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
+        ("false", False),
         ("off", False),
+        ("no", False),
+        ("0", False),
+        ("FALSE", False),
+        (" off ", False),
+        ("n", False),
+        ("f", False),
+        ("true", True),
         ("on", True),
+        ("yes", True),
+        ("1", True),
         (None, True),
     ],
 )

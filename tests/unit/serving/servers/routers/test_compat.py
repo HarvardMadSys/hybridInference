@@ -126,18 +126,20 @@ async def test_a_request_over_an_element_limit_is_a_400_before_it_is_validated(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/completion"])
 @pytest.mark.parametrize(
-    ("content", "message"),
+    ("path", "content", "message"),
     [
         (
+            "/v1/chat/completions",
             b"{not json",
             "Request body is not valid JSON: Expecting property name enclosed in double "
             "quotes (line 1, column 2)",
         ),
-        (b"[1, 2]", "Request body must be a JSON object"),
+        ("/v1/chat/completions", b"[1, 2]", "Request body must be a JSON object"),
+        ("/v1/completions", b"[1, 2]", "Request body must be a JSON object"),
+        ("/completion", b"[1, 2]", "Request body must be a JSON object"),
     ],
-    ids=["not-json", "list"],
+    ids=["not-json", "list-chat", "list-v1-completions", "list-completion"],
 )
 async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
     compat_client: AsyncClient, path: str, content: bytes, message: str

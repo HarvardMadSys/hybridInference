@@ -201,8 +201,9 @@ async def test_anthropic_surfaces_get_an_anthropic_error() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", sorted(EXEMPT_PATHS))
-async def test_batch_uploads_keep_their_own_limit(path: str) -> None:
+async def test_batch_uploads_keep_their_own_limit() -> None:
+    path = "/v1/files"
+    assert path in EXEMPT_PATHS
     app, _ = _build_app()
     async with await _client(app) as client:
         response = await client.post(path, content=b"u" * (LIMIT * 4))
@@ -341,8 +342,9 @@ async def test_the_docs_assistant_refuses_a_body_over_its_small_limit(path: str)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", sorted(AUTHENTICATED_BODY_PATHS))
-async def test_routes_that_read_after_authentication_keep_the_general_limit(path: str) -> None:
+async def test_routes_that_read_after_authentication_keep_the_general_limit() -> None:
+    path = "/admin/config/restore"
+    assert path in AUTHENTICATED_BODY_PATHS
     app = _control_app([path])
     size = 2 * 1024 * 1024
     async with await _client(app) as client:

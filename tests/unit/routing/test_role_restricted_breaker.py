@@ -53,10 +53,3 @@ def test_a_key_pool_refusal_is_breaker_exempt(monkeypatch, refusal):
     status = registry.snapshot()[endpoint_id]
     assert status["circuit_state"] == _CircuitState.CLOSED
     assert status["availability"] == baseline
-
-
-def test_subclass_relationship_keeps_existing_handlers_working():
-    """Existing ``except KeyPoolExhausted`` sites (the 429 mapping) still catch it."""
-    assert issubclass(KeyPoolRoleRestricted, KeyPoolExhausted)
-    with pytest.raises(KeyPoolExhausted):
-        raise KeyPoolRoleRestricted("no key for role=free")

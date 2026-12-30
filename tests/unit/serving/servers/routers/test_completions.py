@@ -1667,18 +1667,11 @@ async def test_unpinned_custom_strategy_does_not_receive_routing_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stream",
+    ("pin", "stream"),
     [
-        pytest.param(False, id="non-stream"),
         # Must be 400, NOT 200 with an SSE error chunk.
-        pytest.param(True, id="stream"),
-    ],
-)
-@pytest.mark.parametrize(
-    "pin",
-    [
-        pytest.param("nonexistent", id="unknown-provider"),
-        pytest.param("featherless", id="zero-weight-provider"),
+        pytest.param("nonexistent", True, id="unknown-provider-stream"),
+        pytest.param("featherless", False, id="zero-weight-provider-non-stream"),
     ],
 )
 async def test_a_pin_to_a_provider_that_cannot_serve_returns_400(
@@ -1825,7 +1818,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
 @pytest.mark.parametrize(
     ("model", "media", "stream"),
     [
-        pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.

@@ -16,12 +16,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from benchmark.common.gateway_runner import _LatencyHistogram
-from benchmark.common.harness import compile_go_engine, default_bench_db_name
+from benchmark.common.harness import default_bench_db_name
 from benchmark.streaming.run import (
     _aggregate_trials,
     diagnose_first_bottleneck,
     format_markdown_report,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -94,7 +95,7 @@ def test_worktree_bench_db_name_and_latency_histogram_uncapped() -> None:
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
 def test_go_engine_mock_and_load_pair_ttft_and_verify_disconnects(tmp_path: Path) -> None:
     """Compiled Go mock + load engine checks numbered frames, paired TTFT, and disconnects."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=15, interval_ms=5, frames=10) as mock_url:
         res = _run_load(
             binary,
@@ -134,7 +135,7 @@ def test_go_engine_mock_and_load_pair_ttft_and_verify_disconnects(tmp_path: Path
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
 def test_go_engine_ttft_cohort_uses_request_start_and_drains_tail(tmp_path: Path) -> None:
     """TTFT membership follows request-start cohort (no warm-up leakage; tail TTFTs complete in drain)."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=110, interval_ms=15, frames=20) as mock_url:
         leak = _run_load(
             binary,
@@ -182,7 +183,7 @@ def test_go_engine_ttft_cohort_uses_request_start_and_drains_tail(tmp_path: Path
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
 def test_go_engine_detects_drain_timeout_truncation_and_503_detail(tmp_path: Path) -> None:
     """Negative scenarios (hung drain, truncated/gapped stream, HTTP 503 detail) never pass."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     mode_box, stop_hang = {"mode": "hang"}, threading.Event()
 
     class _FaultHandler(BaseHTTPRequestHandler):
@@ -223,7 +224,7 @@ def test_go_engine_detects_drain_timeout_truncation_and_503_detail(tmp_path: Pat
                 return
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _FaultHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         hang = _run_load(
@@ -438,6 +439,8 @@ def test_per_metric_median_active_streams_and_acceptance_vs_regression_modes() -
     ("reset_status", "snap_status", "ramp_sec", "expected_prefixes"),
     [
         (500, 200, 0.0, ["telemetry_reset_failed:"]),
+        (500, 200, 0.05, ["telemetry_reset_failed:"]),
+        (200, 500, 0.0, ["telemetry_snapshot_failed:"]),
         (500, 500, 0.05, ["telemetry_reset_failed:", "telemetry_snapshot_failed:"]),
     ],
 )
@@ -449,7 +452,7 @@ def test_go_engine_invalidates_trial_when_synchronized_telemetry_fails(
     expected_prefixes: list[str],
 ) -> None:
     """Failed synchronized telemetry reset/snapshot endpoints must mark the run invalid."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
 
     class _TelemetryFaultHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -474,7 +477,7 @@ def test_go_engine_invalidates_trial_when_synchronized_telemetry_fails(
             self.wfile.write(body)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _TelemetryFaultHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     tel_url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=5, frames=5) as mock_url:

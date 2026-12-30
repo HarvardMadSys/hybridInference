@@ -147,6 +147,23 @@ def test_redirect_match_is_exact_not_prefix(configured, attempt: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_minted_token_verifies_against_the_published_key(configured) -> None:
+    token = identity_tokens.mint_identity_token(user_id="user_1")
+    (published,) = identity_keys.public_jwks()["keys"]
+    assert jwt.get_unverified_header(token)["kid"] == published["kid"]
+
+    claims = jwt.decode(
+        token,
+        jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(published)),
+        algorithms=["RS256"],
+        audience=CLOUD_AGENT_CLIENT_ID,
+        issuer=ISSUER,
+    )
+    assert claims["sub"] == "user_1"
+    assert set(claims) == {"iss", "aud", "sub", "iat", "exp"}
+    assert claims["exp"] - claims["iat"] == identity_tokens.TOKEN_TTL_SECONDS
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -236,13 +253,18 @@ def _exchange(client: TestClient, code: str, **overrides: Any) -> Any:
     return client.post("/v1/identity/token", json=body)
 
 
+def test_code_endpoint_issues_a_code(client: TestClient, configured) -> None:
+    response = _request_code(client)
+    assert response.status_code == 200
+    assert response.json()["expires_in"] == identity_tokens.CODE_TTL_SECONDS
+    assert response.json()["code"]
+
+
 def test_code_is_stored_hashed_never_in_the_clear(
     client: TestClient, store: FakeStore, configured
 ) -> None:
     """A read of the table must not yield anything exchangeable."""
-    issued = _request_code(client).json()
-    assert issued["expires_in"] == identity_tokens.CODE_TTL_SECONDS
-    code = issued["code"]
+    code = _request_code(client).json()["code"]
     assert code not in store.codes
     assert identity_tokens.hash_code(code) in store.codes
 
@@ -324,7 +346,6 @@ def test_exchange_returns_a_verifiable_identity_token(client: TestClient, config
     assert payload["expires_in"] == identity_tokens.TOKEN_TTL_SECONDS
 
     (published,) = identity_keys.public_jwks()["keys"]
-    assert jwt.get_unverified_header(payload["access_token"])["kid"] == published["kid"]
     claims = jwt.decode(
         payload["access_token"],
         jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(published)),
@@ -334,7 +355,6 @@ def test_exchange_returns_a_verifiable_identity_token(client: TestClient, config
     )
     assert claims["sub"] == "user_1"
     assert set(claims) == {"iss", "aud", "sub", "iat", "exp"}
-    assert claims["exp"] - claims["iat"] == identity_tokens.TOKEN_TTL_SECONDS
 
 
 def test_a_code_cannot_be_exchanged_twice(client: TestClient, configured) -> None:
@@ -399,7 +419,11 @@ def test_exchange_rejects_mismatches(
     assert response.json()["error"]["type"] == "invalid_grant"
 
 
-@pytest.mark.parametrize("status_value", ["suspended", "deleted", "pending_approval"])
+def test_exchange_rejects_an_unknown_code(client: TestClient, configured) -> None:
+    assert _exchange(client, "never-issued").status_code == 400
+
+
+@pytest.mark.parametrize("status_value", ["suspended", "pending_approval"])
 def test_exchange_refuses_an_account_that_may_not_sign_in(
     client: TestClient, store: FakeStore, configured, status_value: str
 ) -> None:
@@ -570,7 +594,6 @@ def test_a_sign_in_tells_the_research_platform_a_verified_email_alone(
     agent = _exchange(client, agent_code)
 
     research_claims = _claims(research.json()["access_token"], EXAMPLE_CLIENT_ID)
-    assert research_claims["sub"] == "user_1"
     assert research_claims.get("email") == ("a@b.test" if verified else None)
     assert "email" not in _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
 

@@ -78,7 +78,6 @@ def upstream(monkeypatch):
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "named"),
     [
@@ -130,10 +129,10 @@ def upstream(monkeypatch):
     ],
 )
 async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_sent(
-    upstream, stream, extra, named
+    upstream, extra, named
 ):
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra))
+        await call_native(False, native_body(**extra))
 
     assert refused.value.status == 400
     assert named in refused.value.message
@@ -769,3 +768,11 @@ async def test_a_refusal_shows_the_callers_text_escaped_and_cut(upstream, extra,
     assert message.isprintable(), message
     assert len(message) < 400
     assert upstream == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_field_is_named_as_the_caller_can_find_it(upstream):
+    with pytest.raises(ServerToolRefused) as refused:
+        await call_native(False, native_body(**{_FORGED: True}))
+
+    assert refused.value.message.startswith(f"{_FORGED!r} is not available through this gateway")

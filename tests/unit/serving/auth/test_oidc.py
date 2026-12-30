@@ -683,14 +683,23 @@ async def test_a_sign_in_reaches_the_issuer_through_the_guard(network):
     ] * 4
 
 
-@pytest.mark.parametrize("endpoint", ["token_endpoint", "jwks_uri"])
 @pytest.mark.parametrize(
-    ("url", "address"),
+    ("endpoint", "url", "address"),
     [
-        pytest.param("https://intranet.example.edu/x", "127.0.0.1", id="name-to-loopback"),
-        pytest.param("https://intranet.example.edu/x", "10.0.0.5", id="name-to-private"),
-        pytest.param("https://10.0.0.5/x", "10.0.0.5", id="private-literal"),
-        pytest.param("https://[::1]:8443/x", "::1", id="loopback-literal"),
+        ("token_endpoint", "https://intranet.example.edu/x", "127.0.0.1"),
+        ("token_endpoint", "https://intranet.example.edu/x", "10.0.0.5"),
+        ("token_endpoint", "https://10.0.0.5/x", "10.0.0.5"),
+        ("token_endpoint", "https://[::1]:8443/x", "::1"),
+        ("jwks_uri", "https://intranet.example.edu/x", "10.0.0.5"),
+        ("jwks_uri", "https://10.0.0.5/x", "10.0.0.5"),
+    ],
+    ids=[
+        "token-name-to-loopback",
+        "token-name-to-private",
+        "token-private-literal",
+        "token-loopback-literal",
+        "jwks-name-to-private",
+        "jwks-private-literal",
     ],
 )
 async def test_a_public_issuer_cannot_send_the_gateway_into_its_own_network(
@@ -803,7 +812,7 @@ async def test_a_local_issuer_over_plain_http_signs_in_with_its_own_endpoints(ne
 
 @pytest.mark.parametrize(
     ("issuer", "address", "port"),
-    [(ISSUER, PRIVATE, 443), (ISSUER, "127.0.0.1", 443), (LOCAL_ISSUER, "127.0.0.1", 8081)],
+    [(ISSUER, PRIVATE, 443), (LOCAL_ISSUER, "127.0.0.1", 8081)],
 )
 async def test_with_private_networks_switched_off_no_private_issuer_is_reached(
     network, monkeypatch, issuer, address, port
@@ -837,9 +846,26 @@ async def test_switching_private_networks_off_applies_to_the_next_request(networ
     assert provider.count("/token") == 0
 
 
-@pytest.mark.parametrize("endpoint", ["token_endpoint", "jwks_uri"])
+async def test_a_proxy_from_the_environment_is_not_used(network, monkeypatch):
+    provider = _at(network, PUBLIC)
+    proxy = _elsewhere(network, "10.9.9.9", "proxy.example.edu")
+    network.serve("10.9.9.9", 3128, proxy.handler)
+    for variable in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(variable, "http://proxy.example.edu:3128")
+
+    assert (await _sign_in(provider)).subject == "subject-1"
+    assert proxy.requests == []
+    assert network.connections == [(PUBLIC, 443)] * 3
+
+
 @pytest.mark.parametrize(
-    "url", ["http://localhost:8080/x", "http://127.0.0.1:8080/x", "http://[::1]:8080/x"]
+    ("endpoint", "url"),
+    [
+        ("token_endpoint", "http://localhost:8080/x"),
+        ("token_endpoint", "http://127.0.0.1:8080/x"),
+        ("token_endpoint", "http://[::1]:8080/x"),
+        ("jwks_uri", "http://localhost:8080/x"),
+    ],
 )
 async def test_an_https_issuer_cannot_name_a_plain_http_endpoint_on_this_machine(
     provider, endpoint, url

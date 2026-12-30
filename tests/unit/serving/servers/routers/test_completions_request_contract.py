@@ -269,19 +269,19 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("tool", "named", "stream"),
+    ("tool", "named"),
     [
-        ({"type": "web_search"}, "'web_search'", False),
-        ({"type": "builtin_function", "function": {"name": "f"}}, "'builtin_function'", True),
-        ({"type": ["function"], "function": {"name": "f"}}, "['function']", False),
-        ({"name": "f"}, "None", True),
+        ({"type": "web_search"}, "'web_search'"),
+        ({"type": "builtin_function", "function": {"name": "f"}}, "'builtin_function'"),
+        ({"type": ["function"], "function": {"name": "f"}}, "['function']"),
+        ({"name": "f"}, "None"),
     ],
 )
-async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named, stream):
+async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha])
 
-    response = await _post(app, stream=stream, tools=[*_PARAMS["tools"], tool])
+    response = await _post(app, stream=True, tools=[*_PARAMS["tools"], tool])
 
     assert response.status_code == 400
     assert f"tools.1: tool type {named} is not supported" in response.json()["error"]["message"]

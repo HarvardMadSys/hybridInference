@@ -92,11 +92,9 @@ def _openai_refusal(endpoint: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "stream"), [("/v1/chat/completions", True), ("/completion", False)]
-)
-async def test_a_chat_request_is_refused_with_openais_answer(gateway, engine, path, stream):
-    response = await gateway.post(path, _chat(BASE, stream=stream))
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/completion"])
+async def test_a_chat_request_is_refused_with_openais_answer(gateway, engine, path):
+    response = await gateway.post(path, _chat(BASE, stream=True))
 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/json")

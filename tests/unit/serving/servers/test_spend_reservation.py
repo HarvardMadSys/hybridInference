@@ -475,13 +475,7 @@ def _auto_app(store: MagicMock, monkeypatch, visibility: Any = None) -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "request_body",
-    [
-        pytest.param(_PRICEY, id="long-prompt"),
-        pytest.param({**_ESSAY, "max_output_tokens": 1}, id="long-output-max_output_tokens"),
-    ],
-)
+@pytest.mark.parametrize("request_body", _NEAR_THE_QUOTA[:2])
 async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_waits(
     monkeypatch, request_body
 ):

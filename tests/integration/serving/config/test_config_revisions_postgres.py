@@ -60,6 +60,9 @@ def pg_dsn() -> str:
 async def pool(pg_dsn: str):
     pool = await postgres.create_pool(min_size=1, max_size=4)
     async with pool.acquire() as connection:
+        # An earlier test's key would stop the boot: it refuses to generate
+        # API_KEY_SECRET while keys issued under another one exist.
+        await connection.execute("TRUNCATE api_keys CASCADE")
         await _rebuild(connection)
         # Another file on this worker may have left some, and a gateway without
         # its key secret, as these tests boot it, refuses to start beside one.

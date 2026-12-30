@@ -500,7 +500,9 @@ _CUT = _WHOLE[:3]
 def stream_server():
     server = _StreamServer(("127.0.0.1", 0), _Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     yield server
     server.shutdown()
     server.server_close()
@@ -551,7 +553,9 @@ class _AnswerHandler(BaseHTTPRequestHandler):
 
 def test_every_request_the_server_got_is_in_the_report(monkeypatch) -> None:
     server = _AnswerServer(("127.0.0.1", 0), _AnswerHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     # One kind of request, so the server needs one shape of answer.
     monkeypatch.setattr(probe, "PROTOCOLS", ("chat",))
     run_short = probe.run_short

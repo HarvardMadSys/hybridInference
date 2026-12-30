@@ -173,6 +173,3 @@ async def test_execute_broadcast_persists_exception_message():
     # Args include the per-user error list; the actual message should be in there.
     args_str = str(failed_call)
     assert "RuntimeError" in args_str and "smtp boom" in args_str
-
-
-# ── Recipient WHERE-clause builder ────────────────────────────────────────

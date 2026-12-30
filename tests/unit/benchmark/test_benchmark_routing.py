@@ -38,7 +38,7 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.gateway_runner import _BenchTelemetry, resolve_stream_codec_runtime
-from benchmark.common.harness import BENCH_MODEL_ID, compile_go_engine
+from benchmark.common.harness import BENCH_MODEL_ID
 from benchmark.common.reconcile import UsageContract, reconcile_mixed_trial, reconcile_trial
 from benchmark.common.report import (
     _aggregate_run_verdict,
@@ -52,6 +52,7 @@ from benchmark.compare import _diff_paired_ttft, compare_runs
 from benchmark.routing.assertions import evaluate_routing_case, summarize_routing_suite
 from benchmark.routing.catalog import build_routing_catalog
 from benchmark.routing.nimbus_sim import (
+    TOKENIZER_MODE,
     NimbusLeaseSimulator,
     _stable_request_ordinal,
     start_nimbus_simulator,
@@ -65,6 +66,7 @@ from benchmark.routing.specs import (
     build_routewise_case,
     build_routing_smoke_cases,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -93,7 +95,7 @@ def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = N
 def _compiled_engine(tmp_path: Path) -> Iterator[Path]:
     if shutil.which("go") is None:
         pytest.skip("go toolchain unavailable")
-    yield compile_go_engine(tmp_path)
+    yield go_engine()
 
 
 def _fake_engine_info() -> EngineInfo:
@@ -2120,7 +2122,7 @@ def test_go_engine_catches_spliced_stream_across_endpoints(tmp_path: Path) -> No
             self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SplicingHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with _compiled_engine(tmp_path) as engine_bin:
             long_rec = tmp_path / "splice-long.json"
@@ -3354,6 +3356,165 @@ def test_routewise_multi_failure_attribution_without_fallback_flag(
 
 
 @pytest.mark.unit
+def test_nimbus_sim_tokenizer_mode_and_reset_epoch_isolation() -> None:
+    """Verify gitleaks-safe tokenizer_mode and epoch-isolated lease IDs/teardown across reset()."""
+    from llm_nimbus.server.leases import (
+        Acquire,
+        Complete,
+        FirstToken,
+        Heartbeat,
+        Progress,
+        Release,
+        Sent,
+        encode,
+        read_payload,
+    )
+
+    assert TOKENIZER_MODE == "chars"
+
+    async def _exercise() -> None:
+        sim = NimbusLeaseSimulator()
+        assert sim.stats()["tokenizer_mode"] == "chars"
+        assert sim.events_snapshot()["tokenizer_mode"] == "chars"
+        with tempfile.TemporaryDirectory(prefix="nb-") as sock_dir:
+            sock_path = str(Path(sock_dir) / "s.sock")
+            async with await asyncio.start_unix_server(sim.handle_client, path=sock_path):
+
+                async def _acquire(seq: int) -> tuple[Any, Any, dict[str, Any]]:
+                    reader, writer = await asyncio.open_unix_connection(sock_path)
+                    await read_payload(reader)  # Hello
+                    writer.write(
+                        encode(
+                            Acquire(
+                                seq=seq,
+                                caller_request_id=f"req-{seq}",
+                                messages=[
+                                    {"role": "user", "content": f"[bench_id:trial-{seq}] hi"}
+                                ],
+                                max_tokens=16,
+                                elapsed_ms=1.0,
+                                remote_ttft_ms=50.0,
+                            )
+                        )
+                    )
+                    await writer.drain()
+                    await read_payload(reader)  # Admitted
+                    return reader, writer, dict(sim.events_snapshot()["events"][-1])
+
+                old_r, old_w, old_ev = await _acquire(1)
+                sim.reset()
+                new_r, new_w, new_ev = await _acquire(2)
+
+                assert old_ev["lease_id"] != new_ev["lease_id"]
+                assert old_ev["rid"] != new_ev["rid"]
+                assert old_ev["lease_id"].startswith("sim-lease-001-")
+                assert new_ev["lease_id"].startswith("sim-lease-002-")
+                assert old_ev["rid"].startswith("sim-rid-001-")
+                assert new_ev["rid"].startswith("sim-rid-002-")
+                assert list(sim._active_leases) == [new_ev["lease_id"]]
+
+                # Closing pre-reset connection must NOT pop post-reset lease or mark it leaked.
+                old_w.close()
+                await old_w.wait_closed()
+                for _ in range(100):
+                    if sim._connected_clients == 1:
+                        break
+                    await asyncio.sleep(0.005)
+                assert list(sim._active_leases) == [new_ev["lease_id"]]
+                assert sim.stats()["disconnected_leaked_leases"] == 0
+                assert (
+                    sim.events_snapshot()["events"][-1].get("disconnected_before_release") is None
+                )
+
+                # Stale frames after another reset must NOT pollute new epoch counters,
+                # even if an old lease completed BEFORE reset (removing it from conn_leases)
+                # or late frames arrive on a different UDS connection.
+                pre_done_r, pre_done_w, pre_done_ev = await _acquire(20)
+                pre_done_w.write(
+                    encode(
+                        Complete(
+                            lease_id=pre_done_ev["lease_id"],
+                            output_tokens=2,
+                            cached_tokens_reported=0,
+                        )
+                    )
+                )
+                await pre_done_w.drain()
+                await asyncio.sleep(0.02)
+                assert sim.stats()["completed_total"] == 1
+
+                sim.reset()
+                cur_r, cur_w, cur_ev = await _acquire(3)
+                assert cur_ev["lease_id"].startswith("sim-lease-003-")
+                new_w.write(encode(Sent(lease_id=new_ev["lease_id"])))
+                new_w.write(
+                    encode(
+                        Complete(
+                            lease_id=new_ev["lease_id"],
+                            output_tokens=4,
+                            cached_tokens_reported=0,
+                        )
+                    )
+                )
+                # Late frames for already-completed pre-reset lease & cross-connection lease IDs:
+                for writer_conn in (pre_done_w, cur_w):
+                    writer_conn.write(encode(Sent(lease_id=pre_done_ev["lease_id"])))
+                    writer_conn.write(
+                        encode(FirstToken(lease_id=pre_done_ev["lease_id"], total_tokens=1))
+                    )
+                    writer_conn.write(encode(Progress(items=[(pre_done_ev["lease_id"], 3)])))
+                    writer_conn.write(encode(Heartbeat(lease_ids=[pre_done_ev["lease_id"]])))
+                    writer_conn.write(
+                        encode(
+                            Complete(
+                                lease_id=pre_done_ev["lease_id"],
+                                output_tokens=3,
+                                cached_tokens_reported=0,
+                            )
+                        )
+                    )
+                    writer_conn.write(
+                        encode(
+                            Release(lease_id=pre_done_ev["lease_id"], ended="cancelled", abort=True)
+                        )
+                    )
+                    await writer_conn.drain()
+                await new_w.drain()
+                await asyncio.sleep(0.02)
+                st_after_stale = sim.stats()
+                assert st_after_stale["sent_total"] == 0
+                assert st_after_stale["first_token_total"] == 0
+                assert st_after_stale["progress_total"] == 0
+                assert st_after_stale["heartbeats_total"] == 0
+                assert st_after_stale["completed_total"] == 0
+                assert st_after_stale["released_total"] == 0
+                assert st_after_stale["aborted_total"] == 0
+                assert list(sim._active_leases) == [cur_ev["lease_id"]]
+
+                pre_done_w.close()
+                await pre_done_w.wait_closed()
+                _ = pre_done_r
+
+                # Genuine same-epoch disconnect without release MUST still record a leaked lease.
+                cur_w.close()
+                await cur_w.wait_closed()
+                for _ in range(100):
+                    if sim._connected_clients == 1:
+                        break
+                    await asyncio.sleep(0.005)
+                assert sim.stats()["active_leases"] == 0
+                assert sim.stats()["disconnected_leaked_leases"] == 1
+                assert sim.stats()["disconnected_leaked_lease_ids"] == [cur_ev["lease_id"]]
+                assert sim.events_snapshot()["events"][-1]["disconnected_before_release"] is True
+
+                new_w.close()
+                await new_w.wait_closed()
+                _ = (old_r, new_r, cur_r)
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.unit
 def test_compare_diff_paired_ttft_disjoint_partial_and_positional() -> None:
     """Verify _diff_paired_ttft pairs strictly by repeat_index and marks disjoint/partial drops."""
 
@@ -3624,6 +3785,7 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
 @pytest.mark.unit
 def test_go_mock_probe_prompt_pin_and_short_stream_nimbus_scoping(tmp_path: Path) -> None:
     """Pin RouteWise probe prompt in engine.go and verify short-stream 1-frame Nimbus scoping."""
+    from benchmark.routing.specs import EndpointFixture, RoutingCaseSpec
     from routing.routewise.router import RouteWiseRouter
 
     captured_messages: list[Any] = []
@@ -3642,6 +3804,211 @@ def test_go_mock_probe_prompt_pin_and_short_stream_nimbus_scoping(tmp_path: Path
         Path(__file__).resolve().parents[3] / "benchmark" / "common" / "engine.go"
     ).read_text(encoding="utf-8")
     assert probe_prompt in engine_src
+
+    nimbus_ep = EndpointFixture(
+        alias="nimbus-local-sglang",
+        deployment_type="self_hosted",
+        admission="nimbus",
+    )
+    plain_ep = EndpointFixture(alias="fixed-local-0", deployment_type="self_hosted")
+    assert nimbus_ep.to_mock_spec().get("nimbus_local") is True
+    assert "nimbus_local" not in plain_ep.to_mock_spec()
+    assert "short_stream_single_frame" not in plain_ep.to_mock_spec()
+    assert (
+        plain_ep.to_mock_spec(short_stream_single_frame=True)["short_stream_single_frame"] is True
+    )
+
+    if shutil.which("go") is None:
+        pytest.skip("go toolchain not in PATH")
+
+    engine_bin = go_engine()
+    case = RoutingCaseSpec(
+        case_id="short_stream_scoping_test",
+        strategy="fixed",
+        profile="equalized",
+        description="Verify Go mock probe prompt and Nimbus short-stream scoping",
+        catalog_router="fixed",
+        expected_router_class="FixedRouter",
+        endpoints=(plain_ep, nimbus_ep),
+        expected_candidate_count=2,
+    )
+
+    def _post_sse(url: str, payload: dict[str, Any]) -> int:
+        req = urllib.request.Request(
+            f"{url}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw = resp.read().decode("utf-8")
+        content_frames = 0
+        for ln in raw.splitlines():
+            if not ln.startswith("data:"):
+                continue
+            body = ln[5:].strip()
+            if not body or body == "[DONE]":
+                continue
+            choices = json.loads(body).get("choices") or []
+            if choices and (choices[0].get("delta") or {}).get("content"):
+                content_frames += 1
+        return content_frames
+
+    with ResourceScope() as scope:
+        _, ctrl_url, bound = _start_multi_endpoint_mock(
+            engine_bin,
+            tmp_path,
+            case,
+            default_ttft_ms=0.0,
+            default_interval_ms=0.0,
+            default_frames=5,
+            scope=scope,
+        )
+        # 1. RouteWise probe prompt is recognized as probe with 1 frame.
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": probe_prompt}],
+                },
+            )
+            == 1
+        )
+        # 2. Non-Nimbus short stream without explicit frames keeps defaultFrames (5).
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:non-nimbus-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 5
+        )
+        # 3. Nimbus local endpoint (nimbus_local=True) collapses short stream to 1 frame.
+        assert (
+            _post_sse(
+                bound["nimbus-local-sglang"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:nimbus-ep-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 1
+        )
+        # 4. Request with rid present collapses short stream to 1 frame even on non-nimbus_local ep.
+        assert (
+            _post_sse(
+                bound["fixed-local-0"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "rid": "sim-rid-001-000001",
+                    "messages": [
+                        {"role": "user", "content": "[bench_id:nimbus-rid-short][plan:short] hi"}
+                    ],
+                },
+            )
+            == 1
+        )
+        # 5. Explicit [frames:3] still takes precedence on Nimbus local endpoint.
+        assert (
+            _post_sse(
+                bound["nimbus-local-sglang"],
+                {
+                    "model": "bench-upstream",
+                    "stream": True,
+                    "rid": "sim-rid-001-000002",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "[bench_id:nimbus-explicit-short][plan:short][frames:3] hi",
+                        }
+                    ],
+                },
+            )
+            == 3
+        )
+        events = _http_json(f"{ctrl_url}/__mock__/events?after=0")["events"]
+        by_bid = {ev.get("bench_id", ""): ev for ev in events}
+        assert by_bid[""]["is_probe"] is True and by_bid[""]["frames_sent"] == 1
+        assert by_bid["non-nimbus-short"]["frames_sent"] == 5
+        assert by_bid["nimbus-ep-short"]["frames_sent"] == 1
+        assert by_bid["nimbus-rid-short"]["frames_sent"] == 1
+        assert by_bid["nimbus-explicit-short"]["frames_sent"] == 3
+
+
+@pytest.mark.unit
+def test_nimbus_decline_50_gray_code_decorrelates_w2_workers() -> None:
+    """Gray-code ordinal decorrelates decline_50 from W=2 Go loadgen worker assignment."""
+    sim = NimbusLeaseSimulator(mode="decline_50")
+
+    def _go_worker_idx(seq: int, workers: int, keys: int) -> int:
+        # Mirrors engine.go targetWorkerIndex with cycleStrideForWorkers(2, 128) == 1.
+        return (seq + (seq // keys)) % workers
+
+    # 1. Long streams: 64 slots x 4 sequences under W=2, 128 long keys.
+    long_counts: dict[tuple[int, str], int] = {
+        (0, "local"): 0,
+        (0, "cloud"): 0,
+        (1, "local"): 0,
+        (1, "cloud"): 0,
+    }
+    long_ids: list[str] = []
+    for slot in range(64):
+        base_w = _go_worker_idx(slot, 2, 128)
+        for seq in range(1, 5):
+            wid = (base_w + (seq - 1)) % 2
+            bid = f"rt1-L-w{slot}-s{seq}"
+            long_ids.append(bid)
+            declined = sim._should_decline(_stable_request_ordinal(bid, 0))
+            long_counts[(wid, "cloud" if declined else "local")] += 1
+    assert long_counts[(0, "local")] == 64 and long_counts[(0, "cloud")] == 64
+    assert long_counts[(1, "local")] == 64 and long_counts[(1, "cloud")] == 64
+
+    # 2. Short requests: both 40-req small window and 1600-req high-load window (128 keys).
+    for total in (40, 1600):
+        short_counts: dict[tuple[int, str], int] = {
+            (0, "local"): 0,
+            (0, "cloud"): 0,
+            (1, "local"): 0,
+            (1, "cloud"): 0,
+        }
+        for j in range(total):
+            wid = _go_worker_idx(j, 2, 128)
+            bid = f"rt1-S-0-{j}"
+            declined = sim._should_decline(_stable_request_ordinal(bid, 0))
+            short_counts[(wid, "cloud" if declined else "local")] += 1
+        quarter = total // 4
+        assert short_counts == {
+            (0, "local"): quarter,
+            (0, "cloud"): quarter,
+            (1, "local"): quarter,
+            (1, "cloud"): quarter,
+        }
+
+    # 3. Single-integer IDs split 50/50 on every aligned pair and both even/odd subsequences.
+    single_decs = [
+        sim._should_decline(_stable_request_ordinal(f"rt1-S-{i}", 999)) for i in range(256)
+    ]
+    assert sum(single_decs[0::2]) == 64 and sum(single_decs[1::2]) == 64
+    assert all(single_decs[2 * k] != single_decs[2 * k + 1] for k in range(128))
+
+    # 4. Deterministic regardless of arrival order.
+    fwd = {b: sim._should_decline(_stable_request_ordinal(b, i)) for i, b in enumerate(long_ids)}
+    rev = {
+        b: sim._should_decline(_stable_request_ordinal(b, i))
+        for i, b in enumerate(reversed(long_ids))
+    }
+    assert fwd == rev
 
 
 @pytest.mark.unit
@@ -3685,8 +4052,8 @@ def test_tool_bypass_decorrelates_stream_mode_across_even_workers() -> None:
         return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
 
     s0, s1 = _make_server(0), _make_server(1)
-    t0 = threading.Thread(target=s0.serve_forever, daemon=True)
-    t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+    t0 = threading.Thread(target=s0.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t1 = threading.Thread(target=s1.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t0.start()
     t1.start()
     try:
@@ -3890,3 +4257,143 @@ def test_nimbus_assertions_close_blind_spots_and_crosstab() -> None:
     res_off = evaluate_routing_case(**bad_offload)
     assert res_off["verified"] is False
     assert "nimbus_admitted_requests_unexpected_offload_reason=1" in res_off["failures"]
+
+
+@pytest.mark.unit
+def test_gateway_runner_runtime_repro_fields_and_compare_detects_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify runtime reproducibility metadata in gateway_runner and comparability gating in compare_runs."""
+    import gc
+
+    monkeypatch.setenv("UPSTREAM_CONCURRENCY_INITIAL_LIMIT", "256")
+    monkeypatch.setenv("UPSTREAM_CONCURRENCY_MAX_LIMIT", "512")
+    monkeypatch.setenv("HI_GC_FREEZE", "1")
+    monkeypatch.setenv("HI_GC_THRESHOLDS", "50000,20,20")
+
+    app = FastAPI()
+    app.state.services = SimpleNamespace(live_routing_table=None)
+    tel = _BenchTelemetry(configured_loop="asyncio", configured_http="h11")
+
+    async def _snap_rt() -> dict[str, Any]:
+        return tel.snapshot(app)["runtime"]
+
+    rt = asyncio.run(_snap_rt())
+    assert rt["upstream_concurrency_initial_limit"] == 256
+    assert rt["upstream_concurrency_max_limit"] == 512
+    assert rt["gc_freeze_env"] == "1"
+    assert rt["gc_thresholds_env"] == "50000,20,20"
+    assert rt["gc_thresholds"] == list(gc.get_threshold())
+
+    def _write_rt_bundle(dst: Path, runtime_patch: dict[str, Any]) -> None:
+        s = RunSpec(
+            experiment=ExperimentSpec(scenario="mixed", ramp_sec=1.0, duration_sec=3.0),
+            deployment=DeploymentSpec(workers=1, topology="single"),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                rates=(6,),
+                mixed=MixedSpec(streams=(2,), rates=(6,), long_frames=20, long_ttft_ms=50.0),
+            ),
+            data=DataSpec(db_mode="private-tmpfs", accounts=16),
+            routing=RoutingSpec(router="nimbus", nimbus_mode="decline_50"),
+        )
+        mf = build_manifest(
+            spec=s,
+            allocation=validate_run_spec(s),
+            engine=_fake_engine_info(),
+            database={"db_mode": "private-tmpfs", "durability": {}},
+            runtime={
+                "event_loop_class": "uvloop.Loop",
+                "configured_http": "httptools",
+                "gc_enabled": True,
+                "upstream_concurrency_initial_limit": 8,
+                "upstream_concurrency_max_limit": 64,
+                "gc_freeze_env": "0",
+                "gc_thresholds_env": "default",
+                "gc_thresholds": [700, 10, 10],
+                **runtime_patch,
+            },
+        )
+        trial = {
+            "trial_id": "t1",
+            "repeat_index": 1,
+            "scenario": "mixed",
+            "key": {"streams": 2, "target_rps": 6, "long_pattern": "smooth", "role": "mixed"},
+            "streaming": {
+                "active": True,
+                "delivered_frames_per_sec": 20.0,
+                "added_ttft_ms": {"count": 4, "p99": 10.0},
+                "itl_ms": {"p99": 12.0},
+                "max_silence_ms": 15.0,
+            },
+            "short": {
+                "active": True,
+                "complete_rps": 6.0,
+                "goodput": 6.0,
+                "e2e_ms": {"p99": 25.0},
+            },
+            "verdict": {
+                "valid": True,
+                "delivery_pass": True,
+                "accounted": True,
+                "routing_verified": True,
+                "target_pass": None,
+                "reasons": [],
+            },
+        }
+        write_run_bundle(dst, mf, [trial])
+
+    b_dir, lim_dir, gc_dir = tmp_path / "base", tmp_path / "lim512", tmp_path / "gc_tuned"
+    _write_rt_bundle(b_dir, {})
+    _write_rt_bundle(
+        lim_dir,
+        {"upstream_concurrency_initial_limit": 512, "upstream_concurrency_max_limit": 512},
+    )
+    _write_rt_bundle(
+        gc_dir,
+        {
+            "gc_freeze_env": "1",
+            "gc_thresholds_env": "50000,20,20",
+            "gc_thresholds": [50000, 20, 20],
+        },
+    )
+
+    cmp_lim = compare_runs(b_dir, lim_dir)
+    assert cmp_lim["compatible"] is False
+    assert {m["field"] for m in cmp_lim["mismatches"]} == {
+        "runtime.upstream_concurrency_initial_limit",
+        "runtime.upstream_concurrency_max_limit",
+    }
+    assert (
+        compare_runs(
+            b_dir,
+            lim_dir,
+            allow_diff={
+                "git.commit",
+                "runtime.upstream_concurrency_initial_limit",
+                "runtime.upstream_concurrency_max_limit",
+            },
+        )["compatible"]
+        is True
+    )
+
+    cmp_gc = compare_runs(b_dir, gc_dir)
+    assert cmp_gc["compatible"] is False
+    assert {m["field"] for m in cmp_gc["mismatches"]} == {
+        "runtime.gc_freeze_env",
+        "runtime.gc_thresholds_env",
+        "runtime.gc_thresholds",
+    }
+    assert (
+        compare_runs(
+            b_dir,
+            gc_dir,
+            allow_diff={
+                "git.commit",
+                "runtime.gc_freeze_env",
+                "runtime.gc_thresholds_env",
+                "runtime.gc_thresholds",
+            },
+        )["compatible"]
+        is True
+    )

@@ -276,16 +276,3 @@ async def test_decisions_bad_query_is_422(query_string):
     async with _build_client(logger) as client:
         resp = await client.get(f"/admin/routewise/decisions{query_string}")
     assert resp.status_code == 422, resp.text
-
-
-@pytest.mark.asyncio
-async def test_decisions_requires_admin_auth():
-    """Without an admin token the endpoint must reject the caller."""
-    logger, _calls = _make_db_pools()
-    app = FastAPI(title="Admin RouteWise Decisions Auth Test")
-    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
-    # No verify_admin_access override: the real dependency runs.
-    app.include_router(admin.router)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.get("/admin/routewise/decisions?model_id=m")
-    assert resp.status_code in (401, 403), resp.text

@@ -56,6 +56,7 @@ async def test_headers_exactly_at_limit_accept_a_split_terminator(chunk_size):
     assert await _read(body, chunk_size) == b"{}\n"
 
 
+@pytest.mark.parametrize("chunk_size", [1, 65536])
 @pytest.mark.parametrize(
     ("sent", "name"),
     [
@@ -68,7 +69,7 @@ async def test_headers_exactly_at_limit_accept_a_split_terminator(chunk_size):
         (b"caf\xe9.jsonl", "café.jsonl"),
     ],
 )
-async def test_a_file_keeps_the_name_it_was_sent_with(sent, name):
+async def test_a_file_keeps_the_name_it_was_sent_with(chunk_size, sent, name):
     body = (
         b'--batch-test\r\nContent-Disposition: form-data; name="file"; filename="'
         + sent
@@ -76,5 +77,5 @@ async def test_a_file_keeps_the_name_it_was_sent_with(sent, name):
     )
     started = AsyncMock()
 
-    assert await _read(body, 7, on_file_start=started) == b"{}\n"
+    assert await _read(body, chunk_size, on_file_start=started) == b"{}\n"
     started.assert_awaited_once_with("file", name)

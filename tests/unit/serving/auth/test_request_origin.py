@@ -128,10 +128,9 @@ async def test_safe_methods_are_left_alone(method):
     await require_console_origin(_request(method, origin=SIBLING, sec_fetch_site="cross-site"))
 
 
-@pytest.mark.parametrize("method", ["POST", "DELETE"])
-async def test_an_unsafe_request_from_another_page_is_refused_with_403(method):
+async def test_an_unsafe_request_from_another_page_is_refused_with_403():
     with pytest.raises(HTTPException) as refused:
-        await require_console_origin(_request(method, origin=SIBLING, sec_fetch_site="same-site"))
+        await require_console_origin(_request("POST", origin=SIBLING, sec_fetch_site="same-site"))
 
     assert refused.value.status_code == 403
     assert refused.value.detail["error"]["type"] == CROSS_ORIGIN_REQUEST

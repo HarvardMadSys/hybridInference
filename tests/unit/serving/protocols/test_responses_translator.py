@@ -171,12 +171,11 @@ def test_params_tool_choice_string_passthrough():
     assert params["tool_choice"] == "required"
 
 
-@pytest.mark.parametrize("value", [False, True])
-def test_params_parallel_tool_calls_are_forwarded(value):
+def test_params_parallel_tool_calls_are_forwarded():
     """It was only echoed, so a caller told ``false`` could still get several calls at once."""
-    params, _ = responses_request_to_chat_params({"parallel_tool_calls": value})
+    params, _ = responses_request_to_chat_params({"parallel_tool_calls": False})
 
-    assert params == {"parallel_tool_calls": value}
+    assert params == {"parallel_tool_calls": False}
     assert responses_request_to_chat_params({"parallel_tool_calls": None}) == ({}, [])
 
 

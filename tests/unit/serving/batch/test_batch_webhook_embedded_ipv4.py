@@ -29,6 +29,10 @@ EMBEDDED_INSIDE = [
     "2001:0:4136:e378:8000:63bf:3fff:fdd2",  # Teredo
 ]
 
+#: The checks share one address predicate, which the saved-URL test tries on every
+#: spelling; the others need only show that they ask it.
+ONE_PER_CHECK = ["::169.254.169.254", "64:ff9b::10.0.0.5"]
+
 PUBLIC_IPV6 = ["2606:4700::6810:84e5", "64:ff9b::808:808", "2002:808:808::1"]
 
 
@@ -67,15 +71,14 @@ def test_a_metadata_host_name_is_refused():
         webhooks.check_url("https://metadata.tencentyun.com/latest", allow_private=False)
 
 
-# One rule decides all three: every form is pinned above, one of each kind here.
-@pytest.mark.parametrize("address", ["::169.254.169.254", "64:ff9b::10.0.0.5"])
+@pytest.mark.parametrize("address", ONE_PER_CHECK)
 async def test_a_name_resolving_to_an_embedded_internal_address_is_refused(monkeypatch, address):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [_addr_info(address)])
     with pytest.raises(webhooks.WebhookTargetRefused):
         await webhooks.check_resolves_public("https://inside.example.com/h", allow_private=False)
 
 
-@pytest.mark.parametrize("address", ["::169.254.169.254", "64:ff9b::10.0.0.5"])
+@pytest.mark.parametrize("address", ONE_PER_CHECK)
 def test_the_socket_guard_refuses_an_embedded_internal_address(monkeypatch, address):
     def no_socket(*args, **kwargs):
         raise AssertionError("a socket must not be created for a refused address")

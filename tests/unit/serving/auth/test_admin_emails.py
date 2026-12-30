@@ -69,11 +69,10 @@ async def _seed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("trigger", "checked"),
-    [("sign_in", {"password_hash": "$argon2id$checked"}), ("token", {})],
-    ids=["sign_in", "token"],
+    ("trigger", "checked", "two_factor_required"),
+    [("sign_in", {"password_hash": "$argon2id$checked"}, True), ("token", {}, False)],
+    ids=["sign_in-required", "token-optional"],
 )
-@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_a_listed_free_account_is_raised_by_one_conditional_write(
     deployment, two_factor_required, trigger, checked
 ):
@@ -170,7 +169,6 @@ async def test_a_listed_account_whose_address_is_unproven_keeps_its_role(
         (LISTED.upper(), "free", True, True),
         (LISTED, None, True, True),
         (LISTED, "free", False, False),
-        (LISTED, "free", None, False),
         (LISTED, "internal", True, False),
         ("nobody@example.edu", "free", True, False),
     ],

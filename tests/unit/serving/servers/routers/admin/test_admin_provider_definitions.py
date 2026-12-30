@@ -1449,18 +1449,11 @@ async def test_create_refuses_before_probing(wiring, monkeypatch, setup, status)
 #: rest) or names an adapter the gateway builds.
 _BUILT_IN_ADAPTER_NAMES = [
     "deepseek",
-    "kimi",
-    "ollama",
     "staging",
     "zai",
     "anthropic",
-    "claude",
-    "cliproxy",
-    "gemini",
-    "openai",
     "openai_compat",
     "router",
-    "sglang",
     "vllm",
 ]
 

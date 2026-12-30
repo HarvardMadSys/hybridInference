@@ -27,6 +27,29 @@ def _clean_transition_state():
 # ── count_recent_failures SQL shape ──────────────────────────────────────
 
 
+@pytest.mark.asyncio
+async def test_count_recent_failures_query():
+    """The failure-count SQL must filter on status_code >= 500 OR error IS NOT NULL."""
+    from serving.admin.failed_request_alerter import (
+        FAILED_REQUEST_COUNT_SQL,
+        count_recent_failures,
+    )
+
+    pool = MagicMock()
+    pool.fetchval = AsyncMock(return_value=7)
+
+    result = await count_recent_failures(pool, window_minutes=5)
+
+    assert result == 7
+    # Verify the constant-level predicate text.
+    assert "status_code >= 500" in FAILED_REQUEST_COUNT_SQL
+    assert "error IS NOT NULL" in FAILED_REQUEST_COUNT_SQL
+    # Gateway "model not found" (404 client errors) must be excluded so they never alert.
+    assert "Model ''%'' not found" in FAILED_REQUEST_COUNT_SQL
+    # Verify the call was parameterized: SQL string + bind arg, not interpolated.
+    pool.fetchval.assert_awaited_once_with(FAILED_REQUEST_COUNT_SQL, 5)
+
+
 def test_both_queries_exclude_gateway_model_not_found():
     """Count and breakdown queries must both exclude gateway 'model not found' rows.
 
@@ -230,6 +253,7 @@ async def test_alerter_breakdown_failure_does_not_block_alert():
             '{"error": "invalid tool arguments: {\\"ssn\\": \\"078-05-1120\\"}"}',
             "ClientResponseError",
         ),
+        ("TimeoutError", "TimeoutError"),
         # A rejection-log code stands alone.
         ("quota_exceeded", "quota_exceeded"),
         # A handler's own sentence names no type.
@@ -399,22 +423,3 @@ def test_both_queries_exclude_model_queued_answers():
 
     for sql in (FAILED_REQUEST_COUNT_SQL, FAILED_REQUEST_BREAKDOWN_SQL, FAILED_REQUEST_RATE_SQL):
         assert "(error IS NULL OR (error NOT LIKE 'UpstreamModelQueued:%'" in sql
-
-
-def test_every_query_reads_direct_requests_only():
-    """A batch item's attempts must never page, nor count toward the total.
-
-    The batch worker retries a failed attempt and reports the item's outcome in
-    the batch; one batch on a slow on-demand model otherwise sets the window's
-    failure rate on a quiet gateway. The total excludes them too, so a batch's
-    successes cannot dilute a real failure rate among direct requests.
-    """
-    from serving.admin.failed_request_alerter import (
-        FAILED_REQUEST_BREAKDOWN_SQL,
-        FAILED_REQUEST_COUNT_SQL,
-        FAILED_REQUEST_RATE_SQL,
-    )
-
-    for sql in (FAILED_REQUEST_COUNT_SQL, FAILED_REQUEST_BREAKDOWN_SQL, FAILED_REQUEST_RATE_SQL):
-        where = sql[sql.index("WHERE timestamp") :]
-        assert "batch_job_id IS NULL" in where

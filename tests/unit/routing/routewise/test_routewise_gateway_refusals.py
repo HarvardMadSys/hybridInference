@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from routing.routewise.config import RouteWiseConfig
+from routing.routewise.router import _is_routewise_retryable_error
 from routing.telemetry import failed_attempt, is_uncharged_failure
 from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, UpstreamSaturated
@@ -35,6 +36,8 @@ REFUSALS = [
     pytest.param(lambda: KeyPoolExhausted("every key muted"), id="keys-exhausted"),
     pytest.param(lambda: KeyPoolRoleRestricted("reserved above tier"), id="role-restricted"),
 ]
+#: A full endpoint and an expired queue wait take the same path once classified.
+RE_SOLVED = [refusal for refusal in REFUSALS if refusal.id != "queue-wait"]
 
 
 def _warm(router: Any) -> None:
@@ -54,6 +57,19 @@ def _content(text: str, finish: str | None = None) -> dict[str, Any]:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("make", REFUSALS)
+def test_a_refusal_is_uncharged_and_marked_on_its_attempt(make):
+    exc = make()
+    adapter = MagicMock()
+    adapter.config.provider = "p"
+    adapter.config.endpoint_id = A
+
+    assert is_uncharged_failure(exc)
+    assert _is_routewise_retryable_error(exc)
+    assert failed_attempt(adapter, exc)["uncharged"] is True
+
+
+@pytest.mark.unit
 def test_an_endpoint_fault_is_not_marked():
     adapter = MagicMock()
     adapter.config.provider = "p"
@@ -64,7 +80,7 @@ def test_an_endpoint_fault_is_not_marked():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)
@@ -84,7 +100,7 @@ async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_streaming_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)

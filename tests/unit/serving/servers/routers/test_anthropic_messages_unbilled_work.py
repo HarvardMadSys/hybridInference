@@ -78,40 +78,35 @@ def _body(**extra: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("extra", "beta", "named", "stream"),
+    ("extra", "beta", "named"),
     [
         pytest.param(
             {"context_management": {"edits": [{"type": "compact_20260112"}]}},
             "compact-2026-01-12",
             "the edit 'compact_20260112'",
-            True,
             id="compaction",
         ),
-        pytest.param(
-            {}, "context-1m-2025-08-07", "`context-1m-2025-08-07`", False, id="1m-context"
-        ),
+        pytest.param({}, "context-1m-2025-08-07", "`context-1m-2025-08-07`", id="1m-context"),
         pytest.param(
             {"tools": {}},
             "",
             "`tools` must be an array, not an object",
-            True,
             id="malformed-tools",
         ),
         pytest.param(
             {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
             "",
             "the server tool 'web_search_20260209'",
-            False,
             id="server-tool",
         ),
     ],
 )
 async def test_unbilled_work_is_refused_with_a_400_before_dispatch(
-    anthropic_test_client, upstream, rejections, stream, extra, beta, named
+    anthropic_test_client, upstream, rejections, extra, beta, named
 ):
     headers = {"anthropic-beta": f"claude-code-20250219,{beta}"} if beta else {}
 
-    status, raw = await _post(anthropic_test_client, stream, _body(**extra), headers)
+    status, raw = await _post(anthropic_test_client, True, _body(**extra), headers)
 
     assert status == 400, raw[:300]
     error = json.loads(raw)["error"]
@@ -192,7 +187,7 @@ async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
     body = _body(**{forged: 1})
 
     with caplog.at_level(logging.WARNING, logger=anthropic_messages.__name__):
-        status, raw = await _post(anthropic_test_client, False, body, {})
+        status, raw = await _post(anthropic_test_client, True, body, {})
 
     assert status == 400
     message = json.loads(raw)["error"]["message"]

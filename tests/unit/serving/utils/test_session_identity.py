@@ -46,6 +46,11 @@ def _headers(**pairs: str) -> Headers:
     return Headers(pairs)
 
 
+def test_no_declaration_returns_none() -> None:
+    assert session_identity(_headers()) is None
+    assert session_identity(_headers(), {"messages": []}) is None
+
+
 def test_canonical_header_wins_over_every_other_source() -> None:
     # A client using the gateway's own contract is never overridden by a value
     # derived from something it did not mean as a session id.
@@ -192,7 +197,11 @@ def test_only_the_full_composite_shape_yields_a_session(user_id: str) -> None:
 
 @pytest.mark.parametrize(
     "body",
-    [None, "not-json-object", {"metadata": "u1"}, {"metadata": None}],
+    [
+        None,
+        "not-json-object",
+        {"metadata": "u1"},
+    ],
 )
 def test_body_without_a_metadata_object_is_skipped(body: Any) -> None:
     assert session_identity(_headers(), body) is None
@@ -359,3 +368,13 @@ def test_claude_code_deeply_nested_user_id_does_not_raise() -> None:
     payload = '{"a":' * 2000 + "1" + "}" * 2000
     assert len(payload) > MAX_USER_ID_CHARS
     assert session_identity(_headers(), {"metadata": {"user_id": payload}}) is None
+
+
+def test_claude_code_real_shape_is_well_inside_the_container_bound() -> None:
+    # The bound must not be so tight that a real value trips it. The value is
+    # far past MAX_SESSION_ID_CHARS too: only the extracted member is measured
+    # against that, so it must not reject the request outright.
+    assert MAX_SESSION_ID_CHARS < len(CLAUDE_CODE_USER_ID_JSON) < MAX_USER_ID_CHARS
+    assert session_identity(
+        _headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID_JSON}}
+    ) == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id.session_id")

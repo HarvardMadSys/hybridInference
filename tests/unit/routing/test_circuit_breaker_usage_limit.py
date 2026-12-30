@@ -79,8 +79,9 @@ async def test_undelivered_page_does_not_mute_the_outage(monkeypatch):
     cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
     await _drain_alert_tasks()
     assert cb._alert_suppressed_until == 0.0
-    assert cb._usage_limit_alerted_at is None  # nor does it start the four-hour floor
     assert cb._alert_in_flight_generation is None
+    # The minimum gap counts from a delivered page too.
+    assert cb._usage_limit_alerted_at is None
 
 
 async def test_recovery_during_delivery_does_not_restore_stale_mute(monkeypatch):

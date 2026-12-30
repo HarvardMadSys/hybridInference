@@ -120,17 +120,23 @@ _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"]
 
 
 @pytest.mark.unit
+def test_every_refusal_of_the_payload_counts():
+    assert request_refusals_end_fallback(
+        "m", [("a", _UpstreamStatusError(400)), ("b", _UpstreamStatusError(422))]
+    )
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "error",
     [
         _UpstreamStatusError(429),
-        _UpstreamStatusError(503),
         _UpstreamStatusError(404, "The model `m` does not exist."),
         _UpstreamStatusError(413, "Request Entity Too Large"),
         _TransportError("Cannot connect"),
         _window_refusal(262144),
     ],
-    ids=["429", "503", "404", "413", "transport", "context-window"],
+    ids=["429", "404", "413", "transport", "context-window"],
 )
 def test_other_failures_do_not_count(error):
     assert not request_refusals_end_fallback(

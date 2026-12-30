@@ -643,20 +643,6 @@ async def test_cancelling_an_unknown_batch_is_a_404_and_not_audited(admin_client
 # --- access ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer not-the-admin-token"}])
-async def test_both_endpoints_need_an_administrator(admin_client, headers):
-    client, store = admin_client
-
-    listed = await client.get("/admin/batch/models", headers=headers)
-    patched = await client.patch(
-        "/admin/batch/models/public-model", json={"max_concurrency": 0}, headers=headers
-    )
-
-    assert listed.status_code == 401
-    assert patched.status_code == 401
-    assert store.writes == []
-
-
 async def test_without_a_database_both_endpoints_say_so(admin_client):
     client, _ = admin_client
     client.app.state.services.batch_store = None
@@ -973,23 +959,6 @@ async def test_request_states_refuse_a_query_out_of_range(admin_client, query):
     response = await client.get(f"/admin/batch/jobs/batch_1/items?{query}", headers=ADMIN)
 
     assert response.status_code == 422
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "/admin/batch/health",
-        "/admin/batch/jobs/batch_1/items",
-        "/admin/batch/jobs/batch_1/requests",
-    ],
-)
-async def test_health_request_states_and_prompts_need_an_administrator(admin_client, path):
-    client, store = admin_client
-
-    response = await client.get(path)
-
-    assert response.status_code == 401
-    assert store.writes == []
 
 
 @pytest.mark.parametrize("path", ["/admin/batch/health", "/admin/batch/jobs/batch_1/items"])

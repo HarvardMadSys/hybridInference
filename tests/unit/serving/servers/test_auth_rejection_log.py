@@ -688,13 +688,17 @@ async def test_invalid_key_that_was_never_issued_names_nobody(monkeypatch, caplo
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     with caplog.at_level("WARNING", logger="serving.servers.auth"):
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            await client.get("/v1/chat/completions", headers={"Authorization": "Bearer hyi-junk"})
+            resp = await client.get(
+                "/v1/chat/completions", headers={"Authorization": "Bearer hyi-junk"}
+            )
             await asyncio.sleep(0)
 
+    assert resp.status_code == 401
+    assert len(log_calls) == 1
+    assert log_calls[0]["error_code"] == "auth_invalid"
     record = _auth_failure_record(caplog)
     assert record.user_id is None
     assert record.credential_state is None
-    assert [call["error_code"] for call in log_calls] == ["auth_invalid"]
     assert log_calls[0]["user"] is None
 
 
@@ -746,13 +750,15 @@ async def test_missing_key_records_the_path_it_was_missing_from(monkeypatch, cap
     transport = ASGITransport(app=app, raise_app_exceptions=False)
     with caplog.at_level("WARNING", logger="serving.servers.auth"):
         async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/v1/chat/completions")
+            resp = await client.get("/v1/chat/completions")
             await asyncio.sleep(0)
 
+    assert resp.status_code == 401
+    assert len(log_calls) == 1
+    assert log_calls[0]["error_code"] == "auth_missing"
+    assert log_calls[0]["status_code"] == 401
+    assert log_calls[0]["user"] is None
     record = _auth_failure_record(caplog)
     assert record.path == "/v1/chat/completions"
     assert record.reason == "missing_api_key"
-    assert response.status_code == 401
-    [row] = log_calls
-    assert (row["error_code"], row["status_code"], row["user"]) == ("auth_missing", 401, None)
     op.get_key_owner_for_audit.assert_not_awaited()

@@ -61,10 +61,9 @@ class _InternalDeployment(_Deployment):
 
 
 @pytest.mark.parametrize(
-    ("stored", "role", "let_in"),
+    ("stored", "role", "allowed"),
     [
-        # The highest role each value keeps out, and the lowest it lets in.
-        (None, "free", False),
+        # Of each setting, the highest role it refuses and the lowest it lets in.
         (None, "pro", False),
         (None, "internal", True),
         (None, "admin", True),
@@ -80,7 +79,7 @@ class _InternalDeployment(_Deployment):
     ],
 )
 async def test_the_setting_decides_which_roles_are_let_in(
-    stored: str | None, role: str, let_in: bool
+    stored: str | None, role: str, allowed: bool
 ) -> None:
     deployment = _Deployment()
     async with _client(deployment, _user(role), runtime_settings=_settings(stored)) as client:
@@ -90,9 +89,9 @@ async def test_the_setting_decides_which_roles_are_let_in(
             for path, body in PATHS.items()
         ]
 
-    expected = 200 if let_in else 403
+    expected = 200 if allowed else 403
     assert [listed.status_code, *(turn.status_code for turn in turns)] == [expected] * 4
-    assert deployment.calls == (3 if let_in else 0)
+    assert deployment.calls == (3 if allowed else 0)
 
 
 async def test_a_free_account_is_held_to_the_models_it_may_call() -> None:

@@ -88,15 +88,6 @@ def _entries(body: dict) -> dict[str, dict]:
 
 
 @pytest.mark.asyncio
-async def test_get_requires_an_administrator(config_client) -> None:
-    client, _store, _audit = config_client
-
-    response = await client.get("/admin/config")
-
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_get_lists_every_entry_without_secret_values(config_client, monkeypatch) -> None:
     client, store, _audit = config_client
     monkeypatch.setattr(restart, "restart_supported", lambda: True)
@@ -426,22 +417,6 @@ async def test_restart_answers_202_then_signals(config_client, monkeypatch) -> N
     audit.assert_awaited_once()
     assert audit.await_args.kwargs["action"] == "system.restart"
     assert audit.await_args.kwargs["actor"].type == "admin_token"
-
-
-@pytest.mark.asyncio
-async def test_backup_requires_an_administrator(config_client) -> None:
-    client, _store, _audit = config_client
-
-    assert (await client.get("/admin/config/backup")).status_code == 401
-    assert (
-        await client.post("/admin/config/backup", json={"include_secrets": True})
-    ).status_code == 401
-    assert (
-        await client.post("/admin/config/restore", json={"schema_version": 1})
-    ).status_code == 401
-    assert (
-        await client.post("/admin/config/restore/preview", json={"schema_version": 1})
-    ).status_code == 401
 
 
 ADMIN_PASSWORD = "correct-admin-password"

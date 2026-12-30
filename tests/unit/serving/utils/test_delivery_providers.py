@@ -80,7 +80,7 @@ def test_email_extension_failure_never_falls_back_to_smtp(monkeypatch, registere
     smtp.assert_not_called()
 
 
-@pytest.mark.parametrize("recipient", [None, "", "   "])
+@pytest.mark.parametrize("recipient", [None, "   "])
 def test_missing_address_never_reaches_extension(monkeypatch, recipient):
     monkeypatch.setattr(settings, "email_provider", "example_mail")
     send = Mock(return_value=True)

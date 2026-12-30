@@ -25,7 +25,8 @@ class TestJWTCreation:
             email="test@example.com",
         )
 
-        payload = verify_access_token(token)
+        # Decode without verification to check structure
+        payload = jwt.decode(token, options={"verify_signature": False})
 
         assert payload["sub"] == "user_123"
         assert payload["email"] == "test@example.com"
@@ -51,8 +52,21 @@ class TestJWTCreation:
 class TestJWTVerification:
     """Test token verification."""
 
+    def test_verify_valid_token(self):
+        """Test verification of valid token."""
+        token = create_access_token(
+            user_id="user_123",
+            email="test@example.com",
+        )
+
+        payload = verify_access_token(token)
+
+        assert payload["sub"] == "user_123"
+        assert payload["email"] == "test@example.com"
+
     def test_verify_expired_token(self):
         """Test verification of expired token raises jwt.ExpiredSignatureError."""
+
         token = create_access_token(
             user_id="user_123",
             email="test@example.com",
@@ -72,3 +86,8 @@ class TestJWTVerification:
         # CRITICAL: PyJWT raises jwt.InvalidTokenError (or subclass)
         with pytest.raises(jwt.InvalidTokenError):
             verify_access_token(token)
+
+    def test_verify_malformed_token(self):
+        """Test verification of malformed token raises error."""
+        with pytest.raises(jwt.InvalidTokenError):
+            verify_access_token("not.a.valid.token")
