@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -65,6 +64,13 @@ from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import strip_foreign_thinking
 from serving.exceptions import safe_detail_text
 from serving.pricing import require_source_pricing
+from serving.protocols.anthropic.accumulator import _is_message_end
+from serving.protocols.anthropic.sse_parser import (
+    _ends_with_sse_blank_line,
+    _MessagesSSEParser,
+    _parse_complete_sse_block,
+    _split_complete_sse_events,
+)
 from serving.protocols.anthropic.token_count import _unreadable_document_message
 from serving.protocols.capabilities import ProtocolCapabilityGate
 from serving.protocols.reasoning import ReasoningIntent
@@ -73,7 +79,7 @@ from serving.schemas import message_modalities
 from serving.servers import sse as sse_mod
 from serving.servers.routers.routing_refusal import unsupported_modality_message
 from serving.servers.routewise_compat import RouteWiseRouter
-from serving.servers.sse import SSEMessage, SSEParser, WholeEvents
+from serving.servers.sse import WholeEvents
 from serving.surfaces.messages.preparation import (
     _pick_adapter_for_role,
     _prompt_tokens,
@@ -120,9 +126,6 @@ _CAPABILITY_GATE = ProtocolCapabilityGate()
 _MESSAGES_RESPONSE_KEY = "_hi_messages_response"
 _MESSAGES_USAGE_SINK_KEY = "_hi_messages_usage_sink"
 _MESSAGES_SINK_UPDATE_KEY = "_hi_messages_sink_update"
-
-_SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
-_SSE_BLANK_LINE_SUFFIXES = (b"\n\n", b"\r\n\r\n", b"\r\r", b"\r\n\n", b"\n\r\n", b"\n\r")
 
 
 @dataclass(slots=True)
@@ -245,87 +248,12 @@ def _merge_usage_sink(
     return merged_routing
 
 
-def _ends_with_sse_blank_line(data: bytes) -> bool:
-    """Return whether *data* ends with an SSE blank-line delimiter."""
-    return data.endswith(_SSE_BLANK_LINE_SUFFIXES)
-
-
-def _split_complete_sse_events(chunk: bytes) -> tuple[list[bytes], bytes]:
-    r"""Split a ``WholeEvents`` chunk into complete SSE event blocks and any unclosed tail.
-
-    Consumes ``\r\n`` atomically as one 2-byte line ending (never backtracking
-    into ``\r`` + ``\n``) so a single CRLF between ``event:`` and ``data:`` is
-    never mistaken for a blank line.
-    """
-    blocks: list[bytes] = []
-    block_start = 0
-    prev_eol_end = -1
-    for match in _SSE_EOL_RE.finditer(chunk):
-        start, end = match.span()
-        if start == prev_eol_end:
-            blocks.append(chunk[block_start:end])
-            block_start = end
-        prev_eol_end = end
-    return blocks, chunk[block_start:]
-
-
-def _sse_messages_to_events(
-    messages: list[SSEMessage] | tuple[SSEMessage, ...],
-) -> list[tuple[str, str]]:
-    """Convert parsed :class:`SSEMessage` frames into ``(event_type, data)`` pairs."""
-    events: list[tuple[str, str]] = []
-    for message in messages:
-        data = message.data
-        if not data:
-            continue
-        event_type = message.event.strip() if message.event else ""
-        if "\n" in data:
-            data = "\n".join(line.strip() for line in data.split("\n"))
-        else:
-            data = data.rstrip()
-        events.append((event_type, data))
-    return events
-
-
-def _parse_complete_sse_block(block: bytes) -> list[tuple[str, str]]:
-    """Parse one complete SSE event block statelessly across LF, CRLF, and CR endings."""
-    text = block.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    frame = text.rstrip("\n")
-    if frame.startswith("\ufeff"):
-        frame = frame[1:]
-    if not frame or frame.isspace():
-        return []
-    return _sse_messages_to_events([SSEParser._parse_normalized_frame(frame)])
-
-
 def _flush_sse_residue(residue: bytes, *, max_frame_chars: int) -> list[tuple[str, str]]:
     """Parse and flush any trailing SSE *residue* at clean upstream EOF."""
-    parser = SSEParser(max_frame_chars=max_frame_chars, on_frame_too_large="discard")
-    events: list[tuple[str, str]] = []
-    if residue:
-        messages = parser.feed(residue)
-        if parser.oversized_frames_dropped:
-            logger.warning(
-                "Messages SSE accounting frame exceeded %d chars without ending; "
-                "dropping oversized partial frame",
-                max_frame_chars,
-            )
-        events.extend(_sse_messages_to_events(messages))
-    if parser.has_incomplete_utf8:
-        parser.flush()
-        return events
-    events.extend(_sse_messages_to_events(parser.flush()))
+    parser = _MessagesSSEParser(max_frame_chars=max_frame_chars)
+    events = parser.feed(residue) if residue else []
+    events.extend(parser.flush())
     return events
-
-
-def _is_message_end(event_type: str, payload: Any) -> bool:
-    """Return whether one Anthropic SSE event's parsed ``data`` completes the message."""
-    if not isinstance(payload, dict):
-        return False
-    if "message_stop" in (event_type, payload.get("type")):
-        return True
-    delta = payload.get("delta")
-    return isinstance(delta, dict) and bool(delta.get("stop_reason"))
 
 
 def _inspect_leaf_sse_events(events: list[tuple[str, str]]) -> tuple[bool, bool]:
