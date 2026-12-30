@@ -741,6 +741,10 @@ spent.
 - To contain a compromised administrator now, suspend the account, which
   revokes its sessions and API keys. Send the suspension alone: a request that
   also lowers the role to `free` is refused whole and suspends nothing.
+- API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay
+  suspended after you suspend and reactivate the account, so it can't make new
+  ones. Send `{"status": "active"}` there to let the same keys work again, or
+  `DELETE /admin/api-keys/{user_id}` to revoke them.
 
 Roles other than `free` stay as you set them.
 
