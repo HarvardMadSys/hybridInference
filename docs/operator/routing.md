@@ -441,17 +441,18 @@ uses a static catalog entry and an external socket.
 }
 ```
 
-Run Nimbus 0.3.0 on the gateway host with `--engine sglang`,
-`--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
+Install `llm-nimbus[server]>=0.4.0,<0.5` on the gateway host and run it with
+`--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
 `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to
 the same socket, including old and new instances during a rolling update.
 Only one Nimbus process can manage a given engine's queue.
 
-Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`,
-rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`.
-If you used `fcfs`, `greedy` or `all_remote`, review the
+`--policy` is `certified_commit` by default, or `eager` or `lazy`. If you
+upgrade from a release before 0.3.0, rename `fcfs_spillover` to `eager` and
+`fcfs_cutoff` to `lazy`. That release removed `fcfs`, `greedy` and
+`all_remote`: if you used one, review the
 [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)
-before restarting. Those policies were removed.
+before restarting.
 
 SGLang can run on another host. Use its address in both `--engine-url` and
 `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event
