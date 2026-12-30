@@ -18,6 +18,7 @@ from routing.offload import OffloadPolicy
 from serving.adapters import OpenAICompatAdapter
 from serving.adapters.base import ModelConfig
 from serving.servers.routers import anthropic_messages
+from serving.surfaces.messages import preparation as messages_preparation
 
 DUAL_MODEL = "dual-provider-model"
 SINGLE_MODEL = "glm-4.7"
@@ -477,8 +478,8 @@ async def test_a_small_call_reroutes_only_if_the_target_can_read_the_whole_reque
     anthropic_compat_router.register_route(DUAL_MODEL, [(reasoner, 1.0)])
     target = anthropic_compat_router.routes[SINGLE_MODEL].adapters[0][0]
     target.config.input_modalities = ["text", "image"]
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", SINGLE_MODEL)
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", SINGLE_MODEL)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", AsyncMock(return_value=True))
     urls = _capture_upstream(monkeypatch)
 
     body = _image_body(with_pdf=with_pdf)
@@ -580,8 +581,8 @@ async def test_a_batch_item_waits_for_a_muted_image_route(anthropic_compat_route
     )
 
     with pytest.MonkeyPatch.context() as patch, pytest.raises(HTTPException) as raised:
-        patch.setattr(anthropic_messages, "batch_endpoint_scope", lambda *_a, **_k: batch_scope)
-        anthropic_messages._pick_dispatch_adapter(
+        patch.setattr(messages_preparation, "batch_endpoint_scope", lambda *_a, **_k: batch_scope)
+        messages_preparation._pick_dispatch_adapter(
             DUAL_MODEL,
             DUAL_MODEL,
             anthropic_compat_router,

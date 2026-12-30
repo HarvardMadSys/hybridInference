@@ -12,6 +12,11 @@ if TYPE_CHECKING:
 class InvalidReasoning(ValueError):
     """Conflicting controls. Messages name only protocol fields, never user values."""
 
+    @property
+    def messages_detail(self) -> str:
+        """Format the protocol-contract refusal message for the Messages surface."""
+        return f"invalid_reasoning: {self}"
+
 
 @dataclass(frozen=True, slots=True)
 class ReasoningIntent:

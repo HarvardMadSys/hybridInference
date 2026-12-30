@@ -39,4 +39,26 @@ describe('AdminTabNav', () => {
     expect(screen.queryByRole('link', { name: 'Organizations' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Users' })).toBeInTheDocument();
   });
+
+  it('offers the Experiments tab only once the deployment turns experiments on', () => {
+    render(<AdminTabNav />);
+    expect(screen.queryByRole('link', { name: 'Experiments' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Routing' })).toBeInTheDocument();
+    cleanup();
+
+    render(
+      <SiteConfigProvider
+        initialConfig={{
+          ...buildTimeSiteConfig,
+          features: { ...buildTimeSiteConfig.features, experiments: true },
+        }}
+      >
+        <AdminTabNav />
+      </SiteConfigProvider>,
+    );
+    expect(screen.getByRole('link', { name: 'Experiments' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/experiments',
+    );
+  });
 });

@@ -405,7 +405,8 @@ async def test_responses_stream_eliminates_intermediate_chat_json_roundtrip(
     assert counts["chat_format_calls"] == 0
     joined = "".join(events)
     assert "event: response.completed" in joined
-    assert f'"text": "{"".join(f"tok{i}" for i in range(n_content))}"' in joined
+    expected_text = "".join(f"tok{i}" for i in range(n_content))
+    assert f'"text":"{expected_text}"' in joined or f'"text": "{expected_text}"' in joined
 
 
 @pytest.mark.unit

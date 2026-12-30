@@ -61,6 +61,10 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.spend_ledger import ledger_for
 from serving.surfaces.context import ClientOrigin, ExecutionContext, admission_from, read_only
+from serving.surfaces.messages import (
+    settlement as messages_settlement,
+    streaming as messages_streaming,
+)
 from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.cost_increments import written_costs
 
@@ -550,14 +554,16 @@ async def test_nimbus_messages_parity_matrix(monkeypatch, case: str, stream: boo
     table.register_route(MODEL, adapters)
 
     if case == "reroute":
+        from serving.surfaces.messages import preparation as messages_preparation
+
         source = _CloudStub("reasoning")
         source.config.id = "reasoning-source"
         source.config.supported_params = ["thinking", "max_tokens"]
         source.config.endpoint_id = "reasoning-source:paid"
         table.register_route("reasoning-source", [(source, 1.0)])
-        monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", MODEL)
-        monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_THRESHOLD", 64)
-        monkeypatch.setattr(anthropic_messages, "_reroute_enabled", AsyncMock(return_value=True))
+        monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", MODEL)
+        monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_THRESHOLD", 64)
+        monkeypatch.setattr(messages_preparation, "_reroute_enabled", AsyncMock(return_value=True))
 
     registry = ModelRouterRegistry(
         {
@@ -1707,8 +1713,10 @@ async def test_plain_alias_preserves_alias_input_across_nimbus_cloud_spill(monke
     cloud = _CloudStub("cloud-alias", prompt_price="0.5", completion_price="1.0")
     table = FixedRouter()
     table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    from serving.surfaces.messages import preparation as messages_preparation
+
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_preparation,
         "resolve_anthropic_alias",
         lambda name: MODEL if name == "glm-anthropic-alias" else name,
     )
@@ -2591,15 +2599,17 @@ async def test_routed_messages_unary_error_merges_attempt_sink_and_sanitizes_pre
         shared_fixed_router=table2,
     )
     rw2 = registry2.get_router(MODEL)
+    from serving.surfaces.messages import preparation as messages_preparation
+
     captured_prefill: list[Any] = []
-    orig_prefill_inputs = anthropic_messages.prefill_inputs
+    orig_prefill_inputs = messages_preparation.prefill_inputs
 
     def _spy_prefill_inputs(b: dict[str, Any]):
         msgs, tools = orig_prefill_inputs(b)
         captured_prefill.append((msgs, tools))
         return msgs, tools
 
-    monkeypatch.setattr(anthropic_messages, "prefill_inputs", _spy_prefill_inputs)
+    monkeypatch.setattr(messages_preparation, "prefill_inputs", _spy_prefill_inputs)
 
     app2, logger2, _tracker2 = _build_messages_app(
         table=table2, registry=registry2, log_store=AsyncMock(), op_store=AsyncMock()
@@ -3080,7 +3090,7 @@ async def test_native_sse_error_and_incomplete_eof_record_health_failures(
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -3171,7 +3181,7 @@ async def test_native_committed_stream_never_splices_and_records_post_content_fa
                     autospec=True,
                     side_effect=type(health).record_failure,
                 ) as fail_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -3274,7 +3284,7 @@ async def test_auto_mode_conceals_served_model_in_native_sse_errors_not_content(
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -3360,7 +3370,7 @@ async def test_native_stream_eof_residue_without_trailing_blank_line(
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -3520,7 +3530,7 @@ async def test_native_sse_eol_variants_fallback_and_committed_error_accounting(
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -3645,7 +3655,7 @@ async def test_native_sse_prefixes_and_long_opening_frames_across_eols(
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -3813,7 +3823,7 @@ async def test_auto_mode_conceals_multiline_cr_event_only_and_long_sse_frames(
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -3919,7 +3929,7 @@ async def test_native_sse_transport_abort_flushes_completed_cr_events_before_rai
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -4027,7 +4037,7 @@ async def test_native_sse_large_opening_with_leading_blank_or_extension_stays_na
                     autospec=True,
                     side_effect=type(health).record_success,
                 ) as ok_spy,
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -4154,7 +4164,7 @@ async def test_auto_mode_preserves_body_and_hides_model_on_long_openings_and_esc
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -4278,7 +4288,7 @@ async def test_native_sse_extension_fields_with_plus_preserve_auto_body(
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -4358,8 +4368,8 @@ async def test_native_sse_heartbeat_never_splices_into_large_extension_field_sta
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
-                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.015),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_streaming, "_KEEPALIVE_INTERVAL", 0.015),
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -4444,10 +4454,10 @@ async def test_native_sse_idle_timeout_drains_eager_cr_events_across_modes(
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
-                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.05),
-                patch.object(anthropic_messages, "_MAX_STREAM_IDLE", 0.2),
-                patch.object(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.2),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_streaming, "_KEEPALIVE_INTERVAL", 0.05),
+                patch.object(messages_streaming, "_MAX_STREAM_IDLE", 0.2),
+                patch.object(messages_streaming, "_MAX_FIRST_FRAME_IDLE", 0.2),
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -4531,10 +4541,10 @@ async def test_native_sse_split_crlf_boundary_across_eof_error_and_idle(
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
-                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.05),
-                patch.object(anthropic_messages, "_MAX_STREAM_IDLE", 0.2),
-                patch.object(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.2),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_streaming, "_KEEPALIVE_INTERVAL", 0.05),
+                patch.object(messages_streaming, "_MAX_STREAM_IDLE", 0.2),
+                patch.object(messages_streaming, "_MAX_FIRST_FRAME_IDLE", 0.2),
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(client, stream=True)
                 assert status == 200
@@ -4629,7 +4639,7 @@ async def test_native_sse_split_crlf_live_cancellation_releases_slot_and_logs_49
     await rw.start()
 
     try:
-        with patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy:
+        with patch.object(messages_settlement, "_schedule_log_store_task") as log_spy:
             ctx = ExecutionContext(
                 user_ctx=read_only(
                     {"user_id": "test-user", "role": "internal", "authenticated": True}
@@ -4739,7 +4749,7 @@ async def test_auto_mode_conceals_escaped_error_disguised_under_ping_event(
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -4829,7 +4839,7 @@ async def test_auto_mode_allows_deeply_nested_escaped_ping_after_message_start(
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with (
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
             ):
                 status, _body, raw = await _send_messages(
                     client, stream=True, model="auto-intelligence"
@@ -4926,13 +4936,13 @@ async def _run_real_anthropic_loopback(
             with (
                 patch.object(AsyncHTTPClient, "shared", return_value=http),
                 patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
-                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+                patch.object(messages_settlement, "_schedule_log_store_task") as log_spy,
                 patch.object(
-                    anthropic_messages,
+                    messages_streaming,
                     "_KEEPALIVE_INTERVAL",
                     keepalive_interval
                     if keepalive_interval is not None
-                    else anthropic_messages._KEEPALIVE_INTERVAL,
+                    else messages_streaming._KEEPALIVE_INTERVAL,
                 ),
             ):
                 status, _body, raw = await _send_messages(client, stream=True, model=request_model)
@@ -5029,7 +5039,6 @@ async def test_real_anthropic_adapter_auto_memory_ceiling_fails_closed(
 
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     monkeypatch.setattr(sse_mod, "MAX_FRAME_CHARS", 8192)
-    monkeypatch.setattr(anthropic_messages, "MAX_FRAME_CHARS", 8192)
 
     unclosed = (
         b'event: message_start\ndata: {"type":"message_start","message":{"id":"m_big",'
