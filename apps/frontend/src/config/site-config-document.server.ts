@@ -267,6 +267,8 @@ const versionedSiteConfigDocumentSchema = z
     // sends null and keeps the build-time branding.
     branding: z.unknown().nullable(),
     setup: setupStateSchema,
+    // Gateways predating the opt-out serve join codes and omit this key.
+    join_codes_enabled: z.boolean().default(true),
     configuration: configurationStateSchema,
     // Public number-input policy; transport credentials remain server-only.
     phone_auth_policy: phoneAuthPolicySchema.nullish(),
@@ -407,6 +409,7 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
         experimentsDefaultOn,
     },
     setup: { required: document.setup.required },
+    joinCodesEnabled: document.join_codes_enabled,
     configuration: { incomplete: document.configuration.incomplete },
     ...(phoneAuthPolicy ? { phoneAuthPolicy } : {}),
     sso: { enabled: document.sso?.enabled === true },

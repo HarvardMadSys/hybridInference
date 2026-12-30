@@ -7,6 +7,7 @@ sign-up in ``tests/integration/serving/servers/routers/test_signup_flow.py``.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -16,12 +17,53 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.auth.join_codes import hash_join_code
+from serving.config import app_config
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
+from tests.fixtures.app_config_store import FakeAppConfigStore, row
 from tests.fixtures.console_admin import ADMIN_USER_ID, PASSWORD, sign_in_console_admin
 
 AUTH = {"Authorization": "Bearer test-admin"}
 NOW = datetime.now(UTC)
+
+
+async def test_join_code_routes_follow_live_site_policy(client):
+    http, store = client
+
+    def site(enabled: bool):
+        body = {
+            "schema_version": 1,
+            "distribution": {"id": "test"},
+            "features": {"join_codes": enabled},
+        }
+        return row("SITE_CONFIGURATION", json.dumps(body))
+
+    config = FakeAppConfigStore([site(True)])
+    await app_config.load(config, bootstrap=False)
+    app_config.attach(config)
+    assert (await http.get("/admin/join-codes", headers=AUTH)).status_code == 200
+    saved = await http.patch(
+        "/admin/config",
+        headers=AUTH,
+        json={"values": {"SITE_CONFIGURATION": site(False).value}, "password": PASSWORD},
+    )
+    assert saved.status_code == 200, saved.text
+    assert config.rows["SITE_CONFIGURATION"].value == site(False).value
+    for method, path in (
+        ("GET", "/admin/join-codes"),
+        ("POST", "/admin/join-codes"),
+        ("POST", "/admin/join-codes/code-1/revoke"),
+        ("GET", "/admin/join-codes/code-1/accounts"),
+    ):
+        response = await http.request(method, path, headers=AUTH)
+        assert response.status_code == 404, (method, path, response.text)
+    store.list_join_codes.assert_awaited_once()
+    store.create_join_code.assert_not_awaited()
+    store.revoke_join_code.assert_not_awaited()
+    store.list_join_code_accounts.assert_not_awaited()
+    await config.write([site(True)])
+    await app_config.refresh()
+    assert (await http.get("/admin/join-codes", headers=AUTH)).status_code == 200
 
 
 def _row(**fields: Any) -> dict[str, Any]:

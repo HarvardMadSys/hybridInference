@@ -51,6 +51,8 @@ class DistributionFeatures(_ManifestModel):
     # False disables the signup API as well as its UI.
     # True/None defer to the effective runtime/environment signup setting.
     public_signup: bool | None = None
+    # Join codes can bypass approval. Only a boolean can change the site policy.
+    join_codes: bool | None = Field(default=None, strict=True)
     rag: bool | None = None
     # Opt-in: let visitors who are not signed in ask the docs assistant
     # (POST /v1/rag/chat), on the RAG_API_KEY account and one question every few

@@ -145,7 +145,7 @@ describe('the public address check', () => {
 describe('siteSummary', () => {
   it('says which features are on and off', () => {
     expect(siteSummary(formOf('{"features": {"organizations": false}}'))).toEqual([
-      'On: Public sign-up, Documentation search (RAG).',
+      'On: Public sign-up, Join codes, Documentation search (RAG).',
       'Off: Organizations, Docs assistant for visitors, Public usage statistics, OpenInfra fleet page, Experiments.',
       'The ledger is kept in USD.',
     ]);

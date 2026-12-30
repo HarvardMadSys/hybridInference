@@ -8,7 +8,7 @@
  *   gives a gateway with no document.
  * - `site.public_base_url` and `site.support_email`: what the public pages and
  *   backend-produced content show, unless the `SITE_*` settings override them.
- * - `features.*`: switches. `public_signup`, `rag` and `organizations` are on
+ * - `features.*`: switches. `public_signup`, `join_codes`, `rag` and `organizations` are on
  *   unless set to `false`; `rag_public`, `public_stats`, `openinfra` and
  *   `experiments` default to off. A deployment can opt in to experiments.
  *   A switch at its default leaves
@@ -42,6 +42,7 @@ export interface FeatureDefinition {
 
 export type FeatureKey =
   | 'public_signup'
+  | 'join_codes'
   | 'organizations'
   | 'rag'
   | 'rag_public'
@@ -55,6 +56,12 @@ export const FEATURES: readonly FeatureDefinition[] = [
     label: 'Public sign-up',
     defaultOn: true,
     hint: 'Off closes sign-up in the API and the console, whatever the sign-up switch on Sign-up says. On leaves that switch in charge.',
+  },
+  {
+    key: 'join_codes',
+    label: 'Join codes',
+    defaultOn: true,
+    hint: 'Allow join codes at sign-up and manage them under Users. Turning this off keeps ordinary sign-up unchanged. Unexpired, unrevoked codes work again when you turn it back on.',
   },
   {
     key: 'organizations',

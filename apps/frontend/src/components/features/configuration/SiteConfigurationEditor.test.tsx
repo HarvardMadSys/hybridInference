@@ -110,6 +110,22 @@ describe('SiteConfigurationEditor', () => {
     expect(latest).toBeUndefined();
   });
 
+  it('controls join codes independently of public sign-up and experiments', () => {
+    const card = renderSite(
+      '{"schema_version":1,"distribution":{"id":"demo"},"features":{"public_signup":false,"experiments":true}}',
+    );
+    const toggle = card.getByRole('switch', { name: /^Join codes/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({
+      public_signup: false,
+      experiments: true,
+      join_codes: false,
+    });
+    fireEvent.click(toggle);
+    expect(latest).toBeUndefined();
+  });
+
   it('turns experiments on with a switch, off by default', () => {
     const card = renderSite(null);
     expect(card.getByRole('switch', { name: /^Experiments/ })).toHaveAttribute(

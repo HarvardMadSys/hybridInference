@@ -50,3 +50,11 @@ Endpoints need admin authentication (a console session or `ADMIN_TOKEN`). Making
 The audit log records `join_code.create` and `join_code.revoke`, and each account's `create_user` entry names the code and tag it came with.
 
 Deleting a code's tag stops the code, since its accounts would have no limits.
+
+## Disable join codes for a deployment
+
+In **Admin → Settings → General → Site configuration → Features**, turn off **Join codes** and save. This stores `features.join_codes: false` in `SITE_CONFIGURATION`. Other workers pick up the change on their next configuration refresh, normally within 10 seconds. No restart is required. A missing or null switch keeps codes on. Upgrade all gateway workers before saving this field.
+
+Check that `GET /site-config` reports `join_codes_enabled: false` at the top level. The four Admin endpoints above return `404`. An updated console hides the panel and sign-up field and ignores codes in links. Older consoles may still show them, but the gateway refuses a nonblank `join_code` on email or phone sign-up with `400` before creating an account. Sign-up without a code follows the usual approval policy.
+
+Keep the database migrations. Disabling codes does not revoke them or change existing accounts. If you turn codes back on, any still valid can be used again.

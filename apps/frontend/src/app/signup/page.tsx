@@ -101,7 +101,7 @@ const REFUSABLE_FIELDS: Partial<Record<string, keyof SignupFormData>> = {
 function SignupContent() {
   const t = useT();
   const skin = useAuthAppearance();
-  const { branding, features } = useSiteConfig();
+  const { branding, features, joinCodesEnabled } = useSiteConfig();
   // A new account signs in afterwards and should land where it was going:
   // every way to login on this page carries it.
   const next = askedNext(useSearchParams());
@@ -128,6 +128,7 @@ function SignupContent() {
 
   const {
     register,
+    unregister,
     handleSubmit,
     watch,
     setValue,
@@ -155,6 +156,11 @@ function SignupContent() {
   }, [step]);
 
   useEffect(() => {
+    if (!joinCodesEnabled) {
+      // Drop any draft and its validation error when the site config changes.
+      unregister('joinCode');
+      return;
+    }
     const fillIn = () => {
       const code = linkedJoinCode();
       if (code) setValue('joinCode', code);
@@ -163,7 +169,7 @@ function SignupContent() {
     // The link opened in a tab already on this page changes only the fragment.
     window.addEventListener('hashchange', fillIn);
     return () => window.removeEventListener('hashchange', fillIn);
-  }, [setValue]);
+  }, [joinCodesEnabled, setValue, unregister]);
 
   // The verification link opens in a tab that knows nothing of this one, so
   // the destination is also kept for the page it opens.
@@ -201,7 +207,7 @@ function SignupContent() {
         accepted_tos: true,
         research_consent: researchConsent,
         turnstileToken: turnstileTokenRef.current ?? undefined,
-        join_code: data.joinCode || undefined,
+        ...(joinCodesEnabled && data.joinCode ? { join_code: data.joinCode } : {}),
       });
       finishSignup(result);
     } catch (err) {
@@ -304,7 +310,7 @@ function SignupContent() {
     >
       <SignupSteps current="form" onBack={() => setStep('consent')} />
       {features.phoneAuth && <AuthMethodSelector value={method} onChange={setMethod} />}
-      {features.phoneAuth && method === 'phone' && watch('joinCode') && (
+      {joinCodesEnabled && features.phoneAuth && method === 'phone' && watch('joinCode') && (
         <AuthNotice>
           {t(
             'auth.signup.join_code_email_only',
@@ -415,26 +421,28 @@ function SignupContent() {
             />
           </AuthField>
 
-          <AuthField
-            id="joinCode"
-            label={t('auth.signup.join_code_label', 'Join code (optional)')}
-            hint={t(
-              'auth.signup.join_code_hint',
-              'If a class or workshop gave you one, your account needs no approval.',
-            )}
-            error={errors.joinCode?.message}
-          >
-            <input
+          {joinCodesEnabled && (
+            <AuthField
               id="joinCode"
-              className={errors.joinCode?.message ? skin.inputError : skin.input}
-              data-auth="control"
-              type="text"
-              autoComplete="off"
-              autoCapitalize="characters"
-              spellCheck={false}
-              {...register('joinCode')}
-            />
-          </AuthField>
+              label={t('auth.signup.join_code_label', 'Join code (optional)')}
+              hint={t(
+                'auth.signup.join_code_hint',
+                'If a class or workshop gave you one, your account needs no approval.',
+              )}
+              error={errors.joinCode?.message}
+            >
+              <input
+                id="joinCode"
+                className={errors.joinCode?.message ? skin.inputError : skin.input}
+                data-auth="control"
+                type="text"
+                autoComplete="off"
+                autoCapitalize="characters"
+                spellCheck={false}
+                {...register('joinCode')}
+              />
+            </AuthField>
+          )}
 
           <SignupDetailsHeading />
 
