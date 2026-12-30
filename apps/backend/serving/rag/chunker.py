@@ -67,7 +67,12 @@ def _split_by_headings(text: str) -> list[tuple[str, str]]:
 
 
 def _split_text(body: str, max_chars: int, overlap: int) -> list[str]:
-    """Pack paragraphs into pieces of at most ``max_chars`` with tail overlap."""
+    """Pack paragraphs into pieces of about ``max_chars``, each starting with the last one's tail.
+
+    The tail comes on top: a piece can be up to ``overlap + 2`` characters over
+    ``max_chars``. A paragraph longer than ``max_chars`` is cut into pieces of
+    its own, which overlap one another and nothing before or after.
+    """
     # Clamp overlap below max_chars: at overlap >= max_chars the hard-split step
     # collapses to 1, producing O(n) overlapping slices for a large paragraph.
     overlap = max(0, min(overlap, max_chars - 1))

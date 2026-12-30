@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
 from routing.telemetry import attempt_error, is_uncharged_failure
+from serving.exceptions import lost_answer
 
 if TYPE_CHECKING:
     from routing.decisions import RoutingTarget
@@ -108,6 +109,8 @@ def attempt_record(
         record["status_code"] = status
     if is_uncharged_failure(exc):
         record["uncharged"] = True
+    if lost_answer(exc):
+        record["earlier_answer_lost"] = True
     record["backend"] = backend_name
     return record
 
