@@ -499,3 +499,30 @@ async def test_small_call_keeps_its_schema_across_optional_reroute(
     if mixed and not supported:
         assert "example-sibling.test" in captured["url"]
     assert sent["response_format"]["json_schema"]["schema"] == schema
+
+
+@pytest.mark.asyncio
+async def test_disabled_native_route_cannot_veto_a_small_call(reroute_client, monkeypatch):
+    from dataclasses import replace
+
+    from serving.adapters import AnthropicAdapter
+
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    router = reroute_client._transport.app.state.services.router
+    target = router.routes[FAST_MODEL].adapters[0][0]
+    target.config.supports_structured_output = True
+    disabled = AnthropicAdapter(
+        replace(target.config, provider="anthropic", endpoint_id="disabled")
+    )
+    router.register_route(FAST_MODEL, [(target, 1.0), (disabled, 0.0)])
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Return an object"}],
+        "response_format": {"type": "json_object"},
+    }
+    response = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert response.status_code == 200, response.text
+    assert captured["json"]["model"] == FAST_MODEL
+    assert captured["json"]["response_format"] == body["response_format"]

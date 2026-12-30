@@ -167,6 +167,8 @@ def _pick_dispatch_adapter(
     user_role: str,
     size_prompt: Callable[[Any], int] | None = None,
     *,
+    reroute_body: dict[str, Any] | None = None,
+    reroute_headers: dict[str, str] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
     lab_routes: bool = False,
@@ -193,6 +195,27 @@ def _pick_dispatch_adapter(
     )
     if endpoint_scope is not None and not eligible:
         raise unavailable()
+    if reroute_body is not None and eligible:
+        from serving.protocols.capabilities import ProtocolCapabilityGate
+
+        # An optional target must serve this request before we surrender
+        # the original lease. Only live candidates can veto or win the move.
+        candidates = [entry[0] for entry in eligible]
+        decision = ProtocolCapabilityGate().evaluate(
+            reroute_body,
+            model_id=model_id,
+            enabled_adapters=candidates,
+            eligible_adapters=candidates,
+            extra_headers=reroute_headers,
+        )
+        if decision.refusal is not None:
+            raise HTTPException(decision.refusal.status, decision.refusal.message)
+        if decision.endpoint_scope is not None:
+            eligible = [
+                entry
+                for entry in eligible
+                if endpoint_id_for_adapter(entry[0]) in decision.endpoint_scope
+            ]
     if requirement is not None and eligible:
         eligible = [entry for entry in eligible if requirement.problem(entry[0]) is None]
         if not eligible:
@@ -258,6 +281,8 @@ async def _resolve(
     *,
     for_dispatch: bool = True,
     size_prompt: Callable[[Any], int] | None = None,
+    reroute_body: dict[str, Any] | None = None,
+    reroute_headers: dict[str, str] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
     lab_routes: bool = False,
@@ -307,6 +332,8 @@ async def _resolve(
             router_exec,
             user_role,
             size_prompt,
+            reroute_body=reroute_body,
+            reroute_headers=reroute_headers,
             requirement=requirement,
             batch_routes_only=batch_routes_only,
             lab_routes=lab_routes,
@@ -459,35 +486,6 @@ class _ReasoningScopeSelector:
         return self.reasoning.scope
 
 
-def _reroute_scope(
-    body: dict[str, Any],
-    route: Any,
-    *,
-    base_scope: CanonicalEndpointIds | None = None,
-    headers: dict[str, str] | None = None,
-) -> CanonicalEndpointIds | None:
-    """Check the target's protocol before giving up the original model.
-
-    Only capability matters here. The next step, _pick_dispatch_adapter,
-    intersects this scope with live weights, circuit and prompt-size limits.
-    A refusal at either step leaves the original binding and budget intact.
-    """
-    from serving.protocols.capabilities import ProtocolCapabilityGate
-
-    adapters = [adapter for adapter, _weight in route.adapters]
-    decision = ProtocolCapabilityGate().evaluate(
-        body,
-        model_id=body["model"],
-        enabled_adapters=adapters,
-        eligible_adapters=adapters,
-        base_scope=base_scope,
-        extra_headers=headers,
-    )
-    if decision.refusal is not None:
-        raise HTTPException(decision.refusal.status, decision.refusal.message)
-    return decision.endpoint_scope
-
-
 @dataclass(slots=True)
 class _RerouteRebindOp:
     """Closure-free validator and commit callbacks for atomic small-call rebind."""
@@ -506,8 +504,7 @@ class _RerouteRebindOp:
         return _prompt_tokens(self.body, adapter)
 
     def reasoning_scope_for(self, route: Any) -> CanonicalEndpointIds | None:
-        scope = self.target_reasoning.select(route, self.body, self.intent)
-        return _reroute_scope(self.body, route, base_scope=scope, headers=self.headers)
+        return self.target_reasoning.select(route, self.body, self.intent)
 
     async def validate_target(self, cand_exec: BoundRequestExecution) -> tuple[str, Any, Any]:
         return await _resolve(
@@ -516,6 +513,8 @@ class _RerouteRebindOp:
             self.user_ctx,
             self.model_visibility_resolver,
             size_prompt=self.size_prompt,
+            reroute_body=self.body,
+            reroute_headers=self.headers,
             execution=cand_exec,
             reasoning_scope_for=self.reasoning_scope_for,
             modalities=message_modalities(self.body),
@@ -597,7 +596,8 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=functools.partial(_prompt_tokens, body),
-            reasoning_scope_for=functools.partial(_reroute_scope, body, headers=headers),
+            reroute_body=body,
+            reroute_headers=headers,
             modalities=message_modalities(body),
         )
     except HTTPException:
