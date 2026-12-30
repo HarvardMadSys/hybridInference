@@ -3,6 +3,8 @@ import { branding as buildTimeBranding, type Branding } from './branding';
 import type { ConsentCopy } from './site-config-document.server';
 
 export interface RuntimeSiteConfig {
+  /** The default used when the administrator leaves the site key unset. */
+  experimentsDefaultOn?: boolean;
   consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
   reportPanels?: Partial<
     Record<

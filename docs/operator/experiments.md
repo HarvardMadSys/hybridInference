@@ -25,10 +25,10 @@ A distribution can accept outside proposals through a [research platform](resear
 
 ## Turn experiments on
 
-Experiments are off unless the deployment opts in with
-`features.experiments: true` in the `SITE_CONFIGURATION` setting. In the
-console, turn on the **Experiments** switch under **Admin → Settings → General
-→ Site & features**.
+Experiments default to off. To enable them, set `features.experiments: true`
+in `SITE_CONFIGURATION` or turn on **Experiments** under **Admin → Settings →
+General → Site & features**. Sites already using experiments can instead opt
+in before an upgrade as described below.
 
 Until then the **Experiments** tab is hidden, every `/admin/experiments` route
 and the research platform's `/internal/research` API return 404, and no
@@ -49,6 +49,26 @@ Pre-flag gateway and console releases validate `SITE_CONFIGURATION.features`
 and `/site-config`'s `features` strictly (`extra="forbid"`), and pre-flag
 gateway workers do not check `features.experiments` — they gate shadow traffic
 solely on `experiments_enabled` in `site_settings`.
+
+**Keep existing experiments available.** Before the first upgrade, set
+`HI_EXPERIMENTS_DEFAULT_ON=1` on every gateway and console server. Older
+releases ignore it. Leave `features.experiments` absent from the database
+during the mixed release and throughout the rollback window. The gateway
+advertises the default and effective policy separately in `/site-config` under
+`experiments_policy`. Older consoles ignore this field. This preserves API
+access without changing `experiments_enabled`, individual states or results.
+
+Before switching traffic, confirm that the new worker reports
+`feature_enabled: true`, has loaded the current sampling switch and has a
+fresh experiment snapshot. Verify the same running and stopped experiments and
+historical results after the switch. To roll back with the key still absent,
+keep the environment setting and return to the previous images. An explicit
+site value overrides the deployment default. If a site override was written,
+use the shutdown and drain procedure below. With the deployment default on,
+remove the key in the JSON editor after the drain and expect the API to remain
+available with sampling off.
+
+**Sites without a deployment default** should follow these steps.
 
 - **Upgrading**: roll out the updated backend and frontend releases across all
   replicas first before setting `features.experiments: true` in

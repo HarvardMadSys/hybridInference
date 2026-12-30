@@ -3,6 +3,8 @@ import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { ConfigEntryField } from './ConfigEntryField';
@@ -75,6 +77,22 @@ const saved = () => JSON.parse((latest as { value: string }).value);
 afterEach(cleanup);
 
 describe('SiteConfigurationEditor', () => {
+  it('keeps a deployment opt-in out of unrelated edits and saves an explicit off', () => {
+    render(
+      <SiteConfigProvider initialConfig={{ ...buildTimeSiteConfig, experimentsDefaultOn: true }}>
+        <Harness entry={siteEntry('{"schema_version":1,"distribution":{"id":"demo"}}')} />
+      </SiteConfigProvider>,
+    );
+    const toggle = screen.getByRole('switch', { name: /^Experiments/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('switch', { name: /Organizations/ }));
+    expect(saved().features).toEqual({ organizations: false });
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({ organizations: false, experiments: false });
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({ organizations: false });
+  });
+
   it('turns organizations off with a switch, writing a document the backend accepts', () => {
     const card = renderSite(null);
     fireEvent.click(card.getByRole('switch', { name: /Organizations/ }));

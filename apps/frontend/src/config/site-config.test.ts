@@ -237,6 +237,29 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(resolveRuntimeSiteConfig(runtimeDocument).features.researchConsent).toBe(false);
   });
 
+  it('keeps experiments available with an older gateway and respects the current gateway policy', () => {
+    vi.stubEnv('HI_EXPERIMENTS_DEFAULT_ON', '1');
+    try {
+      expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(true);
+      for (const default_on of [false, true]) {
+        const site = resolveRuntimeSiteConfig({
+          ...runtimeDocument,
+          experiments_policy: { default_on, enabled: false },
+        });
+        expect(site.features.experiments).toBe(false);
+        expect(site.experimentsDefaultOn).toBe(default_on);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        experiments_policy: { default_on: true, enabled: true },
+      }).features.experiments,
+    ).toBe(true);
+  });
+
   it('reads experiments as opt-in: only an explicit true turns them on', () => {
     const withFeature = (experiments: unknown) =>
       resolveRuntimeSiteConfig({

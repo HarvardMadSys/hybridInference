@@ -81,14 +81,8 @@ msgid "Turn experiments on"
 msgstr "开启实验功能"
 
 #: ../operator/experiments.md:28
-msgid ""
-"Experiments are off unless the deployment opts in with "
-"`features.experiments: true` in the `SITE_CONFIGURATION` setting. In the "
-"console, turn on the **Experiments** switch under **Admin → Settings → "
-"General → Site & features**."
-msgstr ""
-"除非部署在 `SITE_CONFIGURATION` 设置中显式配置 `features.experiments: true`，否则实验功能默认关闭。"
-"在控制台中，可在 **Admin → Settings → General → Site & features** 下打开 **Experiments** 开关。"
+msgid "Experiments default to off. To enable them, set `features.experiments: true` in `SITE_CONFIGURATION` or turn on **Experiments** under **Admin → Settings → General → Site & features**. Sites already using experiments can instead opt in before an upgrade as described below."
+msgstr "实验功能默认关闭。可在 `SITE_CONFIGURATION` 中设置 `features.experiments: true`，或在 **Admin → Settings → General → Site & features** 下打开 **Experiments**。已经使用实验的站点可以按下文说明在升级前启用部署级默认值。"
 
 #: ../operator/experiments.md:33
 msgid ""
@@ -129,6 +123,18 @@ msgstr ""
 "尚未引入该开关的旧版网关和控制台会严格校验 `SITE_CONFIGURATION.features` 与 `/site-config` 的 "
 "`features`（`extra=\"forbid\"`），且旧版网关工作进程不检查 `features.experiments`，"
 "仅依据 `site_settings` 中的 `experiments_enabled` 控制影子流量。"
+
+#: ../operator/experiments.md
+msgid "**Keep existing experiments available.** Before the first upgrade, set `HI_EXPERIMENTS_DEFAULT_ON=1` on every gateway and console server. Older releases ignore it. Leave `features.experiments` absent from the database during the mixed release and throughout the rollback window. The gateway advertises the default and effective policy separately in `/site-config` under `experiments_policy`. Older consoles ignore this field. This preserves API access without changing `experiments_enabled`, individual states or results."
+msgstr "**保持已有实验可用。** 首次升级前，在所有网关和控制台服务上设置 `HI_EXPERIMENTS_DEFAULT_ON=1`。旧版会忽略该变量。在新旧版本共存及允许回滚的整个期间，数据库中都应省略 `features.experiments`。网关在 `/site-config` 的 `experiments_policy` 下单独返回部署默认值和实际策略，旧版控制台会忽略该字段。这样能保留 API 访问能力，同时保持 `experiments_enabled`、各项实验状态及结果不变。"
+
+#: ../operator/experiments.md
+msgid "Before switching traffic, confirm that the new worker reports `feature_enabled: true`, has loaded the current sampling switch and has a fresh experiment snapshot. Verify the same running and stopped experiments and historical results after the switch. To roll back with the key still absent, keep the environment setting and return to the previous images. An explicit site value overrides the deployment default. If a site override was written, use the shutdown and drain procedure below. With the deployment default on, remove the key in the JSON editor after the drain and expect the API to remain available with sampling off."
+msgstr "切流前确认新工作进程报告 `feature_enabled: true`，已加载当前采样开关且实验快照仍然有效。切流后核对运行中和已停止的实验及历史结果。若一直省略该键，回滚时保留环境变量并换回旧镜像。显式站点配置优先于部署默认值。若已写入站点配置，请按下文流程关闭采样并排空。启用部署默认值时，请在排空后使用 JSON 编辑器移除该键，此时应确认 API 仍可用、采样仍关闭。"
+
+#: ../operator/experiments.md
+msgid "**Sites without a deployment default** should follow these steps."
+msgstr "**没有启用部署默认值的站点**应按以下步骤操作。"
 
 #: ../operator/experiments.md:54
 msgid ""

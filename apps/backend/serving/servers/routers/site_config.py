@@ -28,6 +28,7 @@ from serving.config.distribution import DistributionConfigError, get_active_dist
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
+from serving.experiments.feature import experiments_default_on, feature_enabled
 from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.setup_state import refresh_setup_state
 from serving.utils.identity_tokens import public_identity_clients
@@ -132,6 +133,13 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
     deployment_state = await _deployment_state(
         getattr(services, "router", None), services=services, site_invalid=site_invalid
     )
+    # Older consoles ignore new top-level fields but reject unknown features.
+    # Keep a deployment default out of the strict site document and distinguish
+    # it from both the effective policy and the sampling switch.
+    deployment_state["experiments_policy"] = {
+        "default_on": experiments_default_on(),
+        "enabled": feature_enabled(),
+    }
     if terms is not None:
         deployment_state["consent_terms"] = terms
     clients = public_identity_clients()

@@ -1,6 +1,6 @@
 """``features.experiments``: experiments are opt-in, and off they copy nothing and answer 404.
 
-A deployment that never set ``features.experiments: true`` must not run a
+A deployment that never opted in must not run a
 shadow, whatever the ``experiments_enabled`` kill switch and the stored
 experiments say, and its experiment routes, Admin's and the research
 platform's, must not exist for it.
@@ -93,6 +93,7 @@ _CHAT = {"model": MODEL, "messages": [{"role": "user", "content": "Hi"}]}
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
+    monkeypatch.delenv("HI_EXPERIMENTS_DEFAULT_ON", raising=False)
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     monkeypatch.delenv("SITE_CONFIGURATION", raising=False)
     monkeypatch.delenv("SITE_BRANDING", raising=False)
@@ -1260,6 +1261,82 @@ async def test_rollback_removing_feature_key_first_blocks_admin_and_exposes_pref
     finally:
         await gw_old.close()
     assert len(old_candidate.calls) == (1 if kill_switch else 0)
+
+
+@pytest.mark.parametrize(
+    ("switch", "state"), [(True, "running"), (False, "running"), (True, "stopped")]
+)
+async def test_preserve_experiments_across_a_rolling_upgrade(monkeypatch, switch, state):
+    """Old, new, and rolled-back workers must agree without migrating shared rows."""
+    site = _site_doc(None)
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", site)])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    monkeypatch.setenv("HI_EXPERIMENTS_DEFAULT_ON", "1")
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE), state=state)
+    store = _review_store(exp)
+    if not switch:
+        assert await store.compare_and_set_setting(
+            EXPERIMENTS_ENABLED_KEY, "True", "False", "bool", "admin-1"
+        )
+    original = await store.list_settings()
+    public = await site_config.get_site_config()
+    assert public["experiments_policy"] == {"default_on": True, "enabled": True}
+    _LegacySiteConfigFeatures.model_validate(public["features"])
+    assert "experiments" not in public["features"]
+    for legacy in (True, False, True):
+        rt = RuntimeSettings(store)
+        await rt.refresh()
+        candidate = _candidate()
+        if legacy:
+            gw = await _pre_flag_gateway(
+                monkeypatch, candidate, settings=rt, experiments=(exp,), raw_site_config=site
+            )
+        else:
+            gw = await gateway(candidate, settings=rt, experiments=(exp,))
+        try:
+            if not legacy:
+                async with _review_admin(gw, store, rt) as admin:
+                    settings = await admin.get("/admin/experiments/settings")
+                    assert settings.status_code == 200
+                    assert settings.json()["enabled"] is switch
+            async with AsyncClient(
+                transport=ASGITransport(app=gw.app), base_url="http://test"
+            ) as client:
+                assert (await client.post("/v1/chat/completions", json=_CHAT)).status_code == 200
+            if switch and state == "running":
+                await until(lambda upstream=candidate: bool(upstream.calls))
+            await gw.shadows_end()
+        finally:
+            await gw.close()
+        assert len(candidate.calls) == int(switch and state == "running")
+        assert await store.list_settings() == original
+    assert config_store.rows["SITE_CONFIGURATION"].value == site
+
+
+@pytest.mark.parametrize("value", ["0", "true", "", "invalid"])
+def test_deployment_opt_in_requires_literal_one(monkeypatch, value):
+    monkeypatch.setenv("HI_EXPERIMENTS_DEFAULT_ON", value)
+    offer_experiments(monkeypatch, None)
+    assert not feature_enabled()
+
+
+async def test_deployment_opt_in_respects_site_shutdown_and_staleness(monkeypatch):
+    monkeypatch.setenv("HI_EXPERIMENTS_DEFAULT_ON", "1")
+    assert not feature_enabled()
+    store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(False))])
+    await app_config.load(store, bootstrap=False)
+    app_config.attach(store)
+    assert not feature_enabled()
+    await store.write([row("SITE_CONFIGURATION", _site_doc(None))])
+    await app_config.refresh()
+    assert feature_enabled()
+    with monkeypatch.context() as m:
+        m.setattr(app_config, "seconds_since_read", lambda: STALE_AFTER_SECONDS + 1)
+        assert not feature_enabled()
+    await store.write([row("SITE_CONFIGURATION", "{invalid")])
+    await app_config.refresh()
+    assert not feature_enabled()
 
 
 async def test_safe_multi_replica_rollback_produces_zero_shadow_calls_on_new_and_preflag_workers(

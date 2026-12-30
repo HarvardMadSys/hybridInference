@@ -1,7 +1,7 @@
 """``features.experiments``: whether this deployment offers experiments at all.
 
-Experiments are opt-in. Until a deployment sets ``features.experiments: true``
-in ``SITE_CONFIGURATION``, Admin -> Experiments and the research experiment API
+Experiments are opt-in. Unless the site or deployment opts in,
+Admin -> Experiments and the research experiment API
 answer 404 (:func:`require_feature_enabled`), and the runner copies no request,
 whatever the ``experiments_enabled`` kill switch and the stored experiments say
 (:meth:`serving.experiments.runner.ExperimentRunner.watching`).
@@ -18,6 +18,7 @@ fails closed (``False``).
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from typing import Any
 
@@ -55,22 +56,34 @@ def site_config_stale() -> bool:
     return age is not None and age > STALE_AFTER_SECONDS
 
 
-def feature_enabled() -> bool:
-    """Whether the deployment offers experiments (``features.experiments``).
+def experiments_default_on() -> bool:
+    """Allow a deployment to opt in before upgrading its first worker.
 
-    Off unless the site configuration says ``true`` and is not stale
-    (:func:`site_config_stale`). A site document that does not validate, or a
+    A process setting is invisible to older workers sharing the same database.
+    It never writes an operator setting or starts an experiment.
+    """
+    return os.environ.get("HI_EXPERIMENTS_DEFAULT_ON") == "1"
+
+
+def feature_enabled() -> bool:
+    """Whether the deployment offers experiments.
+
+    An explicit site switch overrides the deployment default. A site
+    document that does not validate, or a
     database-backed configuration that cannot be confirmed current within
     :data:`~serving.config.experiments.STALE_AFTER_SECONDS`, keeps them off: a
     request is never copied on a restriction the gateway cannot read.
     """
-    if site_config_stale():
+    if site_config_stale() or app_config.validation_problem("SITE_CONFIGURATION"):
         return False
     try:
         distribution = get_active_distribution_config()
     except DistributionConfigError:
         return False
-    return distribution is not None and distribution.features.experiments is True
+    if distribution is None:
+        return False
+    enabled = distribution.features.experiments
+    return experiments_default_on() if enabled is None else enabled
 
 
 def require_feature_enabled() -> None:
