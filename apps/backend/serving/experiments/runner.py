@@ -1211,7 +1211,8 @@ def _status_of(log_data: Mapping[str, Any]) -> int | None:
 _MIN_OMITTED_MEDIA_CHARS = 1024
 #: The start of a base64 data URL, up to its data.
 _BASE64_DATA_URL = re.compile(r"data:[^,\s]{0,256};base64,", re.IGNORECASE)
-_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*={0,2}")
+#: Possessive (``*+``): a long value that is not base64 at its end must not be tried again and again.
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*+={0,2}")
 #: How deep a content part is followed for its media (a tool result's image is four deep).
 _MAX_PART_DEPTH = 8
 
