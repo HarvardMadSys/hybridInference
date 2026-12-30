@@ -525,6 +525,10 @@ the user's prompt as sent. Rows are deleted after
 leftovers an hour later), or when an account they refer to is permanently
 deleted.
 
+Images, audio, video and files sent inline as base64 are not kept with the
+prompt: a marker such as `data:image/png;base64,[omitted: 183204 chars]` stands
+for each. The request log keeps them, under the sample's `primary_request_id`.
+
 ### The summary
 
 The summary compares the arms over the last 1, 6, 24, 168 or 720 hours (from

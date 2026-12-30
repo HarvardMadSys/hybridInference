@@ -1206,8 +1206,58 @@ def _status_of(log_data: Mapping[str, Any]) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
+#: Inline media shorter than this is kept: a marker would save next to nothing.
+_MIN_OMITTED_MEDIA_CHARS = 1024
+#: How far a data URL's media type may reach before its comma.
+_MAX_DATA_URL_PREFIX_CHARS = 256
+#: How deep a content part is followed for its media (a tool result's image is four deep).
+_MAX_PART_DEPTH = 8
+
+
+def _media_marker(data: str) -> str:
+    """What stands for *data*, a ``data:`` URL or bare base64: its media type and length."""
+    prefix = ""
+    if data.startswith("data:"):
+        prefix = data[: data.find(",", 0, _MAX_DATA_URL_PREFIX_CHARS) + 1] or "data:"
+    return f"{prefix}[omitted: {len(data)} chars]"
+
+
+def _without_inline_media(node: Any, depth: int = 0) -> Any:
+    """*node*, a message's content or a part of it, with a marker for the data of inline media.
+
+    Text stays as it was sent, a plain-text document's included, and so do links
+    to media. *node* is not modified; only what changes is copied.
+    """
+    if depth >= _MAX_PART_DEPTH or not isinstance(node, dict | list):
+        return node
+    out = node
+    holds_text = isinstance(node, dict) and node.get("type") == "text"
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+        if isinstance(value, str):
+            if (
+                holds_text
+                or isinstance(node, list)
+                or key == "text"
+                or len(value) < _MIN_OMITTED_MEDIA_CHARS
+                or not (key in ("data", "file_data") or value.startswith("data:"))
+            ):
+                continue
+            new: Any = _media_marker(value)
+        else:
+            new = _without_inline_media(value, depth + 1)
+        if new is not value:
+            if out is node:
+                out = node.copy()
+            out[key] = new
+    return out
+
+
 def _prompt_text(messages: list[dict[str, Any]]) -> str | None:
-    """The prompt as ``api_logs`` keeps it (its messages, as JSON), serialized only so far.
+    """The prompt as ``api_logs`` keeps it (its messages, as JSON), without inline media.
+
+    A client sends its images again on every turn, and base64 does not compress
+    in the database: kept here, they would outweigh every sample's text. The
+    request log has them, under the sample's ``primary_request_id``.
 
     Messages past :data:`LOGGED_CONTENT_MAX_CHARS` are left out: the store
     bounds the text there anyway.
@@ -1216,6 +1266,10 @@ def _prompt_text(messages: list[dict[str, Any]]) -> str | None:
     size = 2
     for message in messages:
         try:
+            content = message.get("content")
+            kept = _without_inline_media(content)
+            if kept is not content:
+                message = {**message, "content": kept}
             piece = json.dumps(message, ensure_ascii=False, default=str)
         except Exception:
             continue
