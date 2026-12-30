@@ -44,6 +44,7 @@ import {
 import { chooseOption, openOptions } from '@/test-utils/select';
 import { BroadcastsTab } from './BroadcastsTab';
 import { escapingScreenReaderText } from './__tests__/layoutContainment';
+import { typeInto } from '@/test-utils/typeInto';
 
 const BROADCAST: BroadcastListItem = {
   id: 'b1',
@@ -182,18 +183,29 @@ describe('BroadcastsTab', () => {
       expectNoWrites();
     });
 
-    it('blocks sending while the spend threshold is not a number', async () => {
+    it.each(['-1', '1o'])('blocks sending while the spend threshold is %s', async (value) => {
       render(<BroadcastsTab />);
       await screen.findByText('Maintenance tonight');
       fireEvent.click(screen.getByRole('button', { name: 'Compose email' }));
 
       const spend = screen.getByLabelText('Minimum spend today (USD)');
-      fireEvent.change(spend, { target: { value: '-1' } });
+      typeInto(spend, value);
 
       expect(spend).toHaveAttribute('aria-invalid', 'true');
       expect(screen.getByRole('button', { name: 'Send now' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Preview and count' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Send test to me' })).toBeDisabled();
+    });
+
+    it('says that the history could not be loaded, and loads it on Retry', async () => {
+      vi.mocked(listBroadcasts).mockRejectedValueOnce(new Error('timeout'));
+      render(<BroadcastsTab />);
+      expect(await screen.findByText(/Failed to load the send history: timeout/)).toBeVisible();
+      expect(screen.queryByText('No broadcasts yet.')).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Maintenance tonight')).toBeVisible();
+      expect(screen.queryByText(/Failed to load the send history/)).toBeNull();
     });
 
     it('opens a broadcast’s recipients from a button, not only a row click', async () => {
@@ -572,16 +584,22 @@ describe('BroadcastsTab', () => {
       fireEvent.click(screen.getByLabelText('Schedule for later'));
       expect(screen.getByRole('button', { name: 'Schedule' })).toBeDisabled();
       expect(screen.getByText('Choose a date and time to schedule the broadcast.')).toBeVisible();
+      // The gateway sends one scheduled in the past at once.
+      fireEvent.change(screen.getByLabelText('Scheduled send time'), {
+        target: { value: '2020-11-01T09:30' },
+      });
+      expect(screen.getByRole('button', { name: 'Schedule' })).toBeDisabled();
+      expect(screen.getByText('This time has passed. Choose a later one.')).toBeVisible();
 
       fireEvent.change(screen.getByLabelText('Scheduled send time'), {
-        target: { value: '2026-11-01T09:30' },
+        target: { value: '2099-11-01T09:30' },
       });
       fireEvent.change(screen.getByLabelText('Minimum spend today (USD)'), {
         target: { value: '5' },
       });
       fireEvent.click(screen.getByRole('button', { name: 'Schedule' }));
 
-      const when = new Date('2026-11-01T09:30');
+      const when = new Date('2099-11-01T09:30');
       const review = await screen.findByRole('dialog', {
         name: 'Schedule this broadcast for 3 recipients?',
       });
@@ -752,9 +770,15 @@ describe('BroadcastsTab', () => {
       fireEvent.click(within(history).getByRole('radio', { name: 'At a chosen time' }));
       const retry = within(history).getByRole('button', { name: 'Retry failed (120)' });
       expect(retry).toBeDisabled();
+      // The gateway would retry at once.
+      fireEvent.change(within(history).getByLabelText('Retry time'), {
+        target: { value: '2020-11-02T09:30' },
+      });
+      expect(retry).toBeDisabled();
+      expect(within(history).getByText('This time has passed. Choose a later one.')).toBeVisible();
 
       fireEvent.change(within(history).getByLabelText('Retry time'), {
-        target: { value: '2026-11-02T09:30' },
+        target: { value: '2099-11-02T09:30' },
       });
       fireEvent.click(retry);
       expect(dialog()).toHaveTextContent('Schedule a retry of 120 failed deliveries?');
@@ -763,7 +787,7 @@ describe('BroadcastsTab', () => {
       await waitFor(() =>
         expect(retryFailedBroadcast).toHaveBeenCalledWith(
           'b1',
-          new Date('2026-11-02T09:30').toISOString(),
+          new Date('2099-11-02T09:30').toISOString(),
         ),
       );
     });

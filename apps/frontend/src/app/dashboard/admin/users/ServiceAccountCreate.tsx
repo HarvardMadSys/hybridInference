@@ -151,8 +151,10 @@ export function ServiceAccountCreate({
             <div className="mt-4 flex justify-end gap-2">
               <button
                 type="button"
-                className="rounded-md border border-gray-300 px-3 py-1.5 text-[13px] hover:bg-gray-50"
+                className="rounded-md border border-gray-300 px-3 py-1.5 text-[13px] hover:bg-gray-50 disabled:opacity-50"
                 onClick={onClose}
+                // The answer holds the key, shown only here.
+                disabled={busy}
               >
                 Cancel
               </button>
