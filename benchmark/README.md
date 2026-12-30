@@ -6,7 +6,7 @@ Run these commands from the repository root on Linux with uv, Go (or a verified
 prebuilt Go engine binary) and Docker available. Each benchmark starts a local
 gateway worker and a local mock upstream. The Go load generator, mock, gateway
 runner, frozen run configuration, database isolation, and versioned reporting
-live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 15.
+live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 16.
 Keep reports outside the checkout and review machine metadata before sharing.
 
 ## Unified entrypoint (`make bench`)
@@ -20,11 +20,11 @@ report bundles (`manifest.json`, `trial.json`, `timeline.ndjson`,
 # Dry-run plan (validates RunSpec, CPU plan, and resource budgets without starting services)
 make bench ARGS="--suite smoke --plan-only"
 
-# Single-worker streaming smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker streaming smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/smoke
 make bench ARGS="--suite smoke --output $out"
 
-# Single-worker throughput smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker throughput smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/throughput-smoke
 make bench ARGS="--suite throughput-smoke --output $out"
 
@@ -88,6 +88,13 @@ Each run directory contains:
 - `summary.md` — human-readable summary table, reconciliation audit totals,
   disconnect-check status, and failure reasons linked to each trial.
 
+`python -m benchmark` exits with `1` when a run writes no bundle, or its verdict
+has `valid` other than `true` or `accounted=false`. `accounted=null` also fails
+the run unless `--request-probe` is `light` or `no-log`, which collect too
+little evidence to reconcile. For streaming, throughput and mixed runs,
+`delivery_pass` and `target_pass` do not change the exit code. `--protocol-checks`
+and routing runs have stricter gates, described below.
+
 ### Request tracing, Mock attempts, pricing, and reconciliation
 
 Both streaming (`load`) and throughput (`requests` — short JSON and short
@@ -142,6 +149,9 @@ uv run python -m benchmark.common.contention --workers 2 --accounting shared --o
   count, independent of order. Only that run's reproduction command includes it.
   With the light probe, dispatch counts remain available, but per-worker
   execution counts are unknown.
+- For a mixed run, `scaling.fixed_workload_throughput_ratios` gives a ratio for
+  each active side (`short_complete_rps`, `long_delivered_frames_per_sec`);
+  `throughput_metric` names the one in `fixed_workload_throughput_ratio_by_key`.
 - Scaling comparisons require bounded queue evidence during the measurement
   window. A missing or failing `steady_queue_pass` or a failed disconnect check
   limits the comparison to fixed workloads.
@@ -362,7 +372,7 @@ make bench ARGS="--scenario mixed --router nimbus --nimbus-mode decline_50 --wor
 - **Environment dependencies (Linux)**: `uv` + synced Python `.venv` (includes
   `llm-nimbus[client]` and `llm-routewise`), Go toolchain (or matching
   `--engine-bin` / `BENCH_ENGINE_BIN`), Docker for `private-tmpfs`/`private-disk`
-  PostgreSQL 15, `taskset` when using a pinned `--cpu-plan` (which must include a
+  PostgreSQL 16, `taskset` when using a pinned `--cpu-plan` (which must include a
   dedicated `"nimbus"` CPU entry whenever Nimbus or `routing-smoke` runs), and a
   writable temp directory whose path fits Unix domain socket limits (`< 108` bytes).
 - **Suite scope (`routing-smoke`)**: Runs 11 non-duplicated cases per worker
@@ -462,7 +472,7 @@ By default (`--db-mode shared-local`), the streaming runner uses
 `ops/dev/test-db-local.sh` and resets data in a dedicated worktree-specific
 benchmark database. Only use `--db-name` for a disposable database containing
 `_test_` in its name. Pass `--db-mode private-tmpfs` or `--db-mode private-disk`
-to run against an isolated disposable PostgreSQL 15 container.
+to run against an isolated disposable PostgreSQL 16 container.
 
 ## Request throughput (legacy entrypoint)
 

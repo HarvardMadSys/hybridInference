@@ -1485,6 +1485,19 @@ def test_mixed_baselines_degradation_zero_denominator_report_bundle_and_compare(
     assert cmp_ok["compatible"] is True
     assert any(p["key"] == "C=4,R=20,smooth,grid" for p in cmp_ok["pairs"])
 
+    # A worker sweep reports a throughput ratio for each side the workload runs.
+    cand_manifest = json.loads((out_cand / "manifest.json").read_text(encoding="utf-8"))
+    cand_manifest["run_spec"]["deployment"]["workers"] *= 2
+    (out_cand / "manifest.json").write_text(json.dumps(cand_manifest), encoding="utf-8")
+    scaling = compare_runs(out_base, out_cand, allow_diff={"git.commit", "workers"})["scaling"]
+    short, long = "short_complete_rps", "long_delivered_frames_per_sec"
+    assert scaling["throughput_metric"] == short
+    assert scaling["fixed_workload_throughput_ratios"] == {
+        short: {p["key"]: 1.0 for p in cmp_ok["pairs"] if short in p["metrics"]},
+        long: {p["key"]: 1.0 for p in cmp_ok["pairs"] if long in p["metrics"]},
+    }
+    assert scaling["fixed_workload_throughput_ratio_by_key"]["C=4,R=20,smooth,grid"] == 1.0
+
     cmp_bad = compare_runs(out_base, out_diff)
     assert cmp_bad["compatible"] is False
     assert any(m["field"] == "mixed" for m in cmp_bad["mismatches"])

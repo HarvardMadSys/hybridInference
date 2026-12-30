@@ -1,6 +1,6 @@
 name: CI
 
-# X64 jobs run on the self-hosted runners labelled `hybridInference`
+# X64 jobs run on the self-hosted runners labelled `chameleon`
 # (owner decision 2026-11-29, reversing the 2026-11-22 retirement below),
 # and since 2026-11-30 so do pull requests from this repository's own
 # branches, which only people with write access can push. A pull request
@@ -70,7 +70,7 @@ jobs:
     name: Classify Changes
     # Fork and Dependabot PRs run on GitHub-hosted runners; every other
     # event, same-repository PRs included, runs on the self-hosted
-    # `hybridInference` runners. Arm64 jobs use ubuntu-24.04-arm. Every
+    # `chameleon` runners. Arm64 jobs use ubuntu-24.04-arm. Every
     # self-hosted job repeats this exact runs-on (the policy test pins it).
     # A deleted fork has a null head.repo, which compares unequal and so
     # stays hosted; the PR's author, unlike github.actor, does not change
@@ -275,6 +275,11 @@ jobs:
           path: ${{ runner.temp }}/vitest-cases.json
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Run frontend benchmark harness tests
+        # Node built-ins only: nothing to install.
+        working-directory: benchmark/frontend
+        run: npm test
 
       # Keep the audit fail-closed, but run it last so an upstream advisory
       # does not suppress formatting, lint, type-check, and test results.
@@ -543,9 +548,9 @@ jobs:
 
     services:
       postgres:
-        # Only the database shards: a service whose image is empty is not
-        # started. The other shards select "not dbtest".
-        image: ${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}
+        # The release Compose ships. Only the database shards: a service whose
+        # image is empty is not started. The other shards select "not dbtest".
+        image: ${{ startsWith(matrix.shard, 'db-') && 'postgres:16.16' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -554,7 +559,7 @@ jobs:
         # self-hosted runner.
         ports:
           - 127.0.0.1::5432/tcp
-        # The data directory on tmpfs. postgres:15 declares it a volume, and
+        # The data directory on tmpfs. The image declares it a volume, and
         # the runner removes service containers without their volumes, so on
         # a self-hosted runner each run stranded one.
         options: >-
@@ -656,7 +661,7 @@ jobs:
           TEST_DB_PASSWORD: postgres
         run: |
           # Disposable tmpfs test database: disable durability barriers and
-          # autovacuum at runtime (PG15 sighup/user context), mirroring
+          # autovacuum at runtime (sighup/user context), mirroring
           # ops/dev/test-db-local.sh, before preparing the worker databases.
           uv run python - <<'PY'
           import asyncio

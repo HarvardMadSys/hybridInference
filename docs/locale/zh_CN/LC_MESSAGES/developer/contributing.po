@@ -397,18 +397,8 @@ msgstr ""
 "`from` 导入会让 ruff 把每个同名的测试参数都标记为重定义（F811）。"
 
 #: ../developer/contributing.md:213
-msgid ""
-"The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` "
-"needs no setup: it starts one container per machine (`hybridinference-"
-"test-postgres` on `127.0.0.1:54329`, data in memory), gives each checkout"
-" its own prepared database, and runs the tier with one worker per CPU, up"
-" to eight. The container and databases are kept, so a re-run takes about "
-"15 seconds."
-msgstr ""
-"`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local` "
-"无需任何准备：它为整台机器启动一个容器（`hybridinference-test-postgres`，监听 "
-"`127.0.0.1:54329`，数据保存在内存中），为每个检出目录准备一个独立的数据库，再以每个 CPU 一个 "
-"worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
+msgid "The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` needs no setup: it starts one container per machine (`hybridinference-test-postgres-16` on `127.0.0.1:54330`, data in memory), gives each checkout its own prepared database, and runs the tier with one worker per CPU, up to eight. The container and databases are kept, so a re-run takes about 15 seconds."
+msgstr "`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local` 无需任何准备：它为整台机器启动一个容器（`hybridinference-test-postgres-16`，监听 `127.0.0.1:54330`，数据保存在内存中），为每个检出目录准备一个独立的数据库，再以每个 CPU 一个 worker（最多八个）运行这一层。容器和数据库会保留，因此再次运行大约只需 15 秒。"
 
 #: ../developer/contributing.md:228
 msgid ""
