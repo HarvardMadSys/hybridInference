@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -119,6 +120,19 @@ def test_open_loop_and_short_stream(tmp_path):
         )
     finally:
         base._terminate(mock)
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="requires make")
+def test_throughput_make_entrypoint():
+    """List required host options when invoked without a workload."""
+    result = subprocess.run(
+        ["make", "bench-throughput", "UV_RUN=env", "ARGS="],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--direct-rate" in result.stdout
 
 
 def _audit_one(
