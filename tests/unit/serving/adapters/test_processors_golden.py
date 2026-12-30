@@ -1315,3 +1315,35 @@ def test_an_empty_delta_with_empty_parsed_fields_stays_dropped(processor):
     chunk["choices"][0]["delta"].update(reasoning_content=None, reasoning="")
 
     assert processor().process_stream_chunk(chunk) == []
+
+
+_QWEN_CALL = "<tool_call>\n<function={0}>\n<parameter=p>\n{0}\n</parameter>\n</function>"
+
+
+@pytest.mark.parametrize("last", ["", "<tool_call>\n<func"], ids=["one-open", "stub-after"])
+def test_qwen_keeps_a_last_parallel_call_without_its_closing_tag(last):
+    closing = "\n</tool_call>\n"
+    text = (
+        _QWEN_CALL.format("one")
+        + closing
+        + _QWEN_CALL.format("two")
+        + (closing + last) * bool(last)
+    )
+    response = {"choices": [{"index": 0, "message": {"content": text}, "finish_reason": "length"}]}
+
+    choice = QwenCoderProcessor().process_response(response)["choices"][0]
+
+    calls = choice["message"]["tool_calls"]
+    assert [(c["index"], c["function"]["name"]) for c in calls] == [(0, "one"), (1, "two")]
+    assert json.loads(calls[1]["function"]["arguments"]) == {"p": "two"}
+    assert choice["finish_reason"] == "length"
+
+
+def test_qwen_nonstream_keeps_native_tool_calls():
+    native = [{"id": "c", "type": "function", "function": {"name": "real", "arguments": "{}"}}]
+    content = _QWEN_CALL.format("quoted") + "\n</tool_call>"
+    response = {"choices": [{"message": {"content": content, "tool_calls": native}}]}
+
+    message = QwenCoderProcessor().process_response(response)["choices"][0]["message"]
+
+    assert message == {"content": content, "tool_calls": native}
