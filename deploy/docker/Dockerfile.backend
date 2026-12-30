@@ -69,7 +69,7 @@ LABEL org.hybridinference.schema.migrations="alembic"
 
 EXPOSE 8080
 
-# --start-interval: without it Docker probes a starting container every 5 s, and
+# --start-interval: without it Docker waits 5 s or more between probes, and
 # `docker compose up --wait` notices a ready gateway only on the next probe.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
     CMD curl -f http://localhost:8080/health || exit 1
