@@ -35,6 +35,7 @@ import aiohttp
 
 from routing.endpoint_health import http_status_of
 from routing.routers import AllCircuitsOpenError, drop_tracebacks
+from serving.exceptions import lost_answer
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -199,7 +200,11 @@ class FallbackEmbeddingAdapter:
                     )
                     raise
                 failed_attempts.append(
-                    {"endpoint_id": endpoint, "status_code": http_status_of(exc)}
+                    {
+                        "endpoint_id": endpoint,
+                        "status_code": http_status_of(exc),
+                        "earlier_answer_lost": lost_answer(exc),
+                    }
                 )
                 if index + 1 == total:
                     # As the chat router reports a walk: what every backend answered.
