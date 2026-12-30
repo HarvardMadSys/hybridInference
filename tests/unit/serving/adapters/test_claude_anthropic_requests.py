@@ -24,6 +24,11 @@ from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.http import AsyncHTTPClient
 from serving.utils import context as req_ctx
+from serving.utils.tokens import (
+    INLINE_ESTIMATE_MAX_CHARS,
+    estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -384,6 +389,96 @@ async def test_a_chat_stream_reports_its_counts_as_it_reads_them(upstream, kind)
     prompt = {"prompt_tokens": 36_200, "cache_read_tokens": 30_000, "cache_write_tokens": 5_000}
     whole = {**prompt, "completion_tokens": 7, "total_tokens": 36_207}
     assert await _reported(kind, upstream) == [prompt, whole, whole]
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize("placeholder", [None, 0, 1])
+async def test_a_prompt_only_stream_counts_thinking_and_tool_output(upstream, kind, placeholder):
+    thinking = "I should check the forecast."
+    args = '{"city":"Rome"}'
+    start, *tool, end, stop = _tool_events("tool_use", args)
+    usage = {"input_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}
+    if placeholder is not None:
+        usage["output_tokens"] = placeholder
+    start["message"]["usage"] = usage
+    del end["usage"]
+    upstream.sse = [
+        start,
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": thinking},
+        },
+        {"type": "content_block_stop", "index": 0},
+        *({**event, "index": 1} for event in tool),
+        end,
+        stop,
+    ]
+
+    first, last, sent = await _reported(kind, upstream)
+
+    prompt = {"prompt_tokens": 130, "cache_read_tokens": 100, "cache_write_tokens": 20}
+    assert first == last == prompt  # No estimate passed off as an upstream measurement.
+    output = estimate_text_tokens(thinking + "weather" + args)
+    assert sent == {**prompt, "completion_tokens": output, "total_tokens": 130 + output}
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+@pytest.mark.parametrize("output", [0, 7])
+async def test_an_output_only_stream_estimates_the_prompt_with_tools(upstream, kind, output):
+    events = _text_events()
+    del events[0]["message"]["usage"]
+    events[-2]["usage"] = {"output_tokens": output}
+    upstream.sse = events
+
+    chunks = [c async for c in _adapter(kind, upstream).stream_chat_completion(USER, tools=TOOLS)]
+
+    prompt = estimate_prompt_tokens_bounded(USER, extra_texts=(json.dumps(upstream.sent["tools"]),))
+    assert _data_chunks(chunks)[-1]["usage"] == {
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt + output,
+    }
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_final_zero_replaces_the_opening_output_placeholder(upstream, kind):
+    events = _text_events()
+    events[0]["message"]["usage"]["output_tokens"] = 1
+    events[-2]["usage"] = {"output_tokens": 0}
+    upstream.sse = events
+
+    first, last, sent = await _reported(kind, upstream)
+
+    assert first == {"prompt_tokens": 3}
+    assert last == sent == {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}
+
+
+@pytest.mark.parametrize("reported", [None, 7])
+async def test_a_long_stream_counts_in_bounded_pieces_until_usage_arrives(
+    upstream, monkeypatch, reported
+):
+    sizes = []
+
+    def count(text):
+        sizes.append(len(text))
+        return len(text)
+
+    monkeypatch.setattr("serving.adapters.claude_format.estimate_text_tokens", count)
+    text = "x" * (INLINE_ESTIMATE_MAX_CHARS + 123)
+    events = _text_events(text)
+    events[-2]["usage"] = {} if reported is None else {"output_tokens": reported}
+    upstream.sse = events
+    stream = _adapter("anthropic", upstream).stream_chat_completion(USER)
+    await anext(stream)
+    counted_before_end = sum(sizes)
+    rest = [chunk async for chunk in stream]
+
+    assert counted_before_end >= len(text) - INLINE_ESTIMATE_MAX_CHARS
+    assert max(sizes) <= INLINE_ESTIMATE_MAX_CHARS
+    expected = len(text) if reported is None else reported
+    assert _data_chunks(rest)[-1]["usage"]["completion_tokens"] == expected
 
 
 @pytest.mark.parametrize("kind", ["claude", "anthropic"])
