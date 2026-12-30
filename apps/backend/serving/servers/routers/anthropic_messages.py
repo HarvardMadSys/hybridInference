@@ -1,10 +1,7 @@
 """Anthropic Messages API northbound router.
 
 Serves both /v1/messages and /anthropic/v1/messages via two decorators on the
-same handler.
-
-This task (Task 12) covers the non-streaming path. Streaming dispatch lands
-in Task 13.
+same handler, streaming and not, and the token count beside them.
 
 Field translation lives in adapter.messages() / adapter.stream_messages();
 this router only owns:
@@ -32,7 +29,7 @@ from fastapi.responses import JSONResponse
 
 from routing.backends import CloudBackend
 from routing.endpoint_health import failure_may_lose_prefix_cache
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.nimbus import NimbusRouter
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import (
@@ -1020,6 +1017,7 @@ def _pick_dispatch_adapter(
     batch_routes_only: bool = False,
     lab_routes: bool = False,
     endpoint_scope: frozenset[str] | None = None,
+    modalities: frozenset[str] = frozenset(),
 ):
     """Return the route adapter this request may actually be dispatched to.
 
@@ -1056,6 +1054,10 @@ def _pick_dispatch_adapter(
     one whose only batch routes are lab routes switched off answers 503 caused
     by ``BatchRoutesPaused``, so the batch worker gives the item back.
     ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
+    ``modalities`` is the request's non-text media: only a route that accepts it
+    is a candidate, since another one's adapter drops the media. Without one the
+    answer is ``/v1/chat/completions``': a 400 when no enabled route of the
+    model takes the media, a 503 when one does but cannot serve now.
     """
     lab_routes = lab_routes and batch_routes_only
     scope = (
@@ -1092,6 +1094,16 @@ def _pick_dispatch_adapter(
                     400, f"Model '{model_id}' cannot serve this batch request as written"
                 )
             raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
+    if modalities:
+        eligible = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
+        if not eligible:
+            problem = _modality_problem(
+                model_id, canonical, router_exec, modalities, batch=batch_routes_only
+            )
+            if problem is not None:
+                raise HTTPException(400, problem) from UnsupportedInputModalityError(
+                    problem, model_id=canonical, modalities=modalities
+                )
     if not eligible:
         # Every provider for this model is admin-disabled, has an open circuit,
         # or is already being probed. Same disposition the chat path gives
@@ -1101,6 +1113,26 @@ def _pick_dispatch_adapter(
         raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     adapter, _weight = _pick_adapter_for_role(eligible, user_role)
     return adapter
+
+
+def _modality_problem(
+    model_id: str, canonical: str, router_exec, modalities: frozenset[str], *, batch: bool
+) -> str | None:
+    """Why no route of the model can take the media, or None when one may again by itself.
+
+    A batch item counts lab routes, and waits for a muted route rather than
+    failing, as it does on the chat surface.
+    """
+    supported: set[str] = set()
+    for adapter, _weight in router_exec.routes[canonical].adapters:
+        if batch or not is_lab_route(adapter):
+            supported.update(adapter.config.input_modalities or ["text"])
+    unsupported = sorted(modalities - supported)
+    if unsupported:
+        return f"Model '{model_id}' does not support {unsupported[0]} input"
+    if not batch and not router_exec.accepts_input_modalities(canonical, modalities):
+        return unsupported_modality_message(model_id, modalities)
+    return None
 
 
 async def _resolve(
@@ -1118,6 +1150,7 @@ async def _resolve(
     effective_required_role: str | None = None,
     execution: BoundRequestExecution | None = None,
     reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
+    modalities: frozenset[str] = frozenset(),
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -1129,7 +1162,8 @@ async def _resolve(
     ``size_prompt`` returns the request's estimated prompt tokens as a given
     adapter would be sent them, for an offload route with a max input
     (``_pick_dispatch_adapter``). ``requirement``, ``batch_routes_only`` and
-    ``lab_routes`` narrow the candidates of a batch item (``_pick_dispatch_adapter``).
+    ``lab_routes`` narrow the candidates of a batch item, and ``modalities``
+    those of a request with media (``_pick_dispatch_adapter``).
     An experiment's shadow is sent to its ``dispatch``'s adapter, after the same
     checks of the model it asked for, and none of the route's is picked.
     """
@@ -1184,6 +1218,7 @@ async def _resolve(
             batch_routes_only=batch_routes_only,
             lab_routes=lab_routes,
             endpoint_scope=endpoint_scope,
+            modalities=modalities,
         )
     require_source_pricing(adapter.config)
     return (
@@ -1245,8 +1280,14 @@ def _load_small_call_reroute() -> None:
     """Read the ``SMALL_MAXTOK_REASONING_*`` settings."""
     global _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR
     target = config_value("SMALL_MAXTOK_REASONING_TARGET", "qwen3.6-35b")
-    threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
-    floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
+    try:
+        threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
+    except (TypeError, ValueError):
+        threshold = 64
+    try:
+        floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
+    except (TypeError, ValueError):
+        floor = 512
     _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR = (
         target,
         threshold,
@@ -1307,12 +1348,18 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
     The classifier carries its preamble in the system prompt and/or the first user
     turn; only those are scanned (and only their heads) to keep this cheap.
     """
+
+    def text_of(block: dict[str, Any]) -> str:
+        # Only a block typed "text" has had its text checked (_shape_error).
+        text = block.get("text")
+        return text if isinstance(text, str) else ""
+
     parts: list[str] = []
     sysval = body.get("system")
     if isinstance(sysval, str):
         parts.append(sysval[:4000])
     elif isinstance(sysval, list):
-        parts.append(" ".join(b.get("text") or "" for b in sysval if isinstance(b, dict))[:4000])
+        parts.append(" ".join(text_of(b) for b in sysval if isinstance(b, dict))[:4000])
     for msg in body.get("messages", []) or []:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content")
@@ -1321,7 +1368,7 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
             elif isinstance(content, list):
                 parts.append(
                     " ".join(
-                        b.get("text") or ""
+                        text_of(b)
                         for b in content
                         if isinstance(b, dict) and b.get("type") == "text"
                     )[:4000]
@@ -1468,6 +1515,7 @@ async def _maybe_reroute_small_reasoning_call(
                 size_prompt=lambda a: _prompt_tokens(body, a),
                 execution=cand_exec,
                 reasoning_scope_for=lambda route: target.select(route, body, intent),
+                modalities=message_modalities(body),
             )
 
         def _commit_target(_rebound: BoundRequestExecution, resolved: tuple[str, Any, Any]) -> None:
@@ -1500,11 +1548,13 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=lambda adapter: _prompt_tokens(body, adapter),
+            modalities=message_modalities(body),
         )
     except HTTPException:
-        # Target not configured, not visible to this caller, or currently
-        # unservable (every provider disabled / circuit open) -- leave the
-        # request on its original model rather than failing it.
+        # Target not configured, not visible to this caller, unable to take the
+        # request's media, or currently unservable (every provider disabled /
+        # circuit open) -- leave the request on its original model rather than
+        # failing it.
         return canonical, route, adapter
     body["model"] = new_canonical
     body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
@@ -3050,6 +3100,20 @@ class MessagesStream:
 MessagesOutcome = MessagesResponse | MessagesError | MessagesStream
 
 
+class _MessagesJSONResponse(JSONResponse):
+    r"""A JSON response that can carry a lone surrogate.
+
+    A model's tool arguments, parsed here into ``input``, may hold a lone
+    ``\ud83d`` escape, which UTF-8 cannot encode. Such a body keeps its escapes.
+    """
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return json.dumps(content, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
 def render_messages_http(
     outcome: MessagesOutcome, *, first_frame: bytes | None = None
 ) -> JSONResponse | StreamingResponse:
@@ -3072,10 +3136,10 @@ def render_messages_http(
             headers=outcome.headers,
         )
     if isinstance(outcome, MessagesError):
-        return JSONResponse(
+        return _MessagesJSONResponse(
             status_code=outcome.status, content=outcome.body(), headers=outcome.headers
         )
-    return JSONResponse(content=outcome.body)
+    return _MessagesJSONResponse(content=outcome.body)
 
 
 def _rejection_source(ctx: ExecutionContext, services: MessagesServices) -> RejectionSource:
@@ -3523,6 +3587,7 @@ async def _execute_messages_bound(
             dispatch=services.dispatch,
             effective_required_role=execution.effective_required_role,
             execution=execution,
+            modalities=message_modalities(body),
         )
     except (HTTPException, ReasoningRefusal) as exc:
         if isinstance(exc, ReasoningRefusal):
@@ -3541,6 +3606,8 @@ async def _execute_messages_bound(
             error_code=(
                 NOT_A_CHAT_MODEL
                 if isinstance(exc.__cause__, NotAChatModel)
+                else "unsupported_modality"
+                if isinstance(exc.__cause__, UnsupportedInputModalityError)
                 else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),

@@ -817,7 +817,8 @@ def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
 
     The body goes through the JSON encoding the route's response applies, so
     the result stored is the one an online caller receives; a body that cannot
-    be encoded raises, as rendering it would have.
+    be encoded raises. That includes one with a lone surrogate, which the route
+    answers with its JSON escape but which PostgreSQL does not store.
     """
     from serving.servers.routers.anthropic_messages import (
         MessagesError,
