@@ -56,6 +56,12 @@ COUNT_TOKENS_USER_CONCURRENCY_LIMIT = 4
 # at once, so this binds only on bodies still arriving.
 INTAKE_USER_CONCURRENCY_LIMIT = 4
 
+# Per-user cap on ``POST /v1/batches`` requests in progress. Each holds its whole
+# body, up to ``BATCH_MAX_BODY_MB``, until the batch is stored, and the caps on
+# batches count only the stored ones. A budget of its own: checking tens of
+# thousands of requests takes a while, and must not hold up the user's inference.
+BATCH_CREATE_USER_CONCURRENCY_LIMIT = 4
+
 
 def _build_fallback_limits() -> dict[str, int]:
     """Derive fallback caps from the runtime-settings registry.
@@ -1003,22 +1009,32 @@ def intake_slot_key(user_id: str) -> str:
 
 
 async def _take_intake_slot(
-    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter
+    request: Request,
+    user: dict[str, Any],
+    limiter: UserConcurrencyLimiter,
+    *,
+    batch_create: bool = False,
 ) -> str:
     """Count a request whose body is read before admission against its caller's intake budget.
 
     Taken before anything of the body is read, and given back once the request
     has its slot or its 429 (:data:`INTAKE_USER_CONCURRENCY_LIMIT`). Returns the
     key to release. When the budget is spent the request is refused with the
-    concurrency 429 there and then, its body unread.
+    concurrency 429 there and then, its body unread. A *batch_create* counts
+    against a budget of its own (:data:`BATCH_CREATE_USER_CONCURRENCY_LIMIT`).
     """
     user_id = user["user_id"]
-    key = intake_slot_key(user_id)
+    if batch_create:
+        key, budget = f"{user_id}:batch_create", BATCH_CREATE_USER_CONCURRENCY_LIMIT
+        what, doing = "batch create", "batch creates in progress"
+    else:
+        key, budget = intake_slot_key(user_id), INTAKE_USER_CONCURRENCY_LIMIT
+        what, doing = "intake", "concurrent requests still sending their bodies"
     granted, limit, role_label = await limiter.try_acquire(
         key,
         user.get("role", "free") or "free",
         bool(user.get("is_admin", False)),
-        INTAKE_USER_CONCURRENCY_LIMIT,
+        budget,
     )
     if granted:
         return key
@@ -1027,7 +1043,7 @@ async def _take_intake_slot(
             request=request,
             status_code=429,
             error_code="concurrency_limit_exceeded",
-            reason=f"intake limit={limit} role={role_label}",
+            reason=f"{what} limit={limit} role={role_label}",
             user=user,
             prompt="",
         )
@@ -1037,15 +1053,44 @@ async def _take_intake_slot(
         detail={
             "error": {
                 "code": "concurrency_limit_exceeded",
-                "message": (
-                    f"Too many concurrent requests still sending their bodies (limit: {limit})"
-                ),
+                "message": f"Too many {doing} (limit: {limit})",
                 "limit": limit,
                 "role": role_label,
             }
         },
         headers={"Retry-After": "1"},
     )
+
+
+@asynccontextmanager
+async def intake_slot(
+    request: Request,
+    user: dict[str, Any],
+    limiter: UserConcurrencyLimiter | None,
+    *,
+    batch_create: bool = False,
+) -> AsyncIterator[None]:
+    """Hold one of the caller's intake slots while its body is read.
+
+    For a route outside inference admission that buffers a body: the budget the
+    inference routes read theirs under (:data:`INTAKE_USER_CONCURRENCY_LIMIT`),
+    taken before anything of the body is read, so a caller has only a few bodies
+    arriving and being decoded at once; past that the request is refused with
+    the concurrency 429, its body unread. Release it before the request takes
+    the caller's slots for work of its own, which must not wait on this one.
+    With *batch_create*, one of the caller's slots for creating batches instead,
+    which are few because a create holds its body until the batch is stored.
+    """
+    key = (
+        None
+        if limiter is None
+        else await _take_intake_slot(request, user, limiter, batch_create=batch_create)
+    )
+    try:
+        yield
+    finally:
+        if limiter is not None and key is not None:
+            limiter.release(key)
 
 
 def canonical_model_id(

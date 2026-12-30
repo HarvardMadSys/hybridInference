@@ -550,9 +550,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: hybridinference_test_db
-          POSTGRES_HOST_AUTH_METHOD: trust
+        # On loopback: a bare port is published on every interface of the
+        # self-hosted runner.
         ports:
-          - 5432/tcp
+          - 127.0.0.1::5432/tcp
         # The data directory on tmpfs. postgres:15 declares it a volume, and
         # the runner removes service containers without their volumes, so on
         # a self-hosted runner each run stranded one.
