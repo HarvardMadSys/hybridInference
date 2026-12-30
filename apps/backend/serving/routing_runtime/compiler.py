@@ -1907,12 +1907,11 @@ async def compile_validation_table(
     *,
     services: Any,
     live_table: LiveRoutingTable,
-    security_gate: RoutingSecurityGate,
+    compile_bundle_fn: Callable[..., Awaitable[Any]],
     catalog_seeds: Mapping[str, CatalogModelSeed],
     op_store: Any | None = None,
     strict: bool = True,
     openrouter_payload_fetcher: Any | None = None,
-    compile_bundle_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> tuple[FixedRouter | None, list[tuple[Any, str]]]:
     """Compile an isolated cloud validation route table without mutating live state.
 
@@ -1926,38 +1925,13 @@ async def compile_validation_table(
     cloud_snapshot = without_unusable_strategy(
         replace(snapshot, settings=stripped_settings), catalog_seeds.get(snapshot.model_id)
     )
-    if compile_bundle_fn is not None:
-        (
-            bundle,
-            unresolved,
-            newly_created,
-            _staged_creds,
-            _empty_pools,
-        ) = await compile_bundle_fn(
-            cloud_snapshot,
-            op_store=operational,
-            strict=strict,
-            validate_calibration=False,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
-    else:
-        (
-            bundle,
-            unresolved,
-            newly_created,
-            _staged_creds,
-            _empty_pools,
-        ) = await compile_candidate_bundle_with_creds(
-            cloud_snapshot,
-            services=services,
-            live_table=live_table,
-            security_gate=security_gate,
-            catalog_seeds=catalog_seeds,
-            op_store=operational,
-            strict=strict,
-            validate_calibration=False,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
+    bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
+        cloud_snapshot,
+        op_store=operational,
+        strict=strict,
+        validate_calibration=False,
+        openrouter_payload_fetcher=openrouter_payload_fetcher,
+    )
     if unresolved and strict:
         discard_unused_adapters(newly_created, live_table=live_table)
         raise RoutesNotResolvedError(snapshot.model_id, unresolved)
@@ -1985,47 +1959,25 @@ async def preflight_proposed_snapshot(
     *,
     services: Any,
     live_table: LiveRoutingTable,
-    security_gate: RoutingSecurityGate,
-    catalog_seeds: Mapping[str, CatalogModelSeed],
+    compile_bundle_fn: Callable[..., Awaitable[Any]],
     op_store: Any | None = None,
     strict: bool = True,
     required_route_ids: Sequence[str] = (),
     validate_calibration: bool = True,
     openrouter_payload_fetcher: Any | None = None,
-    compile_bundle_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> None:
     """Compile and validate *snapshot* completely offline with zero live side effects."""
     operational = op_store if op_store is not None else getattr(services, "operational_store", None)
     newly_created: list[tuple[Any, str]] = []
     try:
-        if compile_bundle_fn is not None:
-            bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
-                snapshot,
-                op_store=operational,
-                strict=strict,
-                required_route_ids=required_route_ids,
-                validate_calibration=validate_calibration,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
-            )
-        else:
-            (
-                bundle,
-                unresolved,
-                newly_created,
-                _creds,
-                _empty,
-            ) = await compile_candidate_bundle_with_creds(
-                snapshot,
-                services=services,
-                live_table=live_table,
-                security_gate=security_gate,
-                catalog_seeds=catalog_seeds,
-                op_store=operational,
-                strict=strict,
-                required_route_ids=required_route_ids,
-                validate_calibration=validate_calibration,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
-            )
+        bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
+            snapshot,
+            op_store=operational,
+            strict=strict,
+            required_route_ids=required_route_ids,
+            validate_calibration=validate_calibration,
+            openrouter_payload_fetcher=openrouter_payload_fetcher,
+        )
         if unresolved and strict:
             raise RoutesNotResolvedError(snapshot.model_id, unresolved)
         if bundle is None and required_route_ids:

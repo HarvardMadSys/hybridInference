@@ -1053,9 +1053,7 @@ async def test_restored_but_unresolved_route_does_not_stay_in_removed_routes(
 
     monkeypatch.setattr(runtime_compiler, "_compile_catalog_entries", _drop_ep_b_from_live)
     db.bump(MODEL_ID)
-    b_restored = await rec.reconcile_model(
-        MODEL_ID, op_store=store, strict=False, start_managed=False
-    )
+    b_restored = await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
     assert b_restored is not None
     assert "ep-b" not in {ep.spec.route_id for ep in b_restored.endpoints}
     assert "ep-b" not in b_restored.removed_routes
