@@ -465,7 +465,15 @@ async def test_database_configuration_across_real_processes(tmp_path, gateway_so
                     finally:
                         release.set()
                     streamed = await pending
-                    assert streamed.status_code == 200 and '"content": "before"' in streamed.text
+                    assert streamed.status_code == 200
+                    stream_contents = [
+                        (json.loads(line[6:]).get("choices") or [{}])[0]
+                        .get("delta", {})
+                        .get("content")
+                        for line in streamed.text.splitlines()
+                        if line.startswith("data: ") and line != "data: [DONE]"
+                    ]
+                    assert "before" in stream_contents, streamed.text
                 ordinary = await first.get("/admin/config/backup", headers=auth)
                 assert "local-upstream-test-key" not in ordinary.text
                 full = await first.post(
