@@ -39,7 +39,7 @@ def _auth():
 
 def _enable_reroute(monkeypatch, enabled: bool = True):
     """Force the admin reroute toggle on/off (it defaults off in the registry)."""
-    from serving.servers.routers import anthropic_messages as am
+    from serving.surfaces.messages import preparation as am
 
     async def _flag() -> bool:
         return enabled
@@ -403,7 +403,7 @@ async def test_explicit_reasoning_pins_small_request_to_its_model(
 @pytest.mark.parametrize("value", ["", "many"])
 def test_an_unreadable_reroute_limit_keeps_its_default(monkeypatch, value):
     """The module reads them on import, so raising here stopped the gateway from starting."""
-    from serving.servers.routers import anthropic_messages as am
+    from serving.surfaces.messages import preparation as am
 
     for name in ("_SMALL_MAXTOK_REROUTE_TARGET", "_SMALL_MAXTOK_THRESHOLD", "_SMALL_MAXTOK_FLOOR"):
         monkeypatch.setattr(am, name, None)

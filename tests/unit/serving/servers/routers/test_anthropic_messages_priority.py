@@ -48,9 +48,11 @@ def _adapter(router):
 @pytest.fixture
 def no_log_store(monkeypatch):
     captured: dict = {}
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs)
+    )
     return captured
 
 

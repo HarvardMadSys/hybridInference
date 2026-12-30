@@ -57,6 +57,7 @@ from serving.storage.base import SettingsLimitReached
 from serving.storage.experiment_store import DailySpend, _summary
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.experiments import offer_experiments
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -305,6 +306,7 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
         experiment_store=store,
     )
     app.include_router(admin_router.router)
+    offer_experiments(monkeypatch)
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
     audit = AsyncMock()

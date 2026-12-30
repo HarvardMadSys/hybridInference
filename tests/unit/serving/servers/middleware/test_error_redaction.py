@@ -773,15 +773,33 @@ _RESPONSE_BUILDERS = {
     "_anthropic_error",
     "_build_error_response",
     "_error",
+    "_messages_error",
+    "MessagesError",
+    "RouteWiseGateRefusal",
+    "_refused_plan",
+    "_error_frame",
+    "error_factory",
 }
 _QUALIFIED_BUILDERS = {("internal_auth", "error"), ("quota", "exceeded_payload")}
 
-#: Builders where only some arguments become the response body. A
-#: ``JSONResponse``'s body is its ``content`` -- first positional per Starlette's
-#: signature, or the keyword -- and nothing else: ``headers=`` is not prose a
-#: client renders, and ``status_code=`` is a number. Any builder not listed here
-#: is checked on every argument.
-_BODY_ARGS = {"JSONResponse": ("content",)}
+#: Builders where only some arguments become the response body:
+#: ``(positional_indices, keyword_names)``. A ``JSONResponse``'s body is its
+#: ``content`` (first positional or keyword). Messages error builders take
+#: ``status`` first, then ``message`` and ``error_type`` -- both rendered into
+#: the client's envelope -- alongside metadata keywords (``headers``,
+#: ``queued``, ``upstream_status``, ``only_refused``). RouteWise refusals render
+#: only ``detail``; ``rejection_error_code`` goes to the rejection log. Any
+#: builder not listed here (``_error_frame``, whose two arguments are both
+#: rendered into the SSE ``error`` event) is checked on every argument.
+_BODY_ARGS: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {
+    "JSONResponse": ((0,), ("content",)),
+    "_anthropic_error": ((1, 2), ("message", "error_type")),
+    "_messages_error": ((1, 2), ("message", "error_type")),
+    "MessagesError": ((1, 2), ("message", "error_type")),
+    "error_factory": ((1, 2), ("message", "error_type")),
+    "RouteWiseGateRefusal": ((1,), ("detail",)),
+    "_refused_plan": ((1,), ("detail",)),
+}
 
 #: Attributes of an exception that carry a *typed value* rather than message
 #: text, and so may be rendered into a client-facing string. Deny by default:
@@ -797,10 +815,11 @@ _TYPED_EXCEPTION_FIELDS = {"status"}
 #: Builtins that turn an object into a string.
 _TEXT_RENDERERS = {"str", "repr", "format"}
 
-#: Everything under here is a public surface, by construction. A router added
-#: next month is covered the day it lands, rather than the day someone
-#: remembers that a list of filenames exists somewhere in the tests.
+#: Everything under these roots is a public surface, by construction. Both HTTP
+#: routers/middleware under ``serving/servers`` and HTTP-independent execution
+#: surfaces under ``serving/surfaces`` are covered the day a module lands.
 _GUARDED_ROOT = "serving/servers"
+_GUARDED_ROOTS = (_GUARDED_ROOT, "serving/surfaces")
 
 #: The one deliberate exclusion. ``routers/admin/`` is an operator surface
 #: behind admin authentication, where the exception text in a 400/503 is the
@@ -891,22 +910,24 @@ def _builder_leak(node: ast.Call) -> bool:
     else:
         return False
 
-    body_args = _BODY_ARGS.get(name)
-    if body_args is None:
+    body_spec = _BODY_ARGS.get(name)
+    if body_spec is None:
         checked = [*node.args, *(kw.value for kw in node.keywords)]
     else:
-        # Starlette puts ``content`` first, so a positional call is the body
-        # too; every other argument of such a builder is metadata.
-        checked = list(node.args[:1])
-        checked += [kw.value for kw in node.keywords if kw.arg in body_args]
+        pos_indices, kw_names = body_spec
+        checked = [node.args[idx] for idx in pos_indices if idx < len(node.args)]
+        checked += [kw.value for kw in node.keywords if kw.arg in kw_names]
     return any(_exception_derived(arg) for arg in checked)
 
 
 def _guarded_modules(backend: pathlib.Path) -> list[str]:
-    """Every public-surface module under ``serving/servers/``, admin excluded."""
-    root = backend / _GUARDED_ROOT
-    modules = [p.relative_to(backend).as_posix() for p in sorted(root.rglob("*.py"))]
-    return [m for m in modules if not m.startswith(_UNGUARDED_PREFIX)]
+    """Every public-surface module under ``serving/servers/`` and ``serving/surfaces/``, admin excluded."""
+    modules = [
+        p.relative_to(backend).as_posix()
+        for guarded in _GUARDED_ROOTS
+        for p in sorted((backend / guarded).rglob("*.py"))
+    ]
+    return sorted(m for m in modules if not m.startswith(_UNGUARDED_PREFIX))
 
 
 def test_the_guard_covers_the_public_surface_by_construction() -> None:
@@ -920,9 +941,12 @@ def test_the_guard_covers_the_public_surface_by_construction() -> None:
     modules = _guarded_modules(backend)
 
     assert len(modules) > 20, f"the glob matched {len(modules)} files; the tree has many more"
-    # A router, a middleware and a top-level module: the three shapes that live
-    # under the root, so a glob that lost a directory level is caught.
+    # A router, a middleware, a top-level server module and an execution surface:
+    # the shapes that live under the guarded roots, so a lost root or directory
+    # level is caught immediately.
     assert "serving/servers/routers/anthropic_messages.py" in modules
+    assert "serving/surfaces/context.py" in modules
+    assert "serving/surfaces/messages/routewise_gate.py" in modules
     assert "serving/servers/middleware/exception_handler.py" in modules
     assert "serving/servers/deps.py" in modules
     # The exclusion holds, and is the *only* exclusion.
@@ -968,6 +992,24 @@ def test_no_public_response_builder_is_handed_exception_text() -> None:
         'JSONResponse(content={"message": str(exc)})',
         'JSONResponse({"message": str(exc)}, status_code=500)',
         "_build_error_response(str(exc.errors()))",
+        # Surface-level Messages error and RouteWise gate refusal builders.
+        "_messages_error(400, str(exc))",
+        '_messages_error(502, message=f"upstream failed: {exc}")',
+        'MessagesError(status=502, message=str(exc), error_type="api_error")',
+        "RouteWiseGateRefusal(400, str(exc))",
+        'RouteWiseGateRefusal(status=400, detail=f"bad pricing: {exc}")',
+        "_refused_plan(400, str(exc))",
+        '_refused_plan(400, detail=f"bad pricing: {exc}")',
+        # error_type is rendered into the envelope too, not only message.
+        '_anthropic_error(400, "m", error_type=str(exc))',
+        '_messages_error(400, "m", error_type=str(exc))',
+        'MessagesError(status=400, message="m", error_type=str(exc))',
+        # The SSE error event a started stream ends with renders both arguments.
+        '_error_frame(str(exc), "m")',
+        '_error_frame("api_error", str(exc))',
+        # The error builder handed to preparation/streaming as a callable.
+        "error_factory(400, str(exc))",
+        'error_factory(400, "m", error_type=str(exc))',
     ],
 )
 def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
@@ -983,8 +1025,13 @@ def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
         'JSONResponse(content={"message": f"Account is {exc.status}"})',
         # Redacted at the raise site: the prescribed fix, which must stay legal.
         "HTTPException(429, scrub_error_for_user(exc, request_id, 429))",
+        "_messages_error(exc.status_code, scrub_error_for_user(exc, request_id, 502), queued=model_queued_cause(exc))",
+        "_refused_plan(exc.status_code, safe_detail_text(exc.detail, exc.status_code))",
         # A non-body argument of a body-only builder.
         "JSONResponse(content={}, headers=str(exc.headers))",
+        '_messages_error(429, "Rate limited", headers={"retry-after": str(exc.status)})',
+        '_refused_plan(400, "Bad request", rejection_error_code=str(exc.status))',
+        '_messages_error(503, "m", queued=model_queued_cause(exc), only_refused=upstreams_only_refused(exc))',
         # Server-side logging, which this change deliberately keeps intact.
         'logger.warning("http_error", extra={"detail": str(exc)})',
     ],
