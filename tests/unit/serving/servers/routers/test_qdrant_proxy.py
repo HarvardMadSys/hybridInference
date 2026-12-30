@@ -166,6 +166,7 @@ class TestIsAllowed:
     @pytest.mark.parametrize(
         "path",
         [
+            "snapshots",
             "collections/x/snapshots",
         ],
     )
@@ -379,6 +380,18 @@ class TestProxyForwarding:
         assert mock_upstream.last_request["headers"]["api-key"] == "test-qdrant-key"
 
     @pytest.mark.asyncio
+    async def test_preserves_a_querys_timeout(self, client: AsyncClient, mock_upstream):
+        """A query's ``timeout`` reaches Qdrant as sent; the client's other parameters do not."""
+        mock_upstream.set_response(200, b'{"result":[]}')
+        mock_upstream.add_collection(_scoped("my_col"), strict_mode=STRICT_MODE)
+        await client.post(
+            "/v1/qdrant/collections/my_col/points/search?timeout=5&consistency=all",
+            json={"vector": [0.1], "limit": 5},
+        )
+        assert mock_upstream.last_request is not None
+        assert urlsplit(mock_upstream.last_request["url"]).query == "timeout=5"
+
+    @pytest.mark.asyncio
     async def test_upstream_401_is_attributed_to_the_upstream(
         self, client: AsyncClient, mock_upstream
     ):
@@ -583,8 +596,11 @@ class TestBodyCollectionScoping:
         ("method", "url"),
         [
             ("POST", "collections/mine/points"),
+            ("POST", "collections/mine/points/search"),
             ("POST", "collections/mine/points/recommend"),
+            ("PUT", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
+            ("PUT", "collections/mine/index"),
         ],
     )
     async def test_a_body_of_too_many_values_is_refused_before_it_is_parsed(
@@ -630,7 +646,9 @@ class TestBodyCollectionScoping:
         ("method", "url"),
         [
             ("POST", "collections/mine/points"),
+            ("POST", "collections/mine/points/search"),
             ("POST", "collections/mine/points/recommend"),
+            ("PUT", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
         ],
     )
@@ -1310,6 +1328,9 @@ class TestOptionsThatAreNotObjects:
         ("method", "endpoint", "body", "reason"),
         [
             # A collection's vectors: the unnamed vector's options, by position.
+            pytest.param(
+                "PUT", "", {"vectors": [1024, "Cosine"]}, "vectors must be an object", id="vectors"
+            ),
             pytest.param("PUT", "", {"vectors": None}, "vectors must be an object", id="null"),
             # One vector's options.
             pytest.param(
@@ -1319,9 +1340,29 @@ class TestOptionsThatAreNotObjects:
                 "options must be an object",
                 id="vector",
             ),
+            pytest.param(
+                "PUT",
+                "",
+                {"vectors": {**_A_VECTOR, "multivector_config": ["max_sim"]}},
+                "Multivectors",
+                id="multivector",
+            ),
+            pytest.param(
+                "PUT",
+                "",
+                {"vectors": _A_VECTOR, "sparse_vectors": [{"modifier": "idf"}]},
+                "Sparse vectors",
+                id="sparse-vectors",
+            ),
             # A whole body the proxy reads.
             pytest.param("PUT", "", [[1024, "Cosine"]], "JSON object", id="create"),
+            pytest.param(
+                "POST", "/points/payload", [{"note": "x"}, [1]], "JSON object", id="payload-set"
+            ),
             pytest.param("PUT", "/index", ["path", "keyword"], "JSON object", id="index"),
+            pytest.param(
+                "POST", "/points/recommend", [[1], [], None, 10], "JSON object", id="recommend"
+            ),
             # Within one.
             pytest.param(
                 "POST",
@@ -1459,6 +1500,7 @@ class TestStrictMode:
         ("endpoint", "body"),
         [
             ("points/search", {"vector": [0.1, 0.2], "limit": 5, "params": {"exact": True}}),
+            ("points/scroll", {"limit": 100_000, "with_vector": True}),
             ("points/recommend", {"positive": [1], "limit": 5}),
         ],
     )
@@ -1527,16 +1569,18 @@ class TestStrictMode:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("method", "endpoint", "body", "held"),
+        "held",
         [
-            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}, None),
+            pytest.param(None, id="none"),
             # What Qdrant reports as anything but an object bounds nothing.
-            (
-                "POST",
-                "points/payload",
-                {"payload": {"note": "x"}, "points": [1]},
-                list(STRICT_MODE.values()),
-            ),
+            pytest.param(list(STRICT_MODE.values()), id="array"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("method", "endpoint", "body"),
+        [
+            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
+            ("POST", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
         ],
     )
     async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
@@ -2967,17 +3011,14 @@ class TestReads:
         assert sent == [{"ids": [2, point, 1]}]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["with_vector", "with_vectors"])
     @pytest.mark.parametrize(
-        ("path", "body", "field"),
+        ("path", "body"),
         [
-            ("points", {"ids": [1]}, "with_vectors"),
-            ("points/scroll", {"limit": 5}, "with_vector"),
-            (
-                "points/search",
-                {"vector": {"name": "text", "vector": [1.0]}, "limit": 5},
-                "with_vectors",
-            ),
-            ("points/recommend", {"positive": [1], "using": "text", "limit": 5}, "with_vector"),
+            ("points", {"ids": [1]}),
+            ("points/scroll", {"limit": 5}),
+            ("points/search", {"vector": {"name": "text", "vector": [1.0]}, "limit": 5}),
+            ("points/recommend", {"positive": [1], "using": "text", "limit": 5}),
         ],
     )
     async def test_a_vector_named_again_is_forwarded_once(
@@ -3009,10 +3050,12 @@ class TestReads:
         "body",
         [
             {},
+            {"ids": None},
             {"ids": "1"},
             {"ids": ["1"]},
             {"ids": [1.0]},
             {"ids": [True]},
+            {"ids": [None]},
             {"ids": [[1]]},
         ],
     )
@@ -3057,6 +3100,7 @@ class TestPayloadUpdates:
                 id="points-and-filter",
             ),
             pytest.param("POST", {"payload": {"tag": "x"}}, id="no-points"),
+            pytest.param("POST", {"payload": "x", "points": [1]}, id="payload-not-an-object"),
             # Qdrant writes the payload wherever in each point a key (a JSON
             # path) leads: a[] is every element of the array a, so one small
             # request could write it thousands of times into one point.
@@ -3205,6 +3249,8 @@ class TestPayloadIndexes:
         "body",
         [
             pytest.param({"field_name": "code", "field_schema": "text"}, id="text"),
+            pytest.param({"field_name": "where", "field_schema": "geo"}, id="geo"),
+            pytest.param({"field_name": "f", "field_schema": ["keyword"]}, id="list"),
             pytest.param(
                 {"field_name": "f", "field_schema": {"type": ["keyword"]}}, id="list-type"
             ),
