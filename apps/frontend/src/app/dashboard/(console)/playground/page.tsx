@@ -379,6 +379,7 @@ export default function PlaygroundPage() {
     open: configDrawerOpen,
     getInitialFocus: () => settingsCloseRef.current,
     getRestoreFocus: () => settingsButtonRef.current,
+    staysOnScreen: panelQueryMatches,
     onEscape: closeConfigDrawer,
   });
   useDialogFocusTrap({

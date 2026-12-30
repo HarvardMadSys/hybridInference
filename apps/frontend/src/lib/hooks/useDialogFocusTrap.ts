@@ -148,6 +148,7 @@ export function useDialogFocusTrap({
   focusKey,
   getInitialFocus,
   getRestoreFocus,
+  staysOnScreen,
   onEscape,
 }: {
   containerRef: RefObject<HTMLElement | null>;
@@ -169,12 +170,19 @@ export function useDialogFocusTrap({
    * dialog). Falls back to `document.activeElement` captured on open.
    */
   getRestoreFocus?: () => HTMLElement | null | undefined;
+  /**
+   * Asked when `open` turns false: whether the dialog is still shown, no longer
+   * as a modal (a drawer that became a side panel). Focus then stays put.
+   * Runs before the new render's effects, so read live state, not props.
+   */
+  staysOnScreen?: () => boolean;
   onEscape: () => void;
 }): void {
   const escapeDisabledRef = useRef(escapeDisabled);
   const onEscapeRef = useRef(onEscape);
   const getInitialFocusRef = useRef(getInitialFocus);
   const getRestoreFocusRef = useRef(getRestoreFocus);
+  const staysOnScreenRef = useRef(staysOnScreen);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const wasEscapeDisabledRef = useRef(escapeDisabled);
 
@@ -183,6 +191,7 @@ export function useDialogFocusTrap({
     onEscapeRef.current = onEscape;
     getInitialFocusRef.current = getInitialFocus;
     getRestoreFocusRef.current = getRestoreFocus;
+    staysOnScreenRef.current = staysOnScreen;
   });
 
   useEffect(() => {
@@ -211,6 +220,7 @@ export function useDialogFocusTrap({
         el.inert = false;
         el.removeAttribute('inert');
       }
+      if (staysOnScreenRef.current?.()) return;
       // Whatever closed the dialog may have moved focus on already (a control
       // behind it that puts the user in a field): leave it there.
       const active = document.activeElement;

@@ -1003,6 +1003,22 @@ describe('PlaygroundPage', () => {
   describe('in a wide window', () => {
     afterEach(() => vi.unstubAllGlobals());
 
+    it('keeps focus in a field when widening turns the drawer into the panel', async () => {
+      const { setWide } = stubWindowWidth(false);
+      mockStream([]);
+      render(<PlaygroundPage />);
+      await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+      fireEvent.click(screen.getByRole('button', { name: 'Configuration' }));
+      const panel = screen.getByRole('complementary', { name: 'Configuration' });
+      const field = panel.querySelector('textarea')!;
+      field.focus();
+
+      setWide(true);
+
+      expect(screen.queryByRole('button', { name: 'Close configuration' })).toBeNull();
+      expect(field).toHaveFocus();
+    });
+
     it('shows Configuration beside the conversation until it is collapsed', async () => {
       stubWindowWidth(true);
       mockStream([]);
