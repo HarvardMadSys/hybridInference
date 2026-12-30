@@ -134,7 +134,7 @@ async def create_api_key(
     except ProjectNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Project not found") from exc
     except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
-        # A suspension revokes every key of the account. A key made after it
+        # A suspension leaves the account no active key. A key made after it
         # would be live on an account that nothing else admits. Make the
         # account active first. Suspended keys (AccountKeysSuspendedError) are
         # not active ones, so the check above let this through: a new key would

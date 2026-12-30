@@ -232,10 +232,10 @@ def decode_document(raw: Any) -> LabMachinesDocument:
 class LabMachineResolver:
     """Hold the lab machine switches for synchronous reads during batch routing.
 
-    Writes and reloads are fenced by one generation counter, as
-    ``OffloadRouteResolver`` does: a reload publishes its result only if no
-    admin write and no newer reload happened while its query was in flight, so
-    a slow read can never bring back a switch that was just turned off.
+    Writes and reloads are fenced by one generation counter: a reload
+    publishes its result only if no admin write and no newer reload happened
+    while its query was in flight, so a slow read can never bring back a switch
+    that was just turned off.
     """
 
     def __init__(self, store: Any) -> None:

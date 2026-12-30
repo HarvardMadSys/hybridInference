@@ -1,10 +1,7 @@
 """Anthropic Messages API northbound router.
 
 Serves both /v1/messages and /anthropic/v1/messages via two decorators on the
-same handler.
-
-This task (Task 12) covers the non-streaming path. Streaming dispatch lands
-in Task 13.
+same handler, streaming and not, and the token count beside them.
 
 Field translation lives in adapter.messages() / adapter.stream_messages();
 this router only owns:
@@ -99,6 +96,7 @@ from serving.auto_mode import (
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
+from serving.config.batch_routes import batch_endpoint_scope  # noqa: F401
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -107,6 +105,7 @@ from serving.exceptions import (
     operator_safe_error,
     safe_detail_text,
     scrub_error_for_user,
+    upstreams_only_refused,
 )
 from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
@@ -189,6 +188,7 @@ from serving.surfaces.messages.preparation import (
     _load_small_call_reroute,  # noqa: F401
     _maybe_reroute_small_reasoning_call,  # noqa: F401
     _MessageReasoning,  # noqa: F401
+    _modality_problem,  # noqa: F401
     _pick_adapter_for_role,
     _pick_dispatch_adapter,  # noqa: F401
     _prompt_tokens,
@@ -370,6 +370,7 @@ def _messages_error(
     headers: dict[str, str] | None = None,
     queued: UpstreamModelQueued | None = None,
     upstream_status: int | None = None,
+    only_refused: bool = False,
 ) -> MessagesError:
     """:func:`_anthropic_error` as a value, for the execution function.
 
@@ -383,6 +384,7 @@ def _messages_error(
         headers=headers,
         queued=queued,
         upstream_status=upstream_status,
+        upstreams_only_refused=only_refused,
     )
 
 
@@ -2619,6 +2621,9 @@ class MessagesError:
     #: 401, 402 and 403 for the Anthropic SDK. Never rendered; a batch attempt
     #: classifies the provider's answer by it, as on the other targets.
     upstream_status: int | None = field(default=None, repr=False, compare=False)
+    #: Every provider asked refused the request, so none can have charged for it
+    #: (``serving.exceptions.upstreams_only_refused``). Never rendered.
+    upstreams_only_refused: bool = field(default=False, repr=False, compare=False)
 
     def body(self) -> dict[str, Any]:
         """The Anthropic error envelope."""
@@ -2748,6 +2753,20 @@ class MessagesStream:
 MessagesOutcome = MessagesResponse | MessagesError | MessagesStream
 
 
+class _MessagesJSONResponse(JSONResponse):
+    r"""A JSON response that can carry a lone surrogate.
+
+    A model's tool arguments, parsed here into ``input``, may hold a lone
+    ``\ud83d`` escape, which UTF-8 cannot encode. Such a body keeps its escapes.
+    """
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return json.dumps(content, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
 def render_messages_http(
     outcome: MessagesOutcome, *, first_frame: bytes | None = None
 ) -> JSONResponse | StreamingResponse:
@@ -2770,10 +2789,10 @@ def render_messages_http(
             headers=outcome.headers,
         )
     if isinstance(outcome, MessagesError):
-        return JSONResponse(
+        return _MessagesJSONResponse(
             status_code=outcome.status, content=outcome.body(), headers=outcome.headers
         )
-    return JSONResponse(content=outcome.body)
+    return _MessagesJSONResponse(content=outcome.body)
 
 
 def _rejection_source(ctx: ExecutionContext, services: MessagesServices) -> RejectionSource:
@@ -4898,6 +4917,7 @@ async def _execute_messages_bound(
             error_type=err_type,
             queued=model_queued_cause(exc),
             upstream_status=exc.status,
+            only_refused=upstreams_only_refused(exc),
         )
     except KeyPoolExhausted as exc:
         # A route with no key at all is unavailable until it holds one again,

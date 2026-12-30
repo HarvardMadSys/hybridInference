@@ -212,8 +212,8 @@ uv run pytest -m dbtest tests/integration/                 # one tier
 ```
 
 The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` needs no
-setup: it starts one container per machine (`hybridinference-test-postgres` on
-`127.0.0.1:54329`, data in memory), gives each checkout its own prepared
+setup: it starts one container per machine (`hybridinference-test-postgres-16`
+on `127.0.0.1:54330`, data in memory), gives each checkout its own prepared
 database, and runs the tier with one worker per CPU, up to eight. The container
 and databases are kept, so a re-run takes about 15 seconds.
 

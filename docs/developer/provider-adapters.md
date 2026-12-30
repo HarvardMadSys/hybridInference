@@ -64,8 +64,8 @@ from typing import Any
 import aiohttp
 
 from serving.stream import done_sentinel, make_final_usage_chunk
-from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
-from .base import BaseAdapter, UsageInfo
+from serving.utils.tokens import estimate_text_tokens
+from .base import BaseAdapter, UsageInfo, estimate_request_prompt_tokens
 from .openai_compat import completion_timeout_s
 
 
@@ -128,7 +128,7 @@ class YourProviderAdapter(BaseAdapter):
         # Fall back to estimation when the provider reports no usage.
         if usage.total_tokens == 0:
             content = data["choices"][0]["message"].get("content", "")
-            prompt_tokens = estimate_prompt_tokens(messages)
+            prompt_tokens = estimate_request_prompt_tokens(messages, payload.get("tools"))
             completion_tokens = estimate_text_tokens(content)
             usage = UsageInfo(
                 prompt_tokens=int(prompt_tokens),
@@ -194,7 +194,10 @@ class YourProviderAdapter(BaseAdapter):
                     model=self.config.id,
                     messages=messages,
                     total_content=total_content,
-                    prompt_tokens_override=prompt_tokens or None,
+                    prompt_tokens_override=(
+                        prompt_tokens
+                        or estimate_request_prompt_tokens(messages, payload.get("tools"))
+                    ),
                     finish_reason="stop",
                 )
                 yield done_sentinel()
@@ -381,7 +384,8 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
 ### Structured output checks
 
 Adapters needn't validate structured output. The OpenAI-compatible adapter puts
-the format in the prompt when an endpoint can't take it; `kind: vllm` routes get
+the format in the prompt when an endpoint can't take it, as the Claude,
+Anthropic and Gemini adapters do with a schema; `kind: vllm` routes get
 `structured_outputs` with `disable_any_whitespace`; and a non-streaming reply
 that isn't valid JSON for the schema is retried up to twice with the schema in
 the prompt (unless `max_tokens` cut it off). If none conforms, the last reply
@@ -437,8 +441,9 @@ items under a 20-way `anyOf` when each matches one of its last branches.
   it in the reply and in a stream's final chunk under `MATCHED_STOP_KEY`
   (`serving/protocols/openai_chat_serializer.py`). `/v1/messages` then reports
   `stop_reason: "stop_sequence"`; the chat surface strips the key.
-- Usage is provider-reported when possible, else `estimate_prompt_tokens()` and
-  `estimate_text_tokens()`.
+- Usage is provider-reported when possible, else
+  `estimate_request_prompt_tokens()`, which also counts tool calls, reasoning
+  and tool definitions, and `estimate_text_tokens()`.
 - Streams emit SSE lines (`data: {json}\n\n`) via `format_stream_chunk()`,
   the first content chunk immediately (it sets time to first token), then
   `make_final_usage_chunk()` and `done_sentinel()`, skipping invalid JSON

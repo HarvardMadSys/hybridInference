@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.prefill_load import estimate_prefill_tokens
 from routing.route_scope import CanonicalEndpointIds
+from routing.routers import UnsupportedInputModalityError, adapter_supports_modalities
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.auto_mode import hide_served_model, served_model_names
 from serving.config.app_config import config_value, on_change
@@ -41,6 +42,7 @@ from serving.reserved_models import is_model_reserved_for
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
 from serving.schemas import message_modalities
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.routers.routing_refusal import unsupported_modality_message
 from serving.surfaces.messages.models import PreparedMessagesRequest
 from serving.surfaces.messages.routewise_gate import (
     NESTED_TOO_DEEPLY,
@@ -86,6 +88,7 @@ def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
 
 _DEFAULT_PREFILL_INPUTS = prefill_inputs
 _DEFAULT_RESOLVE_ALIAS = resolve_anthropic_alias
+_DEFAULT_BATCH_ENDPOINT_SCOPE = batch_endpoint_scope
 
 # --- Small-budget reasoning-call reroute -----------------------------------
 _SMALL_MAXTOK_REROUTE_TARGET: str | None = "qwen3.6-35b"
@@ -101,8 +104,14 @@ def _load_small_call_reroute() -> None:
     global _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR
     global _CONFIGURED_REROUTE_TARGET, _CONFIGURED_REROUTE_THRESHOLD, _CONFIGURED_REROUTE_FLOOR
     target = config_value("SMALL_MAXTOK_REASONING_TARGET", "qwen3.6-35b")
-    threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
-    floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
+    try:
+        threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
+    except (TypeError, ValueError):
+        threshold = 64
+    try:
+        floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
+    except (TypeError, ValueError):
+        floor = 512
     _SMALL_MAXTOK_REROUTE_TARGET = _CONFIGURED_REROUTE_TARGET = target
     _SMALL_MAXTOK_THRESHOLD = _CONFIGURED_REROUTE_THRESHOLD = threshold
     _SMALL_MAXTOK_FLOOR = _CONFIGURED_REROUTE_FLOOR = floor
@@ -177,6 +186,15 @@ def _effective_alias_resolver(host_module: Any | None = None) -> Callable[[str],
         "resolve_anthropic_alias",
         resolve_anthropic_alias,
         _DEFAULT_RESOLVE_ALIAS,
+        host_module,
+    )
+
+
+def _effective_batch_endpoint_scope(host_module: Any | None = None) -> Callable[..., Any]:
+    return _resolve_hook(
+        "batch_endpoint_scope",
+        batch_endpoint_scope,
+        _DEFAULT_BATCH_ENDPOINT_SCOPE,
         host_module,
     )
 
@@ -268,14 +286,13 @@ def _pick_dispatch_adapter(
     batch_routes_only: bool = False,
     lab_routes: bool = False,
     endpoint_scope: frozenset[str] | None = None,
+    modalities: frozenset[str] = frozenset(),
+    host_module: Any | None = None,
 ) -> Any:
     """Return the route adapter this request may actually be dispatched to."""
     lab_routes = lab_routes and batch_routes_only
-    scope = (
-        batch_endpoint_scope(router_exec, canonical, lab_routes=lab_routes)
-        if batch_routes_only
-        else None
-    )
+    scope_fn = _effective_batch_endpoint_scope(host_module)
+    scope = scope_fn(router_exec, canonical, lab_routes=lab_routes) if batch_routes_only else None
     if scope is not None and not scope:
         if batch_scope_paused(router_exec, canonical, lab_routes=lab_routes):
             raise HTTPException(503, batch_route_paused_message(model_id)) from BatchRoutesPaused(
@@ -303,10 +320,47 @@ def _pick_dispatch_adapter(
                     400, f"Model '{model_id}' cannot serve this batch request as written"
                 )
             raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
+    if modalities:
+        capable_media = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
+        # A native route forwards the body with its media, so one that does not
+        # declare them still serves the request when no other route can.
+        eligible = capable_media or [e for e in eligible if e[0].native_format != "openai"]
+        if not eligible:
+            problem = _modality_problem(
+                model_id, canonical, router_exec, modalities, batch=batch_routes_only
+            )
+            if problem is not None:
+                raise HTTPException(400, problem) from UnsupportedInputModalityError(
+                    problem, model_id=canonical, modalities=modalities
+                )
     if not eligible:
         raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     adapter, _weight = _pick_adapter_for_role(eligible, user_role)
     return adapter
+
+
+def _modality_problem(
+    model_id: str,
+    canonical: str,
+    router_exec: Any,
+    modalities: frozenset[str],
+    *,
+    batch: bool,
+) -> str | None:
+    """Why no route of the model can take the media, or None when one may again by itself."""
+    supported: set[str] = set()
+    for adapter, _weight in router_exec.routes[canonical].adapters:
+        if not batch and is_lab_route(adapter):
+            continue
+        if adapter.native_format != "openai":
+            return None
+        supported.update(adapter.config.input_modalities or ["text"])
+    unsupported = sorted(modalities - supported)
+    if unsupported:
+        return f"Model '{model_id}' does not support {unsupported[0]} input"
+    if not batch and not router_exec.accepts_input_modalities(canonical, modalities):
+        return unsupported_modality_message(model_id, modalities)
+    return None
 
 
 async def _resolve(
@@ -324,6 +378,7 @@ async def _resolve(
     effective_required_role: str | None = None,
     execution: BoundRequestExecution | None = None,
     reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
+    modalities: frozenset[str] = frozenset(),
     host_module: Any | None = None,
     alias_resolver: Callable[[str], str] | None = None,
 ) -> tuple[str, Any, Any]:
@@ -374,6 +429,8 @@ async def _resolve(
             batch_routes_only=batch_routes_only,
             lab_routes=lab_routes,
             endpoint_scope=endpoint_scope,
+            modalities=modalities,
+            host_module=host_module,
         )
     require_source_pricing(adapter.config)
     return canonical, route, adapter
@@ -386,6 +443,12 @@ def _is_reasoning_model(adapter: Any) -> bool:
     return any(p in params for p in _REASONING_PARAMS)
 
 
+def _block_text(block: dict[str, Any]) -> str:
+    """Return a block's ``text`` when it is a string, else ``""``."""
+    text = block.get("text")
+    return text if isinstance(text, str) else ""
+
+
 def _is_tool_safety_check(body: Mapping[str, Any]) -> bool:
     """True when the request is Claude Code's tool-permission/safety classifier."""
     parts: list[str] = []
@@ -393,7 +456,7 @@ def _is_tool_safety_check(body: Mapping[str, Any]) -> bool:
     if isinstance(sysval, str):
         parts.append(sysval[:4000])
     elif isinstance(sysval, list):
-        parts.append(" ".join(b.get("text") or "" for b in sysval if isinstance(b, dict))[:4000])
+        parts.append(" ".join(_block_text(b) for b in sysval if isinstance(b, dict))[:4000])
     for msg in body.get("messages", []) or []:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content")
@@ -402,7 +465,7 @@ def _is_tool_safety_check(body: Mapping[str, Any]) -> bool:
             elif isinstance(content, list):
                 parts.append(
                     " ".join(
-                        b.get("text") or ""
+                        _block_text(b)
                         for b in content
                         if isinstance(b, dict) and b.get("type") == "text"
                     )[:4000]
@@ -544,6 +607,7 @@ class _RerouteRebindOp:
             size_prompt=self.size_prompt,
             execution=cand_exec,
             reasoning_scope_for=self.reasoning_scope_for,
+            modalities=message_modalities(self.body),
             host_module=self.host_module,
         )
 
@@ -625,6 +689,7 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=functools.partial(_prompt_tokens, body, host_module=host_module),
+            modalities=message_modalities(body),
             host_module=host_module,
         )
     except HTTPException:
@@ -696,13 +761,14 @@ async def prepare_messages_request(
             resolved_alias,
         )
     )
+    scope_fn = _effective_batch_endpoint_scope(host_module)
     scope_selector = _ReasoningScopeSelector(
         reasoning=reasoning,
         body=body,
         intent=intent,
         batch=constraints.batch_routes_only,
         existing=(
-            batch_endpoint_scope(effective_router_exec, resolved_alias, lab_routes=use_lab)
+            scope_fn(effective_router_exec, resolved_alias, lab_routes=use_lab)
             if constraints.batch_routes_only
             else None
         ),
@@ -723,6 +789,7 @@ async def prepare_messages_request(
             dispatch=services.dispatch,
             effective_required_role=execution.effective_required_role,
             execution=execution,
+            modalities=message_modalities(body),
             host_module=host_module,
             alias_resolver=alias_resolver,
         )
@@ -740,6 +807,8 @@ async def prepare_messages_request(
             error_code=(
                 NOT_A_CHAT_MODEL
                 if isinstance(exc.__cause__, NotAChatModel)
+                else "unsupported_modality"
+                if isinstance(exc.__cause__, UnsupportedInputModalityError)
                 else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),
