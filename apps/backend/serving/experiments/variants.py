@@ -1156,7 +1156,7 @@ class MessagesTarget:
     """Where a Messages shadow of an engine variant goes: its planned route, with records of its own.
 
     See the module docstring. Handed to the Messages execution as its
-    ``dispatch`` (``serving.servers.routers.anthropic_messages.MessagesDispatch``),
+    ``dispatch`` (``serving.surfaces.messages.execution.MessagesDispatch``),
     in route and model mode: the Messages execution calls no router, so a
     router target cannot serve it, and an experiment taking Messages requests
     has none (``EngineVariant.surfaces``).

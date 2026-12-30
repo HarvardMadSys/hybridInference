@@ -10,7 +10,7 @@ target             execution
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
 ``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
-``messages``       ``anthropic_messages.execute_messages``
+``messages``       ``surfaces.messages.execution.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
 =================  ==========================================================
 
@@ -94,6 +94,14 @@ from serving.surfaces.context import (
     ClientOrigin,
     ExecutionContext,
     read_only,
+)
+from serving.surfaces.messages import execution as messages_execution
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesResponse,
+    MessagesServices,
+    MessagesStream,
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -533,14 +541,7 @@ async def _run_embeddings(
 async def _run_messages(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
-    from serving.servers.routers.anthropic_messages import (
-        MessagesConstraints,
-        MessagesServices,
-        MessagesStream,
-        execute_messages,
-    )
-
-    outcome = await execute_messages(
+    outcome = await messages_execution.execute_messages(
         body,
         ctx,
         MessagesServices(
@@ -795,12 +796,6 @@ def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     the result stored is the one an online caller receives; a body that cannot
     be encoded raises, as rendering it would have.
     """
-    from serving.servers.routers.anthropic_messages import (
-        MessagesError,
-        MessagesResponse,
-        MessagesStream,
-    )
-
     if isinstance(result, MessagesError):
         if result.queued is not None:
             # The model waits for capacity upstream, as the other targets'

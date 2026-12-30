@@ -513,7 +513,7 @@ class AdapterRequirement:
 
     Handed to the Messages execution in its ``MessagesConstraints``, which
     narrows a route's candidates through it; see
-    ``serving.servers.routers.anthropic_messages._pick_dispatch_adapter``.
+    ``serving.surfaces.messages.preparation._pick_dispatch_adapter``.
     """
 
     body: dict[str, Any]

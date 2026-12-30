@@ -94,16 +94,16 @@ from serving.model_access import route_canonical_model_id
 from serving.protocols.structured_output import requested_format
 from serving.routing_runtime.checkout import acquire_shadow_target_lease
 from serving.routing_runtime.view import resolve_active_live_routing_table
+from serving.schemas import message_modalities
 from serving.servers.middleware.timeout import longest_request_seconds
-from serving.servers.routers.anthropic_messages import (
-    may_reroute_small_call,
-    message_modalities,
-    prefill_inputs,
-)
 from serving.spend_ledger import spend_check_of
 from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS
 from serving.storage.experiment_store import ArmOutcome, ExperimentResult, ShadowOutcome
 from serving.surfaces.context import ShadowRun
+from serving.surfaces.messages.preparation import (
+    may_reroute_small_call,
+    prefill_inputs,
+)
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key

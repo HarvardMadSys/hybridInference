@@ -57,12 +57,7 @@ from serving.servers.request_body import (
     take_json_body,
 )
 from serving.servers.routers.anthropic_messages import (
-    MALFORMED_BODY,
-    MessagesConstraints,
-    MessagesServices,
-    MessagesStream,
     _unstarted_stream_release,
-    execute_messages,
     serve_messages_http,
 )
 from serving.servers.routers.completions import (
@@ -86,6 +81,13 @@ from serving.surfaces.context import (
     InteractiveAdmission,
     admission_from,
     read_only,
+)
+from serving.surfaces.messages.execution import (
+    MALFORMED_BODY,
+    MessagesConstraints,
+    MessagesServices,
+    MessagesStream,
+    execute_messages,
 )
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
