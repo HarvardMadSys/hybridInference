@@ -750,6 +750,8 @@ def _normalize_upstream(
         if not isinstance(ev, Mapping):
             invalid_events += 1
             continue
+        if ev.get("is_probe") is True:
+            continue
         bench_id = str(ev.get("bench_id") or "")
         alias = str(ev.get("endpoint_alias") or "")
         attempt_seq = _int_or_none(ev.get("attempt_seq"))
@@ -807,6 +809,15 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
     worker_index = (
         int(raw_widx) if isinstance(raw_widx, int) and not isinstance(raw_widx, bool) else None
     )
+    raw_winner_src = row.get("winner_source") if "winner_source" in row else row.get("WinnerSource")
+    winner_source = str(raw_winner_src).strip() if isinstance(raw_winner_src, str) else ""
+    raw_src_tags = row.get("source_tags") if "source_tags" in row else row.get("SourceTags")
+    source_tags = (
+        [str(t) for t in raw_src_tags if isinstance(t, str) and t]
+        if isinstance(raw_src_tags, (list, tuple))
+        else []
+    )
+    spliced = bool(row.get("spliced") if "spliced" in row else row.get("Spliced", False))
     return {
         "bench_id": bench_id,
         "account": account,
@@ -821,6 +832,9 @@ def _normalize_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "saw_usage": bool(saw_usage) if isinstance(saw_usage, bool) else None,
         "usage_prompt": _int_or_none(usage_prompt),
         "usage_completion": _int_or_none(usage_completion),
+        "winner_source": winner_source,
+        "source_tags": source_tags,
+        "spliced": spliced,
     }
 
 
@@ -860,6 +874,72 @@ def _counter_summary_by_kind(
     return {k: (v[0], v[1]) for k, v in collapsed.items()}, negative_buckets
 
 
+def _winning_upstream_attempt(
+    attempts: list[dict[str, Any]],
+    *,
+    winner_source: str = "",
+    allow_hedge_winner: bool = False,
+    require_provenance: bool = False,
+) -> tuple[dict[str, Any], str | None]:
+    """Select the terminal/winning upstream attempt.
+
+    For all non-hedge runs (``allow_hedge_winner=False``), strictly enforce that
+    ``attempts[-1]`` is the final attempt (so an earlier 200 followed by a 503 fails
+    ``upstream_attempt_status``) and reject extra ``200/ok`` legs.
+
+    Only explicit hedged runs (``allow_hedge_winner=True``) may select a winning
+    ``200/ok`` leg when another leg terminated later, and even then require explicit
+    frame-level ``winner_source`` provenance and reject duplicate same-endpoint ``200/ok``.
+    """
+    ok_attempts = [
+        ev for ev in attempts if _int_or_none(ev.get("status")) == 200 and ev.get("outcome") == "ok"
+    ]
+    if not allow_hedge_winner:
+        last_ev = attempts[-1]
+        if len(attempts) <= 1:
+            if (
+                require_provenance
+                and winner_source
+                and str(last_ev.get("endpoint_alias") or "") != winner_source
+            ):
+                return last_ev, "winner_source_mismatch"
+            return last_ev, None
+        if len(ok_attempts) > 1:
+            return last_ev, "unexpected_multi_ok_non_hedge"
+        if require_provenance and (
+            _int_or_none(last_ev.get("status")) == 200 and last_ev.get("outcome") == "ok"
+        ):
+            if not winner_source:
+                return last_ev, "missing_winner_source"
+            if str(last_ev.get("endpoint_alias") or "") != winner_source:
+                return last_ev, "winner_source_mismatch"
+        return last_ev, None
+
+    if len(attempts) <= 1:
+        if winner_source and str(attempts[-1].get("endpoint_alias") or "") != winner_source:
+            return attempts[-1], "winner_source_mismatch"
+        return attempts[-1], None
+
+    # Reject duplicate 200/ok attempts on the same endpoint alias.
+    ok_aliases = [str(ev.get("endpoint_alias") or "") for ev in ok_attempts]
+    if len(ok_aliases) > len(set(ok_aliases)):
+        return ok_attempts[-1], "duplicate_ok_same_endpoint"
+
+    if not winner_source:
+        if len(ok_attempts) > 1:
+            return ok_attempts[-1], "ambiguous_winning_attempt"
+        if len(ok_attempts) == 1:
+            return ok_attempts[0], "missing_winner_source"
+        return attempts[-1], None
+
+    matched = [ev for ev in ok_attempts if str(ev.get("endpoint_alias") or "") == winner_source]
+    if len(matched) == 1:
+        return matched[0], None
+    if len(matched) > 1:
+        return matched[-1], "duplicate_ok_same_endpoint"
+    return (ok_attempts[0] if ok_attempts else attempts[-1]), "winner_source_mismatch"
+
+
 def reconcile_trial(
     *,
     requests: Sequence[Mapping[str, Any]] | None,
@@ -869,6 +949,9 @@ def reconcile_trial(
     before_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
     after_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
     contract: UsageContract,
+    endpoint_contracts: Mapping[str, UsageContract] | None = None,
+    alias_to_endpoint_id: Mapping[str, str] | None = None,
+    allow_hedge_winner: bool = False,
     request_probe: str | None = "detail",
     upstream: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     drain_state: Mapping[str, Any] | None = None,
@@ -1181,6 +1264,8 @@ def reconcile_trial(
                     _worker_ev(actual_wid)["mismatches"] += 1
 
         success = result == "ok"
+        if req["spliced"] or len(req["source_tags"]) > 1:
+            issues["spliced_stream"] += 1
         # HTTP 4xx/5xx responses (e.g. 504 with "timeout" in body) already carry an observed
         # server status and must never be reclassified as client transport interruptions.
         interrupted = result in _INTERRUPTED_RESULTS and status in (0, 200)
@@ -1188,6 +1273,8 @@ def reconcile_trial(
         usage: tuple[int, int] | None = None
         estimated = False
         usage_unverifiable = False
+        winning_attempt: dict[str, Any] | None = None
+        winning_issue_recorded = False
 
         def _compute_cancel_usage(
             chars_val: int,
@@ -1253,7 +1340,16 @@ def reconcile_trial(
                 if not has_upstream:
                     issues["missing_upstream"] += 1
                 elif is_full_upstream_events:
-                    final_ev = attempts[-1]
+                    final_ev, win_issue = _winning_upstream_attempt(
+                        attempts,
+                        winner_source=req["winner_source"],
+                        allow_hedge_winner=allow_hedge_winner,
+                        require_provenance=(endpoint_contracts is not None),
+                    )
+                    winning_attempt = final_ev
+                    if win_issue is not None:
+                        issues[win_issue] += 1
+                        winning_issue_recorded = True
                     if (
                         _int_or_none(final_ev.get("status")) != 200
                         or final_ev.get("outcome") != "ok"
@@ -1366,7 +1462,39 @@ def reconcile_trial(
             elif status in (499, 504):
                 issues["missing_cancellation"] += 1
 
-        amount = contract.expected_micro_usd(*usage) if usage else 0
+        effective_contract = contract
+        if endpoint_contracts is not None and usage:
+            # Resolve expected endpoint independently from winning frame provenance / Mock leg,
+            # NEVER trusting api_logs.endpoint_id to choose its own expected price.
+            win_alias = req["winner_source"]
+            if not win_alias and has_upstream and is_full_upstream_events:
+                if winning_attempt is None:
+                    winning_attempt, win_issue = _winning_upstream_attempt(
+                        attempts,
+                        winner_source="",
+                        allow_hedge_winner=allow_hedge_winner,
+                        require_provenance=True,
+                    )
+                    if win_issue is not None and not winning_issue_recorded:
+                        issues[win_issue] += 1
+                        winning_issue_recorded = True
+                if winning_attempt is not None:
+                    win_alias = str(winning_attempt.get("endpoint_alias") or "")
+            expected_ep_id: str | None = None
+            if win_alias:
+                if alias_to_endpoint_id is not None:
+                    expected_ep_id = alias_to_endpoint_id.get(win_alias)
+                elif win_alias in endpoint_contracts:
+                    expected_ep_id = win_alias
+            if expected_ep_id is None or expected_ep_id not in endpoint_contracts:
+                issues["unknown_endpoint_pricing"] += 1
+            else:
+                effective_contract = endpoint_contracts[expected_ep_id]
+                if matches:
+                    ep_id_logged = matches[0].get("endpoint_id")
+                    if ep_id_logged is None or str(ep_id_logged) != expected_ep_id:
+                        issues["endpoint_attribution_mismatch"] += 1
+        amount = effective_contract.expected_micro_usd(*usage) if usage else 0
         server_completed_200 = bool(usage) and not estimated
         persisted_billed = bool(usage) or bool(cancellation)
 
@@ -1382,7 +1510,15 @@ def reconcile_trial(
             if not has_upstream:
                 issues["missing_upstream"] += 1
             elif is_full_upstream_events:
-                final_ev = attempts[-1]
+                final_ev, win_issue = _winning_upstream_attempt(
+                    attempts,
+                    winner_source=req["winner_source"],
+                    allow_hedge_winner=allow_hedge_winner,
+                    require_provenance=(endpoint_contracts is not None),
+                )
+                if win_issue is not None and not winning_issue_recorded:
+                    issues[win_issue] += 1
+                    winning_issue_recorded = True
                 if _int_or_none(final_ev.get("status")) != 200 or final_ev.get("outcome") != "ok":
                     issues["upstream_attempt_status"] += 1
                 if (
@@ -1444,7 +1580,7 @@ def reconcile_trial(
             elif not usage_unverifiable and int(log.get("amount") or 0) != 0:
                 issues["error_cost"] += 1
             if (success or server_completed_200) and (
-                bool(log.get("has_content")) != contract.store_full_content
+                bool(log.get("has_content")) != effective_contract.store_full_content
             ):
                 issues["content_mode"] += 1
             if "surface" in log:
@@ -2090,6 +2226,10 @@ def reconcile_mixed_trial(
     after_counters: Mapping[tuple[str, ...], tuple[int, int]] | None,
     long_contract: UsageContract,
     short_contract: UsageContract,
+    long_endpoint_contracts: Mapping[str, UsageContract] | None = None,
+    short_endpoint_contracts: Mapping[str, UsageContract] | None = None,
+    alias_to_endpoint_id: Mapping[str, str] | None = None,
+    allow_hedge_winner: bool = False,
     long_prefix: str,
     short_prefixes: Sequence[str],
     request_probe: str | None = "detail",
@@ -2160,6 +2300,8 @@ def reconcile_mixed_trial(
         for ev in upstream:
             if not isinstance(ev, Mapping):
                 combined_issues["invalid_upstream_attempt"] += 1
+                continue
+            if ev.get("is_probe") is True:
                 continue
             cid = str(ev.get("bench_id") or "")
             in_l, in_s = _is_long_id(cid), _is_short_id(cid)
@@ -2281,6 +2423,9 @@ def reconcile_mixed_trial(
         if counters_disjoint and after_counters is not None
         else after_counters,
         contract=long_contract,
+        endpoint_contracts=long_endpoint_contracts,
+        alias_to_endpoint_id=alias_to_endpoint_id,
+        allow_hedge_winner=allow_hedge_winner,
         request_probe=request_probe,
         upstream=long_upstream,
         drain_state=None,
@@ -2302,6 +2447,9 @@ def reconcile_mixed_trial(
         if counters_disjoint and after_counters is not None
         else after_counters,
         contract=short_contract,
+        endpoint_contracts=short_endpoint_contracts,
+        alias_to_endpoint_id=alias_to_endpoint_id,
+        allow_hedge_winner=allow_hedge_winner,
         request_probe=request_probe,
         upstream=short_upstream,
         drain_state=None,
@@ -2394,22 +2542,26 @@ def reconcile_mixed_trial(
         all_have_day = bool(long_exp_out.get("all_charges_have_day", True)) and bool(
             short_exp_out.get("all_charges_have_day", True)
         )
-        if (
-            bucketed
-            and all_have_day
-            and not long_audit["issues"].get("missing")
-            and not short_audit["issues"].get("missing")
-        ):
-            for bkey in before_map.keys() | after_map.keys() | comb_b_counts.keys():
-                n1, c1 = after_map.get(bkey, (0, 0))
-                n0, c0 = before_map.get(bkey, (0, 0))
-                if (n1 - n0, c1 - c0) != (comb_b_counts[bkey], comb_b_amounts[bkey]):
-                    combined_issues[bkey[0] + "_counter"] += 1
-        else:
-            for ckey in collapsed_deltas.keys() | comb_counts.keys():
-                dn, dc = collapsed_deltas.get(ckey, (0, 0))
-                if (dn, dc) != (comb_counts[ckey], comb_amounts[ckey]):
-                    combined_issues[ckey[0] + "_counter"] += 1
+        missing_cancel_phase = "missing_cancel_sample_phase" in (
+            long_audit.get("missing_evidence") or ()
+        ) or "missing_cancel_sample_phase" in (short_audit.get("missing_evidence") or ())
+        if not missing_cancel_phase:
+            if (
+                bucketed
+                and all_have_day
+                and not long_audit["issues"].get("missing")
+                and not short_audit["issues"].get("missing")
+            ):
+                for bkey in before_map.keys() | after_map.keys() | comb_b_counts.keys():
+                    n1, c1 = after_map.get(bkey, (0, 0))
+                    n0, c0 = before_map.get(bkey, (0, 0))
+                    if (n1 - n0, c1 - c0) != (comb_b_counts[bkey], comb_b_amounts[bkey]):
+                        combined_issues[bkey[0] + "_counter"] += 1
+            else:
+                for ckey in collapsed_deltas.keys() | comb_counts.keys():
+                    dn, dc = collapsed_deltas.get(ckey, (0, 0))
+                    if (dn, dc) != (comb_counts[ckey], comb_amounts[ckey]):
+                        combined_issues[ckey[0] + "_counter"] += 1
 
         def _comb_delta_sum(kind: str, suffix: str | None = None) -> int:
             return sum(

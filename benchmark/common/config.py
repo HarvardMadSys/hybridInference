@@ -300,12 +300,34 @@ class DataSpec:
     price_per_million: str = "1"
 
 
+_VALID_ROUTERS = frozenset({"fixed", "hybrid", "routewise", "nimbus"})
+_VALID_ROUTING_PROFILES = frozenset({"equalized", "differentiated"})
+_VALID_NIMBUS_MODES = frozenset({"admit_all", "decline_50", "tool_bypass"})
+
+
 @dataclass(frozen=True)
 class RoutingSpec:
-    """Router strategy selection (currently supports fixed routing)."""
+    """Router strategy selection and routing benchmark configuration."""
 
     router: str = "fixed"
+    profile: Literal["equalized", "differentiated"] = "differentiated"
+    routewise_candidates: int = 2
+    routewise_hedge: bool = False
+    nimbus_mode: str | None = None
+    nimbus_cloud: Literal["fixed", "routewise"] = "fixed"
+    frames_per_flush: int = 1
+    profile_cpu: bool = False
+    explicit_routing: bool = False
     config_version: str = "v1"
+
+
+def is_routing_run(spec: RunSpec) -> bool:
+    """Return True when *spec* should execute via the multi-endpoint routing harness."""
+    return (
+        spec.experiment.suite == "routing-smoke"
+        or spec.routing.router != "fixed"
+        or bool(spec.routing.explicit_routing)
+    )
 
 
 @dataclass(frozen=True)
@@ -415,6 +437,7 @@ def auto_shared_cpu_plan() -> CpuPlan:
         load=cpus,
         mock=cpus,
         postgres=cpus,
+        nimbus=cpus,
         shared=True,
     )
 
@@ -647,9 +670,74 @@ def validate_run_spec(
     if dep.engine_bin is not None and not dep.engine_bin.is_file():
         raise ConfigError(f"prebuilt Go engine binary does not exist: {dep.engine_bin}")
 
-    if rout.router != "fixed":
+    if rout.router not in _VALID_ROUTERS:
         raise ConfigError(
-            f"router {rout.router!r} is not supported yet; only router='fixed' is supported"
+            f"unsupported router {rout.router!r}; expected one of {sorted(_VALID_ROUTERS)}"
+        )
+    if rout.profile not in _VALID_ROUTING_PROFILES:
+        raise ConfigError(
+            f"unsupported routing profile {rout.profile!r}; "
+            f"expected one of {sorted(_VALID_ROUTING_PROFILES)}"
+        )
+    if rout.routewise_candidates < 2 or rout.routewise_candidates > 32:
+        raise ConfigError(
+            f"routewise_candidates must be in 2..32 (got {rout.routewise_candidates})"
+        )
+    if rout.nimbus_mode is not None and rout.nimbus_mode not in _VALID_NIMBUS_MODES:
+        raise ConfigError(
+            f"unsupported nimbus_mode {rout.nimbus_mode!r}; "
+            f"expected one of {sorted(_VALID_NIMBUS_MODES)}"
+        )
+    if (rout.router != "fixed" or rout.explicit_routing) and exp.scenario != "mixed":
+        raise ConfigError(
+            f"only router='fixed' is supported for scenario={exp.scenario!r}; "
+            f"routing evaluation requires --scenario mixed or --suite routing-smoke"
+        )
+    if rout.routewise_hedge:
+        if rout.profile == "equalized":
+            raise ConfigError(
+                "conflicting flags: --routewise-hedge cannot be combined with "
+                "--routing-profile equalized (hedging requires differentiated latency fixtures)"
+            )
+        if exp.suite == "routing-smoke":
+            raise ConfigError(
+                "conflicting flags: --routewise-hedge cannot be combined with "
+                "--suite routing-smoke (routing-smoke already runs hedge-disabled and hedge-enabled cases)"
+            )
+        if rout.router != "routewise":
+            raise ConfigError(
+                f"conflicting flags: --routewise-hedge requires --router routewise "
+                f"(got router={rout.router!r})"
+            )
+    if rout.nimbus_cloud not in ("fixed", "routewise"):
+        raise ConfigError("invalid --nimbus-cloud")
+    if rout.nimbus_cloud == "routewise" and (
+        rout.router != "nimbus" or rout.nimbus_mode != "decline_50"
+    ):
+        raise ConfigError(
+            "--nimbus-cloud routewise requires --router nimbus --nimbus-mode decline_50"
+        )
+    if not 1 <= rout.frames_per_flush <= 64:
+        raise ConfigError("--frames-per-flush must be in 1..64")
+    if (rout.frames_per_flush > 1 or rout.profile_cpu) and not is_routing_run(spec):
+        raise ConfigError("--frames-per-flush and --profile-cpu require routing evaluation")
+    if rout.nimbus_mode is not None:
+        if exp.suite == "routing-smoke":
+            raise ConfigError(
+                "conflicting flags: --nimbus-mode cannot be combined with "
+                "--suite routing-smoke (routing-smoke already runs admit_all, decline_50, and tool_bypass)"
+            )
+        if rout.router != "nimbus":
+            raise ConfigError(
+                f"conflicting flags: --nimbus-mode requires --router nimbus "
+                f"(got router={rout.router!r})"
+            )
+    if rout.routewise_candidates != 2 and (
+        not is_routing_run(spec) or (exp.suite != "routing-smoke" and rout.router != "routewise")
+    ):
+        raise ConfigError(
+            "conflicting flags: --routewise-candidates requires --router routewise "
+            "or --suite routing-smoke"
         )
     try:
         validate_protocol_name(traf.protocol)
@@ -936,13 +1024,71 @@ def validate_run_spec(
             raise ConfigError("mixed does not support --cases yet")
         if traf.skip_disconnect:
             raise ConfigError("mixed does not support --skip-disconnect (streaming-only option)")
+        if is_routing_run(spec):
+            if rout.frames_per_flush > 1 and (
+                exp.suite == "routing-smoke"
+                or rout.nimbus_mode == "tool_bypass"
+                or mx.long_frames < 3
+                or 0 in mx.streams
+            ):
+                raise ConfigError(
+                    "--frames-per-flush requires a single routing strategy with long streams of at least three frames"
+                )
+            if traf.protocol != "chat" and not (
+                traf.protocol == "messages"
+                and rout.router == "nimbus"
+                and exp.suite != "routing-smoke"
+                and rout.nimbus_mode != "tool_bypass"
+            ):
+                raise ConfigError(
+                    f"routing evaluation supports protocol='chat' only outside Nimbus admission trials "
+                    f"(got protocol={traf.protocol!r})"
+                )
+            if (
+                traf.input_profile != "custom"
+                or mx.long_input_profile != "custom"
+                or mx.short_input_profile != "custom"
+            ):
+                raise ConfigError(
+                    "routing evaluation currently supports input_profile='custom' only "
+                    f"(got input_profile={traf.input_profile!r}, "
+                    f"long_input_profile={mx.long_input_profile!r}, "
+                    f"short_input_profile={mx.short_input_profile!r})"
+                )
+            if data.protocol_checks or data.compare_full_content:
+                raise ConfigError(
+                    "routing evaluation cannot be combined with --protocol-checks "
+                    "or --compare-full-content yet"
+                )
+            if mx.mode != "sweep":
+                raise ConfigError(
+                    f"routing evaluation only supports --mixed-mode sweep (got {mx.mode!r})"
+                )
+            if mx.short_stages:
+                raise ConfigError(
+                    "routing evaluation does not support --short-stages; use --rates instead"
+                )
+            if any(
+                b is not None
+                for b in (
+                    mx.long_itl_p99_budget_ms,
+                    mx.long_ttft_p99_budget_ms,
+                    mx.short_e2e_p99_budget_ms,
+                    mx.short_goodput_ratio_budget,
+                )
+            ):
+                raise ConfigError(
+                    "routing evaluation does not support mixed SLO target budgets "
+                    "(--long-itl-p99-budget-ms / --long-ttft-p99-budget-ms / "
+                    "--short-e2e-p99-budget-ms / --short-goodput-ratio-budget)"
+                )
 
     return validate_cpu_plan(
         dep.cpu_plan,
         workers=dep.workers,
         db_mode=data.db_mode,
         topology=dep.topology,
-        use_nimbus=rout.router == "nimbus",
+        use_nimbus=(rout.router == "nimbus" or exp.suite == "routing-smoke"),
         allowed_cpus=allowed_cpus,
         sibling_reader=sibling_reader,
     )
@@ -1129,9 +1275,74 @@ def preset_run_spec(
             ),
             observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
         )
+    if suite == "routing-smoke":
+        return RunSpec(
+            experiment=ExperimentSpec(
+                scenario="mixed",
+                suite="routing-smoke",
+                profile="routing-smoke",
+                check_mode="regression",
+                repeats=1,
+                ramp_sec=1.0,
+                duration_sec=3.0,
+                drain_timeout_sec=20.0,
+            ),
+            deployment=DeploymentSpec(
+                workers=1,
+                topology="ports",
+                cpu_plan=cpu_plan or auto_shared_cpu_plan(),
+                request_pool=4,
+                engine_bin=engine_bin,
+                allow_stale_engine=allow_stale_engine,
+            ),
+            traffic=TrafficSpec(
+                concurrencies=(2,),
+                rates=(6,),
+                prompt_bytes=256,
+                frames=20,
+                ttft_ms=60.0,
+                frame_interval_ms=25.0,
+                slo_ms=500,
+                in_flight_limit=128,
+                skip_direct=True,
+                skip_disconnect=False,
+                mixed=MixedSpec(
+                    mode="sweep",
+                    streams=(2,),
+                    rates=(6,),
+                    long_prompt_bytes=256,
+                    long_frames=20,
+                    long_ttft_ms=60.0,
+                    long_frame_interval_ms=25.0,
+                    long_pattern="smooth",
+                    short_prompt_bytes=256,
+                    short_frames=0,
+                    short_ttft_ms=10.0,
+                    short_frame_interval_ms=0.0,
+                    short_in_flight_limit=128,
+                    short_slo_ms=500,
+                    include_single_controls=False,
+                    sweep_direction="grid",
+                    account_contention="disjoint",
+                ),
+            ),
+            data=DataSpec(
+                db_mode=db_mode or "private-tmpfs",
+                accounts=16,
+                accounting_mode="shared",
+                price_per_million="1",
+            ),
+            routing=RoutingSpec(
+                router="fixed",
+                profile="differentiated",
+                routewise_candidates=2,
+                routewise_hedge=False,
+            ),
+            observability=ObservabilitySpec(request_probe="detail", output_dir=output_dir),
+        )
     raise ConfigError(
         f"unknown benchmark suite {suite!r} "
-        "(available: smoke, throughput-smoke, mixed-smoke, protocol-smoke)"
+        "(available: smoke, throughput-smoke, mixed-smoke, protocol-smoke, routing-smoke)"
     )
 
 
@@ -1350,32 +1561,65 @@ def build_execution_plan(
             [*(mx.rates or (0,)), *(s.rate for s in mx.short_stages)],
             default=0,
         )
-        if not traf.skip_direct:
-            cal_ramp, cal_dur = mixed_calibration_window(spec)
-            combinations.append(
-                {
-                    "phase": "calibration_direct_mixed",
-                    "streams": max_c,
-                    "rate": max_r,
-                    "long_pattern": mx.long_pattern,
-                    "ramp_sec": cal_ramp,
-                    "duration_sec": cal_dur,
-                }
+        if is_routing_run(spec):
+            from benchmark.routing.specs import resolve_cases_for_spec, routing_trials
+
+            for case, streams, rate, rep in routing_trials(spec, resolve_cases_for_spec(spec)):
+                combinations.append(
+                    {
+                        "phase": "routing_case",
+                        "case_id": case.case_id,
+                        "strategy": case.strategy,
+                        "profile": case.profile,
+                        "expected_router_class": case.expected_router_class,
+                        "expected_candidate_count": case.expected_candidate_count,
+                        "streams": streams,
+                        "rate": rate,
+                        "repeat": rep,
+                        "ramp_sec": 0.0 if case.run_tool_bypass_probes else exp.ramp_sec,
+                        "duration_sec": 2.0 if case.run_tool_bypass_probes else exp.duration_sec,
+                        "nimbus_mode": case.nimbus_mode,
+                        "expect_hedge": case.expect_hedge,
+                        "expect_fallback": case.expect_fallback,
+                        "frames_per_flush": spec.routing.frames_per_flush,
+                        "profile_cpu": spec.routing.profile_cpu,
+                    }
+                )
+            est_sec = (
+                sum(
+                    float(c.get("duration_sec", 0.0)) + float(c.get("ramp_sec", 0.0)) + 8.0
+                    for c in combinations
+                )
+                + 15.0
             )
+            est_fd = max(256, (max_c + mx.short_in_flight_limit) * 2 + 256)
         else:
-            skipped_reasons.append("direct_calibration_skipped_by_flag")
-        expanded = expand_mixed_combinations(spec)
-        for item in expanded:
-            for rep in range(1, exp.repeats + 1):
-                combinations.append({**item, "repeat": rep})
-        est_sec = (
-            sum(
-                float(c.get("duration_sec", 0.0)) + float(c.get("ramp_sec", 0.0))
-                for c in combinations
+            if not traf.skip_direct:
+                cal_ramp, cal_dur = mixed_calibration_window(spec)
+                combinations.append(
+                    {
+                        "phase": "calibration_direct_mixed",
+                        "streams": max_c,
+                        "rate": max_r,
+                        "long_pattern": mx.long_pattern,
+                        "ramp_sec": cal_ramp,
+                        "duration_sec": cal_dur,
+                    }
+                )
+            else:
+                skipped_reasons.append("direct_calibration_skipped_by_flag")
+            expanded = expand_mixed_combinations(spec)
+            for item in expanded:
+                for rep in range(1, exp.repeats + 1):
+                    combinations.append({**item, "repeat": rep})
+            est_sec = (
+                sum(
+                    float(c.get("duration_sec", 0.0)) + float(c.get("ramp_sec", 0.0))
+                    for c in combinations
+                )
+                + 20.0
             )
-            + 20.0
-        )
-        est_fd = max(256, (max_c + mx.short_in_flight_limit) * 2 + 256)
+            est_fd = max(256, (max_c + mx.short_in_flight_limit) * 2 + 256)
     else:
         combinations.append(
             {
