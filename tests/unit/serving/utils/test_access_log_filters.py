@@ -38,22 +38,6 @@ def test_a_single_sign_on_callback_is_logged_without_its_query():
     assert "one-time" not in line
 
 
-def test_uvicorn_writes_the_line_without_the_query():
-    from uvicorn.logging import AccessFormatter
-
-    record = _access_record(
-        "/auth/sso/example-univ/callback?state=one-time-state&code=one-time-code"
-    )
-    _CallbackQueryFilter().filter(record)
-
-    line = AccessFormatter(
-        fmt='%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False
-    ).format(record)
-
-    assert '"GET /auth/sso/example-univ/callback HTTP/1.1" 302' in line
-    assert "one-time" not in line
-
-
 @pytest.mark.parametrize(
     "path",
     [

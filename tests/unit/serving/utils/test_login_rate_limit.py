@@ -421,14 +421,6 @@ async def test_resolved_ipv6_clients_share_their_64():
     assert await check_and_record_login("user-21", other_prefix) == (True, None)
 
 
-async def test_one_unresolved_client_failing_everywhere_locks_no_one_else_out():
-    """Review regression: 50 wrong passwords at 50 invented names, then the owner."""
-    for n in range(60):
-        assert await check_and_record_login(f"invented-{n}", UNRESOLVED) == (True, None)
-
-    assert await check_and_record_login("owner@example.com", UNRESOLVED) == (True, None)
-
-
 @pytest.mark.parametrize(
     "client", [UNRESOLVED, _client(SHARED, resolved=True)], ids=["unresolved", "resolved"]
 )

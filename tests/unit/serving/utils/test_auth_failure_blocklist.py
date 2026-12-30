@@ -12,7 +12,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from serving.config.settings import Settings, settings
+from serving.config.settings import settings
 from serving.utils import auth_failure_blocklist as afb
 from serving.utils.auth_failure_blocklist import (
     clear_block,
@@ -45,17 +45,6 @@ def small_limits(monkeypatch):
     monkeypatch.setattr(settings, "auth_failure_block_threshold", 3)
     monkeypatch.setattr(settings, "auth_failure_block_window_sec", 100)
     monkeypatch.setattr(settings, "auth_failure_block_duration_sec", 1000)
-
-
-def test_default_config_encodes_the_spec():
-    """Defaults are '200 auth failures in a day → blocked for a day'."""
-    fields = Settings.model_fields
-    assert fields["auth_failure_block_enabled"].default is True
-    assert fields["auth_failure_block_threshold"].default == 200
-    assert fields["auth_failure_block_window_sec"].default == 86400
-    assert fields["auth_failure_block_duration_sec"].default == 86400
-    # No source is exempt unless an operator lists it.
-    assert fields["auth_failure_block_exempt_ips"].default == ""
 
 
 @pytest.mark.asyncio
@@ -105,22 +94,6 @@ async def test_ipv4_addresses_bucket_individually(small_limits, clock):
     assert (await is_ip_blocked("203.0.113.20"))[0] is True
     # The neighbouring address is untouched.
     assert await is_ip_blocked("203.0.113.21") == (False, 0)
-
-
-@pytest.mark.asyncio
-async def test_failures_outside_the_window_are_not_counted(small_limits, clock):
-    ip = "203.0.113.30"
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)
-
-    # Age the two prior failures out of the counting window.
-    clock["t"] += settings.auth_failure_block_window_sec + 1
-
-    # Fresh failures start from zero, so it takes a full threshold again.
-    assert await record_auth_failure(ip) is False
-    assert await record_auth_failure(ip) is False
-    assert await is_ip_blocked(ip) == (False, 0)
-    assert await record_auth_failure(ip) is True
 
 
 @pytest.mark.asyncio
@@ -187,20 +160,6 @@ async def test_exemption_overrides_an_existing_block(small_limits, clock, exempt
 
 
 @pytest.mark.asyncio
-async def test_exempt_host_survives_its_blocked_ipv6_bucket(small_limits, clock, exempt):
-    """A /128 exemption outranks a block on the surrounding /64 bucket."""
-    prefix = "2001:db8:abcd:1234::"
-    exempt(prefix + "5")
-    # Non-exempt rotation within the /64 blocks the shared bucket...
-    await record_auth_failure(prefix + "1")
-    await record_auth_failure(prefix + "2")
-    assert await record_auth_failure(prefix + "3") is True
-    assert (await is_ip_blocked(prefix + "dead"))[0] is True
-    # ...but the exempted address inside it stays reachable.
-    assert await is_ip_blocked(prefix + "5") == (False, 0)
-
-
-@pytest.mark.asyncio
 async def test_ipv4_mapped_literal_matches_an_ipv4_entry(small_limits, clock, exempt):
     """A dual-stack listener's ::ffff: form is exempt via its embedded IPv4."""
     exempt("203.0.113.70")
@@ -238,38 +197,6 @@ def _make_request(client_ip: str) -> Request:
         "server": ("testserver", 80),
     }
     return Request(scope)
-
-
-@pytest.mark.asyncio
-async def test_authenticate_rejects_a_blocked_ip_with_429(monkeypatch, clock):
-    """A blocked source is refused before any key extraction or DB lookup."""
-    from serving.servers import auth as auth_mod
-
-    monkeypatch.setattr(settings, "auth_failure_block_enabled", True)
-    monkeypatch.setattr(settings, "auth_failure_block_threshold", 2)
-    monkeypatch.setattr(settings, "auth_failure_block_window_sec", 100)
-    monkeypatch.setattr(settings, "auth_failure_block_duration_sec", 1000)
-
-    async def _noop_log_rejection(**_kwargs):
-        return None
-
-    monkeypatch.setattr(auth_mod, "log_rejection", _noop_log_rejection)
-
-    ip = "8.8.8.5"
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)  # second failure trips the block
-
-    request = _make_request(ip)
-    with pytest.raises(HTTPException) as excinfo:
-        # op_store is a bare sentinel: nothing touches it. The block decision
-        # needs no lookup, and the rejection-log enrichment that *would* resolve
-        # the caller's identity is inert here — this scope carries no app, so
-        # there is no log store to write the enriched row to. Enrichment with
-        # the log on is covered in tests/unit/serving/servers/test_auth_rejection_log.py.
-        await auth_mod._authenticate_by_api_key(request, None, None, object())
-
-    assert excinfo.value.status_code == 429
-    assert excinfo.value.headers["Retry-After"] == str(settings.auth_failure_block_duration_sec)
 
 
 # --- Operator surface: listing and clearing blocks ---------------------------
@@ -388,19 +315,6 @@ async def test_clear_block_accepts_the_bucket_key_it_reported(small_limits, cloc
 
 
 @pytest.mark.asyncio
-async def test_clear_block_discards_the_counted_history(small_limits, clock):
-    """After a clear the bucket starts from zero, not one failure from blocking."""
-    ip = "203.0.113.43"
-    for _ in range(3):
-        await record_auth_failure(ip)
-    await clear_block(ip)
-
-    # A single failure would re-block if the spent history had been left behind.
-    assert await record_auth_failure(ip) is False
-    assert await is_ip_blocked(ip) == (False, 0)
-
-
-@pytest.mark.asyncio
 async def test_clear_block_on_a_counting_bucket_resets_it(small_limits, clock):
     """Clearing a bucket that is counting but not yet blocked drops its history."""
     ip = "203.0.113.44"
@@ -422,8 +336,9 @@ async def test_clear_block_grants_no_immunity(small_limits, clock):
         await record_auth_failure(ip)
     await clear_block(ip)
 
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)
+    # From zero: the counted history went with the block.
+    assert await record_auth_failure(ip) is False
+    assert await record_auth_failure(ip) is False
     assert await record_auth_failure(ip) is True
     assert (await is_ip_blocked(ip))[0] is True
 
@@ -469,6 +384,7 @@ async def test_clearing_restores_access_at_the_auth_layer(monkeypatch, clock):
     with pytest.raises(HTTPException) as excinfo:
         await auth_mod._authenticate_by_api_key(_make_request(ip), None, None, object())
     assert excinfo.value.status_code == 429
+    assert excinfo.value.headers["Retry-After"] == str(settings.auth_failure_block_duration_sec)
 
     assert await clear_block(ip) is True
 

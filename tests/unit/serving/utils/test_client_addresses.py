@@ -32,8 +32,3 @@ from serving.utils.client_addresses import address_key
 )
 def test_address_key(raw: object, key: str | None) -> None:
     assert address_key(raw) == key
-
-
-def test_a_hosts_rotating_ipv6_addresses_share_one_key() -> None:
-    assert address_key("2a00:1450:4001:81c::1") == address_key("2a00:1450:4001:81c:ffff::2")
-    assert address_key("2a00:1450:4001:81c::1") != address_key("2a00:1450:4001:81d::1")

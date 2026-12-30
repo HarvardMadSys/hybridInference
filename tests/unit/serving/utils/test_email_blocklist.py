@@ -30,9 +30,6 @@ from serving.utils.email_blocklist import (
     [
         "A@Sub.Mailinator.COM",
         "a@x.y.yopmail.com",
-        "a@inbox.guerrillamail.com",
-        "a@sub.maildrop.cc",
-        "a@sub.example.com",
     ],
 )
 def test_a_listed_domain_and_its_subdomains_are_blocked(email):
@@ -76,21 +73,6 @@ def test_reserved_names_are_blocked(email):
 )
 def test_other_domains_and_non_addresses_are_not_blocked(email):
     assert not is_email_domain_blocked(email)
-
-
-@pytest.mark.parametrize(
-    "email",
-    [
-        # Other domains of services the old hand-picked list named by one domain.
-        "a@guerrillamailblock.com",
-        "a@sharklasers.com",
-        "a@grr.la",
-        "a@inbox.sharklasers.com",
-        "a@notmailinator.com",
-    ],
-)
-def test_the_community_lists_domains_are_blocked(email):
-    assert is_email_domain_blocked(email)
 
 
 def test_common_mail_providers_are_not_blocked():

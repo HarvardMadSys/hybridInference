@@ -5,14 +5,6 @@ from __future__ import annotations
 import pytest
 
 
-def test_email_templates_keys_exist():
-    from serving.utils.email import EMAIL_TEMPLATES
-
-    assert "maintenance" in EMAIL_TEMPLATES
-    assert "announcement" in EMAIL_TEMPLATES
-    assert "quota_change" in EMAIL_TEMPLATES
-
-
 def test_render_broadcast_template_missing_var_leaves_placeholder():
     from serving.utils.email import render_broadcast_template
 

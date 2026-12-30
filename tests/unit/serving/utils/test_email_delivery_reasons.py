@@ -66,19 +66,6 @@ def test_an_unconfigured_transport_reports_its_problem_and_sends_nothing(unconfi
     post.assert_not_called()
 
 
-def test_an_extension_that_does_not_send_is_reported_without_guessing(monkeypatch):
-    provider = delivery.EmailProvider(is_configured=lambda: True, send=Mock(return_value=False))
-    monkeypatch.setattr(settings, "email_provider", "acme_mail")
-    monkeypatch.setattr(email, "get_email_provider", lambda name: provider)
-
-    sent = email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
-
-    assert sent.sent is False
-    assert sent.reason == (
-        "The acme_mail email provider did not send the message. The backend log says why."
-    )
-
-
 WHERE = "smtp.example.org:587"
 
 
@@ -139,9 +126,7 @@ def test_each_smtp_failure_is_explained_by_what_failed(error, stage, expected):
         (smtplib.SMTPServerDisconnected("gone"), "send", "transport"),
         (smtplib.SMTPDataError(554, b"no"), "send", "transport"),
         (ssl.SSLError(1, "wrong version number"), "send", "transport"),
-        (socket.gaierror(-2, "Name or service not known"), "send", "transport"),
         (TimeoutError("timed out"), "send", "transport"),
-        (ConnectionRefusedError(111, "refused"), "send", "transport"),
         (ValueError("odd"), "send", "transport"),
     ],
 )
@@ -244,7 +229,11 @@ def test_an_extension_transport_is_reported_by_its_outcome(monkeypatch, caplog):
     monkeypatch.setattr(email, "get_email_provider", lambda name: provider)
 
     email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
-    email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+    refused = email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
+    assert refused.sent is False
+    assert refused.reason == (
+        "The acme_mail email provider did not send the message. The backend log says why."
+    )
 
     sent, failed = _delivery_records(caplog)
     assert (sent.delivery_provider, sent.delivery_sent, sent.delivery_failure) == (

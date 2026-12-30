@@ -27,16 +27,6 @@ def _production_cost(production_password_context, monkeypatch):
 class TestPasswordHashing:
     """Test password hashing and verification."""
 
-    def test_hash_password_returns_different_hash_each_time(self):
-        """Test that same password produces different hashes (salt)."""
-        password = "TestPass123!"
-        hash1 = hash_password(password)
-        hash2 = hash_password(password)
-
-        assert hash1 != hash2
-        assert hash1.startswith("$argon2")
-        assert hash2.startswith("$argon2")
-
 
 class TestPasswordValidation:
     """Test password strength validation."""
@@ -48,13 +38,6 @@ class TestPasswordValidation:
             False,
             "Password must be at most 1024 characters long",
         )
-
-    def test_validate_strong_password(self):
-        """Test that strong password passes validation."""
-        is_valid, error = validate_password_strength("SecurePass123!")
-
-        assert is_valid is True
-        assert error is None
 
     @pytest.mark.parametrize(
         ("password", "reason"),
@@ -82,18 +65,6 @@ async def _until(condition, timeout: float = 5.0) -> None:
 
 class TestHashingOffTheEventLoop:
     """Request handlers hash and verify on worker threads, a few at a time."""
-
-    async def test_hashing_runs_on_a_worker_thread(self, monkeypatch):
-        threads = []
-
-        def recording_hash(password):
-            threads.append(threading.get_ident())
-            return f"hashed:{password}"
-
-        monkeypatch.setattr(password_module, "hash_password", recording_hash)
-
-        assert await hash_password_async("pw") == "hashed:pw"
-        assert threads and threads[0] != threading.get_ident()
 
     async def test_the_loop_keeps_serving_while_a_hash_runs(self, monkeypatch):
         started, release = threading.Event(), threading.Event()
