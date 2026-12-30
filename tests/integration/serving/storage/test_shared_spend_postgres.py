@@ -790,8 +790,8 @@ async def test_reusing_a_retired_identity_is_refused_by_the_ledger(db, monkeypat
     reservation, _ = await db.a.admit(check(db.a, user), 0.30)
     reservation.release()
     assert await db.a.flush(5)
-    same = SimpleNamespace(hex=reservation.reservation_id.removeprefix("sr_"))
-    monkeypatch.setattr("serving.shared_spend.ledger.uuid.uuid4", lambda: same)
+    same = reservation.reservation_id.removeprefix("sr_")
+    monkeypatch.setattr("serving.shared_spend.ledger.new_receipt_id", lambda: same)
     with pytest.raises(ReservationConflict):
         await db.a.admit(check(db.a, user), 0.30)
 
