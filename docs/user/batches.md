@@ -42,7 +42,7 @@ Each request succeeds or fails on its own:
 | `408`, `425`, `429` or a `5xx` | Retried with exponential backoff and jitter, 5 seconds up to 15 minutes, while the batch's window is open. A retry that would start after the window closes fails with the last error |
 | Any other `4xx` | Fails immediately |
 | A timeout (`504` or the upstream call's own) | Fails immediately with `timeout`, since a long or repetitive output with a large `max_tokens` would time out again. A connection that times out while opening is retried |
-| A provider response that isn't valid JSON and UTF-8 | Fails with `upstream_error` (`502`), not retried. Any known charge stays recorded |
+| A provider's answer that the gateway can't store as JSON and UTF-8 | Fails with `upstream_error` (`502`), not retried. Any known charge stays recorded |
 | `503` `model_queued` from an on-demand model waiting for a GPU | Not a failure and uses no attempt. The request waits for the deployment's `Retry-After` (two minutes if missing or invalid, at most 168 hours), the model gets no new batch requests for that long (at most 15 minutes), and this repeats until the model is up or the window ends |
 
 If your operator turned the completion window off (`BATCH_COMPLETION_WINDOW_HOURS=0`), new batches have a `null` `expires_at` and never expire, and a request is tried at most 2,000 times (about two weeks at the backoff cap).
@@ -222,6 +222,7 @@ A finished request is `completed`, with the endpoint's response in `response.bod
 | `model_queued` | The model was still waiting for capacity (`503`) when the window closed |
 | `upstream_error` | Another server error after every retry, such as the provider refusing this gateway's own key or account (`401`, `402`) |
 | `result_too_large` | The response exceeded the per-request limit, or the batch reached its storage limit (remaining requests then fail without running) |
+| `batch_route_unavailable` | Not run: batches may no longer use any endpoint of the model (`400`) |
 | `batch_failed` | Not run: the batch failed |
 | `batch_expired` | Not run before the window closed |
 

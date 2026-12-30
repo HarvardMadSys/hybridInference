@@ -169,7 +169,8 @@ function ProviderRouteRowInner({
   });
   const yamlWeight = routeWeight?.yaml_weight ?? route.yaml_weight;
   const effectiveWeight = routeWeight?.effective_weight ?? route.effective_weight;
-  const draftWeight = draftWeightRaw ?? formatWeight(effectiveWeight);
+  // Unrounded: the field holds what a save would write back.
+  const draftWeight = draftWeightRaw ?? String(effectiveWeight);
   const draftWeightInvalid = parseWeightDraft(draftWeight) === null;
   const hasWeightOverride = routeWeight?.override_weight != null;
   // Disabled by its flag, or by a weight of 0 (how Disable worked

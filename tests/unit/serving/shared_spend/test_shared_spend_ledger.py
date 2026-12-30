@@ -12,7 +12,13 @@ import pytest
 
 from serving.shared_spend import ledger as shared_ledger, mode as spend_mode
 from serving.shared_spend.ledger import SharedSpendLedger
-from serving.shared_spend.store import CostLine, Member, SettlementBatch, quantized_amount
+from serving.shared_spend.store import (
+    AdmissionRequest,
+    CostLine,
+    Member,
+    SettlementBatch,
+    quantized_amount,
+)
 from serving.spend_ledger import SpendCheck, SpendLedger, ledger_for, utc_day
 from serving.utils import context as req_ctx
 from tests.fixtures.shared_spend import FakeSharedBackend
@@ -341,6 +347,55 @@ async def test_what_a_settlement_moved_into_the_counters_stays_known_for_a_momen
     ledger.record(USER, 0.01)
     assert await ledger.flush(5)
     assert len(ledger._landed) == 1 and extra(before) == pytest.approx(0.01)
+
+
+async def test_an_admission_abandoned_while_others_are_asked_about_is_asked_about_too(monkeypatch):
+    # Its transaction may still commit: released before it has, there is no row
+    # to retire, and the row that appears afterwards is held for good.
+    monkeypatch.setattr(shared_ledger, "_RETRY_FIRST_SECONDS", 0.01)
+    ledger, backend = _ledger()
+    first, second = (
+        AdmissionRequest(
+            reservation_id=rid,
+            instance_id="inst-unit",
+            user_id=USER,
+            api_key_id=None,
+            project_id=None,
+            requested_amount=Decimal("0.30"),
+            check_day=utc_day(),
+            operation="request",
+        )
+        for rid in ("sr_first", "sr_second")
+    )
+    asked: list[list[int]] = []
+
+    async def transaction_status(xids):
+        asked.append(list(xids))
+        if len(asked) == 1:
+            ledger._abandon(second, [2])
+        elif len(asked) == 2:
+            backend.rows[second.reservation_id] = (second, Decimal("0.30"))
+        return dict.fromkeys(xids, "aborted" if xids == [1] else "committed")
+
+    monkeypatch.setattr(backend, "transaction_status", transaction_status)
+    ledger._abandon(first, [1])
+
+    assert await ledger.flush(5)
+    assert asked == [[1], [2]]
+    assert backend.rows == {}
+
+
+async def test_a_flush_that_runs_out_of_time_leaves_the_retry_armed():
+    ledger, backend = _ledger()
+    backend.fail_settle = ConnectionRefusedError("the database is away")
+    ledger.record(USER, 0.25)
+    await _idle(ledger)
+
+    assert not await ledger.flush(0.02)
+
+    assert ledger._retry is not None  # nothing else would send it
+    backend.fail_settle = None
+    assert await ledger.flush(5)
 
 
 async def test_a_refused_reservation_stays_a_waiting_one_until_its_mark_is_answered(monkeypatch):

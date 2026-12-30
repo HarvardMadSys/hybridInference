@@ -742,6 +742,16 @@ msgstr ""
 "provider，例如对应 `DEEPSEEK_API_KEY` 的 `deepseek`），因此拿不到网关自己的 "
 "key。在这条规则之前以这类名称添加的 provider 仍会加载，启动时给出警告；请用另一个名称重新添加它，把路由移过去，然后删除它。"
 
+#: ../operator/configuration.md:234
+msgid ""
+"Deleting a built-in provider removes its routes from the model catalog, "
+"along with any model left without a catalog route and that model's stored"
+" settings. The delete is refused with 409 while such a model has a route "
+"on another provider or a Nimbus engine."
+msgstr ""
+"删除内置 provider 会把它的路由从模型目录中移除；因此不再有目录路由的模型也会一并移除，连同为该模型保存的设置。"
+"如果这样的模型在其他 provider 上还有路由，或还有 Nimbus engine，删除会被拒绝并返回 409。"
+
 #: ../operator/configuration.md:233
 msgid "Renaming a provider and changing its Base URL"
 msgstr "给 provider 改名和修改其 Base URL"
