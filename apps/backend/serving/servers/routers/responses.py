@@ -106,12 +106,13 @@ _SSE_HEADERS = {
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 
-def _schedule(coro: Any) -> None:
+def _schedule(coro: Any) -> asyncio.Task[Any]:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     # Counted until saved, so a process is not finished while it saves.
     detached_tasks.track(task, name="responses_save")
+    return task
 
 
 #: Dropped from what the chat execution sees. The Responses surface never
@@ -270,7 +271,10 @@ async def create_response(
     # what it serves the request from: this frame keeps none of it while the
     # answer is awaited, which an upstream can take minutes to start.
     del body
-    result = await executing
+    try:
+        result = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     return await render_responses_http(result, request, streams=_streams)
 
 
@@ -474,14 +478,20 @@ async def execute_responses(
 
     if store and response_store is not None:
         assistant_msg = assistant_message_from_chat(chat_result)
-        await _persist(
-            response_store,
-            response_id=response_id,
-            user_id=user_id or "anonymous",
-            response=responses_obj,
-            messages=[*conversation, assistant_msg],
-            previous_response_id=previous_response_id,
-            model=model,
+        # The answer is already billed: a client that leaves now, or the
+        # timeout, ends the request and not the save.
+        await asyncio.shield(
+            _schedule(
+                _persist(
+                    response_store,
+                    response_id=response_id,
+                    user_id=user_id or "anonymous",
+                    response=responses_obj,
+                    messages=[*conversation, assistant_msg],
+                    previous_response_id=previous_response_id,
+                    model=model,
+                )
+            )
         )
 
     return ResponsesResult(responses_obj)

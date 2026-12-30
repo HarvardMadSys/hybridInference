@@ -9,7 +9,6 @@ later -- whether ``TimeoutMiddleware``'s deadline has fired -- into a probe.
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 from typing import TYPE_CHECKING, TypeVar
 
 import anyio
@@ -45,11 +44,13 @@ async def await_while_connected(request: Request, awaitable: Awaitable[_T]) -> _
     """Await *awaitable* in this task, cancelling it if *request*'s client disconnects.
 
     Starlette only listens for ``http.disconnect`` after a ``StreamingResponse``
-    has been returned. Running *awaitable* directly in the caller's task inside
-    an ``anyio.CancelScope`` keeps ``contextvars`` updates made during a
-    pre-first-byte read visible to the route handler, aborts upstream prefill or
-    queue waits as soon as the caller hangs up, and keeps outer
-    ``TimeoutMiddleware`` deadlines distinct from client disconnects.
+    has been returned, and the server does not cancel the request, so without
+    this an answer nobody reads would be waited for to its end. Running
+    *awaitable* directly in the caller's task inside an ``anyio.CancelScope``
+    keeps ``contextvars`` updates made during a pre-first-byte read visible to
+    the route handler, aborts upstream generation, prefill or queue waits as
+    soon as the caller hangs up, and keeps outer ``TimeoutMiddleware`` deadlines
+    distinct from client disconnects.
     """
     waiting = anyio.CancelScope()
     watcher = asyncio.create_task(_cancel_on_disconnect(request, waiting))
@@ -58,8 +59,11 @@ async def await_while_connected(request: Request, awaitable: Awaitable[_T]) -> _
             return await awaitable
     finally:
         watcher.cancel()
-        with anyio.CancelScope(shield=True), suppress(asyncio.CancelledError):
-            await watcher
+        # Not ``await watcher``: that raises its CancelledError here, whose
+        # traceback holds every frame up to the route's, the request's body
+        # included, until this task next waits.
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait({watcher})
     assert waiting.cancelled_caught
     raise ClientDisconnectedError
 

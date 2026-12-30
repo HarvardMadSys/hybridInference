@@ -1926,7 +1926,10 @@ async def serve_chat_http(
     )
     # As in chat_completions: the call holds the body, and this frame does not.
     del body
-    outcome = await executing
+    try:
+        outcome = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     if isinstance(outcome, ChatStream):
         try:
             streams.append(outcome)
