@@ -548,8 +548,9 @@ class Experiment:
     ``priority`` ``lowest`` sends the shadow upstream at the lowest priority;
     ``faithful`` at the user's. ``store_text`` asks for the prompt and both
     answers to be kept, which happens only where the deployment stores full
-    content. ``allow_shared_capacity`` lets the shadow share a provider key or
-    an engine with production traffic, which it can then slow.
+    content, and not for a declined sample. ``allow_shared_capacity`` lets the
+    shadow share a provider key or an engine with production traffic, which it
+    can then slow.
     """
 
     experiment_id: str

@@ -293,6 +293,11 @@ function SampleDetails({
           <TextBlock title="Answer the user got" text={text.primary_response} />
           <TextBlock title="Shadow's answer" text={text.shadow_response} />
         </div>
+      ) : shown.decline_reason ? (
+        <p className="text-[12px] text-gray-500">
+          A declined sample keeps no text: there is no second answer to compare. If the request was
+          logged, the request log has it under the id above.
+        </p>
       ) : (
         <p className="text-[12px] text-gray-500">
           No text was kept for this sample: the experiment does not keep text, or this deployment
