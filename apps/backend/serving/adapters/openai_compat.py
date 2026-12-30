@@ -100,7 +100,7 @@ from .upstream_limiter import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping
 
     from llm_nimbus.server.leases import ClientLease
 
@@ -720,6 +720,21 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _tool_call_texts(calls: Any) -> Iterator[str]:
+    """Yield the generated names and inputs of a message's or delta's tool calls."""
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        for kind, field in (("function", "arguments"), ("custom", "input")):
+            tool = call.get(kind)
+            if isinstance(tool, dict):
+                for part in (tool.get("name"), tool.get(field)):
+                    if isinstance(part, str):
+                        yield part
 
 
 @dataclass(frozen=True, slots=True)
@@ -2371,20 +2386,8 @@ class OpenAICompatAdapter(BaseAdapter):
             if has_reasoning or has_tool_calls:
                 if has_tool_calls:
                     saw_tool_calls = True
-                    # Accumulate tool-call text so the fallback usage estimate
-                    # can count tool tokens when the provider omits a usage
-                    # chunk. Skip malformed entries (non-dict entry or
-                    # `function` value) rather than crashing the stream.
-                    for entry in delta.get("tool_calls") or []:
-                        fn = entry.get("function") if isinstance(entry, dict) else None
-                        if not isinstance(fn, dict):
-                            continue
-                        name = fn.get("name") or ""
-                        args = fn.get("arguments") or ""
-                        if isinstance(name, str):
-                            tool_text.append(name)
-                        if isinstance(args, str):
-                            tool_text.append(args)
+                    for part in _tool_call_texts(delta["tool_calls"]):
+                        tool_text.append(part)
                 return self._format_passthrough_chunk(processed_chunk)
 
             if choices[0].get("logprobs") is not None:
@@ -2884,23 +2887,12 @@ class OpenAICompatAdapter(BaseAdapter):
         if not isinstance(message, dict):
             message = {"content": choice.get("text")}
         content = message.get("content")
-        calls = message.get("tool_calls")
-        functions = [
-            call["function"]
-            for call in (calls if isinstance(calls, list) else ())
-            if isinstance(call, dict) and isinstance(call.get("function"), dict)
-        ]
         response["usage"] = self._build_fallback_usage(
             messages=messages,
             total_content=(content if isinstance(content, str) else "")
             + (extract_reasoning_text(message) or ""),
             prompt_tokens_override=None,
-            tool_text="".join(
-                part
-                for function in functions
-                for part in (function.get("name"), function.get("arguments"))
-                if isinstance(part, str)
-            ),
+            tool_text="".join(_tool_call_texts(message.get("tool_calls"))),
             tools=tools,
         )
 
@@ -2921,7 +2913,7 @@ class OpenAICompatAdapter(BaseAdapter):
             else estimate_request_prompt_tokens(messages, tools)
         )
         # The tool-text estimate intentionally skews low: it counts only the
-        # function name + arguments text, not the per-call function-calling
+        # tool name + input text, not the per-call function-calling
         # scaffolding overhead (~4-11 tokens per call depending on the model).
         completion_tokens = int(estimate_text_tokens(total_content)) + int(
             estimate_text_tokens(tool_text)
