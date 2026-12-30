@@ -11,7 +11,6 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
   type ChangeEvent,
-  type RefObject,
 } from 'react';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { useAuth } from '@/components/providers';
@@ -22,6 +21,7 @@ import { Markdown } from '@/components/ui/Markdown';
 import { Select } from '@/components/ui/Select';
 import { config } from '@/config/env';
 import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { copyToClipboard } from '@/lib/utils/clipboard';
 import { drawInterval } from '@/lib/utils/drawInterval';
 import { sortModelsById } from '@/lib/utils/modelOrder';
@@ -287,53 +287,6 @@ function panelQueryMatches(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia(PANEL_QUERY).matches;
 }
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/**
- * While `open`, Escape closes the panel and Tab stays inside it, so the
- * keyboard cannot reach the conversation its backdrop covers.
- */
-function useOverlayKeys(
-  open: boolean,
-  panelRef: RefObject<HTMLElement | null>,
-  onClose: () => void,
-): void {
-  const closeRef = useRef(onClose);
-  useEffect(() => {
-    closeRef.current = onClose;
-  });
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        // A picker inside the panel consumes its own Escape.
-        if (!event.defaultPrevented) closeRef.current();
-        return;
-      }
-      const panel = panelRef.current;
-      if (event.key !== 'Tab' || !panel) return;
-      const items = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const current = document.activeElement;
-      if (!panel.contains(current)) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && current === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && current === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, panelRef]);
-}
-
 // Hover-revealed controls must still show for keyboard focus and on touch screens.
 const REVEAL_ON_HOVER =
   'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100';
@@ -385,6 +338,7 @@ export default function PlaygroundPage() {
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const settingsCloseRef = useRef<HTMLButtonElement>(null);
   const codeButtonRef = useRef<HTMLButtonElement>(null);
+  const codeRef = useRef<HTMLDivElement>(null);
   const codeCloseRef = useRef<HTMLButtonElement>(null);
   const chatRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -415,35 +369,32 @@ export default function PlaygroundPage() {
     setConfigChoice(null);
     setColumnConfigOpen(false);
   }, [widePanel]);
-  const closeHistory = useCallback(() => {
-    setHistoryOpen(false);
-    historyButtonRef.current?.focus();
-  }, []);
+  const closeHistory = useCallback(() => setHistoryOpen(false), []);
+  const closeCode = useCallback(() => setCodeOpen(false), []);
 
-  useEffect(() => {
-    if (configDrawerOpen) settingsCloseRef.current?.focus();
-  }, [configDrawerOpen]);
-  useOverlayKeys(configDrawerOpen, settingsRef, () => {
-    closeConfigDrawer();
-    settingsButtonRef.current?.focus();
+  // Each keeps the keyboard inside while it covers the page, and hands focus
+  // back to its button. The drawer covers it only on a narrow window.
+  useDialogFocusTrap({
+    containerRef: settingsRef,
+    open: configDrawerOpen,
+    getInitialFocus: () => settingsCloseRef.current,
+    getRestoreFocus: () => settingsButtonRef.current,
+    onEscape: closeConfigDrawer,
   });
-
-  useEffect(() => {
-    if (historyOpen) historySearchRef.current?.focus();
-  }, [historyOpen]);
-  useOverlayKeys(historyOpen, historyRef, closeHistory);
-
-  useEffect(() => {
-    if (!codeOpen) return;
-    codeCloseRef.current?.focus();
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      setCodeOpen(false);
-      codeButtonRef.current?.focus();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [codeOpen]);
+  useDialogFocusTrap({
+    containerRef: historyRef,
+    open: historyOpen,
+    getInitialFocus: () => historySearchRef.current,
+    getRestoreFocus: () => historyButtonRef.current,
+    onEscape: closeHistory,
+  });
+  useDialogFocusTrap({
+    containerRef: codeRef,
+    open: codeOpen,
+    getInitialFocus: () => codeCloseRef.current,
+    getRestoreFocus: () => codeButtonRef.current,
+    onEscape: closeCode,
+  });
 
   // Navigating away must not leave generations running until the network or
   // idle timeout ends them: every live abort controller fires on unmount. The
@@ -1570,10 +1521,7 @@ export default function PlaygroundPage() {
                 <button
                   ref={settingsCloseRef}
                   type="button"
-                  onClick={() => {
-                    closeConfigDrawer();
-                    settingsButtonRef.current?.focus();
-                  }}
+                  onClick={closeConfigDrawer}
                   aria-label="Close configuration"
                   className={iconButton}
                 >
@@ -2550,12 +2498,11 @@ export default function PlaygroundPage() {
             className="fixed inset-0 !m-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[10vh]"
             role="presentation"
             onMouseDown={(event) => {
-              if (event.target !== event.currentTarget) return;
-              setCodeOpen(false);
-              codeButtonRef.current?.focus();
+              if (event.target === event.currentTarget) closeCode();
             }}
           >
             <div
+              ref={codeRef}
               role="dialog"
               aria-modal="true"
               aria-label="API request code"
@@ -2573,10 +2520,7 @@ export default function PlaygroundPage() {
                 <button
                   ref={codeCloseRef}
                   type="button"
-                  onClick={() => {
-                    setCodeOpen(false);
-                    codeButtonRef.current?.focus();
-                  }}
+                  onClick={closeCode}
                   aria-label="Close code view"
                   className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >

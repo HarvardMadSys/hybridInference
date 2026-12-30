@@ -947,6 +947,43 @@ describe('PlaygroundPage', () => {
     expect(close).toHaveFocus();
   });
 
+  it('leaves focus in the message box when a new chat closes a drawer', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    for (const name of ['History', 'Configuration']) {
+      fireEvent.click(screen.getByRole('button', { name }));
+      const newChat = screen.getByRole('button', { name: 'New chat' });
+      newChat.focus();
+      fireEvent.click(newChat);
+      expect(screen.getByRole('button', { name })).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByLabelText('Message')).toHaveFocus();
+    }
+  });
+
+  it('closes only the connect dialog, not the drawer under it, on Escape', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    const configuration = screen.getByRole('button', { name: 'Configuration' });
+    fireEvent.click(configuration);
+    const add = screen.getByRole('button', { name: '+ Add MCP server' });
+    add.focus();
+    fireEvent.click(add);
+
+    // A list open inside the dialog takes the first Escape for itself.
+    const authentication = screen.getByRole('combobox', { name: 'Authentication' });
+    openOptions(authentication);
+    fireEvent.keyDown(authentication, { key: 'Escape' });
+    expect(authentication).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByLabelText('MCP server URL'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(configuration).toHaveAttribute('aria-expanded', 'true');
+    expect(add).toHaveFocus();
+  });
+
   it('says on the History button that another session is still generating', async () => {
     const first = controlledStream();
     mockChats(first.response);

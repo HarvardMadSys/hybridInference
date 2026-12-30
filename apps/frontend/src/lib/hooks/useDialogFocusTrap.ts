@@ -135,8 +135,9 @@ function applyBackgroundInert(root: HTMLElement): HTMLElement[] {
  * Manage modal focus lifecycle: move focus into the dialog on open (and when
  * `focusKey` changes while open), optionally mark background ancestor-siblings
  * `inert`, clear `inert` before restoring focus to the original trigger on
- * close, trap Tab/Shift+Tab cycling inside `containerRef`, and invoke
- * `onEscape` on Escape unless `escapeDisabled` or another modal sits above it.
+ * close (unless focus has moved elsewhere by then), trap Tab/Shift+Tab cycling
+ * inside `containerRef`, and invoke `onEscape` on Escape unless
+ * `escapeDisabled` or another modal sits above it.
  */
 export function useDialogFocusTrap({
   containerRef,
@@ -210,7 +211,11 @@ export function useDialogFocusTrap({
         el.inert = false;
         el.removeAttribute('inert');
       }
-      if (restore?.isConnected) {
+      // Whatever closed the dialog may have moved focus on already (a control
+      // behind it that puts the user in a field): leave it there.
+      const active = document.activeElement;
+      const movedOn = active && active !== document.body && !container?.contains(active);
+      if (!movedOn && restore?.isConnected) {
         restore.focus();
       }
     };
