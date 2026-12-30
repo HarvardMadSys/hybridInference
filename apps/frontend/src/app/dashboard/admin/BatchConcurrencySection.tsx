@@ -202,10 +202,9 @@ export function BatchConcurrencySection({
                   <label className="block text-[12px] text-gray-500">
                     Max concurrent
                     <input
-                      type="number"
-                      min={0}
-                      max={MAX_BATCH_MODEL_CONCURRENCY}
-                      step={1}
+                      // A number field reads a typo as empty, which clears the cap.
+                      type="text"
+                      inputMode="numeric"
                       aria-label={label}
                       aria-invalid={!parsed.ok || undefined}
                       placeholder={capLabel(null, defaultCap)}
@@ -269,10 +268,9 @@ export function BatchConcurrencySection({
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <input
-                        type="number"
-                        min={0}
-                        max={MAX_BATCH_MODEL_CONCURRENCY}
-                        step={1}
+                        // A number field reads a typo as empty, which clears the cap.
+                        type="text"
+                        inputMode="numeric"
                         aria-label={label}
                         aria-invalid={!parsed.ok || undefined}
                         placeholder={capLabel(null, defaultCap)}
