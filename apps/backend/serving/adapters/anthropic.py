@@ -54,6 +54,26 @@ from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_
 from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 
+class UnconfirmedStreamStart(bytes):
+    """First bytes of a native response that did not declare an SSE media type."""
+
+    __slots__ = ()
+
+
+def _declares_event_stream(resp: Any) -> bool:
+    """Return whether *resp* declares an SSE ``text/event-stream`` media type."""
+    content_type = getattr(resp, "content_type", None)
+    if isinstance(content_type, str):
+        return content_type.lower() == "text/event-stream"
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        for key in ("Content-Type", "content-type"):
+            raw = headers.get(key)
+            if isinstance(raw, str):
+                return raw.split(";", 1)[0].strip().lower() == "text/event-stream"
+    return False
+
+
 def _feed(parser: SSEParser, raw: bytes) -> list[SSEMessage]:
     """Feed one read to *parser* and return the events it completed.
 
@@ -1241,6 +1261,7 @@ class AnthropicAdapter(BaseAdapter):
                             reasoning_reported = True
                             report_hidden_reasoning(output_cap)
 
+                mark_opening = not _declares_event_stream(resp)
                 async for chunk in resp.content.iter_any():
                     # Read before the bytes go on, not when the caller next pulls:
                     # this generator sleeps at the yield. They go on verbatim,
@@ -1252,14 +1273,18 @@ class AnthropicAdapter(BaseAdapter):
                     else:
                         chunk = key_mask.flush() + chunk
                     if chunk:
-                        yield chunk
+                        if mark_opening:
+                            mark_opening = False
+                            yield UnconfirmedStreamStart(chunk)
+                        else:
+                            yield chunk
                 # Clean EOF with the last event left unterminated: complete it for
                 # usage extraction, or this request's output tokens go uncounted.
                 # Only our accounting needs this -- the caller already has those
                 # bytes, so nothing is added to the wire.
                 read(parser.flush())
                 if held := key_mask.flush():
-                    yield held
+                    yield UnconfirmedStreamStart(held) if mark_opening else held
 
         if usage_sink is not None:
             usage_sink.update(usage)

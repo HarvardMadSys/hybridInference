@@ -13,7 +13,7 @@ doing the deciding, the admission, the accounting and the metadata.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from routing.dispatch import (
     BackendDispatch,
@@ -31,9 +31,37 @@ if TYPE_CHECKING:
     from routing.protocols import OutboundDispatchGate
     from routing.routers import RoutingObservation
 
-__all__ = ["LeafBackend"]
+__all__ = ["LEAF_EXECUTOR_PARAM", "LeafBackend", "LeafExecutor"]
 
 _UNSET_API_KEY = object()
+
+#: Optional internal execution hook passed in ``params`` for surfaces that
+#: execute a non-chat protocol (such as ``/v1/messages`` across mixed native
+#: and OpenAI-compatible candidates) at each bound :class:`LeafBackend` hop
+#: without coupling ``routing/`` to upper serving protocol modules.
+LEAF_EXECUTOR_PARAM = "_leaf_executor"
+
+
+class LeafExecutor(Protocol):
+    """Protocol-agnostic execution delegate run at one bound :class:`LeafBackend` hop."""
+
+    async def execute_unary(
+        self,
+        adapter: Any,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run one unary attempt on *adapter* and return a dict carrying optional ``_routing``."""
+        ...
+
+    def execute_stream(
+        self,
+        adapter: Any,
+        messages: list[dict[str, Any]],
+        params: dict[str, Any],
+    ) -> AsyncIterator[Any]:
+        """Return the async stream iterator for one streaming attempt on *adapter*."""
+        ...
 
 
 class _SendCheck:
@@ -79,17 +107,20 @@ class _SendCheck:
 class _GuardedStreamIterator:
     """Thin async-iterator wrapper enforcing ``dispatch_gate`` on first pull without an extra generator frame."""
 
-    __slots__ = ("_inner", "_leaf", "_messages", "_params", "_started", "_validator")
+    __slots__ = ("_executor", "_inner", "_leaf", "_messages", "_params", "_started", "_validator")
 
     def __init__(
         self,
         leaf: LeafBackend,
         messages: list[dict[str, Any]],
         params: dict[str, Any],
+        *,
+        executor: LeafExecutor | None = None,
     ) -> None:
         self._leaf = leaf
         self._messages = messages
         self._params = params
+        self._executor = executor
         self._inner: Any = None
         self._started = False
         self._validator = _SendCheck(leaf, messages, params)
@@ -101,9 +132,12 @@ class _GuardedStreamIterator:
         if not self._started:
             self._leaf._check_dispatch(self._messages, self._params)
             self._started = True
-            self._inner = self._leaf._adapter.stream_chat_completion(
-                self._messages, **self._params
-            ).__aiter__()
+            stream = (
+                self._executor.execute_stream(self._leaf._adapter, self._messages, self._params)
+                if self._executor is not None
+                else self._leaf._adapter.stream_chat_completion(self._messages, **self._params)
+            )
+            self._inner = stream.__aiter__()
         try:
             with attempt_context.push_attempt_state(send_validator=self._validator):
                 return await self._inner.__anext__()
@@ -297,12 +331,17 @@ class LeafBackend:
         **params: Any,
     ) -> dict[str, Any]:
         """Run the bound adapter and return its response unchanged."""
+        executor: LeafExecutor | None = params.pop(LEAF_EXECUTOR_PARAM, None)
         self._check_dispatch(messages, params)
         if self._dispatch_gate is None:
+            if executor is not None:
+                return await executor.execute_unary(self._adapter, messages, params)
             return await self._adapter.chat_completion(messages, **params)
         validator = _SendCheck(self, messages, params)
         try:
             with attempt_context.push_attempt_state(send_validator=validator):
+                if executor is not None:
+                    return await executor.execute_unary(self._adapter, messages, params)
                 return await self._adapter.chat_completion(messages, **params)
         finally:
             validator.end()
@@ -318,10 +357,13 @@ class LeafBackend:
         a frame between the caller and the upstream stream, which changes when the
         connection is opened and closed and can swallow a cancellation.
         """
+        executor: LeafExecutor | None = params.pop(LEAF_EXECUTOR_PARAM, None)
         if self._dispatch_gate is None:
+            if executor is not None:
+                return executor.execute_stream(self._adapter, messages, params)
             return self._adapter.stream_chat_completion(messages, **params)
         self._check_dispatch(messages, params)
-        return _GuardedStreamIterator(self, messages, params)
+        return _GuardedStreamIterator(self, messages, params, executor=executor)
 
     def owns_observation(self, obs: RoutingObservation) -> bool:
         """Return whether ``obs`` names the endpoint this leaf executed."""
