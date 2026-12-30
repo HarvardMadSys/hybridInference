@@ -320,11 +320,9 @@ export function CreateProviderRouteDialog({
     createForm.routeType === 'quota' || createForm.routeType === 'concurrency' || showCreateWeight;
 
   const parsedCreateQuotaLimit =
-    createForm.routeType === 'quota' ? Number.parseInt(createForm.quotaLimit, 10) : null;
+    createForm.routeType === 'quota' ? Number(createForm.quotaLimit) : null;
   const parsedCreateConcurrencyLimit =
-    createForm.routeType === 'concurrency'
-      ? Number.parseInt(createForm.concurrencyLimit, 10)
-      : null;
+    createForm.routeType === 'concurrency' ? Number(createForm.concurrencyLimit) : null;
   const parsedCreateWeight = Number.parseFloat(createForm.weight);
   const createPricingValid =
     !creatingModel ||
