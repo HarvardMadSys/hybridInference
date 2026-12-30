@@ -137,13 +137,13 @@ msgstr "模型价格"
 #: ../operator/accounting.md:20
 msgid ""
 "`pricing` and `pricing_schedule` are in the model's or route's "
-"`pricing_currency` (default `USD`): tokens per million, `request` per "
-"request, `image` per image. Ledger-currency prices are charged as "
-"written, USD prices on a CNY ledger are converted at the fixed rate, and "
-"anything else is refused."
+"`pricing_currency` (default `USD`), per million tokens. Only tokens are "
+"charged: `request` and `image` prices never apply. Ledger-currency "
+"prices are charged as written, USD prices on a CNY ledger are converted at"
+" the fixed rate, and anything else is refused."
 msgstr ""
 "`pricing` 和 `pricing_schedule` 使用模型或路由的 `pricing_currency`（默认 "
-"`USD`）：token 按每百万计，`request` 按每次请求计，`image` 按每张图片计。账本币种的价格按原样计费，CNY 账本上的 "
+"`USD`），按每百万 token 计。只对 token 计费：`request` 和 `image` 价格从不生效。账本币种的价格按原样计费，CNY 账本上的 "
 "USD 价格按固定汇率换算，其他组合一律拒绝。"
 
 #: ../operator/accounting.md:22

@@ -883,9 +883,14 @@ async def test_only_a_restriction_is_written_to_an_account_without_a_live_key(ga
     assert (mixed.status_code, status) == (409, 409)
 
 
-async def test_the_last_revoked_key_of_a_restricted_account_is_not_removed(gateway: Gateway):
+@pytest.mark.parametrize("quota", [False, True], ids=["no-quota", "recorded-quota"])
+async def test_the_last_revoked_key_of_a_restricted_account_is_not_removed(
+    gateway: Gateway, quota: bool
+):
     """With no key row left, the administrator's routes would not find the account to release it."""
     account = await _console_account(gateway)
+    if quota:
+        await gateway.store.update_key(account.user_id, quota_daily_cost_usd=5)
     await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
     path = f"/user/api-keys/{account.first_key[:12]}"
     await _revoke_every_key(gateway, account)

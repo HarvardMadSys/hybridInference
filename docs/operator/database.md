@@ -307,8 +307,9 @@ anything but `127.0.0.1:...`, it listens beyond this host.
 ## Optional: pgAdmin
 
 pgAdmin is in the Compose file's `admin` profile. Pass the profile on every
-command, `make down` included, or set `COMPOSE_PROFILES=admin` in `.ops.env`;
-otherwise `make up` skips pgAdmin and `make down` leaves it running.
+command, or set `COMPOSE_PROFILES=admin` in `.ops.env`; otherwise `make up`
+skips pgAdmin. `make down` always stops it on a standard source checkout; with
+a distribution or pinned images, it needs the profile too.
 
 ```bash
 make up   COMPOSE_PROFILES=admin

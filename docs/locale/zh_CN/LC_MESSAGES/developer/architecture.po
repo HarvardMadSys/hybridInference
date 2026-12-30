@@ -753,7 +753,7 @@ msgid ""
 "avoiding endpoints busy with prefill. A 5-minute per-caller affinity "
 "keeps a conversation on the endpoint holding its prefix cache. Admins can "
 "pin a request with `X-Route-Pin: <provider-or-endpoint-id>` through the "
-"bundle's `pin_router`; pinned requests never fall back. See [How "
+"bundle's `route_table`; pinned requests never fall back. See [How "
 "`FixedRouter` picks an endpoint](../operator/routing.md#how-fixedrouter-"
 "picks-an-endpoint)."
 msgstr ""
@@ -763,7 +763,7 @@ msgstr ""
 "`router`（默认为 `ROUTING_POLICY` 中的 `default_router`）和 `router_params` "
 "构建它的 router。`fixed` router 保留自己的 `route_table`：跳过权重为 `0` 的路由（包括被管理员禁用的 "
 "provider）、无法接收请求中媒体的路由和熔断器已打开的路由，然后按权重抽取，并避开正忙于预填充的端点。按调用方维持 5 "
-"分钟的亲和性，让对话留在持有其前缀缓存的端点上。管理员可以通过该 bundle 的 `pin_router` 用 "
+"分钟的亲和性，让对话留在持有其前缀缓存的端点上。管理员可以通过该 bundle 的 `route_table` 用 "
 "`X-Route-Pin: <provider-or-endpoint-id>` 固定请求；被固定的请求从不回退。见"
 "[`FixedRouter` 如何选择端点](../operator/routing.md#how-fixedrouter-picks-an-endpoint)。"
 
@@ -1056,6 +1056,18 @@ msgstr "`gemini.py`"
 #: ../developer/architecture.md
 msgid "`GeminiAdapter`"
 msgstr "`GeminiAdapter`"
+
+#: ../developer/architecture.md
+msgid "`opencode_go.py`"
+msgstr "`opencode_go.py`"
+
+#: ../developer/architecture.md
+msgid "`OpenCodeGoAdapter`"
+msgstr "`OpenCodeGoAdapter`"
+
+#: ../developer/architecture.md
+msgid "OpenCode Go; see [OpenCode Go routes](../operator/adding-models.md#opencode-go-routes)"
+msgstr "OpenCode Go；见 [OpenCode Go 路由](../operator/adding-models.md#opencode-go-routes)"
 
 #: ../developer/architecture.md
 msgid "The Gemini API"

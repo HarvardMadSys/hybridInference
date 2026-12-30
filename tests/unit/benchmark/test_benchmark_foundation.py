@@ -2614,3 +2614,35 @@ def test_throughput_reproduce_command_preserves_check_mode(tmp_path: Path, check
         )
         cmp_res = compare_runs(orig_dir, repro_dir)
         assert cmp_res["compatible"] is True, cmp_res["mismatches"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("scenario", ["streaming", "throughput", "mixed"])
+def test_cli_exit_code_follows_the_bundle_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """An invalid or unaccounted bundle fails the run; delivery alone does not."""
+    passing = {"valid": True, "delivery_pass": True, "accounted": True}
+    cases = [
+        (passing, [], 0),
+        ({**passing, "delivery_pass": False}, [], 0),
+        ({**passing, "valid": False}, [], 1),
+        ({**passing, "accounted": False}, [], 1),
+        ({**passing, "accounted": None}, [], 1),
+        # These probes cannot prove the accounting, so null is their normal result.
+        ({**passing, "accounted": None}, ["--request-probe", "no-log"], 0),
+        ({**passing, "accounted": False}, ["--request-probe", "light"], 1),
+        (None, [], 1),
+    ]
+    for i, (verdict, extra, expected) in enumerate(cases):
+
+        def run(spec: RunSpec, _allocation: object, *, verdict: Any = verdict) -> None:
+            if verdict is not None:
+                out = spec.observability.output_dir
+                assert out is not None
+                out.mkdir(parents=True)
+                (out / "trial.json").write_text(json.dumps({"verdict": verdict}))
+
+        monkeypatch.setattr(f"benchmark.{scenario}.run.run_from_spec", run)
+        argv = ["--scenario", scenario, "--output", str(tmp_path / f"{i}"), *extra]
+        assert bench_cli_main(argv) == expected, (verdict, extra)

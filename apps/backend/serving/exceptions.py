@@ -18,7 +18,7 @@ from serving.utils import context as req_ctx
 from serving.utils.errors import TRUNCATED_SUFFIX
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 
 class HybridInferenceError(Exception):
@@ -331,16 +331,61 @@ def is_upstream_timeout_body(body: str | None) -> bool:
 def model_queued_cause(exc: BaseException | None) -> UpstreamModelQueued | None:
     """Return the :class:`UpstreamModelQueued` behind ``exc``, if there is one.
 
-    Follows the ``__cause__`` / ``__context__`` chain: a route answers the
-    upstream's failure as an ``HTTPException`` raised from it.
+    Follows ``__cause__``: a route answers the upstream's failure as an
+    ``HTTPException`` raised from it. Not ``__context__``, which on a fallback's
+    error is the failure of the route tried before it.
     """
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
         if isinstance(exc, UpstreamModelQueued):
             return exc
         seen.add(id(exc))
-        exc = exc.__cause__ or exc.__context__
+        exc = exc.__cause__
     return None
+
+
+def _refused_outright(status: object) -> bool:
+    """Whether a provider answered 4xx, having run nothing (408: it may have been running)."""
+    return isinstance(status, int) and 400 <= status < 500 and status != 408
+
+
+def mark_lost_answer(exc: BaseException, earlier: Iterable[BaseException]) -> None:
+    """Mark ``exc``, one key's failure, when an ``earlier`` key's call may have been charged.
+
+    Rotation raises only the last key's error, so what the others lost goes with
+    it. An earlier error of the gateway's own (no free slot) sent nothing.
+    """
+    if any(
+        isinstance(error, (TimeoutError, aiohttp.ClientError))
+        and (lost_answer(error) or not _refused_outright(getattr(error, "status", None)))
+        for error in earlier
+    ):
+        exc.earlier_answer_lost = True  # type: ignore[attr-defined]
+
+
+def lost_answer(exc: BaseException) -> bool:
+    """Return whether :func:`mark_lost_answer` marked ``exc``."""
+    return getattr(exc, "earlier_answer_lost", False) is True
+
+
+def upstreams_only_refused(exc: aiohttp.ClientResponseError) -> bool:
+    """Return whether every upstream attempt behind ``exc`` was answered with a refusal.
+
+    A provider that answered 4xx ran nothing. One that timed out (408, or no
+    answer) or failed may have run, and charged, before its answer was lost; the
+    attempts a router made besides the one it reports are in ``_routing``, and
+    those of the other keys of a route in :func:`mark_lost_answer`'s mark.
+    """
+    routing = getattr(exc, "_routing", None)
+    attempts = (routing.get("failed_attempts") if isinstance(routing, dict) else None) or ()
+    return (
+        _refused_outright(exc.status)
+        and not lost_answer(exc)
+        and all(
+            _refused_outright(attempt.get("status_code")) and not attempt.get("earlier_answer_lost")
+            for attempt in attempts
+        )
+    )
 
 
 # Upstream streaming faults

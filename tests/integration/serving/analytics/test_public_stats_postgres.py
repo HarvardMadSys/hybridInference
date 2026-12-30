@@ -274,9 +274,6 @@ async def _run_recorded(recording: _Recording) -> dict:
 
 
 async def test_a_plain_text_prompt_that_starts_like_an_array_does_not_fail_its_week(conn):
-    """The validity guard, on the server that has one (PostgreSQL 16+)."""
-    if int(await conn.fetchval("SHOW server_version_num")) < 160000:
-        pytest.skip("pg_input_is_valid needs PostgreSQL 16; older servers cast unguarded")
     for n, text in enumerate(_FRENCH):
         await _message(conn, W3 + timedelta(hours=n), "cai", text, n)
     await conn.execute(

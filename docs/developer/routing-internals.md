@@ -40,7 +40,7 @@ and optional `RoutingManager` weights as immutable startup seed inputs, then
 compiles and publishes each model's `PublishedModelBundle` into
 `LiveRoutingTable` (`apps/backend/serving/routing_runtime/`), the sole runtime
 routing source of truth. Each bundle carries its own router (built via
-`ModelRouterRegistry`), pin router, and `FixedRouter` `route_table`; live
+`ModelRouterRegistry`) and `FixedRouter` `route_table`; live
 requests and read-only lookups never execute from a shared mutable table. A
 model with a bad strategy name or `router_params:` is skipped then and logged;
 the others serve. At shutdown, `bootstrap.shutdown()` pauses active router
@@ -128,8 +128,8 @@ router_params:
 ```
 
 Otherwise the model's bundle uses a plain `FixedRouter` over its own
-`route_table`, as its `pin_router` always does for pinned requests
-(`X-Route-Pin`, the admin playground). "Local" means what it means
+`route_table`, which also serves pinned requests (`X-Route-Pin`, the admin
+playground) whatever the model's router. "Local" means what it means
 for outbound admission: the route's resolved `deployment_type` (`self_hosted`
 or `provider_api`), unless a composition root passes `local_scope` or
 `local_ownership` to `apps/backend/serving/servers/hybrid_composition.py`.
@@ -227,9 +227,12 @@ before sending it, so RouteWise re-solves over the other candidates.
 
 Optionally, implement `refresh_route_table()` (`RouteTableRefreshable`) if your
 router derives state from the route table;
-`ModelRouterRegistry.refresh_route_tables()` calls it after an admin route
-change. Implement `async start()` / `async stop()` (`ManagedRouter`,
-`routers.py`) if it owns background tasks, and bootstrap drives them.
+`ModelRouterRegistry.refresh_route_tables()` calls it at startup, once stored
+weights and disabled providers are loaded. An admin route change does not call
+it: the gateway publishes the model's routes as a new table, and a router built
+over the old one is replaced. Implement `async start()` / `async stop()`
+(`ManagedRouter`, `routers.py`) if it owns background tasks, and bootstrap
+drives them.
 
 ### 2. Get the routes
 
@@ -308,7 +311,7 @@ class RoundRobinRouter:
         self.refresh_route_table()
 
     def refresh_route_table(self) -> None:
-        """Rebuild route-derived state after an admin route change."""
+        """Rebuild route-derived state from the bound route table."""
         table = self.route_table
         if table is None:
             return

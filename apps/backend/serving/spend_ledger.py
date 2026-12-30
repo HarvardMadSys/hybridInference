@@ -83,7 +83,8 @@ SPEND_CHECK_KEY = "spend_check"
 #: How long a write stays counted here after it was confirmed: longer than any
 #: gate takes from reading the counters to admitting the request, which the
 #: request timeout bounds (120 s by default). A gate older than this counts
-#: every confirmed write still kept, the conservative answer.
+#: every confirmed write still kept, the conservative answer, and what an
+#: admitted request's read has missed since is kept with it (:class:`_OpenRead`).
 LANDED_WINDOW_SECONDS = 300.0
 
 #: Retry delays after a failed write, doubling up to the last.
@@ -222,6 +223,7 @@ class Reservation:
         "key_id",
         "organization_id",
         "project_id",
+        "read_at",
         "user_id",
     )
 
@@ -233,6 +235,8 @@ class Reservation:
         amount: Money,
         project_id: str | None = None,
         organization_id: str | None = None,
+        *,
+        read_at: float,
     ) -> None:
         """Count *amount* against *user_id* (and *key_id*) until released."""
         self._ledger = ledger
@@ -241,6 +245,7 @@ class Reservation:
         self.project_id = project_id
         self.organization_id = organization_id
         self.amount = amount
+        self.read_at = read_at
         self._open = True
 
     def release(self) -> None:
@@ -248,6 +253,20 @@ class Reservation:
         if self._open:
             self._open = False
             self._ledger._unreserve(self)
+
+
+@dataclass(slots=True)
+class _OpenRead:
+    """One reading of an account's counters that requests still running were admitted on.
+
+    A stream outlives :data:`LANDED_WINDOW_SECONDS` and reports the caller's
+    spend at its end: the account's writes confirmed since the read are summed
+    here as the ledger forgets them.
+    """
+
+    requests: int = 0
+    #: By (key, day, project).
+    costs: dict[tuple[int | None, str, str | None], Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -577,6 +596,8 @@ class SpendLedger:
         self._landed: deque[
             tuple[float, dict[str, list[tuple[int | None, str, Decimal, str | None]]]]
         ] = deque()
+        # Per user, by when they read the counters: requests holding a reservation.
+        self._open_reads: dict[str, dict[float, _OpenRead]] = {}
         self._unknown: list[tuple[_Key, _Amount]] = []
         # Entries the counters refused for their own values, set aside.
         self._refused: list[tuple[_Key, _Amount]] = []
@@ -676,8 +697,16 @@ class SpendLedger:
             return None, refusal
         amount = decided
         reservation = Reservation(
-            self, check.user_id, check.key_id, amount, check.project_id, check.organization_id
+            self,
+            check.user_id,
+            check.key_id,
+            amount,
+            check.project_id,
+            check.organization_id,
+            read_at=check.read_at,
         )
+        reads = self._open_reads.setdefault(check.user_id, {})
+        reads.setdefault(check.read_at, _OpenRead()).requests += 1
         if check.project_id is not None:
             _add_reserved(self._reserved_projects, check.project_id, amount)
         if check.organization_id is not None:
@@ -697,6 +726,13 @@ class SpendLedger:
         _remove_reserved(self._reserved_users, reservation.user_id, reservation.amount)
         if reservation.key_id is not None:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
+        reads = self._open_reads[reservation.user_id]
+        read = reads[reservation.read_at]
+        read.requests -= 1
+        if read.requests == 0:
+            del reads[reservation.read_at]
+            if not reads:
+                del self._open_reads[reservation.user_id]
 
     def _extra_parts(
         self,
@@ -734,6 +770,10 @@ class SpendLedger:
             if confirmed_at < read_at and not stale:
                 break
             for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
+                count(cost_key, day, cost, cost_project)
+        read = self._open_reads.get(user_id, {}).get(read_at)
+        if read is not None:
+            for (cost_key, day, cost_project), cost in read.costs.items():
                 count(cost_key, day, cost, cost_project)
 
         res = [zero, zero, zero, zero]
@@ -834,7 +874,14 @@ class SpendLedger:
 
     def _forget_landed(self, now: float) -> None:
         while self._landed and self._landed[0][0] < now - LANDED_WINDOW_SECONDS:
-            self._landed.popleft()
+            confirmed_at, by_user = self._landed.popleft()
+            for user_id, costs in by_user.items():
+                for read_at, read in self._open_reads.get(user_id, {}).items():
+                    if confirmed_at < read_at:
+                        continue
+                    for cost_key, day, cost, project_id in costs:
+                        entry = (cost_key, day, project_id)
+                        read.costs[entry] = read.costs.get(entry, Decimal(0)) + cost
 
     # -- recording and writing ----------------------------------------------
 
@@ -899,9 +946,6 @@ class SpendLedger:
         except RuntimeError:
             return None
         store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
-            return None
         if (
             getattr(store, "atomic_cost_increments", False) is True
             and self._flush_waiters == 0
@@ -920,10 +964,6 @@ class SpendLedger:
         if self._writer is not None:
             return self._writer
         if self._pool_closed or self._retry is not None or not self._pending:
-            return None
-        store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
             return None
         try:
             asyncio.get_running_loop()
@@ -956,16 +996,6 @@ class SpendLedger:
             for key, amount in batch.items():
                 self._unconfirm(key, amount)
             return
-        if _store_pool_closed(store):
-            # Restore unwritten entries so unwritten()/handoff_report() remain honest,
-            # while stopping background retry loops on a permanently closed pool.
-            for key, amount in batch.items():
-                self._pending.setdefault(key, _Amount(project_id=amount.project_id)).add(
-                    amount.cost, amount.counted, amount.requests
-                )
-                self._pending_requests += amount.requests
-            self._mark_pool_closed()
-            return
         self._writing = batch
         try:
             outcome = await _write(store, batch)
@@ -987,9 +1017,7 @@ class SpendLedger:
                     batch[key].cost, batch[key].counted, batch[key].requests
                 )
                 self._pending_requests += batch[key].requests
-            if _store_pool_closed(store) or (
-                outcome.error is not None and _is_pool_closed_error(outcome.error)
-            ):
+            if outcome.error is not None and _is_pool_closed_error(outcome.error):
                 self._mark_pool_closed()
                 logger.warning(
                     "Cost counter pool is permanently closed; preserving %d unwritten entries",
@@ -1157,8 +1185,7 @@ class SpendLedger:
                     for key, amount in dropped.items():
                         self._unconfirm(key, amount)
                     return True
-                if self._pool_closed or _store_pool_closed(store):
-                    self._mark_pool_closed()
+                if self._pool_closed:
                     return False
                 if self._coalesce_timer is not None and self._retry is None:
                     self._start_write()
@@ -1167,9 +1194,12 @@ class SpendLedger:
                 if self._writer is not None:
                     continue
                 if self._retry is not None:
-                    self._retry.cancel()
-                    self._retry = None
+                    # Cancelled only once it is replaced: a flush that ends
+                    # here, out of time or cancelled, leaves it armed.
                     await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                    if self._retry is not None and loop.time() < deadline:
+                        self._retry.cancel()
+                        self._retry_now()
                     continue
                 self._start_write()
         finally:
@@ -1212,16 +1242,7 @@ class SpendLedger:
             "unconfirmed_usd": round(float(policy.as_usd(unconfirmed_cost)), 6),
             "unconfirmed_requests": sum(a.requests for a in unconfirmed),
             "finished": not owed and self._writer is None,
-            "confirmed": (
-                not unconfirmed
-                and not (
-                    bool(owed)
-                    and (
-                        self._pool_closed
-                        or ((store := self._store()) is not None and _store_pool_closed(store))
-                    )
-                )
-            ),
+            "confirmed": not unconfirmed and not (owed and self._pool_closed),
             **native,
         }
 
@@ -1422,20 +1443,6 @@ def _fire_retry(ref: weakref.ref[SpendLedger]) -> None:
     ledger = ref()
     if ledger is not None:
         ledger._retry_now()
-
-
-def _store_pool_closed(store: Any) -> bool:
-    """Return True when *store*'s underlying asyncpg pool is permanently closing or closed."""
-    pool = getattr(store, "_pool", None)
-    if pool is None:
-        return False
-    is_closing = getattr(pool, "is_closing", None)
-    if callable(is_closing):
-        try:
-            return is_closing() is True
-        except Exception:
-            return False
-    return getattr(pool, "_closed", False) is True or getattr(pool, "_closing", False) is True
 
 
 def _is_pool_closed_error(exc: BaseException) -> bool:

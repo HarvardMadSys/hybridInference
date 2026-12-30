@@ -367,8 +367,12 @@ export interface BatchSourceFileList {
   files_max_total_bytes: number;
 }
 
-export async function listSourceFiles(): Promise<BatchSourceFileList> {
-  const resp = await fetchWithAuth(API_BASE, '/user/batch-files');
+/** How many source files one listing can hold; the gateway refuses a larger `limit`. */
+export const MAX_LISTED_SOURCE_FILES = 1000;
+
+/** The user's newest `limit` source files. */
+export async function listSourceFiles(limit: number): Promise<BatchSourceFileList> {
+  const resp = await fetchWithAuth(API_BASE, `/user/batch-files?limit=${limit}`);
   return jsonOrThrow<BatchSourceFileList>(resp);
 }
 

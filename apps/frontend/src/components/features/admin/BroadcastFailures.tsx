@@ -5,6 +5,9 @@ import { useId, useState } from 'react';
 import { type BroadcastDetailResponse } from '@/lib/api/admin';
 import { BUTTON_SECONDARY, CHECKBOX, CONTROL, FIELD_HINT } from './adminStyles';
 
+/** Shown for a send time in the past, which the gateway would send at once. */
+export const SCHEDULE_PASSED = 'This time has passed. Choose a later one.';
+
 /** The statuses a broadcast ends in: only then can its failures be retried. */
 const ENDED: ReadonlySet<string> = new Set(['sent', 'failed', 'cancelled']);
 
@@ -36,6 +39,7 @@ export function BroadcastFailures({
   // "At a chosen time" without a valid one would be retried immediately.
   const at = later ? new Date(time) : null;
   const timeMissing = at !== null && Number.isNaN(at.getTime());
+  const timePassed = at !== null && at.getTime() <= Date.now();
 
   return (
     <div className="mb-3 rounded-md border border-gray-200 bg-white px-3 py-2 text-[12px] text-gray-700">
@@ -80,7 +84,7 @@ export function BroadcastFailures({
                   <input
                     type="datetime-local"
                     aria-label="Retry time"
-                    aria-describedby={timeMissing ? `${baseId}-missing` : undefined}
+                    aria-describedby={timeMissing || timePassed ? `${baseId}-hint` : undefined}
                     className={CONTROL}
                     value={time}
                     onChange={(event) => setTime(event.target.value)}
@@ -90,14 +94,14 @@ export function BroadcastFailures({
               <button
                 type="button"
                 className={BUTTON_SECONDARY}
-                disabled={busy || timeMissing}
+                disabled={busy || timeMissing || timePassed}
                 onClick={() => onRetry(at === null ? null : at.toISOString())}
               >
                 Retry failed ({retryable.toLocaleString('en-US')})
               </button>
-              {timeMissing ? (
-                <p id={`${baseId}-missing`} className={FIELD_HINT}>
-                  Choose a date and time to schedule the retry.
+              {timeMissing || timePassed ? (
+                <p id={`${baseId}-hint`} className={FIELD_HINT}>
+                  {timeMissing ? 'Choose a date and time to schedule the retry.' : SCHEDULE_PASSED}
                 </p>
               ) : null}
             </div>

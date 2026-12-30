@@ -466,18 +466,25 @@ def compare_runs(
     scaling_summary: dict[str, Any] | None = None
     if isinstance(base_w, int) and isinstance(cand_w, int) and base_w > 0 and cand_w != base_w:
         scale_factor = cand_w / base_w
-        throughput_metric = (
-            "delivered_frames_per_sec" if scenario == "streaming" else "complete_rps"
-        )
-        fixed_ratio_by_key: dict[str, float | None] = {}
-        for pair in pairs:
-            m = pair["metrics"].get(throughput_metric) or {}
-            bm = (m.get("base") or {}).get("median")
-            cm = (m.get("candidate") or {}).get("median")
-            if isinstance(bm, (int, float)) and bm > 0 and isinstance(cm, (int, float)):
-                fixed_ratio_by_key[pair["key"]] = round(cm / bm, 4)
-            else:
-                fixed_ratio_by_key[pair["key"]] = None
+        # A mixed workload runs short requests, long streams or both.
+        candidates = {
+            "streaming": ["delivered_frames_per_sec"],
+            "mixed": ["short_complete_rps", "long_delivered_frames_per_sec"],
+        }.get(scenario, ["complete_rps"])
+        ratios: dict[str, dict[str, float | None]] = {}
+        for metric in candidates:
+            for pair in pairs:
+                if metric not in pair["metrics"]:
+                    continue
+                m = pair["metrics"][metric]
+                bm, cm = m["base"]["median"], m["candidate"]["median"]
+                ratios.setdefault(metric, {})[pair["key"]] = (
+                    round(cm / bm, 4) if bm and cm is not None else None
+                )
+        throughput_metric = next(iter(ratios), candidates[0])
+        fixed_ratio_by_key = {
+            pair["key"]: ratios.get(throughput_metric, {}).get(pair["key"]) for pair in pairs
+        }
 
         # Sustainable capacity scaling efficiency requires BOTH sides to be calibrated, valid,
         # reconciled (accounted=True), pass contention/target checks, and exhibit a strictly
@@ -593,6 +600,7 @@ def compare_runs(
             "worker_scale_factor": round(scale_factor, 4),
             "throughput_metric": throughput_metric,
             "fixed_workload_throughput_ratio_by_key": fixed_ratio_by_key,
+            "fixed_workload_throughput_ratios": ratios,
             "base_qualified_capacity": base_cap,
             "candidate_qualified_capacity": cand_cap,
             "sustainable_capacity_scaling_efficiency": sustained_eff,

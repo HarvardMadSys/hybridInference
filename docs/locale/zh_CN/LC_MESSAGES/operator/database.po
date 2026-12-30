@@ -1027,15 +1027,8 @@ msgid "Optional: pgAdmin"
 msgstr "可选：pgAdmin"
 
 #: ../operator/database.md:247
-msgid ""
-"pgAdmin is in the Compose file's `admin` profile. Pass the profile on "
-"every command, `make down` included, or set `COMPOSE_PROFILES=admin` in "
-"`.ops.env`; otherwise `make up` skips pgAdmin and `make down` leaves it "
-"running."
-msgstr ""
-"pgAdmin 位于 Compose 文件的 `admin` profile 中。每条命令都要带上这个 profile，包括 `make "
-"down`，或者在 `.ops.env` 中设置 `COMPOSE_PROFILES=admin`；否则 `make up` 会跳过 "
-"pgAdmin，`make down` 会让它继续运行。"
+msgid "pgAdmin is in the Compose file's `admin` profile. Pass the profile on every command, or set `COMPOSE_PROFILES=admin` in `.ops.env`; otherwise `make up` skips pgAdmin. `make down` always stops it on a standard source checkout; with a distribution or pinned images, it needs the profile too."
+msgstr "pgAdmin 位于 Compose 文件的 `admin` profile 中。每条命令都要带上这个 profile，或者在 `.ops.env` 中设置 `COMPOSE_PROFILES=admin`；否则 `make up` 会跳过 pgAdmin。在标准的源码检出中，`make down` 总会停止它；使用发行版或固定镜像时，停止它也要带上这个 profile。"
 
 #: ../operator/database.md:256
 msgid ""

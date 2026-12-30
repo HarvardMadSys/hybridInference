@@ -1,4 +1,4 @@
-"""PostgreSQL tests for the grant usage window queries.
+"""PostgreSQL tests for the grant usage window queries, and for a grant's renewal.
 
 The route tests in ``tests/unit/serving/test_agent_grants.py`` cover the report's
 shape against a fake ledger. What they cannot show is that the SQL selects
@@ -26,6 +26,7 @@ import pytest_asyncio
 
 from serving.grant_auth import ledger_attribution
 from serving.storage.postgres_log import PostgresLogStore
+from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.utils import calculate_cost
 from serving.utils.token_utils import normalize_usage
 from tests.fixtures import postgres
@@ -344,3 +345,24 @@ async def test_message_identity_query_keeps_grant_and_window_fences(log_store):
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_extends_a_grant_but_never_shortens_it(log_store):
+    """A grant minted for the longest lifetime outlives one renewal step."""
+    store = PostgresOperationalStore(log_store.pool)
+    minted = datetime.now(UTC) + timedelta(seconds=900)
+    await store.upsert_agent_grant(
+        grant_id=GRANT,
+        user_id="user_1",
+        external_job_id=JOB,
+        external_attempt_id="1",
+        allowed_models=["glm-5.1"],
+        expires_at=minted,
+    )
+
+    kept = await store.renew_agent_grant(GRANT, expires_at=minted - timedelta(seconds=600))
+    extended = await store.renew_agent_grant(GRANT, expires_at=minted + timedelta(seconds=60))
+
+    assert kept["expires_at"] == minted
+    assert extended["expires_at"] == minted + timedelta(seconds=60)
