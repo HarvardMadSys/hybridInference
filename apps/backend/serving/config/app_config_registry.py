@@ -2042,6 +2042,7 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
     "DB_ENABLED": "database connection",
     "LOG_FILE": "process wiring",
     "BACKEND_EXTENSIONS": "process wiring: imports code at boot",
+    "HI_JOIN_CODES_DISABLED": "process wiring: determines whether to mount join-code routes at boot",
     "GEOIP_COUNTRY_DB": "process wiring",
     "GEOIP_COUNTRY_PROVIDER": "process wiring",
     "OPENINFRA_ARCHIVE_DIR": "process wiring: a directory on the gateway's filesystem",

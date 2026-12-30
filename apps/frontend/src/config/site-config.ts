@@ -51,6 +51,8 @@ export interface RuntimeSiteConfig {
   setup: {
     required: boolean;
   };
+  /** Join codes are available unless the gateway opts out, independently of public signup. */
+  joinCodesEnabled: boolean;
   /** A required setting has no value. No setting names are published. */
   configuration: {
     incomplete: boolean;
@@ -86,6 +88,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     researchConsent: false,
   },
   setup: { required: false },
+  joinCodesEnabled: true,
   configuration: { incomplete: false },
   sso: { enabled: false },
 };

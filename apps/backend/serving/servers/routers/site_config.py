@@ -132,6 +132,11 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
     deployment_state = await _deployment_state(
         getattr(services, "router", None), services=services, site_invalid=site_invalid
     )
+    # Older consoles ignore new top-level keys but reject unknown `features`.
+    # Keep the old document when unset; otherwise send a boolean, not the env string.
+    settings = get_settings()
+    if "join_codes_disabled" in settings.model_fields_set:
+        deployment_state["join_codes_enabled"] = not settings.join_codes_disabled
     if terms is not None:
         deployment_state["consent_terms"] = terms
     clients = public_identity_clients()
@@ -142,7 +147,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
     if panels:
         deployment_state["report_panels"] = panels
     phone_policy = (
-        {"phone_auth_policy": {"default_country_code": get_settings().sms_default_country_code}}
+        {"phone_auth_policy": {"default_country_code": settings.sms_default_country_code}}
         if phone_auth_enabled
         else {}
     )

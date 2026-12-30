@@ -114,6 +114,29 @@ describe('resolveRuntimeSiteConfig', () => {
     ).toThrow();
   });
 
+  it('defaults to join codes for older gateways and reads the opt-out outside features', () => {
+    expect(buildTimeSiteConfig.joinCodesEnabled).toBe(true);
+    const legacy = resolveRuntimeSiteConfig(runtimeDocument);
+    expect(legacy.joinCodesEnabled).toBe(true);
+    for (const enabled of [true, false]) {
+      const config = resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: enabled });
+      expect(config.joinCodesEnabled).toBe(enabled);
+      expect(config.features).toEqual(legacy.features);
+    }
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, join_codes_enabled: false },
+      }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
+  it.each(['false', 0, null])('refuses a non-boolean join-code flag: %j', (value) => {
+    expect(() =>
+      resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: value }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
   it('offers single sign-on only when the gateway publishes the block', () => {
     // A gateway with no provider enabled sends no key at all.
     expect(resolveRuntimeSiteConfig(runtimeDocument).sso).toEqual({ enabled: false });

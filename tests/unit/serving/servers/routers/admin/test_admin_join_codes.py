@@ -7,6 +7,8 @@ sign-up in ``tests/integration/serving/servers/routers/test_signup_flow.py``.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -18,10 +20,39 @@ from httpx import ASGITransport, AsyncClient
 from serving.auth.join_codes import hash_join_code
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
+from tests.conftest import subprocess_env
 from tests.fixtures.console_admin import ADMIN_USER_ID, PASSWORD, sign_in_console_admin
 
 AUTH = {"Authorization": "Bearer test-admin"}
 NOW = datetime.now(UTC)
+
+
+def test_disabled_gateway_does_not_mount_any_join_code_endpoint():
+    # The admin router is assembled at import, once per gateway process.
+    script = """
+from fastapi.testclient import TestClient
+from serving.servers.app import app
+
+client = TestClient(app)
+assert client.get("/site-config").json()["join_codes_enabled"] is False
+assert not any(path.startswith("/admin/join-codes") for path in app.openapi()["paths"])
+for method, path in (
+    ("GET", "/admin/join-codes"),
+    ("POST", "/admin/join-codes"),
+    ("POST", "/admin/join-codes/code-1/revoke"),
+    ("GET", "/admin/join-codes/code-1/accounts"),
+):
+    response = client.request(method, path)
+    assert response.status_code == 404, (method, path, response.text)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=subprocess_env(HI_JOIN_CODES_DISABLED="1"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def _row(**fields: Any) -> dict[str, Any]:

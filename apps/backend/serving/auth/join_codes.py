@@ -16,11 +16,20 @@ from __future__ import annotations
 import hashlib
 import secrets
 
+from fastapi import HTTPException
+
+from serving.config.settings import get_settings
 from serving.utils.domain_names import ascii_domain
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I
 _GROUPS = 3
 _GROUP_CHARS = 4
+
+
+def check_join_code_submission(raw: str | None) -> None:
+    """Refuse a supplied code before either sign-up path can create an account."""
+    if raw and raw.strip() and get_settings().join_codes_disabled:
+        raise HTTPException(status_code=400, detail="Join codes are disabled on this deployment.")
 
 
 def generate_join_code() -> str:

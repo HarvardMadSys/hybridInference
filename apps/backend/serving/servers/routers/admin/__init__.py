@@ -11,6 +11,7 @@ Callers use
 
 from fastapi import APIRouter
 
+from serving.config.settings import get_settings
 from serving.servers.routers.admin import (
     alert_history,
     alerts,
@@ -71,7 +72,8 @@ router.include_router(config_backup.router)
 router.include_router(email_test.router)
 router.include_router(experiments.router)
 router.include_router(export.router)
-router.include_router(join_codes.router)
+if not get_settings().join_codes_disabled:
+    router.include_router(join_codes.router)
 router.include_router(lab_machines.router)
 router.include_router(login_events.router)
 router.include_router(metrics.router)

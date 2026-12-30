@@ -261,3 +261,37 @@ msgid ""
 "limits."
 msgstr "删除加入码的标签会使加入码失效，因为之后注册的账号将没有任何限制。"
 
+#: ../operator/join-codes.md:54
+msgid "Disable join codes for a deployment"
+msgstr "为整个部署禁用加入码"
+
+#: ../operator/join-codes.md:56
+msgid ""
+"Set `HI_JOIN_CODES_DISABLED=1` in the gateway environment (`.env` under "
+"Compose) and restart every gateway process with the new environment. Leave "
+"it unset or set it to `0` to offer codes. An empty or invalid boolean stops "
+"startup. This switch cannot be changed in Admin."
+msgstr ""
+"在网关环境中设置 `HI_JOIN_CODES_DISABLED=1`（使用 Compose 时写入 `.env`），并用新环境重启所有网关进程。"
+"不设该变量或将其设为 `0` 时，加入码可用。空值或无效的布尔值会阻止网关启动。此开关无法在管理台修改。"
+
+#: ../operator/join-codes.md:58
+msgid ""
+"Check that `GET /site-config` reports `join_codes_enabled: false` at the top "
+"level. The four Admin endpoints above return `404`. An updated console "
+"hides the panel and sign-up field and ignores codes in links. Older consoles "
+"may still show them, but the gateway refuses a nonblank `join_code` on "
+"email or phone sign-up with `400` before creating an account. Sign-up "
+"without a code follows the usual approval policy."
+msgstr ""
+"确认 `GET /site-config` 的响应顶层包含 `join_codes_enabled: false`。上面的四个管理端点均返回 `404`。"
+"新版控制台隐藏加入码面板和注册输入框，并忽略链接中的加入码。旧版控制台可能仍会显示这些入口，但只要邮箱或手机号注册请求携带非空的 "
+"`join_code`，网关就会在创建账号前返回 `400`。不带加入码的注册仍按原有策略审核。"
+
+#: ../operator/join-codes.md:60
+msgid ""
+"Keep the database migrations. Disabling codes does not revoke them or "
+"change existing accounts. If you turn codes back on, any still valid can "
+"be used again."
+msgstr "保留数据库迁移。禁用加入码不会撤销已有的码，也不会更改现有账号。重新开启后，仍然有效的加入码可以继续使用。"
+

@@ -199,6 +199,8 @@ class Settings(BaseSettings):
 
     # Signup
     signup_enabled: bool = True
+    # Environment only: the gateway decides which admin routes to mount at boot.
+    join_codes_disabled: bool = Field(default=False, validation_alias="HI_JOIN_CODES_DISABLED")
     signup_require_email_verification: bool = True
     # Email the configured recipients when a new user registers and needs
     # approval. Set SIGNUP_ADMIN_NOTIFY_ENABLED=false to suppress these.
@@ -791,8 +793,8 @@ def get_settings() -> Settings:
     value for it, and only the gateway's startup can tell, once it has read the
     database. Startup refuses to continue unless it does
     (``app_config.require_valid_environment``); :func:`invalid_environment`
-    lists what was set aside. The database connection settings and Kubernetes
-    proxy discovery wiring are never set aside.
+    lists what was set aside. The database connection settings, Kubernetes
+    proxy discovery wiring and join-code switch are never set aside.
 
     A rule between settings (``Settings.broken_rules``) is not judged here
     either: the database may replace either side of it, so startup judges it
@@ -823,7 +825,10 @@ def _settings_without_invalid_environment() -> Settings:
     while True:
         blamed = invalid_fields(current)
         if not blamed or not blamed.keys().isdisjoint(
-            set_aside.keys() | CONNECTION_FIELDS | KUBERNETES_PROXY_WIRING_FIELDS
+            set_aside.keys()
+            | CONNECTION_FIELDS
+            | KUBERNETES_PROXY_WIRING_FIELDS
+            | {"join_codes_disabled"}
         ):
             raise error
         if any(Settings.model_fields[name].is_required() for name in blamed):
