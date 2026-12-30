@@ -2,14 +2,12 @@
 
 import functools
 import hashlib
-import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -165,16 +163,15 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 
     assert "--sort=-v:refname" in drill
     assert "creatordate" not in drill
-    assert "for ref in gateway:sha backend:sha backend:dev" in drill
-    assert "hybridinference-${ref}-${sha}" in drill
+    assert "hybridinference-gateway:sha-${sha}" in drill
 
 
 @pytest.mark.parametrize("image", ["gateway", "console"])
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     """Release images carry sha-<sha>.
 
-    The dev-<sha> name belonged to per-dev-push candidates and survives only
-    on images published before releases became the sole trigger.
+    The dev-<sha> name belonged to per-dev-push candidates, before releases
+    became the sole trigger.
     """
     jobs = _workflow("ci.yml")["jobs"]
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")
@@ -932,89 +929,11 @@ def test_every_registry_login_stays_in_a_docker_config_of_its_own() -> None:
 
 
 def test_publish_jobs_do_not_recreate_the_retired_backend_package() -> None:
-    """The restore drill can still read historical images under the old name."""
+    """The package was deleted; a publish under its name would bring it back."""
     for workflow, name, job, defaults in _jobs():
-        if (workflow, name) == ("retire-backend.yml", "retire"):
-            continue
         permissions = job.get("permissions", defaults.get("permissions"))
         if isinstance(permissions, dict) and permissions.get("packages") == "write":
             assert "hybridinference-backend" not in str(job), (workflow, name)
-
-
-def test_retirement_is_manual_on_dev_with_no_checkout() -> None:
-    workflow = _workflow("retire-backend.yml")
-    triggers = _triggers(workflow)
-    assert set(triggers) == {"workflow_dispatch"}
-    assert triggers["workflow_dispatch"]["inputs"]["confirm"]["required"] is True
-    assert workflow["permissions"] == {"packages": "write"}
-    (job,) = workflow["jobs"].values()
-    assert job["if"] == (
-        "github.repository == 'HarvardMadSys/hybridInference' && "
-        "github.ref == 'refs/heads/dev' && github.run_attempt == 1"
-    )
-    assert job["runs-on"] == "ubuntu-latest"
-    assert "permissions" not in job
-    (step,) = job["steps"]
-    assert step["shell"] == "python"
-    assert step["env"] == {"GH_TOKEN": "${{ github.token }}", "CONFIRM": "${{ inputs.confirm }}"}
-    assert "${{" not in step["run"]
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["success", "wrong-confirmation", "new-package", "missing-gateway", "denied", "still-present"],
-)
-def test_retirement_only_deletes_the_original_alias(
-    monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """Exercise the exact dispatch script against a fake GitHub Packages API."""
-    step = _workflow("retire-backend.yml")["jobs"]["retire"]["steps"][0]
-    prefix = "/orgs/HarvardMadSys/packages/container/hybridinference-"
-    legacy, gateway, console = (prefix + name for name in ("backend", "gateway", "console"))
-    digest = "sha256:495a031c5c85eb19896f9a0dc9a5285d91ec8f560bd4bf94e5e8eb253a5de181"
-    monkeypatch.setenv(
-        "CONFIRM", "other" if case == "wrong-confirmation" else "hybridinference-backend"
-    )
-    monkeypatch.setenv("GH_TOKEN", "test-only")
-    api = Mock()
-    monkeypatch.setattr(http.client, "HTTPSConnection", api)
-    calls = []
-
-    def respond(method: str, path: str, **kwargs) -> None:
-        calls.append((method, path))
-        status, body = {
-            ("GET", legacy + "/versions/1849264523"): (
-                404 if case == "new-package" else 200,
-                {"name": digest},
-            ),
-            ("GET", gateway + "/versions?per_page=100&page=1"): (200, [{"name": "other"}] * 100),
-            ("GET", gateway + "/versions?per_page=100&page=2"): (
-                200,
-                [] if case == "missing-gateway" else [{"name": digest}],
-            ),
-            ("GET", gateway): (200, {"id": 11}),
-            ("GET", console): (200, {"id": 12}),
-            ("DELETE", legacy): (403 if case == "denied" else 204, None),
-            ("GET", legacy): (200 if case == "still-present" else 404, None),
-        }[method, path]
-        response = api.return_value.getresponse.return_value
-        response.status = status
-        response.read.return_value = json.dumps(body).encode()
-
-    api.return_value.request.side_effect = respond
-    if case == "success":
-        exec(step["run"], {})
-        assert calls[-4:] == [
-            ("DELETE", legacy),
-            ("GET", legacy),
-            ("GET", gateway),
-            ("GET", console),
-        ]
-    else:
-        with pytest.raises(SystemExit):
-            exec(step["run"], {})
-    deletes = [path for method, path in calls if method == "DELETE"]
-    assert deletes == ([legacy] if case in {"success", "denied", "still-present"} else [])
 
 
 def test_no_checkout_leaves_a_package_token_in_the_workspace() -> None:
