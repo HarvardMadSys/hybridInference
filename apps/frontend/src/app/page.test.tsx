@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DeveloperHome } from '@/components/landing';
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
+import { plainHttpClipboard } from '@/test-utils/clipboard';
 import HomePage from './page';
 
 type AuthUser = {
@@ -570,6 +571,17 @@ describe('HomePage', () => {
       expect(screen.getByText('Unreachable')).toBeInTheDocument();
       expect(screen.getByText('Unavailable')).toBeInTheDocument();
     });
+  });
+
+  it('copies the quickstart command on a plain-http console', async () => {
+    const copied = plainHttpClipboard();
+    stubGateway({ status: 'healthy' }, ['example-chat']);
+    render(<DeveloperHome />);
+    await screen.findByRole('list', { name: 'Public models' });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy curl' }));
+
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(copied.text).toMatch(/^curl /);
   });
 
   it('states the data policy in the language of the reader, when it is given in it', () => {
