@@ -1149,11 +1149,25 @@ class _MessagesLeafExecutor:
                     return well_formed
 
                 internal_error = False
+                eat_split_lf = False
                 try:
                     async with contextlib.aclosing(raw_stream) as frames:
                         async for frame in frames:
                             raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else frame
+                            if not raw_bytes:
+                                continue
+                            if eat_split_lf:
+                                eat_split_lf = False
+                                if raw_bytes.startswith(b"\n"):
+                                    raw_bytes = raw_bytes[1:]
+                                    yield b"\n"
+                                    if not raw_bytes:
+                                        continue
                             chunk = whole.feed(raw_bytes)
+                            cr_ready = whole.take_completed_cr()
+                            if cr_ready:
+                                chunk = chunk + cr_ready
+                                eat_split_lf = True
                             if not chunk:
                                 continue
                             blocks, passthrough_tail = _split_complete_sse_events(chunk)

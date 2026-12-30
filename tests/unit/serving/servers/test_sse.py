@@ -198,6 +198,8 @@ def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
         b"\r\nevent: message_start\r\ndata: ",
         b"\revent: message_start\rdata: ",
         b"x-trace: sample\nevent: message_start\ndata: ",
+        b"event: message_start\nx+trace: sample\ndata: ",
+        b"event: message_start\n" + b"x" * 65 + b": sample\ndata: ",
         b"\xef\xbb\xbf\n: keepalive\nx-trace: sample\nevent: message_start\ndata: ",
     ],
 )
@@ -222,10 +224,13 @@ def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodi
         tail = b"ent: message_start\n\n"
         assert relay.feed(tail) == first_line + tail
 
-    # Bare non-SSE token lists (no colon lines) and JSON documents still pass through past 64 KiB.
+    # Bare non-SSE token lists, JSON, URLs, HTML, and prose still pass through past 64 KiB.
     for non_sse in (
         b'{"type":"message","content":"' + b"x" * 70_000 + b'"}',
         b"token\n" * 12_000,
+        b"https://example.com/" + b"a" * 70_000,
+        b"<html><body>" + b"a" * 70_000,
+        b"Hello world: " + b"a" * 70_000,
     ):
         relay_non = WholeEvents()
         assert relay_non.feed(non_sse) == non_sse
@@ -235,6 +240,33 @@ def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodi
     payload = b"\n" + b"x" * (70 * 1024)
     assert explicit.feed(payload) == b""
     assert explicit.feed(b"\n\n") == payload + b"\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_take_completed_cr_only_returns_completed_cr_blank_lines():
+    """take_completed_cr releases buffered \\r\\r and \\n\\r frames, leaving partial/passthrough untouched."""
+    for frame in (
+        b'event: ping\rdata: {"ok":true}\r\r',
+        b'event: message_start\r\ndata: {"ok":true}\r\n\r',
+        b'event: message_start\ndata: {"ok":true}\n\r',
+    ):
+        relay = WholeEvents()
+        assert relay.feed(frame) == b""
+        assert relay.take_completed_cr() == frame
+        assert relay.take_completed_cr() == b""
+        assert relay.flush() == b""
+
+    # Single trailing CR or single CRLF is not a blank line.
+    for incomplete in (b"event: a\rdata: 1\r", b"event: a\r\ndata: 1\r\n"):
+        relay_inc = WholeEvents()
+        assert relay_inc.feed(incomplete) == b""
+        assert relay_inc.take_completed_cr() == b""
+
+    # Passthrough mode (_limit == 0) must never release already-sent bytes.
+    relay_pass = WholeEvents()
+    raw = b"x" * (64 * 1024 + 2) + b"\r\r"
+    assert relay_pass.feed(raw) == raw
+    assert relay_pass.take_completed_cr() == b""
 
 
 @pytest.mark.unit

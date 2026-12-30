@@ -4182,3 +4182,485 @@ async def test_auto_mode_preserves_body_and_hides_model_on_long_openings_and_esc
         await logger.stop()
         if mode != "fixed":
             await router.stop()
+
+
+# ---------------------------------------------------------------------------
+# 15. PR #2595 Round-6 regressions: unrestricted SSE extension fields +
+#     heartbeat framing, eager CR leaf delivery on idle timeout, split
+#     \r\n\r + \n CRLF boundaries, and deep escaped ping after message_start
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "case"),
+    [
+        ("fixed", "plus_long"),
+        ("fixed", "plus_long_unsplit"),
+        ("fixed", "dash_long"),
+        ("routewise", "plus_long"),
+    ],
+)
+async def test_native_sse_extension_fields_with_plus_preserve_auto_body(
+    monkeypatch, mode: str, case: str
+) -> None:
+    """Extension fields with '+' or arbitrary chars after event: never break Auto renaming."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("native-ext-auto")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        start = b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        field = b"x+trace" if "plus" in case else b"x-trace"
+        large = start.replace(b"\ndata:", b"\n" + field + b": sample\ndata:").replace(
+            b'"content":[]', b'"content":[],"extra":"' + b"X" * 70_000 + b'"'
+        )
+        if "unsplit" in case:
+            yield large
+        else:
+            for pos in range(0, len(large), 4096):
+                yield large[pos : pos + 4096]
+        yield b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"expected-body"}}\n\n'
+        yield b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        yield b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n'
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    cfg: dict[str, Any] = {"budget_alpha": 0.0} if mode == "routewise" else {}
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(
+                    client, stream=True, model="auto-intelligence"
+                )
+                assert status == 200
+                parser = anthropic_messages._MessagesSSEParser()
+                events = [json.loads(d) for _, d in (parser.feed(raw.encode()) + parser.flush())]
+                assert ant.calls == 1
+                assert log_spy.call_count == 1
+                assert log_spy.call_args.kwargs.get("status_code") == 200
+                assert log_spy.call_args.kwargs.get("charge") is True
+                assert [
+                    e["message"]["model"] for e in events if e.get("type") == "message_start"
+                ] == ["auto-intelligence"]
+                assert MODEL not in raw
+                assert "expected-body" in raw
+                assert [e.get("type") for e in events] == [
+                    "message_start",
+                    "content_block_start",
+                    "content_block_delta",
+                    "content_block_stop",
+                    "message_delta",
+                    "message_stop",
+                ]
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["simple", "plus", "long"])
+async def test_native_sse_heartbeat_never_splices_into_large_extension_field_start(
+    monkeypatch, case: str
+) -> None:
+    """Keepalive heartbeats must not land inside >64 KiB message_start frames with extension fields."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("native-hb")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        field = {"simple": b"x-trace", "plus": b"x+trace", "long": b"x" * 65}[case]
+        first = (
+            b"event: message_start\n"
+            + field
+            + b': sample\ndata: {"type":"message_start","message":{"id":"native_original","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0},"extra":"'
+            + b"A" * 70_000
+            + b'"}}\n\n'
+        )
+        yield first[:67_000]
+        await asyncio.sleep(0.065)
+        yield first[67_000:]
+        yield (
+            b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "fixed", "router_params": {}}},
+        shared_fixed_router=table,
+    )
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.015),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                events = anthropic_messages._MessagesSSEParser().feed(raw.encode())
+                starts = [data for name, data in events if name == "message_start"]
+                assert len(starts) == 1
+                assert json.loads(starts[0])["message"]["extra"] == "A" * 70_000
+                assert "A: keepalive" not in raw
+                assert log_spy.call_count == 1
+                assert log_spy.call_args.kwargs.get("status_code") == 200
+    finally:
+        await logger.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "routewise", "nimbus"])
+@pytest.mark.parametrize("case", ["delta_idle", "first_400_idle"])
+@pytest.mark.parametrize("eol", [b"\n", b"\r"], ids=["lf", "cr"])
+async def test_native_sse_idle_timeout_drains_eager_cr_events_across_modes(
+    monkeypatch, mode: str, case: str, eol: bytes
+) -> None:
+    """Idle hang after a completed CR event preserves 400 error / visible delta and closes upstream."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setenv("MESSAGES_MIXED_POOL_SELECTION", "routewise")
+    ant = _NativeAnthropicStub("ant-idle", prompt_price="0.1", completion_price="0.2")
+    oai = _CloudStub("oai-idle-backup", prompt_price="10.0", completion_price="20.0")
+    closed: list[int] = []
+
+    async def _producer():
+        ant.calls += 1
+        if case == "first_400_idle":
+            yield (
+                b'event: error\ndata: {"type":"error","error":{"type":"invalid_request_error","message":"bad input"}}\n\n'
+            ).replace(b"\n", eol)
+        else:
+            yield (
+                b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+            ).replace(b"\n", eol)
+            yield (
+                b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            ).replace(b"\n", eol)
+            yield (
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"one"}}\n\n'
+            ).replace(b"\n", eol)
+        await asyncio.Event().wait()
+
+    async def _native(body, **kw):
+        del body, kw
+        try:
+            async for chunk in _producer():
+                yield chunk
+        finally:
+            closed.append(1)
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    members: list[tuple[Any, float]] = [(ant, 1.0)] if mode == "fixed" else [(ant, 1.0), (oai, 1.0)]
+    cfg: dict[str, Any] = {}
+    if mode == "nimbus":
+        members.insert(0, (_ObservedLocal(), 1.0))
+        cfg = {
+            "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+            "routewise": {"budget_alpha": 0.0},
+        }
+    elif mode == "routewise":
+        cfg = {"budget_alpha": 0.0, "fallback_mode": "policy"}
+    table.register_route(MODEL, members)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.05),
+                patch.object(anthropic_messages, "_MAX_STREAM_IDLE", 0.2),
+                patch.object(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.2),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(client, stream=True)
+                assert status == 200
+                assert len(closed) == 1
+                assert ant.calls == 1
+                assert oai.calls == 0
+                assert log_spy.call_count == 1
+                assert raw.count("event: error") == 1
+                assert log_spy.call_args.kwargs.get("charge") is False
+                if case == "first_400_idle":
+                    assert log_spy.call_args.kwargs.get("status_code") == 400
+                    assert "content_block_delta" not in raw
+                else:
+                    assert log_spy.call_args.kwargs.get("status_code") == 504
+                    assert "content_block_delta" in raw
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["eof", "read_error", "idle", "cancel"])
+async def test_native_sse_split_crlf_boundary_across_eof_error_idle_and_cancel(
+    monkeypatch, ending: str
+) -> None:
+    """Split \\r\\n\\r + \\n across reads preserves exact CRLF framing across EOF, errors, idle, cancel."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("ant-split-crlf")
+    closed: list[int] = []
+
+    start_split_1 = (
+        b'event: message_start\r\ndata: {"type":"message_start","message":{"id":"m_split",'
+        b'"type":"message","role":"assistant","model":"glm-5.3-flash","content":[],'
+        b'"usage":{"input_tokens":4,"output_tokens":0}}}\r\n\r'
+    )
+    delta_split_1 = (
+        b'\nevent: content_block_start\r\ndata: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"text","text":""}}\r\n\r\n'
+        b'event: content_block_delta\r\ndata: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"split-ok"}}\r\n\r'
+    )
+    stop_tail = (
+        b'\nevent: content_block_stop\r\ndata: {"type":"content_block_stop","index":0}\r\n\r\n'
+        b'event: message_delta\r\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"output_tokens":1}}\r\n\r\n'
+        b'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'
+    )
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        try:
+            yield start_split_1
+            if ending == "cancel":
+                yield b"\n"
+                await asyncio.Event().wait()
+            yield delta_split_1
+            if ending == "eof":
+                yield stop_tail
+            elif ending == "read_error":
+                raise aiohttp.ClientPayloadError("split crlf reset")
+            elif ending == "idle":
+                await asyncio.Event().wait()
+        finally:
+            closed.append(1)
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    rw = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await rw.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch.object(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.05),
+                patch.object(anthropic_messages, "_MAX_STREAM_IDLE", 0.2),
+                patch.object(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.2),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                if ending == "cancel":
+                    payload = {
+                        "model": MODEL,
+                        "max_tokens": 16,
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }
+                    async with client.stream("POST", "/v1/messages", json=payload) as resp:
+                        assert resp.status_code == 200
+                        first_bytes = b""
+                        async for chunk in resp.aiter_bytes():
+                            first_bytes += chunk
+                            if b"message_start" in first_bytes:
+                                break
+                    await asyncio.sleep(0.05)
+                    assert len(closed) == 1
+                else:
+                    status, _body, raw = await _send_messages(client, stream=True)
+                    assert status == 200
+                    assert len(closed) == 1
+                    events = [
+                        name
+                        for name, _data in anthropic_messages._MessagesSSEParser().feed(
+                            raw.encode()
+                        )
+                    ]
+                    assert "split-ok" in raw
+                    if ending == "eof":
+                        assert events == [
+                            "message_start",
+                            "content_block_start",
+                            "content_block_delta",
+                            "content_block_stop",
+                            "message_delta",
+                            "message_stop",
+                        ]
+                        assert log_spy.call_args.kwargs.get("status_code") == 200
+                    elif ending == "read_error":
+                        assert events == [
+                            "message_start",
+                            "content_block_start",
+                            "content_block_delta",
+                            "error",
+                        ]
+                        assert log_spy.call_args.kwargs.get("status_code") == 502
+                    else:
+                        assert events == [
+                            "message_start",
+                            "content_block_start",
+                            "content_block_delta",
+                            "error",
+                        ]
+                        assert log_spy.call_args.kwargs.get("status_code") == 504
+    finally:
+        await logger.stop()
+        await rw.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed", "routewise"])
+@pytest.mark.parametrize("case", ["escaped", "literal", "shallow"])
+async def test_auto_mode_allows_deeply_nested_escaped_ping_after_message_start(
+    monkeypatch, mode: str, case: str
+) -> None:
+    """10,000-deep event: ping carrying \\u4e2d after message_start must not fail Auto streams."""
+    from unittest.mock import patch
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    ant = _NativeAnthropicStub("native-deep-ping")
+
+    async def _native(body, **kw):
+        del body, kw
+        ant.calls += 1
+        yield b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3-flash","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        depth = 10_000 if case != "shallow" else 2
+        text = b"\\u4e2d" if case != "literal" else "中".encode()
+        yield (
+            b'event: ping\ndata: {"type":"ping","padding":'
+            + b"[" * depth
+            + b'"'
+            + text
+            + b'"'
+            + b"]" * depth
+            + b"}\n\n"
+        )
+        yield b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+        yield b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"expected-body"}}\n\n'
+        yield b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+        yield b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n'
+        yield b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    ant.stream_messages = _native
+    table = FixedRouter()
+    table.register_route(MODEL, [(ant, 1.0)])
+    cfg: dict[str, Any] = {"budget_alpha": 0.0} if mode == "routewise" else {}
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": mode, "router_params": cfg}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    app, logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    app.state.services.auto_mode = AutoMode(
+        parse_auto_config(
+            {
+                "default_profile": "balance",
+                "profiles": {
+                    k: {"candidates": [{"model": MODEL}]}
+                    for k in ("fast", "balance", "intelligence")
+                },
+            }
+        )
+    )
+    if mode != "fixed":
+        await router.start()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with (
+                patch("serving.auto_mode.auto_mode_enabled", AsyncMock(return_value=True)),
+                patch.object(anthropic_messages, "_schedule_log_store_task") as log_spy,
+            ):
+                status, _body, raw = await _send_messages(
+                    client, stream=True, model="auto-intelligence"
+                )
+                assert status == 200
+                parser = anthropic_messages._MessagesSSEParser()
+                events = [
+                    json.loads(d)
+                    for kind, d in (parser.feed(raw.encode()) + parser.flush())
+                    if kind != "ping"
+                ]
+                assert "event: ping" in raw
+                assert "expected-body" in raw
+                assert MODEL not in raw
+                assert [
+                    e["message"]["model"] for e in events if e.get("type") == "message_start"
+                ] == ["auto-intelligence"]
+                assert log_spy.call_count == 1
+                assert log_spy.call_args.kwargs.get("status_code") == 200
+                assert log_spy.call_args.kwargs.get("charge") is True
+    finally:
+        await logger.stop()
+        if mode != "fixed":
+            await router.stop()

@@ -377,3 +377,35 @@ def test_renamer_handles_json_escaped_types_and_preserves_escaped_deltas():
     parsed_err = [json.loads(m.data) for m in SSEParser().feed(out_err) if m.data]
     assert "glm-5.3-flash" not in parsed_err[0]["error"]["message"]
     assert "auto-intelligence" in parsed_err[0]["error"]["message"]
+
+    # Fully escaped "\u0065rror" for BOTH "type" and "error" keys (zero literal b"error" bytes).
+    fully_escaped_err = (
+        b'data: {"type":"\\u0065rror","\\u0065rror":{"type":"api_\\u0065rror",'
+        b'"message":"Model glm\\u002d5.3-flash failed"}}\n\n'
+    )
+    assert b"error" not in fully_escaped_err
+    out_full_esc = renamer.feed(fully_escaped_err)
+    parsed_full_esc = [json.loads(m.data) for m in SSEParser().feed(out_full_esc) if m.data]
+    assert "glm-5.3-flash" not in parsed_full_esc[0]["error"]["message"]
+    assert "auto-intelligence" in parsed_full_esc[0]["error"]["message"]
+
+    # 10,000-deep event: ping carrying \u4e2d after message_start passes through untouched.
+    deep_ping = (
+        b'event: ping\ndata: {"type":"ping","padding":'
+        + b"[" * 10_000
+        + b'"\\u4e2d"'
+        + b"]" * 10_000
+        + b"}\n\n"
+    )
+    assert renamer.feed(deep_ping) == deep_ping
+
+    # 10,000-deep message_start fails closed (RecursionError propagates rather than leaking model).
+    fresh_renamer = AnthropicStreamModelRenamer(
+        "auto-intelligence", served_names=("glm-5.3-flash",)
+    )
+    deep_start = (
+        b'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.3-flash",'
+        b'"padding":' + b"[" * 10_000 + b"1" + b"]" * 10_000 + b"}}\n\n"
+    )
+    with pytest.raises(RecursionError):
+        fresh_renamer.feed(deep_start)
