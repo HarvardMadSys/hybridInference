@@ -76,6 +76,7 @@ from serving.servers.surface_http import (
 )
 from serving.storage.responses_store import decode_conversation
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -173,11 +174,13 @@ async def _load_prior_messages(
     unavailable, the prior response is unknown, or it belongs to another user;
     400 for an oversized conversation (:func:`_refuse_an_oversized_stored_conversation`).
     """
+    # Quoted as a literal: the id may hold what a JSON answer cannot encode.
+    missing = f"Previous response {echoed_value(previous_response_id)} not found"
     if response_store is None or user_id is None:
-        raise HTTPException(404, f"Previous response '{previous_response_id}' not found")
+        raise HTTPException(404, missing)
     found = await response_store.get_conversation(previous_response_id, user_id=user_id)
     if found is None:
-        raise HTTPException(404, f"Previous response '{previous_response_id}' not found")
+        raise HTTPException(404, missing)
     stored, size = found
     if store:
         _refuse_an_oversized_stored_conversation(previous_response_id, size)

@@ -497,6 +497,18 @@ async def test_another_user_cannot_read_a_stored_response(responses_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("escape", [r"\u0000", r"\ud800"])
+async def test_a_previous_response_id_no_row_can_have_is_a_404(responses_client, escape):
+    r = await responses_client.post(
+        "/v1/responses",
+        content=f'{{"model":"{TEXT_MODEL}","input":"hi","previous_response_id":"r{escape}"}}',
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert r.status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_an_oversized_conversation_is_refused_before_it_is_decoded(
     responses_client, responses_store, monkeypatch
 ):
