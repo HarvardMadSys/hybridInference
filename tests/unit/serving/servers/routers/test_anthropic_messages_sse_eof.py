@@ -676,10 +676,27 @@ async def test_native_stream_estimates_only_missing_counts(relay, captured_log, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True])
 async def test_close_at_unfinished_eof_keeps_the_failure(
-    relay, captured_log, outcomes, monkeypatch
+    relay,
+    captured_log,
+    outcomes,
+    monkeypatch,
+    anthropic_app_services,
+    anthropic_compat_router,
+    routed,
 ):
     """Simulate the response consumer closing exactly at the flushed final delta."""
+    if routed:
+        from routing.model_router_registry import ModelRouterRegistry
+
+        anthropic_app_services.model_router_registry = ModelRouterRegistry(
+            {NATIVE_MODEL: {"router": "routewise"}}, shared_fixed_router=anthropic_compat_router
+        )
+        router = anthropic_app_services.model_router_registry.get_router(NATIVE_MODEL)
+        monkeypatch.setattr(
+            router._health_registry, "record_failure", lambda *a, **kw: outcomes.append("fail")
+        )
     original = messages_streaming.run_messages_stream_gen
 
     async def close_at_delta(*args, **kwargs):

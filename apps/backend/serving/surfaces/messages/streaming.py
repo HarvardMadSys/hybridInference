@@ -45,6 +45,7 @@ from serving.servers.sse import WholeEvents
 from serving.servers.streaming_response import await_cancelled_reader
 from serving.stream import ReusableTimeout, StreamQueue, pump_stream
 from serving.surfaces.messages import settlement as _settlement_mod
+from serving.surfaces.messages.dispatch import IncompleteNativeTail
 from serving.surfaces.messages.settlement import (
     _ERROR_TYPE_BY_STATUS,
     MessagesSettlementContext,
@@ -793,6 +794,11 @@ async def run_messages_stream_gen(
                     if ledger.whole_events.in_passthrough:
                         raise UpstreamPayloadTooLarge("Upstream SSE frame exceeded maximum size")
                     chunk = renamer.feed(chunk)
+                if isinstance(item, IncompleteNativeTail):
+                    # The leaf raises immediately after its tail. Drain that
+                    # failure through the router before exposing the last event.
+                    eof_residue = chunk
+                    continue
                 if chunk:
                     ledger.sent_frames = True
                     ledger.send_gate_state.committed = True

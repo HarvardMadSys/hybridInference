@@ -279,6 +279,12 @@ def _inspect_leaf_sse_events(events: list[tuple[str, str]]) -> tuple[bool, bool]
     return well_formed, saw_end
 
 
+class IncompleteNativeTail(bytes):
+    """A complete last event from a native leaf that already saw a premature EOF."""
+
+    __slots__ = ()
+
+
 class _MessagesLeafExecutor:
     """Per-hop Messages executor invoked at each bound :class:`LeafBackend`.
 
@@ -492,7 +498,9 @@ class _MessagesLeafExecutor:
                 b"\n\n" if complete and not _ends_with_sse_blank_line(residue) else b""
             )
             if out:
-                yield out
+                # Let the router see the same bytes and commit the same attempt.
+                # The consumer must record the following failure before yielding them.
+                yield out if message_ended else IncompleteNativeTail(out)
         if not message_ended:
             raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
         if attempt_sink:
