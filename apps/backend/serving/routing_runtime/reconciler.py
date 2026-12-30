@@ -36,6 +36,7 @@ from .compiler import (
     without_unusable_strategy,
 )
 from .credentials import (
+    ProviderKeyRows,
     ResolvedCredentials,
     commit_bundle_key_pools,
     load_unsynced_provider,
@@ -438,6 +439,7 @@ class RoutingReconciler:
         restoring: bool = True,
         nimbus_keyless: bool = False,
         bound_db_key_ids: frozenset[str] | set[str] | None = None,
+        key_rows: dict[str, ProviderKeyRows] | None = None,
     ) -> ResolvedCredentials:
         """Resolve credential material privately without mutating live pools pre-publish."""
         return await resolve_route_credentials(
@@ -447,6 +449,7 @@ class RoutingReconciler:
             restoring=restoring,
             nimbus_keyless=nimbus_keyless,
             bound_db_key_ids=bound_db_key_ids,
+            key_rows=key_rows,
         )
 
     async def compile_validation_table(
