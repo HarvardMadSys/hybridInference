@@ -34,7 +34,7 @@ from serving.adapters.base import UsageInfo
 from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.batch import dispatch
 from serving.batch.dispatch import dispatch_item
-from serving.exceptions import UpstreamRequestTimedOut
+from serving.exceptions import UpstreamRequestTimedOut, mark_lost_answer
 from tests.fixtures.batch_targets import (
     _BODIES,
     EMBED,
@@ -233,6 +233,25 @@ async def test_only_a_timeout_after_dispatch_can_cost_money_before_a_refusal(fir
     result = await _dispatch_failing_over("chat", [first, _answer(400)])
 
     assert (result.status_code, result.retryable, result.cost_status) == (400, False, cost)
+
+
+@pytest.mark.parametrize(
+    "connect_error",
+    [
+        aiohttp.ClientConnectorDNSError(MagicMock(), OSError("DNS failure")),
+        aiohttp.ClientConnectorCertificateError(MagicMock(), ValueError("certificate rejected")),
+    ],
+    ids=["dns", "certificate"],
+)
+async def test_a_failed_connection_cannot_cost_money_before_a_refusal(connect_error):
+    # The router serializes failed attempts. Key rotation sees the exception itself.
+    fallback = await _dispatch_failing_over("chat", [connect_error, _answer(400)])
+    assert (fallback.status_code, fallback.cost_status) == (400, "not_billed")
+
+    refusal = _answer(400)
+    mark_lost_answer(refusal, [connect_error])
+    rotated = await _dispatch_failing_over("chat", [refusal])
+    assert (rotated.status_code, rotated.cost_status) == (400, "not_billed")
 
 
 async def test_an_account_refusal_after_a_lost_attempt_keeps_its_cost_unknown():

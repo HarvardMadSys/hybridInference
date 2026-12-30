@@ -342,12 +342,18 @@ def model_queued_cause(exc: BaseException | None) -> UpstreamModelQueued | None:
     return None
 
 
-def _refused_outright(status: object, error_type: str | None) -> bool:
+def _refused_outright(status: object, error: BaseException | str | None) -> bool:
     """A queued model or a failed connect ran nothing; a 408 may have run."""
-    if error_type in (
-        UpstreamModelQueued.__name__,
-        aiohttp.ConnectionTimeoutError.__name__,
-        aiohttp.ClientConnectorError.__name__,
+    # Key rotation has the exception. Failed-attempt telemetry keeps only
+    # the concrete class name (including DNS, proxy and TLS subclasses).
+    if isinstance(error, str):
+        if error == UpstreamModelQueued.__name__:
+            return True
+        kind = vars(aiohttp.client_exceptions).get(error)
+    else:
+        kind = type(error)
+    if isinstance(kind, type) and issubclass(
+        kind, (UpstreamModelQueued, aiohttp.ConnectionTimeoutError, aiohttp.ClientConnectorError)
     ):
         return True
     return isinstance(status, int) and 400 <= status < 500 and status != 408
@@ -361,10 +367,7 @@ def mark_lost_answer(exc: BaseException, earlier: Iterable[BaseException]) -> No
     """
     if any(
         isinstance(error, (TimeoutError, aiohttp.ClientError))
-        and (
-            lost_answer(error)
-            or not _refused_outright(getattr(error, "status", None), type(error).__name__)
-        )
+        and (lost_answer(error) or not _refused_outright(getattr(error, "status", None), error))
         for error in earlier
     ):
         exc.earlier_answer_lost = True  # type: ignore[attr-defined]
@@ -386,7 +389,7 @@ def upstreams_only_refused(exc: aiohttp.ClientResponseError) -> bool:
     routing = getattr(exc, "_routing", None)
     attempts = (routing.get("failed_attempts") if isinstance(routing, dict) else None) or ()
     return (
-        _refused_outright(exc.status, type(exc).__name__)
+        _refused_outright(exc.status, exc)
         and not lost_answer(exc)
         and all(
             not attempt.get("earlier_answer_lost")
