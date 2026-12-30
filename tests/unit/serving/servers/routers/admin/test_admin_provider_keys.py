@@ -42,6 +42,7 @@ from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_keys as provider_keys_routes
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 from tests.fixtures.nimbus import nimbus_backup_setting
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 pytestmark = pytest.mark.unit
 
@@ -90,7 +91,7 @@ def test_find_verification_adapter_skips_adapter_without_config():
     assert find_verification_adapter(services, "featherless") is None
 
 
-class _StubStore:
+class _StubStore(ProviderKeyStates):
     """In-memory OperationalStore stand-in for provider key CRUD."""
 
     def __init__(self) -> None:

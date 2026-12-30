@@ -36,6 +36,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, compat, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
@@ -131,7 +132,7 @@ class InMemoryVersionedRoutingDB:
         )
 
 
-class FakeOperationalStore:
+class FakeOperationalStore(ProviderKeyStates):
     """Operational store over ``InMemoryVersionedRoutingDB``."""
 
     def __init__(self, db: InMemoryVersionedRoutingDB) -> None:

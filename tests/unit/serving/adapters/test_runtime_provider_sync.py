@@ -8,9 +8,10 @@ import pytest
 
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.key_pool import KeyPoolExhausted
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 
-class Store:
+class Store(ProviderKeyStates):
     def __init__(self):
         self.keys = {}
         self.bound_ids = set()
@@ -526,3 +527,28 @@ async def test_keys_that_change_during_every_read_are_reported():
 
     with pytest.raises(dynamic_keys.ProviderKeysChangedError):
         await dynamic_keys.reconcile_db_keys(store)
+
+
+@pytest.mark.parametrize("providers", [1, 10])
+async def test_the_number_of_store_reads_does_not_grow_with_the_providers(providers):
+    reads = []
+
+    class CountingStore(Store):
+        def __getattribute__(self, name):
+            if name.startswith("list_"):
+                reads.append(name)
+            return super().__getattribute__(name)
+
+        async def list_provider_key_states(self, providers, *, bound_ids):
+            return {}
+
+    for number in range(providers):
+        dynamic_keys.register_known_provider(f"p{number}")
+
+    await dynamic_keys.read_db_keys_snapshot(CountingStore())
+
+    assert reads == [
+        "list_all_provider_route_configs",
+        "list_all_provider_route_candidates",
+        "list_provider_key_states",
+    ]

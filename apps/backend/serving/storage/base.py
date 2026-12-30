@@ -116,6 +116,22 @@ class AccountKeyDeleteResult(NamedTuple):
     key_owner: str | None = None
 
 
+class ProviderKeyState(NamedTuple):
+    """One provider's stored keys and tiers, as a routing refresh applies them.
+
+    ``active`` holds the raw values of its active key rows, and ``shared`` those
+    of the rows no route is bound to. The rest is what
+    ``list_disabled_provider_env_key_hashes``, ``list_provider_env_key_min_roles``
+    and ``list_provider_key_min_roles`` return for the provider.
+    """
+
+    active: set[str]
+    shared: set[str]
+    disabled_env_hashes: set[str]
+    env_min_roles: dict[str, str]
+    key_min_roles: dict[str, str]
+
+
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
 
@@ -3308,6 +3324,17 @@ class OperationalStore(ABC):
     @abstractmethod
     async def list_provider_env_key_min_roles(self, provider: str) -> dict[str, str]:
         """Return ``{key_hash: min_role}`` for reserved env keys of *provider*."""
+
+    @abstractmethod
+    async def list_provider_key_states(
+        self, providers: Sequence[str], *, bound_ids: set[str]
+    ) -> dict[str, ProviderKeyState]:
+        """Return every one of *providers*' key state, read together.
+
+        The same answers as the per-provider reads, in a number of queries that
+        does not grow with the providers. *bound_ids* are the key rows routes are
+        bound to, left out of ``shared``.
+        """
 
     @abstractmethod
     async def list_provider_env_key_reservations(

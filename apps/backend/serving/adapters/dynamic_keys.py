@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from serving.adapters.key_pool import KeyPool
-    from serving.storage.base import OperationalStore
+    from serving.storage.base import OperationalStore, ProviderKeyState
 
 logger = get_logger(__name__)
 
@@ -1558,7 +1558,7 @@ class ProviderKeysChangedError(RuntimeError):
 class DbKeysSnapshot:
     """Consistent provider credential snapshot split into fast tightening and full commit."""
 
-    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]]
+    snapshots: dict[str, ProviderKeyState]
     judge_keyless: bool
     serving_without_key: set[str]
     unread: Exception | None
@@ -1592,16 +1592,7 @@ async def read_db_keys_snapshot(
         admin_key_changes = admin_key_change_marks()
     providers = sorted(get_known_providers())
     bound_ids = await _list_route_bound_db_key_ids(operational_store)
-    snapshots: dict[str, tuple[set[str], set[str], set[str], dict[str, str], dict[str, str]]] = {}
-    for provider in providers:
-        active = set(await operational_store.list_provider_keys_full(provider))
-        shared = set(
-            await operational_store.list_provider_keys_full(provider, exclude_ids=bound_ids)
-        )
-        disabled = set(await operational_store.list_disabled_provider_env_key_hashes(provider))
-        env_roles = await operational_store.list_provider_env_key_min_roles(provider)
-        db_roles = await operational_store.list_provider_key_min_roles(provider)
-        snapshots[provider] = (active, shared, disabled, env_roles, db_roles)
+    snapshots = await operational_store.list_provider_key_states(providers, bound_ids=bound_ids)
     # Read last: a failed read can leave the store's transaction unusable.
     with _lock:
         judge_keyless = bool(_judged_keyless_locked(keyless_registered_by))

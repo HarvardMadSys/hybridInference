@@ -36,6 +36,7 @@ from serving.servers.routewise_compat import EnvelopeNotCalibratedError
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.model_catalog import register_models_file
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 PROVIDERS = "@providers"
 
@@ -344,7 +345,7 @@ class Database:
         self.bump(model_id)
 
 
-class Store:
+class Store(ProviderKeyStates):
     """An operational store over :class:`Database`, as a refresh's snapshot connection."""
 
     def __init__(self, db: Database) -> None:
