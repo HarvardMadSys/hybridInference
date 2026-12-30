@@ -179,6 +179,8 @@ def _pick_dispatch_adapter(
     user_role: str,
     size_prompt: Callable[[Any], int] | None = None,
     *,
+    reroute_body: dict[str, Any] | None = None,
+    reroute_headers: dict[str, str] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
     lab_routes: bool = False,
@@ -207,6 +209,27 @@ def _pick_dispatch_adapter(
     )
     if endpoint_scope is not None and not eligible:
         raise unavailable()
+    if reroute_body is not None and eligible:
+        from serving.protocols.capabilities import ProtocolCapabilityGate
+
+        # An optional target must serve this request before we surrender
+        # the original lease. Only live candidates can veto or win the move.
+        candidates = [entry[0] for entry in eligible]
+        decision = ProtocolCapabilityGate().evaluate(
+            reroute_body,
+            model_id=model_id,
+            enabled_adapters=candidates,
+            eligible_adapters=candidates,
+            extra_headers=reroute_headers,
+        )
+        if decision.refusal is not None:
+            raise HTTPException(decision.refusal.status, decision.refusal.message)
+        if decision.endpoint_scope is not None:
+            eligible = [
+                entry
+                for entry in eligible
+                if endpoint_id_for_adapter(entry[0]) in decision.endpoint_scope
+            ]
     if requirement is not None and eligible:
         eligible = [entry for entry in eligible if requirement.problem(entry[0]) is None]
         if not eligible:
@@ -304,6 +327,8 @@ async def _resolve(
     *,
     for_dispatch: bool = True,
     size_prompt: Callable[[Any], int] | None = None,
+    reroute_body: dict[str, Any] | None = None,
+    reroute_headers: dict[str, str] | None = None,
     requirement: AdapterRequirement | None = None,
     batch_routes_only: bool = False,
     lab_routes: bool = False,
@@ -363,6 +388,8 @@ async def _resolve(
             router_exec,
             user_role,
             size_prompt,
+            reroute_body=reroute_body,
+            reroute_headers=reroute_headers,
             requirement=requirement,
             batch_routes_only=batch_routes_only,
             lab_routes=lab_routes,
@@ -528,6 +555,7 @@ class _RerouteRebindOp:
     model_visibility_resolver: Any
     intent: ReasoningIntent
     reasoning: _MessageReasoning | None
+    headers: dict[str, str] | None
     target_reasoning: _MessageReasoning
     model_router_registry: Any | None
 
@@ -544,6 +572,8 @@ class _RerouteRebindOp:
             self.user_ctx,
             self.model_visibility_resolver,
             size_prompt=self.size_prompt,
+            reroute_body=self.body,
+            reroute_headers=self.headers,
             execution=cand_exec,
             reasoning_scope_for=self.reasoning_scope_for,
             modalities=message_modalities(self.body),
@@ -577,6 +607,7 @@ async def _maybe_reroute_small_reasoning_call(
     model_router_registry: Any | None = None,
     reasoning: _MessageReasoning | None = None,
     intent: ReasoningIntent = ReasoningIntent(),
+    headers: dict[str, str] | None = None,
 ) -> tuple[str, Any, Any]:
     """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model."""
     max_tokens = body.get("max_tokens")
@@ -601,6 +632,7 @@ async def _maybe_reroute_small_reasoning_call(
             model_visibility_resolver=model_visibility_resolver,
             intent=intent,
             reasoning=reasoning,
+            headers=headers,
             target_reasoning=_MessageReasoning(),
             model_router_registry=model_router_registry,
         )
@@ -627,6 +659,8 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=functools.partial(_prompt_tokens, body),
+            reroute_body=body,
+            reroute_headers=headers,
             modalities=message_modalities(body),
             media_body=body,
             model_router_registry=model_router_registry,
@@ -770,6 +804,7 @@ async def prepare_messages_request(
     consume_session_fields(body)
     body["model"] = canonical
 
+    forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
     if carry is not None:
         resolved_reasoning, reasoning_scope = reasoning.resolved, reasoning.scope
         reroute_info = carry.reroute_info
@@ -789,6 +824,7 @@ async def prepare_messages_request(
             model_router_registry=model_router_registry,
             reasoning=reasoning,
             intent=intent,
+            headers=forwarded_headers,
         )
         resolved_reasoning, reasoning_scope = reasoning.resolved, reasoning.scope
         reroute_info = (
@@ -814,7 +850,6 @@ async def prepare_messages_request(
     ctx.admission.retarget(route_model)
     served_model_id = route_model if ctx.shadow is None else None
 
-    forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
     asked_model = auto_selection.requested if auto_selection is not None else model_id
     asked_model_for_gate = asked_model
     foreign_thinking_stripped = bool(auto_selection is not None and auto_selection.switches > 0)
