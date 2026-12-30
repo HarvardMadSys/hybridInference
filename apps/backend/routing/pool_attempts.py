@@ -34,7 +34,11 @@ from routing.dispatch import (
     check_dispatch,
     dispatch_for_attempt,
 )
-from routing.hybrid_attempt_history import attach_attempt_history, attempt_record
+from routing.hybrid_attempt_history import (
+    attach_attempt_history,
+    attempt_records,
+    failed_endpoint,
+)
 from routing.hybrid_stream_frames import carries_routing, is_client_visible, tag_backend_chunk
 from routing.routers import (
     AllCircuitsOpenError,
@@ -97,7 +101,9 @@ class PoolAttempt:
 class AttemptLedger:
     """What one request's attempts have produced so far, in order.
 
-    ``attempts`` and ``errors`` are appended together, one per failed attempt.
+    ``attempts`` holds a record of every upstream attempt that failed, in the
+    order they ran, and ``errors`` and ``failed_endpoints`` one entry per failed
+    dispatch: a pool that walked several routes raises one error for them all.
     ``refusals`` are admission refusals and ``unsent`` the attempts that left a
     queue unsent: in neither was anything sent, so neither is an attempt record,
     and neither takes part in choosing the error a caller is told about.
@@ -106,6 +112,7 @@ class AttemptLedger:
 
     attempts: list[dict[str, Any]] = field(default_factory=list)
     errors: list[BaseException] = field(default_factory=list)
+    failed_endpoints: list[str] = field(default_factory=list)
     refusals: list[BaseException] = field(default_factory=list)
     unsent: list[BaseException] = field(default_factory=list)
     dispatched: set[str] = field(default_factory=set)
@@ -118,14 +125,15 @@ class AttemptLedger:
         *,
         ran: bool = True,
     ) -> None:
-        """Record one failed attempt; ``ran`` is False for one that produced nothing.
+        """Record one failed dispatch; ``ran`` is False for one that produced nothing.
 
         The endpoint an attempt ran comes from its error's ``_routing`` block when
         it has one: a pool's own pick can differ from the endpoint the plan
         named, and a plan must not dispatch the same endpoint twice.
         """
-        self.attempts.append(attempt_record(backend_name, endpoint_id, exc))
+        self.attempts.extend(attempt_records(backend_name, endpoint_id, exc))
         self.errors.append(exc)
+        self.failed_endpoints.append(failed_endpoint(backend_name, endpoint_id, exc))
         if not ran:
             return
         routing = getattr(exc, "_routing", None)
@@ -145,12 +153,12 @@ class AttemptLedger:
         and every one of them counts.
         """
         refused: list[str | None] = []
-        for record, error in zip(self.attempts, self.errors, strict=False):
+        for endpoint_id, error in zip(self.failed_endpoints, self.errors, strict=True):
             walk = dispatch_walk(error)
             if walk is not None:
                 refused.extend(walk.refused)
             elif counts_as_request_refusal(error):
-                refused.append(record.get("endpoint_id"))
+                refused.append(endpoint_id)
         return refusals_reach_limit(model_id, refused)
 
     def __enter__(self) -> AttemptLedger:

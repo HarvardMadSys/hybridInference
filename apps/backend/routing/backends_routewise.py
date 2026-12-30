@@ -142,8 +142,8 @@ class RouteWiseCloudBackend(CloudBackend):
         diagnostic LP snapshots).
 
         If the refreshed cloud routes fail validation, the previous valid view
-        snapshot is restored and the error propagates so callers (such as Admin
-        route edits) can roll back instead of emptying a healthy cloud pool.
+        snapshot is restored and the error propagates, so a failed refresh never
+        empties a healthy cloud pool.
         """
         previous_cache = self._view.snapshot_cache()
         previous_allowed = self._allowed_endpoints_cache
