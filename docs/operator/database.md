@@ -106,7 +106,7 @@ background instead, so they don't block request logging.
 | Request history | `api_logs`, `api_stats_hourly`, `provider_hourly_*`, `request_volume_hourly`, `user_usage_daily*`, `daily_activity`, `admin_view_*` | One row per request (model, provider, tokens, latency, TTFT, status, cost), the hourly and daily rollups behind the dashboards, and cached results of the slowest admin views |
 | Public statistics | `public_stats_snapshots`, `api_log_retained_*` | The snapshots behind `GET /public-stats`, and totals kept for requests pruned from `api_logs`, without account ids |
 | Settings | `app_config`, `site_settings`, `config_*`, `routing_config_revisions` | Stored settings and documents, secrets included; runtime switches and the setup marker; the counters that spread changes to every process. See [Settings and first-run setup](#settings-and-first-run-setup) |
-| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, projects, API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (stored as token hashes), phone codes, authenticators and recovery codes, single sign-on identities, [organizations](organizations.md) with their SSO connections and members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and accounts applications created for their users, by the hash of each user's handle |
+| Accounts and sign-in | `users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, `browser_session*`, `login_events`, `email_verification_tokens`, `password_reset_tokens`, `identity_auth_codes`, `api_key_authorization_codes`, `application_accounts`, `application_account_links`, `phone_auth_*`, `user_two_factor`, `two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, `org_sso_connections`, `org_memberships` | Accounts, projects, API keys with budgets and model allowlists, sessions, sign-in history, email verification and password reset links (stored as token hashes), phone codes, authenticators and recovery codes, single sign-on identities, [organizations](organizations.md) with their SSO connections and members, the hashed one-time codes of [API key authorization](api-key-authorization.md), and the accounts applications created for their users or their users linked, by the hash of each user's handle |
 | User tags | `user_tags`, `user_tag_members` | Named groups of accounts and their members' limits |
 | Join codes | `join_codes`, `join_code_redemptions` | Codes, stored as hashes, that let a [class or workshop](join-codes.md) sign up without approval, and the accounts each made |
 | User portraits | `user_portraits`, `user_portrait_runs`, `user_portrait_summaries` | The model-written portrait of each account whose daily spend crossed the line, each day's latest sweep, and each account's latest summary of its past month; see [User portraits](user-portraits.md) |
@@ -307,8 +307,9 @@ anything but `127.0.0.1:...`, it listens beyond this host.
 ## Optional: pgAdmin
 
 pgAdmin is in the Compose file's `admin` profile. Pass the profile on every
-command, `make down` included, or set `COMPOSE_PROFILES=admin` in `.ops.env`;
-otherwise `make up` skips pgAdmin and `make down` leaves it running.
+command, or set `COMPOSE_PROFILES=admin` in `.ops.env`; otherwise `make up`
+skips pgAdmin. `make down` always stops it on a standard source checkout; with
+a distribution or pinned images, it needs the profile too.
 
 ```bash
 make up   COMPOSE_PROFILES=admin

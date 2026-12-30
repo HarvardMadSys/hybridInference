@@ -16,6 +16,7 @@ from serving.auth.browser_sessions import (
     login_response,
     prepare_sign_in,
 )
+from serving.auth.join_codes import check_join_code_submission
 from serving.auth.signup_policy import (
     allowlist_is_empty,
     is_public_signup_enabled,
@@ -263,6 +264,7 @@ async def phone_signup(
     """Create a verified phone identity while respecting registration approval policy."""
     _require_enabled(op_store)
     await _require_signup()
+    check_join_code_submission(body.join_code)
     client_ip = get_client_ip(request)
     allowed, reason = await check_and_record_signup(client_ip)
     if not allowed:

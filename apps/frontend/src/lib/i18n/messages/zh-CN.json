@@ -139,6 +139,10 @@
     "source": "Continue to",
     "text": "继续前往"
   },
+  "auth.authorize.creates_key": {
+    "source": "{client} will create an API key on this account and use its quota.",
+    "text": "{client} 会在此账户上创建一个 API key，并使用它的额度。"
+  },
   "auth.authorize.failed_title": {
     "source": "Sign-in failed",
     "text": "登录失败"
@@ -574,6 +578,46 @@
   "auth.login.title": {
     "source": "Log In",
     "text": "登录"
+  },
+  "auth.open_account.application_key": {
+    "source": "The application keeps an API key on this account until you revoke it.",
+    "text": "在你吊销之前，该应用会一直保留此账户上的一个 API key。"
+  },
+  "auth.open_account.dashboard": {
+    "source": "Go to the dashboard",
+    "text": "前往控制台"
+  },
+  "auth.open_account.done_body": {
+    "source": "We sent a link to {email}. Open it in this browser to sign in with that address from now on.",
+    "text": "我们已向 {email} 发送链接。请在此浏览器中打开它，之后即可用该邮箱登录。"
+  },
+  "auth.open_account.done_title": {
+    "source": "Confirm your email",
+    "text": "确认你的邮箱"
+  },
+  "auth.open_account.invalid_body": {
+    "source": "Go back to the application and open your account from there again.",
+    "text": "请回到应用，从那里重新打开你的账户。"
+  },
+  "auth.open_account.invalid_title": {
+    "source": "This link is invalid or has expired",
+    "text": "此链接无效或已过期"
+  },
+  "auth.open_account.login_name": {
+    "source": "Your password is set. Until an email is confirmed, sign in as {name}.",
+    "text": "密码已设置。在确认邮箱之前，请用 {name} 登录。"
+  },
+  "auth.open_account.submit": {
+    "source": "Open account",
+    "text": "启用账户"
+  },
+  "auth.open_account.subtitle": {
+    "source": "Choose how you will sign in to it.",
+    "text": "设置你的登录方式。"
+  },
+  "auth.open_account.title": {
+    "source": "Open your {app_name} account",
+    "text": "启用你的 {app_name} 账户"
   },
   "auth.phone.bind_hint": {
     "source": "Bind a mobile number to log in to this account with a verification code.",
@@ -2142,6 +2186,10 @@
   "batches.files.meta": {
     "source": "{size} · {lines} lines · uploaded {created} · kept until {expires}",
     "text": "{size} · {lines} 行 · 上传于 {created} · 保留到 {expires}"
+  },
+  "batches.files.newest_only": {
+    "source": "Only your newest {count} files are listed. Delete some of them to see older ones.",
+    "text": "仅列出最新的 {count} 个文件。删除其中一些后即可看到更早的文件。"
   },
   "batches.files.title": {
     "source": "Uploaded files",

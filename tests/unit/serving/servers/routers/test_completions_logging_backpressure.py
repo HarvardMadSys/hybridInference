@@ -14,6 +14,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncpg
 import pytest
 
 from serving.observability.alert_config import TrackedTaskFailureRateConfig
@@ -24,6 +25,7 @@ from serving.observability.log_handler import (
     uninstall_alert_log_handler,
 )
 from serving.servers import handoff
+from serving.servers.routers import completions_logging
 from serving.servers.routers.completions_logging import (
     _LOG_BATCH_MAX_SIZE,
     _LOG_QUEUE_MAXSIZE,
@@ -412,7 +414,7 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
     queue and shutdown drain as chat and embeddings. The quota cost increment
     stays outside this assertion.
     """
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as settlement_mod
 
     store = _store()
     cl = CompletionsLogger(log_store=store)
@@ -424,8 +426,8 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
         created.append(task)
         return task
 
-    monkeypatch.setattr(amod.asyncio, "create_task", _capture_create_task)
-    amod._schedule_log_store_task(
+    monkeypatch.setattr(asyncio, "create_task", _capture_create_task)
+    settlement_mod._schedule_log_store_task(
         request_id="amsg-1",
         model_id="claude",
         provider="anthropic",
@@ -609,6 +611,92 @@ async def test_batch_unavailable_error_fast_fails_without_per_row_replay(caplog)
         and getattr(record, "success", None) is False
     ]
     assert len(failed_events) == 4
+
+
+async def _wait_until_written(cl: CompletionsLogger) -> None:
+    """Pump the loop, without stopping the logger, until no row is waiting or being written."""
+    async with asyncio.timeout(5):
+        while not cl.pending()["finished"]:
+            await asyncio.sleep(0)
+
+
+def _retry_delays(monkeypatch, *delays: float, budget: float = 3600.0) -> None:
+    monkeypatch.setattr(completions_logging, "_LOG_BATCH_WINDOW_S", 0.0)
+    monkeypatch.setattr(completions_logging, "_LOG_RETRY_DELAYS_S", delays, raising=False)
+    monkeypatch.setattr(completions_logging, "_LOG_RETRY_BUDGET_S", budget, raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [1, 4], ids=["single", "batch"])
+async def test_a_write_the_database_was_briefly_unavailable_for_is_sent_again(monkeypatch, rows):
+    _retry_delays(monkeypatch, 0.0, 0.0)
+    write = AsyncMock(side_effect=[OSError("connection lost"), None])
+    store = _batch_store(**{"log_request" if rows == 1 else "log_requests": write})
+    cl = CompletionsLogger(log_store=store)
+    for i in range(rows):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await _wait_until_written(cl)
+
+    assert write.await_count == 2
+    assert write.await_args_list[0] == write.await_args_list[1]
+    assert store.log_request.await_count + store.log_requests.await_count == 2
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 0, "finished": True}
+    await cl.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [1, 4], ids=["single", "batch"])
+@pytest.mark.parametrize(
+    ("error", "budget", "attempts"),
+    [
+        (OSError("connection lost"), 3600.0, 3),
+        (OSError("connection lost"), -1.0, 1),
+        (asyncpg.InterfaceError("pool is closed"), 3600.0, 1),
+    ],
+    ids=["unavailable", "out-of-time", "closed-pool"],
+)
+async def test_a_write_that_keeps_failing_is_given_up_and_counted_once(
+    monkeypatch, rows, error, budget, attempts
+):
+    _retry_delays(monkeypatch, 0.0, 0.0, budget=budget)
+    write = AsyncMock(side_effect=error)
+    store = _batch_store(**{"log_request" if rows == 1 else "log_requests": write})
+    cl = CompletionsLogger(log_store=store)
+    for i in range(rows):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await _wait_until_written(cl)
+
+    assert write.await_count == attempts
+    assert store.log_request.await_count + store.log_requests.await_count == attempts
+    assert cl.pending()["failed"] == rows
+    await cl.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_a_back_off_and_the_rows_are_still_written(monkeypatch):
+    # An hour is far beyond the drain's own limit: a stop() that waited for the
+    # back-off would lose the rows.
+    _retry_delays(monkeypatch, 3600.0, budget=7200.0)
+    failed = asyncio.Event()
+
+    async def _write(_rows: list[dict[str, object]]) -> None:
+        if not failed.is_set():
+            failed.set()
+            raise OSError("connection lost")
+
+    store = _batch_store(log_requests=AsyncMock(side_effect=_write))
+    cl = CompletionsLogger(log_store=store)
+    for i in range(4):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await asyncio.wait_for(failed.wait(), 5)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert cl.pending()["writing"] == 4
+
+    await cl.stop(timeout=5)
+
+    assert store.log_requests.await_count == 2
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 0, "finished": True}
 
 
 @pytest.mark.asyncio

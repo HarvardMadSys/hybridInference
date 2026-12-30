@@ -363,11 +363,9 @@ MONITOR_CODES = {
 }
 
 
-@pytest.mark.parametrize("name,value", sorted(MONITOR_CODES.items()))
-def test_recognized_codes_are_kept(name, value):
-    event = EventIn.model_validate(
-        _event(kind="delivery_result", outcome="unknown", facts={name: value, "http_status": 500})
-    )
+def test_recognized_codes_are_kept():
+    facts = {**MONITOR_CODES, "http_status": 500}
+    event = EventIn.model_validate(_event(kind="delivery_result", outcome="unknown", facts=facts))
     record = to_record(
         event,
         source="status_monitor",
@@ -375,8 +373,8 @@ def test_recognized_codes_are_kept(name, value):
         deployment_id="dep",
         credential_id="w",
     )
-    assert record.facts == {name: value, "http_status": 500}
-    assert not [n for n in record.limitations if n.endswith(name)]
+    assert record.facts == facts
+    assert not [n for n in record.limitations if n.endswith(tuple(MONITOR_CODES))]
 
 
 def test_outcome_unknown_keeps_what_explains_it():

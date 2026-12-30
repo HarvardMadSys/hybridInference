@@ -38,6 +38,8 @@ interface AuthorizeRequest {
   redirectHost: string;
   codeChallenge: string;
   requestState: string | null;
+  /** The application asks to have an API key on the account. */
+  wantsKey: boolean;
 }
 
 /** Parse and vet the query, returning a request or the reason there is none. */
@@ -85,6 +87,7 @@ function parseRequest(
     redirectHost,
     codeChallenge,
     requestState: searchParams.get('state'),
+    wantsKey: searchParams.get('scope') === 'api_key',
   };
 }
 
@@ -181,6 +184,7 @@ function AuthorizeContent() {
         redirect_uri: request.redirectUri,
         code_challenge: request.codeChallenge,
         code_challenge_method: 'S256' as const,
+        ...(request.wantsKey ? { scope: 'api_key' as const } : {}),
       };
       const { code } =
         accountId === state.user?.id
@@ -258,6 +262,18 @@ function AuthorizeContent() {
                 t(
                   'auth.authorize.shares_email',
                   "{client} will receive this account's email address if it is verified.",
+                ),
+                { client: request.clientLabel },
+              )}
+            </p>
+          )}
+
+          {request.wantsKey && (
+            <p className="text-center text-sm text-gray-600">
+              {fill(
+                t(
+                  'auth.authorize.creates_key',
+                  '{client} will create an API key on this account and use its quota.',
                 ),
                 { client: request.clientLabel },
               )}

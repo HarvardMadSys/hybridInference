@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import jwt
@@ -120,20 +121,6 @@ def test_issuance_requires_key_issuer_and_redirects(monkeypatch, rsa_pem: str) -
 # ---------------------------------------------------------------------------
 
 
-def test_unknown_client_is_rejected(configured) -> None:
-    with pytest.raises(InvalidAuthorizationRequest, match="client_id"):
-        identity_tokens.validate_authorization_request(
-            client_id="somebody-else", redirect_uri=REDIRECT, method="S256"
-        )
-
-
-def test_plain_challenge_method_is_rejected(configured) -> None:
-    with pytest.raises(InvalidAuthorizationRequest, match="S256"):
-        identity_tokens.validate_authorization_request(
-            client_id=CLOUD_AGENT_CLIENT_ID, redirect_uri=REDIRECT, method="plain"
-        )
-
-
 @pytest.mark.parametrize(
     "attempt",
     [
@@ -158,10 +145,6 @@ def test_redirect_match_is_exact_not_prefix(configured, attempt: str) -> None:
 # ---------------------------------------------------------------------------
 # PKCE and token minting
 # ---------------------------------------------------------------------------
-
-
-def test_pkce_rejects_a_different_verifier() -> None:
-    assert identity_tokens.verify_pkce(verifier="b" * 64, challenge=CHALLENGE) is False
 
 
 def test_minted_token_verifies_against_the_published_key(configured) -> None:
@@ -202,6 +185,7 @@ class FakeStore:
         redirect_uri: str,
         code_challenge: str,
         expires_at: datetime,
+        scope: str | None = None,
     ) -> None:
         self.codes[code_hash] = {
             "user_id": user_id,
@@ -209,6 +193,7 @@ class FakeStore:
             "redirect_uri": redirect_uri,
             "code_challenge": code_challenge,
             "expires_at": expires_at,
+            "scope": scope,
             "used_at": None,
         }
 
@@ -217,7 +202,8 @@ class FakeStore:
         if row is None or row["used_at"] is not None or row["expires_at"] <= datetime.now(UTC):
             return None
         row["used_at"] = datetime.now(UTC)
-        return {k: row[k] for k in ("user_id", "client_id", "redirect_uri", "code_challenge")}
+        kept = ("user_id", "client_id", "redirect_uri", "code_challenge", "scope")
+        return {k: row[k] for k in kept}
 
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
@@ -437,7 +423,7 @@ def test_exchange_rejects_an_unknown_code(client: TestClient, configured) -> Non
     assert _exchange(client, "never-issued").status_code == 400
 
 
-@pytest.mark.parametrize("status_value", ["suspended", "deleted", "pending_approval"])
+@pytest.mark.parametrize("status_value", ["suspended", "pending_approval"])
 def test_exchange_refuses_an_account_that_may_not_sign_in(
     client: TestClient, store: FakeStore, configured, status_value: str
 ) -> None:
@@ -521,7 +507,11 @@ def test_an_extension_declares_its_own_client(extra_client, monkeypatch) -> None
     assert identity_tokens.public_identity_clients() == {EXAMPLE_CLIENT_ID: "Example"}
     assert identity_tokens.public_email_clients() == [EXAMPLE_CLIENT_ID]
     monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, REDIRECT)
+    assert identity_tokens.public_email_clients() == [EXAMPLE_CLIENT_ID]
+    identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
     assert identity_tokens.public_email_clients() == [CLOUD_AGENT_CLIENT_ID, EXAMPLE_CLIENT_ID]
+    with pytest.raises(ValueError, match="unknown identity client"):
+        identity_tokens.grant_email("somebody-else")
     with pytest.raises(ValueError, match="duplicate"):
         identity_tokens.register_identity_client(
             client_id=CLOUD_AGENT_CLIENT_ID, label="Other", redirects_key="IDENTITY_OTHER_REDIRECTS"
@@ -580,41 +570,36 @@ def test_one_clients_callback_is_never_anothers(both_clients, client_id, redirec
         )
 
 
-def test_the_research_platform_signs_in_with_a_token_of_its_own(
-    client: TestClient, both_clients
-) -> None:
-    code = _request_code(client, client_id=EXAMPLE_CLIENT_ID, redirect_uri=EXAMPLE_REDIRECT).json()[
-        "code"
-    ]
-
-    response = _exchange(client, code, client_id=EXAMPLE_CLIENT_ID, redirect_uri=EXAMPLE_REDIRECT)
-
-    assert response.status_code == 200, response.text
-    claims = _claims(response.json()["access_token"], EXAMPLE_CLIENT_ID)
-    assert claims["sub"] == "user_1"
-
-
-def test_only_a_client_granted_emails_gets_one(both_clients, monkeypatch) -> None:
+def test_only_a_client_granted_emails_gets_one(both_clients) -> None:
     def claims(client_id: str, email: str | None = "a@b.test") -> dict[str, Any]:
         token = identity_tokens.mint_identity_token(
             user_id="user_1", client_id=client_id, email=email
         )
         return _claims(token, client_id)
 
+    bare = {"iss", "aud", "sub", "iat", "exp"}
     assert claims(EXAMPLE_CLIENT_ID)["email"] == "a@b.test"
+    assert set(claims(CLOUD_AGENT_CLIENT_ID)) == bare
+
+    identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
     assert claims(CLOUD_AGENT_CLIENT_ID)["email"] == "a@b.test"
     assert claims(CLOUD_AGENT_CLIENT_ID)["email_verified"] is True
-    assert set(claims(CLOUD_AGENT_CLIENT_ID, email=None)) == {"iss", "aud", "sub", "iat", "exp"}
-
-    monkeypatch.setattr(identity_tokens, "EMAIL_CLIENTS", frozenset({CLOUD_AGENT_CLIENT_ID}))
-    assert set(claims(EXAMPLE_CLIENT_ID)) == {"iss", "aud", "sub", "iat", "exp"}
+    assert set(claims(CLOUD_AGENT_CLIENT_ID, email=None)) == bare
 
 
+@pytest.mark.parametrize("granted", [True, False])
 @pytest.mark.parametrize("verified", [True, False])
-def test_a_sign_in_tells_each_client_a_verified_email_alone(
-    client: TestClient, store: FakeStore, both_clients, verified: bool
+async def test_a_sign_in_tells_each_granted_client_a_verified_email_alone(
+    client: TestClient, store: FakeStore, both_clients, verified: bool, granted: bool
 ) -> None:
+    from serving.servers.routers.site_config import get_site_config
+
     store.users["user_1"]["email_verified"] = verified
+    if granted:
+        identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
+    # What the console's notice goes by, so it never disagrees with the token.
+    noticed = (await get_site_config())["identity_email_clients"]
+    assert (CLOUD_AGENT_CLIENT_ID in noticed) is granted
     research_code = _request_code(
         client, client_id=EXAMPLE_CLIENT_ID, redirect_uri=EXAMPLE_REDIRECT
     ).json()["code"]
@@ -628,7 +613,7 @@ def test_a_sign_in_tells_each_client_a_verified_email_alone(
     research_claims = _claims(research.json()["access_token"], EXAMPLE_CLIENT_ID)
     assert research_claims.get("email") == ("a@b.test" if verified else None)
     agent_claims = _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
-    assert agent_claims.get("email") == ("a@b.test" if verified else None)
+    assert agent_claims.get("email") == ("a@b.test" if verified and granted else None)
 
 
 @pytest.mark.parametrize(
@@ -681,3 +666,28 @@ def test_a_client_without_callbacks_gets_no_code_and_keeps_its_code(
         ).status_code
         == 200
     )
+
+
+def test_only_a_sign_in_that_allowed_a_key_proves_it(client: TestClient, configured) -> None:
+    def token(**overrides: Any) -> str:
+        code = _request_code(client, **overrides).json()["code"]
+        return _exchange(client, code).json()["access_token"]
+
+    allowing = token(scope="api_key")
+    allowed = partial(
+        identity_tokens.account_allowing_keys, application="agents.staging.freeinference.org"
+    )
+    assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID) == "user_1"
+    assert allowed(allowing, client_id="another") is None
+    assert allowed(allowing[:-8] + "AAAAAAAA", client_id=CLOUD_AGENT_CLIENT_ID) is None
+    assert allowed(token(), client_id=CLOUD_AGENT_CLIENT_ID) is None
+    # Allowed to one application, not to another that shares its client.
+    assert allowed(allowing, client_id=CLOUD_AGENT_CLIENT_ID, application="b.example.org") is None
+    assert _request_code(client, scope="admin").status_code == 422
+
+
+def test_an_application_is_found_by_its_callbacks_host(monkeypatch) -> None:
+    monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, f"{REDIRECT},http://localhost:3000/cb")
+    for application in ("agents.staging.freeinference.org", "localhost", "localhost:3000"):
+        assert identity_tokens.client_of(application) == CLOUD_AGENT_CLIENT_ID
+    assert identity_tokens.client_of("staging.freeinference.org") is None

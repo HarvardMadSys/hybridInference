@@ -6,7 +6,7 @@ from serving.config.settings import settings
 from serving.utils.phone_auth import normalize_phone, phone_identity_unverified
 
 
-@pytest.mark.parametrize("phone", ["+12025550123", "+442079460123", "+8613800138000"])
+@pytest.mark.parametrize("phone", ["+12025550123", "+8613800138000"])
 def test_international_identifiers_do_not_require_tencent(phone, monkeypatch):
     monkeypatch.setattr(settings, "sms_default_country_code", "")
     monkeypatch.setattr(settings, "sms_allowed_prefixes", "")

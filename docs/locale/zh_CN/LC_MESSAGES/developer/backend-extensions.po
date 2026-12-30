@@ -216,6 +216,16 @@ msgstr ""
 "和显示名称。服务端检查回调地址，并将授权码和令牌绑定到客户端。仅对有权获取账户已验证邮箱的应用传入 `include_email=True`。"
 "控制台会根据 `/site-config` 的 `identity_email_clients`，在用户继续之前告知这一点。"
 
+#: ../developer/backend-extensions.md:97
+msgid ""
+"The built-in `cloud-agent` client gets no email by default. If the Cloud "
+"Agent's administrators approve each account and need to see whose it is, "
+"call `serving.utils.identity_tokens.grant_email(\"cloud-agent\")` once at "
+"startup."
+msgstr ""
+"内置的 `cloud-agent` 客户端默认不会获得邮箱。如果 Cloud Agent 的管理员需要逐个审批账户并查看账户归属，"
+"请在启动时调用一次 `serving.utils.identity_tokens.grant_email(\"cloud-agent\")`。"
+
 #: ../developer/backend-extensions.md:83
 msgid ""
 "To name an external proposer in the admin experiment list, call "

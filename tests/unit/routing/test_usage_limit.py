@@ -9,13 +9,6 @@ from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 NOW = datetime(2026, 7, 30, 20, 0, 0, tzinfo=UTC)
 
 
-def test_hyphenated_usage_limit_marker_is_detected():
-    # Separator variants of the usage-limit marker are still classified.
-    limit = detect_usage_limit("weekly usage-limit reached", now=NOW)
-    assert limit is not None
-    assert limit.window == "weekly"
-
-
 def test_reset_phrase_without_rate_limit_is_a_usage_limit():
     # A bare reset phrase with no "rate limit" qualifier is treated as a usage
     # limit (default window, since no named period is present).
@@ -98,6 +91,7 @@ def test_suppression_capped_to_max_window():
         ("5-hr usage limit reached", "5 hour", timedelta(hours=5)),
         ("daily usage limit reached; upgrade for $20/month", "daily", timedelta(days=1)),
         ("usage limit reached on the $20/month plan, resets weekly", "weekly", timedelta(weeks=1)),
+        ("weekly usage-limit reached", "weekly", timedelta(weeks=1)),
     ],
 )
 def test_window_spellings(detail, window, length):

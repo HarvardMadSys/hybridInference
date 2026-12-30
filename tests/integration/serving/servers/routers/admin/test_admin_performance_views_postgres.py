@@ -318,8 +318,12 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
     assert await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
         await conn.execute("ANALYZE api_logs")
+        # Pages with rows, not relpages: COPY extends the table in bulk and can
+        # leave empty pages behind, which are not marked all-visible.
         visible, pages = await conn.fetchrow(
-            "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
+            "SELECT relallvisible, "
+            "(SELECT count(DISTINCT (ctid::text::point)[0]) FROM api_logs) "
+            "FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
         assert visible == pages > 0
     clauses, params = metrics._build_recent_requests_filters(
@@ -597,6 +601,26 @@ async def test_a_result_held_in_memory_is_not_served_after_a_delete(db):
 
     after = await metrics.admin_get_ttft_scatter(pool=db)
     assert {p.prompt_tokens for m in after.models for p in m.points} == {17}
+
+
+@pytest.mark.asyncio
+async def test_a_series_lists_each_request_newest_first(db):
+    requests = [(1, 11, 101, None), (3, 13, 103, 0), (2, 12, 102, 5)]
+    async with db.acquire() as conn:
+        for minutes, prompt, ttft, cache_read in requests:
+            ago = timedelta(minutes=minutes)
+            await _log(conn, ago=ago, prompt=prompt, ttft=ttft, cache_read=cache_read)
+        times = await conn.fetch("SELECT timestamp FROM api_logs ORDER BY timestamp DESC")
+
+    (series,) = (await metrics._load_ttft_scatter(db)).models
+
+    assert (series.model_id, series.provider) == ("m", "p")
+    assert [(p.prompt_tokens, p.ttft_ms, p.cache_hit) for p in series.points] == [
+        (11, 101, None),
+        (12, 102, True),
+        (13, 103, False),
+    ]
+    assert [p.timestamp for p in series.points] == [row["timestamp"] for row in times]
 
 
 @pytest.mark.asyncio

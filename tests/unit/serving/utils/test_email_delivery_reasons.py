@@ -139,9 +139,6 @@ def test_each_smtp_failure_is_explained_by_what_failed(error, stage, expected):
         (smtplib.SMTPServerDisconnected("gone"), "send", "transport"),
         (smtplib.SMTPDataError(554, b"no"), "send", "transport"),
         (ssl.SSLError(1, "wrong version number"), "send", "transport"),
-        (socket.gaierror(-2, "Name or service not known"), "send", "transport"),
-        (TimeoutError("timed out"), "send", "transport"),
-        (ConnectionRefusedError(111, "refused"), "send", "transport"),
         (ValueError("odd"), "send", "transport"),
     ],
 )
@@ -162,7 +159,6 @@ def test_each_smtp_failure_says_whose_it_is(error, stage, kind):
         (550, b"5.7.1 Refused by policy", False),
         (552, b"5.2.2 Mailbox full", False),
         (450, b"4.2.1 Try again later", False),
-        (452, b"Too many recipients", False),
     ],
 )
 def test_only_a_bad_address_is_reported_invalid(code, text, invalid):

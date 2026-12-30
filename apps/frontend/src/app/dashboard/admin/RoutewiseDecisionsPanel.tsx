@@ -248,7 +248,13 @@ export function RoutewiseDecisionsPanel({
   embedded = false,
 }: RoutewiseDecisionsPanelProps) {
   const [range, setRange] = useState<RoutewiseDecisionsRange>('24h');
-  const [decisions, setDecisions] = useState<RoutewiseDecisionsResponse | null>(null);
+  // With the selection it was read for: another model or range starts from nothing.
+  const [loaded, setLoaded] = useState<{
+    modelId: string;
+    range: RoutewiseDecisionsRange;
+    decisions: RoutewiseDecisionsResponse;
+  } | null>(null);
+  const decisions = loaded?.modelId === modelId && loaded.range === range ? loaded.decisions : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
@@ -259,9 +265,9 @@ export function RoutewiseDecisionsPanel({
     setLoading(true);
     setError(null);
     try {
-      const decisionsResp = await getRoutewiseDecisions(modelId, range);
+      const response = await getRoutewiseDecisions(modelId, range);
       if (loadSeqRef.current !== seq) return;
-      setDecisions(decisionsResp);
+      setLoaded({ modelId, range, decisions: response });
     } catch (e) {
       if (loadSeqRef.current !== seq) return;
       setError(getErrorMessage(e));
@@ -350,6 +356,8 @@ export function RoutewiseDecisionsPanel({
   // Backup win rate is undefined when nothing hedged, so show a dash there.
   const backupWinText = hedge && hedge.hedged > 0 ? fmtRatePct(hedge.backup_win_rate) : '—';
   const hasHedgeChart = serverBucketCount > 0;
+  const emptyText = (none: string) =>
+    decisions ? none : error ? 'Could not be loaded.' : 'Loading...';
 
   return (
     <section
@@ -431,7 +439,7 @@ export function RoutewiseDecisionsPanel({
         <h3 className="text-[13px] font-semibold text-gray-900">Selection distribution</h3>
         {!hasDistribution ? (
           <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
-            No RouteWise decisions in this window.
+            {emptyText('No RouteWise decisions in this window.')}
           </div>
         ) : (
           <>
@@ -489,7 +497,7 @@ export function RoutewiseDecisionsPanel({
         </div>
         {!hasHedgeChart ? (
           <div className="mt-2 rounded-lg border border-dashed border-gray-200 py-8 text-center text-[12px] text-gray-500">
-            No hedging activity in this window.
+            {emptyText('No hedging activity in this window.')}
           </div>
         ) : (
           <div className="mt-2 h-[210px] w-full">

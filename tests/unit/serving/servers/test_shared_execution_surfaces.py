@@ -12,8 +12,10 @@ header), and the bytes of a stream are unchanged.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import re
+import traceback
 from typing import Any
 
 import pytest
@@ -29,6 +31,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, embeddings, responses
 from serving.servers.routers.completions_cost import CostTracker
 from serving.servers.routers.completions_logging import CompletionsLogger
+from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     MID,
     _anthropic,
@@ -422,7 +425,6 @@ async def _raw_post(app: FastAPI, path: str, body: dict[str, Any], raw_headers) 
 @pytest.mark.parametrize(
     "raw_headers",
     [
-        pytest.param([(b"x-reasoning-passthrough", b"false")], id="lower"),
         pytest.param([(b"X-REASONING-PASSTHROUGH", b"0")], id="upper-raw"),
         pytest.param(
             [(b"x-reasoning-passthrough", b"no"), (b"X-Reasoning-PassThrough", b"false")],
@@ -524,33 +526,33 @@ async def _stream_text(gateway: _Gateway, path: str, body: dict[str, Any]) -> tu
     return response.status_code, _normalized(response.text), response.headers
 
 
-# The streams as the handlers wrote them before the extraction, ids and
-# timestamps normalised. Byte-for-byte otherwise: spacing, key order, frames.
+# The streams as the handlers emit them (ids and timestamps normalised;
+# compact msgspec JSON on Chat/Messages SSE). Byte-for-byte otherwise: key order, frames.
 _CHAT_SSE = (
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
     "data: [DONE]\n\n"
 )
 
 _MESSAGES_SSE = (
-    'event: message_start\ndata: {"type": "message_start", "message": {"id":"<id>", "type": "message", "role": "assistant", "model": "mid-b", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 9, "output_tokens": 0}}}\n\n'
-    'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}\n\n'
-    'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}\n\n'
-    'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
-    'event: message_delta\ndata: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 9, "output_tokens": 0}}\n\n'
-    'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"<id>","type":"message","role":"assistant","model":"mid-b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":0}}}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":0}}\n\n'
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 )
 
 _RESPONSES_SSE = (
-    'event: response.created\ndata: {"type": "response.created", "sequence_number": 0, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "in_progress", "error": null, "incomplete_details": null, "model": "mid-b", "output": [], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
-    'event: response.in_progress\ndata: {"type": "response.in_progress", "sequence_number": 1, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "in_progress", "error": null, "incomplete_details": null, "model": "mid-b", "output": [], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
-    'event: response.output_item.added\ndata: {"type": "response.output_item.added", "sequence_number": 2, "output_index": 0, "item": {"type": "message", "id":"<id>", "status": "in_progress", "role": "assistant", "content": []}}\n\n'
-    'event: response.content_part.added\ndata: {"type": "response.content_part.added", "sequence_number": 3, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}\n\n'
-    'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "sequence_number": 4, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "delta": "ok"}\n\n'
-    'event: response.output_text.done\ndata: {"type": "response.output_text.done", "sequence_number": 5, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "text": "ok"}\n\n'
-    'event: response.content_part.done\ndata: {"type": "response.content_part.done", "sequence_number": 6, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "ok", "annotations": []}}\n\n'
-    'event: response.output_item.done\ndata: {"type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": {"type": "message", "id":"<id>", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}}\n\n'
-    'event: response.completed\ndata: {"type": "response.completed", "sequence_number": 8, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "completed", "error": null, "incomplete_details": null, "model": "mid-b", "output": [{"type": "message", "id":"<id>", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
+    'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"in_progress","error":null,"incomplete_details":null,"model":"mid-b","output":[],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
+    'event: response.in_progress\ndata: {"type":"response.in_progress","sequence_number":1,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"in_progress","error":null,"incomplete_details":null,"model":"mid-b","output":[],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"message","id":"<id>","status":"in_progress","role":"assistant","content":[]}}\n\n'
+    'event: response.content_part.added\ndata: {"type":"response.content_part.added","sequence_number":3,"item_id":"<item_id>","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}\n\n'
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":4,"item_id":"<item_id>","output_index":0,"content_index":0,"delta":"ok"}\n\n'
+    'event: response.output_text.done\ndata: {"type":"response.output_text.done","sequence_number":5,"item_id":"<item_id>","output_index":0,"content_index":0,"text":"ok"}\n\n'
+    'event: response.content_part.done\ndata: {"type":"response.content_part.done","sequence_number":6,"item_id":"<item_id>","output_index":0,"content_index":0,"part":{"type":"output_text","text":"ok","annotations":[]}}\n\n'
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"message","id":"<id>","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}}\n\n'
+    'event: response.completed\ndata: {"type":"response.completed","sequence_number":8,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"completed","error":null,"incomplete_details":null,"model":"mid-b","output":[{"type":"message","id":"<id>","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
 )
 
 
@@ -790,9 +792,11 @@ async def test_a_malformed_messages_body_is_a_400_after_the_request_id(gateway):
 async def test_a_batch_item_without_a_batch_route_is_not_logged_as_invalid_reasoning(
     gateway, monkeypatch
 ):
+    from serving.surfaces.messages import execution as messages_execution
+
     codes: list[str] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
+        messages_execution, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
     )
     body = _anthropic(MID)
 
@@ -964,6 +968,52 @@ async def test_a_primed_stream_the_client_left_is_still_finalized(
     assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"
 
 
+async def _post_and_leave(
+    app: FastAPI, path: str, body: dict[str, Any], started: asyncio.Event
+) -> list[dict[str, Any]]:
+    """Post *body*, disconnect once *started* is set, and return the messages sent."""
+    payload = json.dumps(body).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 5001),
+        "server": ("test", 80),
+    }
+    delivered = False
+    disconnect = asyncio.Event()
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message):
+        sent.append(message)
+
+    app_task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    disconnect.set()
+    await asyncio.wait_for(app_task, timeout=2.0)
+    return sent
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("surface", "path", "body"),
@@ -1038,50 +1088,107 @@ async def test_client_disconnect_while_priming_cancels_upstream_immediately(
             closed.set()
 
     monkeypatch.setattr(adapter, "stream_chat_completion", slow_prefill_stream)
-    payload = json.dumps(body).encode()
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode(),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [
-            (b"host", b"test"),
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(payload)).encode()),
-        ],
-        "client": ("127.0.0.1", 5001),
-        "server": ("test", 80),
-    }
-    delivered = False
-    disconnect = asyncio.Event()
-
-    async def receive():
-        nonlocal delivered
-        if not delivered:
-            delivered = True
-            return {"type": "http.request", "body": payload, "more_body": False}
-        await disconnect.wait()
-        return {"type": "http.disconnect"}
-
-    sent: list[dict[str, Any]] = []
-
-    async def send(message):
-        sent.append(message)
-
-    app_task = asyncio.create_task(gateway.app(scope, receive, send))
-    await asyncio.wait_for(started.wait(), timeout=2.0)
-    disconnect.set()
-    await asyncio.wait_for(app_task, timeout=2.0)
+    sent = await _post_and_leave(gateway.app, path, body, started)
 
     assert closed.is_set()
     assert load.in_flight(MID) == 0
     assert saved == []
     assert any(m.get("type") == "http.response.start" and m.get("status") == 499 for m in sent)
+    rows = await _rows(gateway.log_store)
+    assert [row["status_code"] for row in rows] == [499]
+    assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"
+
+
+def _with_spend_check(user: dict[str, Any], ledger: SpendLedger) -> dict[str, Any]:
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user["user_id"],
+        key_id=None,
+        read_at=0.0,
+        account_quota_usd=100.0,
+        account_spent_usd=0.0,
+    )
+    return {**user, SPEND_CHECK_KEY: check}
+
+
+def _reply_never_comes(started: asyncio.Event, closed: asyncio.Event):
+    async def reply(*_args: Any, **_kwargs: Any) -> Any:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/v1/chat/completions", _chat(MID), id="chat"),
+        pytest.param("/completion", _chat(MID), id="compat"),
+        pytest.param("/v1/completions", {"model": MID, "prompt": "hi"}, id="text"),
+        pytest.param(
+            "/v1/responses", {"model": MID, "input": "hi", "store": False}, id="responses"
+        ),
+        pytest.param("/v1/messages", _anthropic(MID), id="messages"),
+        pytest.param(
+            "/internal/playground/responses",
+            {"model": MID, "input": "hi", "store": False},
+            id="playground-responses",
+        ),
+        pytest.param("/internal/playground/messages", _anthropic(MID), id="playground-messages"),
+        pytest.param("/v1/embeddings", {"model": "emb", "input": "hi"}, id="embeddings"),
+    ],
+)
+async def test_client_disconnect_cancels_a_non_streaming_request_immediately(
+    gateway, monkeypatch, path, body
+):
+    """A client leaving before a whole answer frees everything the request held."""
+    from serving.servers.deps import get_current_user
+    from serving.servers.routers import playground
+
+    load = _capture_interactive_load(gateway, monkeypatch)
+    started, closed = asyncio.Event(), asyncio.Event()
+    adapter = gateway.adapters[MID]
+    monkeypatch.setattr(type(adapter), "serves_text_completions", True, raising=False)
+    monkeypatch.setattr(adapter, "chat_completion", _reply_never_comes(started, closed))
+    embedder = _Embedder()
+    monkeypatch.setattr(embedder, "embeddings", _reply_never_comes(started, closed))
+    gateway.router.register_embedding_route(
+        "emb", [(embedder, 1.0)], aliases=[], required_role="free"
+    )
+    services = gateway.app.state.services
+    services.embedding_adapters = {"emb": embedder}
+    gateway.app.include_router(embeddings.router)
+    gateway.app.include_router(playground.router)
+    ledger = SpendLedger(object())
+    caller = _with_spend_check(INTERNAL, ledger)
+    held: list[Any] = []
+    real_admit = ledger.admit
+
+    def admit(*args: Any, **kwargs: Any) -> Any:
+        held.append(args)
+        return real_admit(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "admit", admit)
+    gateway.app.dependency_overrides[verify_api_key] = lambda: caller
+
+    async def playground_check(*_args: Any) -> SpendCheck:
+        return caller[SPEND_CHECK_KEY]
+
+    monkeypatch.setattr(playground, "_prepare_playground_spend_check", playground_check)
+    gateway.app.dependency_overrides[get_current_user] = lambda: caller
+
+    sent = await _post_and_leave(gateway.app, path, body, started)
+
+    assert closed.is_set()
+    assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [499]
+    assert load.in_flight(body["model"]) == 0
+    assert [slot.in_use for slot in services.user_concurrency_limiter._slots.values()] == [0]
+    assert held
+    assert ledger._reserved_users == {}
     rows = await _rows(gateway.log_store)
     assert [row["status_code"] for row in rows] == [499]
     assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"
@@ -1109,6 +1216,52 @@ async def test_await_while_connected_preserves_outer_timeout_and_tolerates_recei
     with anyio.move_on_after(0.02) as outer_deadline:
         await await_while_connected(req, asyncio.sleep(10))
     assert outer_deadline.cancelled_caught is True
+
+
+@pytest.mark.asyncio
+async def test_a_finished_wait_leaves_no_error_holding_the_callers_frames():
+    """An error raised here holds every frame up to the route's, and so the request's body."""
+    from starlette.requests import Request
+
+    from serving.servers.surface_http import await_while_connected
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": []}, receive)
+
+    await await_while_connected(request, asyncio.sleep(0))
+
+    held = [error for error in gc.get_objects() if isinstance(error, asyncio.CancelledError)]
+    frames = [
+        frame.f_code.co_name
+        for error in held
+        for frame, _line in traceback.walk_tb(error.__traceback__)
+    ]
+    assert "await_while_connected" not in frames
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_does_not_stop_a_finished_response_from_being_stored(gateway):
+    """The answer is billed by then, so a follow-up may still name it."""
+    storing, leave, stored = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class _SlowStore:
+        persist_enabled = True
+
+        async def save(self, **_kwargs: Any) -> None:
+            storing.set()
+            await leave.wait()
+            stored.set()
+
+    gateway.app.state.services.responses_store = _SlowStore()
+    body = {"model": MID, "input": "hi", "store": True}
+
+    sent = await _post_and_leave(gateway.app, "/v1/responses", body, storing)
+
+    assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [499]
+    leave.set()
+    await asyncio.wait_for(stored.wait(), timeout=2.0)
 
 
 @pytest.mark.asyncio

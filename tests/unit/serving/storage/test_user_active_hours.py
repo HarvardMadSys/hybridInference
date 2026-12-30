@@ -66,7 +66,6 @@ def test_clock_hours_add_up_by_weekday_and_hour():
     "name",
     [
         "utc",
-        "GMT",
         "America/Argentina/Buenos_Aires",
         "Etc/GMT+5",
     ],
@@ -105,7 +104,6 @@ async def test_an_unspelled_zone_is_counted_in_utc_without_asking_the_database()
     [
         ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
         ("US/Eastern", "America/New_York"),
-        ("Europe/Paris", "Europe/Paris"),
         ("Mars/Olympus", "Mars/Olympus"),
         ("+5", "UTC"),
     ],

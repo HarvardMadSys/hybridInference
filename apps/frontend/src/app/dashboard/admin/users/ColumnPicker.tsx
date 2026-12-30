@@ -5,7 +5,7 @@ import { createPortal } from 'react-dom';
 import { useReports } from '@/report-ui/useReports';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { popoverContainer, useAnchoredPopover } from '@/components/ui/anchoredPopover';
-import { COLUMN_GROUPS, type ColumnId } from './lib/columns';
+import { COLUMN_GROUPS, columnGroupLabel, type ColumnId } from './lib/columns';
 
 interface ColumnPickerProps {
   hidden: ColumnId[];
@@ -89,12 +89,9 @@ export function ColumnPicker({ hidden, onChange }: ColumnPickerProps) {
             className="z-50 overflow-y-auto rounded-lg border border-gray-200 bg-white p-2 shadow-lg"
           >
             {COLUMN_GROUPS.map((group) => (
-              <div
-                key={group.label === 'Spend (USD)' ? `Spend (${money.currency})` : group.label}
-                className="py-1"
-              >
+              <div key={group.label} className="py-1">
                 <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-gray-500">
-                  {group.label === 'Spend (USD)' ? `Spend (${money.currency})` : group.label}
+                  {columnGroupLabel(group, money.currency)}
                 </div>
                 {group.columns
                   .filter((col) => col.id !== 'automation' || automation)

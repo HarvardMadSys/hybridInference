@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
@@ -199,6 +200,9 @@ class PhoneSignupRequest(PhoneVerifyRequest):
     use_case: str | None = Field(default=None, max_length=2000)
     accepted_tos: bool
     research_consent: bool = False
+    # Phone sign-up never redeems codes. Keep this otherwise ignored input only
+    # to refuse it where codes are disabled, without advertising it to clients.
+    join_code: SkipJsonSchema[str | None] = Field(default=None, exclude=True, repr=False)
 
 
 class PhoneSignupResponse(BaseModel):
@@ -969,6 +973,20 @@ class ForgotPasswordRequest(BaseModel):
     """Forgot password request."""
 
     email: EmailStr
+
+
+class OpenAccountRequest(BaseModel):
+    """What the user of an account an application made for them gives it first."""
+
+    token: str
+    password: str
+    accepted_tos: bool = False
+
+
+class OpenAccountResponse(BaseModel):
+    """The name the account signs in with until its email is confirmed."""
+
+    login_name: str
 
 
 class ResetPasswordRequest(BaseModel):

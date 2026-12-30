@@ -7,12 +7,12 @@ import threading
 
 import pytest
 
+from serving.protocols.anthropic import token_count as anthropic_token_count
 from serving.servers.concurrency import (
     COUNT_TOKENS_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
     static_limits_provider,
 )
-from serving.servers.routers import anthropic_messages
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
@@ -53,7 +53,7 @@ async def test_count_tokens_takes_a_per_user_slot_of_its_own(
         release.wait(timeout=5)
         return 1
 
-    monkeypatch.setattr(anthropic_messages, "_count_request_tokens", held)
+    monkeypatch.setattr(anthropic_token_count, "_count_request_tokens", held)
 
     async def count():
         return await anthropic_test_client.post(
@@ -87,19 +87,19 @@ async def test_a_huge_prompt_is_counted_within_the_tokenizer_budget(
     anthropic_test_client, monkeypatch
 ):
     seen: dict[str, int] = {}
-    count = anthropic_messages.estimate_prompt_tokens_bounded
+    count = anthropic_token_count.estimate_prompt_tokens_bounded
 
     def spy(messages, *, max_chars, extra_texts=()):
         seen["max_chars"] = max_chars
         return count(messages, max_chars=max_chars, extra_texts=extra_texts)
 
-    monkeypatch.setattr(anthropic_messages, "estimate_prompt_tokens_bounded", spy)
+    monkeypatch.setattr(anthropic_token_count, "estimate_prompt_tokens_bounded", spy)
     response = await anthropic_test_client.post(
         "/v1/messages/count_tokens", json=_body("word " * 600_000), headers=AUTH
     )
 
     assert response.status_code == 200
-    assert seen["max_chars"] == anthropic_messages.COUNT_TOKENS_MAX_CHARS
+    assert seen["max_chars"] == anthropic_token_count.COUNT_TOKENS_MAX_CHARS
     # Three million characters, sampled: still close to their ~600k tokens.
     assert 550_000 < response.json()["input_tokens"] < 650_000
 
@@ -155,8 +155,8 @@ def test_count_tokens_counts_what_an_earlier_turn_sent_back(block, text):
         ]
         return body
 
-    without = anthropic_messages._count_request_tokens(conversation())
-    added = anthropic_messages._count_request_tokens(conversation(block)) - without
+    without = anthropic_token_count._count_request_tokens(conversation())
+    added = anthropic_token_count._count_request_tokens(conversation(block)) - without
 
     # Its text once, and a few tokens for the call around it.
     assert 0 <= added - estimate_text_tokens(text) <= 10
@@ -166,10 +166,10 @@ def test_count_tokens_counts_tool_definitions_as_written():
     """Escaped to ASCII, a Chinese description would count several times its tokens."""
     description = "查询一个城市的天气预报。" * 20
     body = _body()
-    without = anthropic_messages._count_request_tokens(_body())
+    without = anthropic_token_count._count_request_tokens(_body())
     body["tools"][0]["description"] += description
 
-    added = anthropic_messages._count_request_tokens(body) - without
+    added = anthropic_token_count._count_request_tokens(body) - without
 
     assert added == pytest.approx(estimate_text_tokens(description), abs=2)
 
@@ -189,7 +189,7 @@ def test_count_tokens_counts_a_document_sent_as_text():
     as_text = _body()
     as_text["messages"] = [{"role": "user", "content": f"{text}\n\nSum it up."}]
 
-    counted = anthropic_messages._count_request_tokens(with_document)
+    counted = anthropic_token_count._count_request_tokens(with_document)
 
-    assert counted == anthropic_messages._count_request_tokens(as_text)
+    assert counted == anthropic_token_count._count_request_tokens(as_text)
     assert counted >= 200

@@ -7,7 +7,7 @@ const API_BASE = config.apiBase;
 // Provider Quotas
 // ========================================
 
-export interface ProviderQuotaUsage {
+interface ProviderQuotaUsage {
   display_label?: string | null;
   display_unit?: string | null;
   label: string;
@@ -112,7 +112,7 @@ export async function setProviderDisabled(
 // Provider API Keys (admin-managed runtime credentials)
 // ========================================
 
-export type ProviderDefinitionSource = 'built_in' | 'custom';
+type ProviderDefinitionSource = 'built_in' | 'custom';
 type ProviderDefinitionAdapterKind = 'openai_compat';
 
 export interface ProviderDefinitionItem {
@@ -297,7 +297,7 @@ export async function deleteProviderDefinition(
   return jsonOrThrow<DeleteProviderDefinitionResponse>(resp);
 }
 
-export type ProviderKeySource = 'env' | 'db';
+type ProviderKeySource = 'env' | 'db';
 
 /** Lowest user role allowed to spend a provider key. 'free' = shared by all tiers. */
 export type ProviderKeyMinRole = 'free' | 'pro' | 'internal' | 'admin';

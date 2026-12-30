@@ -50,16 +50,15 @@ def _reasoning(message: dict[str, Any]) -> Any:
     return message.get("reasoning_content", message.get("reasoning"))
 
 
-def test_request_thinking_before_a_tool_call_reaches_the_upstream():
-    """The tool loop: the follow-up request carries the turn that called the tool."""
-    messages = _translate(
+def test_thinking_and_a_tool_call_survive_a_turn_without_answer_text():
+    _, assistant, result = _translate(
         {"type": "thinking", "thinking": THOUGHT, "signature": ""}, TOOL_USE, then=[TOOL_RESULT]
     )
 
-    assistant = messages[1]
-    assert assistant["role"] == "assistant"
-    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert assistant["role"] == "assistant" and not assistant["content"]
     assert _reasoning(assistant) == THOUGHT
+    assert result["role"] == "tool"
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == TOOL_USE["id"]
 
 
 def test_request_thinking_before_text_reaches_the_upstream():

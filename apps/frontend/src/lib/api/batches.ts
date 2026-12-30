@@ -1,5 +1,6 @@
 import { fetchWithAuth, jsonOrThrow, uploadWithAuth, type UploadProgress } from './client';
 import { config } from '@/config/env';
+import { saveFile } from '@/lib/utils/saveFile';
 
 const API_BASE = config.apiBase;
 
@@ -263,16 +264,7 @@ async function saveDownload(path: string, filename: string): Promise<void> {
     await jsonOrThrow<never>(resp);
     return;
   }
-  const blob = await resp.blob();
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  saveFile(filename, await resp.blob());
 }
 
 /** Download a finished batch's results as a JSONL file the browser saves. */
@@ -367,8 +359,12 @@ export interface BatchSourceFileList {
   files_max_total_bytes: number;
 }
 
-export async function listSourceFiles(): Promise<BatchSourceFileList> {
-  const resp = await fetchWithAuth(API_BASE, '/user/batch-files');
+/** How many source files one listing can hold; the gateway refuses a larger `limit`. */
+export const MAX_LISTED_SOURCE_FILES = 1000;
+
+/** The user's newest `limit` source files. */
+export async function listSourceFiles(limit: number): Promise<BatchSourceFileList> {
+  const resp = await fetchWithAuth(API_BASE, `/user/batch-files?limit=${limit}`);
   return jsonOrThrow<BatchSourceFileList>(resp);
 }
 

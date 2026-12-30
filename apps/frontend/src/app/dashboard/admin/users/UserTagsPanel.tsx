@@ -116,6 +116,22 @@ export function draftError(
 
 const amountOrNull = (raw: string) => (raw.trim() === '' ? null : Number(raw));
 
+function draftEdits(draft: TagDraft, saved: TagDraft | null): Partial<TagDraft> {
+  if (!saved) return draft;
+  // Both controls edit allowed_models. Keep them together across refetches,
+  // and release both when the limit is restored (hidden choices don't count).
+  const sameModels =
+    draft.restrictModels === saved.restrictModels &&
+    (!draft.restrictModels ||
+      JSON.stringify(draft.allowedModels) === JSON.stringify(saved.allowedModels));
+  const edits: Partial<TagDraft> = { ...draft };
+  for (const key of Object.keys(edits) as (keyof TagDraft)[]) {
+    const modelField = key === 'restrictModels' || key === 'allowedModels';
+    if (modelField ? sameModels : draft[key] === saved[key]) delete edits[key];
+  }
+  return edits;
+}
+
 /**
  * The write a draft makes: every field when creating, only the changed ones when
  * editing. `bothQuotas` sends the two amounts together once either changed.
@@ -127,8 +143,8 @@ export function draftWrite(
   bothQuotas = false,
 ): UserTagWrite {
   const write: UserTagWrite = {};
-  const changed = (key: keyof TagDraft) =>
-    saved === null || JSON.stringify(draft[key]) !== JSON.stringify(saved[key]);
+  const edits = draftEdits(draft, saved);
+  const changed = (key: keyof TagDraft) => key in edits;
   if (changed('description')) write.description = draft.description.trim();
   const both = bothQuotas && (changed('quotaDaily') || changed('quotaMonthly'));
   if (both || changed('quotaDaily')) write.quota_daily_cost = amountOrNull(draft.quotaDaily);
@@ -137,7 +153,7 @@ export function draftWrite(
     write.currency = currency;
   }
   if (changed('maxConcurrent')) write.max_concurrent_requests = amountOrNull(draft.maxConcurrent);
-  if (changed('restrictModels') || changed('allowedModels')) {
+  if (changed('allowedModels')) {
     write.allowed_models = draft.restrictModels ? [...draft.allowedModels].sort() : null;
   }
   if (changed('autoEnabled')) write.auto_enabled = draft.autoEnabled;
@@ -184,8 +200,11 @@ function TagEditor({
   const money = useMoney();
   const toast = useAccountToast();
   const queryClient = useQueryClient();
-  const saved = tag ? draftOf(tag) : null;
-  const [draft, setDraft] = useState<TagDraft>(() => draftOf(tag));
+  const base = draftOf(tag);
+  const saved = tag ? base : null;
+  // Only the fields the administrator has changed; the others follow the saved tag.
+  const [edits, setEdits] = useState<Partial<TagDraft>>({});
+  const draft: TagDraft = { ...base, ...edits };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<UserTagPreview | null>(null);
@@ -206,7 +225,7 @@ function TagEditor({
 
   const change = (patch: Partial<TagDraft>) => {
     setError(null);
-    setDraft((prev) => ({ ...prev, ...patch }));
+    setEdits((prev) => draftEdits({ ...base, ...prev, ...patch }, saved));
     if ('windowHours' in patch || 'minActiveHours' in patch) setPreview(null);
   };
 
@@ -302,13 +321,13 @@ function TagEditor({
           Each limit is a ceiling: a member is held to the stricter of its own limit and the
           tag&apos;s. Leave a field empty to set none.
         </p>
+        {/* Text, not number fields: those read a typo as empty, which is no limit. */}
         <div className="mt-2 flex flex-wrap items-end gap-3">
           <label className="block">
             <span className={FORM_LABEL}>Daily quota ({money.currency})</span>
             <input
-              type="number"
-              min={0}
-              step="any"
+              type="text"
+              inputMode="decimal"
               value={draft.quotaDaily}
               onChange={(e) => change({ quotaDaily: e.target.value })}
               placeholder="None"
@@ -320,9 +339,8 @@ function TagEditor({
           <label className="block">
             <span className={FORM_LABEL}>Monthly quota ({money.currency})</span>
             <input
-              type="number"
-              min={0}
-              step="any"
+              type="text"
+              inputMode="decimal"
               value={draft.quotaMonthly}
               onChange={(e) => change({ quotaMonthly: e.target.value })}
               placeholder="None"
@@ -334,9 +352,8 @@ function TagEditor({
           <label className="block">
             <span className={FORM_LABEL}>Max concurrent requests</span>
             <input
-              type="number"
-              min={1}
-              step={1}
+              type="text"
+              inputMode="numeric"
               value={draft.maxConcurrent}
               onChange={(e) => change({ maxConcurrent: e.target.value })}
               placeholder="None"

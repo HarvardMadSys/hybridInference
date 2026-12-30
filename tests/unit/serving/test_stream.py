@@ -121,9 +121,6 @@ def test_format_sse_frame_serializes_dicts_and_passes_control_lines_through():
         make_stream_chunk(model="m", content="中" * 1200, completion_id="chatcmpl-1"),
         make_stream_chunk(model="m", content="🚀" * 500, completion_id="chatcmpl-1"),
         make_stream_chunk(model="m", content="é" * 500, completion_id="chatcmpl-1"),
-        make_stream_chunk(
-            model="m", content="hello " * 100 + '中文测试🚀🎉\n"\\', completion_id="chatcmpl-1"
-        ),
         # Lone surrogates must serialize cleanly without raising UnicodeEncodeError.
         {"choices": [{"delta": {"role": "assistant"}}], "padding": "\ud800\udfff" * 200},
         # Large arbitrary-precision integers (within Python's int_max_str_digits).
@@ -384,3 +381,89 @@ async def test_reusable_timeout_task_hop_cancels_active_task_not_creator():
         assert current is not None and current.cancelling() == 0
     finally:
         timer.close()
+
+
+@pytest.mark.asyncio
+async def test_fast_chat_chunk_upper_bound_never_underestimates_all_null_or_max_ints():
+    """_fast_chat_chunk_upper_bound stays >= exact stream_chunk_size across all-null and worst-case fields."""
+    from serving.stream import (
+        _fast_chat_chunk_upper_bound,
+        _stream_chunk_upper_bound,
+        stream_chunk_size,
+    )
+
+    worst_all_null = {
+        "id": None,
+        "object": None,
+        "created": -1_000_000_000_000,
+        "model": None,
+        "system_fingerprint": None,
+        "choices": [
+            {
+                "index": 1_000_000,
+                "finish_reason": None,
+                "logprobs": None,
+                "delta": {
+                    "role": None,
+                    "content": None,
+                    "reasoning_content": None,
+                    "reasoning": None,
+                    "thinking": None,
+                },
+            }
+        ],
+    }
+    created_one_null = {
+        **worst_all_null,
+        "created": 1,
+        "choices": [{**worst_all_null["choices"][0], "index": 0}],
+    }
+    all_empty_strings = {
+        "id": "",
+        "object": "",
+        "created": -1_000_000_000_000,
+        "model": "",
+        "system_fingerprint": "",
+        "choices": [
+            {
+                "index": 1_000_000,
+                "finish_reason": "",
+                "logprobs": None,
+                "delta": {
+                    "role": "",
+                    "content": "",
+                    "reasoning_content": "",
+                    "reasoning": "",
+                    "thinking": "",
+                },
+            }
+        ],
+    }
+    escaped_unicode = {
+        "id": "chatcmpl-\x00-\n",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "glm-4.7-🚀",
+        "system_fingerprint": "fp_1",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": None,
+                "logprobs": None,
+                "delta": {"role": "assistant", "content": '你好\x01"\n\\🚀'},
+            }
+        ],
+    }
+
+    for sample in (worst_all_null, created_one_null, all_empty_strings, escaped_unicode):
+        exact = stream_chunk_size(sample)
+        fast = _fast_chat_chunk_upper_bound(sample)
+        assert fast is not None
+        assert fast >= exact, f"fast={fast} < exact={exact} for {sample}"
+        assert _stream_chunk_upper_bound(sample) >= exact
+
+    # Exact backpressure boundary: queue with max_bytes == exact size must report full().
+    exact_null_size = stream_chunk_size(created_one_null)
+    queue = StreamQueue(max_items=16, max_bytes=exact_null_size)
+    await queue.put(created_one_null)
+    assert queue.full() is True

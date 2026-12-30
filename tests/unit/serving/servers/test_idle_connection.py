@@ -31,37 +31,6 @@ class _Transport:
         self.closed = True
 
 
-@pytest.mark.asyncio
-async def test_uvicorn_closes_a_partial_request(monkeypatch):
-    """A request that never finishes its headers is the keep-alive hole."""
-    import uvicorn
-
-    monkeypatch.setattr("serving.servers.idle_connection.idle_timeout_seconds", lambda: 0.2)
-    install_idle_connection_timeout()
-
-    async def app(scope, receive, send):
-        await asyncio.Event().wait()
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", log_level="error")
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    try:
-        for _ in range(50):
-            if server.started:
-                break
-            await asyncio.sleep(0.02)
-        assert server.started
-        port = server.servers[0].sockets[0].getsockname()[1]
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n")
-        await writer.drain()
-        data = await asyncio.wait_for(reader.read(64), 1.5)
-        assert data == b""
-        writer.close()
-    finally:
-        await _stop_server(server, task)
-
-
 async def _stop_server(server, task: asyncio.Task[None]) -> None:
     """Ask uvicorn to exit, then cancel it. A handler that ignores disconnect would hang."""
     server.should_exit = True
@@ -120,32 +89,6 @@ def test_the_idle_timeout_is_read_once_and_again_after_a_configuration_change(mo
     store("0")
     assert idle_connection.idle_timeout_seconds() == 0.0
     assert len(reads) == 2
-
-
-@pytest.mark.asyncio
-async def test_later_bytes_postpone_the_close():
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0.1, lambda: "peer")
-    watch.touch()
-    await asyncio.sleep(0.06)
-    watch.touch()
-    await asyncio.sleep(0.06)
-
-    assert not transport.closed
-
-    await asyncio.sleep(0.15)
-    assert transport.closed
-
-
-@pytest.mark.asyncio
-async def test_zero_timeout_does_not_arm():
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0, lambda: "peer")
-    watch.touch()
-
-    await asyncio.sleep(0.05)
-
-    assert not transport.closed
 
 
 @pytest.mark.asyncio

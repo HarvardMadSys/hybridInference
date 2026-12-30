@@ -681,7 +681,8 @@ cluster address, or a name that resolves to one or not at all). Declare
 
 The gateway fetches only `http` and `https` URLs on public addresses, up to
 20 MiB per file and 32 MiB per request, within 30 seconds, from servers that
-accept within 10 seconds and send something at least every 10 seconds.
+accept within 10 seconds and send something at least every 10 seconds. A file
+counts toward the 32 MiB each time the request names it.
 Anything else, or a fetch that would push in-flight media past 320 MiB in
 total, 32 MiB for one caller or 160 MiB across requests without a caller
 identity, gets a `400` identifying the message and part; the client can send

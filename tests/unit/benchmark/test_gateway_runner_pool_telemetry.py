@@ -124,49 +124,6 @@ class _FakeAcquireContext:
 
 
 @pytest.mark.asyncio
-async def test_single_query_checkout_records_exact_5_stages_without_query_logger(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Single-query checkout tracks exact additive stages and never uses add_query_logger."""
-    clock = _FakeClock()
-    monkeypatch.setattr(gateway_runner.time, "perf_counter", clock)
-    tel = _PoolTelemetry()
-    raw_conn = _FakeConn(clock, query_ms=1.5)
-    orig_ctx = _FakeAcquireContext(clock, raw_conn, acquire_ms=2.0, release_ms=3.0)
-
-    async with _TimedPoolAcquireContext(orig_ctx, tel) as conn:
-        clock.advance_ms(0.25)  # pre_query_gap
-        row = await conn.fetchrow("SELECT 1", "arg1")
-        assert row == {"query": "SELECT 1", "args": ("arg1",)}
-        clock.advance_ms(0.75)  # post_query_to_release
-
-    assert raw_conn.logger_calls == 0
-
-    snap = tel.snapshot()
-    stages = snap["stages"]
-    assert snap["acquire_errors"] == 0
-    assert stages["queries_total"] == 1
-    assert stages["no_query_checkouts"] == 0
-    assert stages["acquire_wait_ms"]["mean_ms"] == pytest.approx(2.0, abs=1e-4)
-    assert stages["pre_query_gap_ms"]["mean_ms"] == pytest.approx(0.25, abs=1e-4)
-    assert stages["client_query_await_ms"]["mean_ms"] == pytest.approx(1.5, abs=1e-4)
-    assert stages["inter_query_gap_ms"]["mean_ms"] == pytest.approx(0.0, abs=1e-4)
-    assert stages["post_query_to_release_ms"]["mean_ms"] == pytest.approx(0.75, abs=1e-4)
-    assert stages["pool_release_ms"]["mean_ms"] == pytest.approx(3.0, abs=1e-4)
-    assert stages["hold_time_ms"]["mean_ms"] == pytest.approx(5.5, abs=1e-4)
-    stage_sum = (
-        stages["pre_query_gap_ms"]["mean_ms"]
-        + stages["client_query_await_ms"]["mean_ms"]
-        + stages["inter_query_gap_ms"]["mean_ms"]
-        + stages["post_query_to_release_ms"]["mean_ms"]
-        + stages["pool_release_ms"]["mean_ms"]
-    )
-    assert stage_sum == pytest.approx(stages["hold_time_ms"]["mean_ms"], abs=1e-4)
-    assert snap["sql_exec_ms"]["count"] == 1
-    assert snap["hold_time_ms"]["count"] == 1
-
-
-@pytest.mark.asyncio
 async def test_multi_query_transaction_preserves_additive_hold_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

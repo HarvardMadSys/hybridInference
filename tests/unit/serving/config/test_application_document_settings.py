@@ -526,20 +526,25 @@ def _priced(model_id: str, pricing, **fields) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("pricing", "field"),
+    ("pricing", "field", "on_route"),
     [
-        ({"prompt": "$1", "completion": "2"}, "pricing.prompt"),
-        ({"prompt": "1", "completion": "1,5"}, "pricing.completion"),
-        ({"prompt": None, "completion": "2"}, "pricing.prompt"),
-        ({"prompt": -1, "completion": 2}, "pricing.prompt"),
-        ({"prompt": "nan", "completion": "2"}, "pricing.prompt"),
-        ({"prompt": True, "completion": "2"}, "pricing.prompt"),
-        ({"prompt": "1", "completion": "2", "input_cache_reads": "free"}, "input_cache_reads"),
-        ("free", "pricing must be an object, not a string"),
-        (None, "pricing must be an object, not null"),
+        ({"prompt": "$1", "completion": "2"}, "pricing.prompt", False),
+        ({"prompt": "1", "completion": "1,5"}, "pricing.completion", False),
+        ({"prompt": None, "completion": "2"}, "pricing.prompt", False),
+        ({"prompt": -1, "completion": 2}, "pricing.prompt", False),
+        ({"prompt": "nan", "completion": "2"}, "pricing.prompt", False),
+        ({"prompt": True, "completion": "2"}, "pricing.prompt", False),
+        (
+            {"prompt": "1", "completion": "2", "input_cache_reads": "free"},
+            "input_cache_reads",
+            False,
+        ),
+        ("free", "pricing must be an object, not a string", False),
+        (None, "pricing must be an object, not null", False),
+        ({"prompt": "$1", "completion": "2"}, "pricing.prompt", True),
+        (None, "pricing must be an object, not null", True),
     ],
 )
-@pytest.mark.parametrize("on_route", [False, True])
 async def test_a_price_no_request_can_be_charged_at_is_not_saved(pricing, field, on_route):
     """Such a model serves its requests uncharged, so no write stores one."""
     store = await load()

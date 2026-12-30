@@ -75,10 +75,9 @@ def _build_error_response(
     *,
     code: int | None = None,
     typ: str = "server_error",
-    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a standardized error response payload."""
-    detail = ErrorDetail(type=typ, message=message, code=code, **(extra or {}))
+    detail = ErrorDetail(type=typ, message=message, code=code)
     return ErrorResponse(error=detail).model_dump()
 
 

@@ -28,10 +28,9 @@ import math
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from routing.backends import CloudBackend, FixedCloudBackend, LocalBackend, RouteWiseCloudBackend
-from routing.dependencies import RouterBuildDependencies
 from routing.endpoints import endpoint_id_for_adapter
 from routing.hybrid_attempt_history import merge_attempt_history, tag_backend
 from routing.observability import TaskTracker, noop_task_tracker
@@ -515,58 +514,23 @@ class NimbusRouter:
             )
             return
 
-        from routing.strategies import build_router, validate_router_config
+        from routing.strategies import validate_router_config
 
-        dependencies = (
-            RouterBuildDependencies(
-                health_registry=self._health_registry,
-                dispatch_gate=self._dispatch_gate,
-                quota_fetcher_resolver=self._quota_fetcher_resolver,
-                task_tracker=self._task_tracker,
-                worker_count=self._worker_count,
-            )
-            if self._health_registry is not None
-            else None
+        # Validated before the import: without the RouteWise package the name is
+        # unregistered, and that error says so.
+        validated = validate_router_config("routewise", self._params.routewise)
+        from routing.routewise.router import RouteWiseRouter
+
+        router = RouteWiseRouter(
+            params=validated,
+            health_registry=self._health_registry,
+            dispatch_gate=self._dispatch_gate,
+            quota_fetcher_resolver=self._quota_fetcher_resolver,
+            task_tracker=self._task_tracker,
+            runtime_state=self._runtime_state,
+            stage_runtime_state=self._stage_runtime_state,
+            worker_count=self._worker_count,
         )
-        if self._runtime_state is not None or self._stage_runtime_state:
-            from routing.routewise.router import RouteWiseRouter as _RWR
-
-            validated_rw = validate_router_config(
-                "routewise",
-                self._params.routewise,
-                dependencies=dependencies,
-            )
-            router = _RWR(
-                params=validated_rw,
-                health_registry=self._health_registry,
-                dispatch_gate=self._dispatch_gate,
-                quota_fetcher_resolver=self._quota_fetcher_resolver,
-                task_tracker=self._task_tracker,
-                runtime_state=self._runtime_state,
-                stage_runtime_state=self._stage_runtime_state,
-                worker_count=self._worker_count,
-            )
-        else:
-            router = cast(
-                "RouteWiseRouter",
-                build_router("routewise", self._params.routewise, dependencies=dependencies),
-            )
-            if self._dispatch_gate is not None and getattr(router, "dispatch_gate", None) is None:
-                router.dispatch_gate = self._dispatch_gate
-            if (
-                self._quota_fetcher_resolver is not None
-                and getattr(router, "_quota_fetcher_resolver", None) is None
-            ):
-                router._quota_fetcher_resolver = self._quota_fetcher_resolver
-                if getattr(router.quota_snapshots, "_resolver", None) is None:
-                    router.quota_snapshots._resolver = self._quota_fetcher_resolver
-            if (
-                self._task_tracker is not noop_task_tracker
-                and getattr(router, "_task_tracker", noop_task_tracker) is noop_task_tracker
-            ):
-                router._task_tracker = self._task_tracker
-            if self._worker_count is not None and getattr(router, "_worker_count", None) is None:
-                router._worker_count = self._worker_count
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,

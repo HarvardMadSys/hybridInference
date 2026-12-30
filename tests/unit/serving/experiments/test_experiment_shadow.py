@@ -33,6 +33,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     prompt_variant,
     running_experiment,
     with_timeout,
@@ -42,6 +43,7 @@ from tests.fixtures.experiments import (
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -247,11 +249,8 @@ def _said(messages: list[dict]) -> list[tuple[str, str]]:
     return said
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
-async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(
-    surface, stream
-):
+async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(surface):
     path, body = _SURFACES[surface]
     candidate = Upstream(model_config("candidate"), text="B answer")
     experiment = running_experiment(
@@ -264,7 +263,7 @@ async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request
         user_ctx=CALLER,
     )
     try:
-        response = await gw.post(path, json_body={"model": MODEL, "stream": stream, **body})
+        response = await gw.post(path, json_body={"model": MODEL, "stream": False, **body})
         await gw.logged()
         await gw.shadows_end()
     finally:

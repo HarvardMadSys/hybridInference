@@ -37,6 +37,7 @@ from serving.spend_ledger import (
     utc_day,
 )
 from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
+from serving.utils import context as req_ctx
 
 pytestmark = pytest.mark.asyncio
 
@@ -72,8 +73,6 @@ def _check(ledger: SpendLedger, **overrides: Any) -> SpendCheck:
 
 class _AtomicStore:
     """A store that applies batches atomically, like the PostgreSQL one."""
-
-    atomic_cost_increments = True
 
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
@@ -225,7 +224,9 @@ async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
     ledger = SpendLedger(_AtomicStore())
     day = utc_day()
     other_day = day[:8] + ("02" if day[8:] != "02" else "03")
-    ledger._unconfirmed["u1"] = {(None, other_day, None): spend_ledger._Unconfirmed(0.5, 1)}
+    ledger._unconfirmed["u1"] = {
+        (None, other_day, None): spend_ledger._Unconfirmed(0.5, 1, counted=Decimal("0.5"))
+    }
 
     assert _check(ledger, account_quota_usd=0.1).refusal() is None
     month = _check(ledger, account_quota_usd=10.0, account_quota_monthly_usd=0.1)
@@ -277,6 +278,18 @@ async def test_a_failed_write_is_retried_and_counted_meanwhile():
     assert store.totals() == {("u1", None, utc_day()): (Decimal("0.500000"), 1)}
 
 
+async def test_a_flush_that_runs_out_of_time_leaves_the_retry_armed():
+    store = _AtomicStore()
+    store.fail_next = [ConnectionError("db down")]
+    ledger = SpendLedger(store)
+    await asyncio.wait({ledger.record("u1", 0.5)})
+
+    assert not await ledger.flush(timeout=0.02)
+
+    assert ledger._retry is not None  # nothing else would write it
+    assert await ledger.flush()
+
+
 async def test_an_unknown_outcome_is_not_written_again_but_still_counted(caplog):
     store = _AtomicStore()
     store.fail_next = [CostWriteOutcomeUnknown(42)]
@@ -326,8 +339,6 @@ class _Counters:
     The batch is one statement: when any counter would overflow, all of it
     fails, with the error asyncpg raises for that (SQLSTATE 22003).
     """
-
-    atomic_cost_increments = True
 
     def __init__(self) -> None:
         self.counters: dict[tuple[str, str], Decimal] = {}
@@ -608,6 +619,52 @@ async def test_recorded_costs_count_a_write_confirmed_after_the_read(clock):
     assert ledger.recorded_costs(_check(ledger, read_at=clock.now)) == (0.0,) * 6
 
 
+async def test_recorded_costs_of_a_long_stream_keep_every_write_since_its_read(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    ledger.record("u1", 9.0)  # in what the stream's gate reads
+    assert await ledger.flush()
+    clock.now += 1
+    stream = _check(
+        ledger, key_id=7, project_id="proj_a", account_quota_usd=100.0, read_at=clock.now
+    )
+    reservation, _ = stream.admit()
+    clock.now += 1
+    with req_ctx.push(**{req_ctx.PROJECT_ID: "proj_a"}):
+        ledger.record("u1", 0.5, api_key_id=7)
+    ledger.record("u1", 0.25)
+    ledger.record("someone-else", 9.0)
+    assert await ledger.flush()
+
+    clock.now += LANDED_WINDOW_SECONDS + 1
+    ledger.record("u1", 0.125)
+    assert await ledger.flush()
+
+    assert len(ledger._landed) == 1  # the writes themselves are not kept for it
+    assert ledger.recorded_costs(stream) == (0.875, 0.875, 0.5, 0.5, 0.5, 0.5)
+    # A request admitted now has them in the counters it read.
+    assert ledger.recorded_costs(_check(ledger, read_at=clock.now + 1)) == (0.0,) * 6
+    reservation.release()
+    assert ledger._open_reads == {}
+
+
+async def test_requests_admitted_on_one_read_keep_its_costs_until_the_last_ends(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    check = _check(ledger, read_at=clock.now)
+    first, _ = check.admit()
+    second, _ = check.admit()
+    ledger.record("u1", 0.5)
+    assert await ledger.flush()
+    clock.now += LANDED_WINDOW_SECONDS + 1
+
+    first.release()
+
+    assert ledger.recorded_costs(check)[0] == 0.5
+    second.release()
+    assert ledger._open_reads == {}
+
+
 async def test_post_write_burst_coalesces_and_flush_wakes_immediately(monkeypatch):
     monkeypatch.setattr(spend_ledger, "_WRITE_COALESCE_WINDOW_S", 3600.0)
     store = _AtomicStore()
@@ -661,23 +718,14 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     """A permanently closed asyncpg pool stops retries without hanging and preserves owed spend."""
     import asyncpg
 
-    class _FakeClosedPool:
+    class _PoolStore:
         def __init__(self) -> None:
             self.closed = False
-
-        def is_closing(self) -> bool:
-            return self.closed
-
-    class _PoolStore:
-        atomic_cost_increments = True
-
-        def __init__(self) -> None:
-            self._pool = _FakeClosedPool()
             self.calls = 0
 
         async def increment_user_costs(self, increments) -> None:
             self.calls += 1
-            if self._pool.closed:
+            if self.closed:
                 raise asyncpg.InterfaceError("pool is closed")
 
     store = _PoolStore()
@@ -691,12 +739,13 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     ledger.record("u-closed", 0.02)
     assert ledger._coalesce_timer is not None
     assert ledger.unwritten() == (0.02, 1)
-    store._pool.closed = True
+    store.closed = True
 
-    # flush() returns False immediately without hanging, cancels timers, and preserves owed spend.
+    # flush() makes the one attempt the pool refuses, then returns False without hanging,
+    # cancels timers, and preserves owed spend.
     ok = await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5)
     assert ok is False
-    assert store.calls == 1
+    assert store.calls == 2
     assert ledger._coalesce_timer is None
     assert ledger._retry is None
     assert ledger.unwritten() == (0.02, 1)
@@ -706,11 +755,9 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert report["finished"] is False
     assert report["confirmed"] is False
 
-    # Even if InterfaceError("pool is closed") surfaces mid-write before is_closing flips,
-    # the failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
+    # When the ledger's first write meets InterfaceError("pool is closed"), the
+    # failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
     class _RaceClosedStore:
-        atomic_cost_increments = True
-
         async def increment_user_costs(self, increments) -> None:
             raise asyncpg.InterfaceError("pool is closed")
 
@@ -742,7 +789,7 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert t_pin is not None
     await t_pin
     pin_ledger.record("u-pin", 0.02)
-    pin_store._pool.closed = True
+    pin_store.closed = True
     caplog.clear()
     await asyncio.wait_for(sl_mod.flush_all(timeout=1.0), timeout=0.5)
     assert pin_ledger.unwritten() == (0.02, 1)
@@ -756,8 +803,6 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     """20ms and 64-request thresholds trigger flushes; a blocked write still tracks full backlog."""
 
     class _BlockedStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.block = asyncio.Event()
             self.started = asyncio.Event()
@@ -782,3 +827,255 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     assert await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5) is True
     assert ledger.unwritten() == (0, 0)
     assert store.calls == 2
+
+
+async def test_usd_gate_matches_post_flush_across_sub_microdollar_rounding_and_order():
+    """Pre-flush and post-flush USD gates agree on per-call microdollar rounding and order."""
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    # Warm one write so subsequent records enter the 20ms coalescing window.
+    t0 = ledger.record("u-warm", 0.01, api_key_id=1)
+    assert t0 is not None
+    await t0
+
+    # 1. Sub-microdollar rounding cases matching real counter writes:
+    #    - 1003 tokens @ $0.10/1M = $0.0001003 -> counted $0.000100 -> 0.9899 + 0.000100 + 0.01 <= 1.0 (allowed)
+    #    - 336, 336, 326 tokens @ $0.10/1M -> counted 0.000034 + 0.000034 + 0.000033 = 0.000101 -> > 1.0 (refused)
+    for idx, (token_counts, expect_allowed) in enumerate(
+        [((1003,), True), ((336, 336, 326), False)]
+    ):
+        uid = f"u-round-{idx}"
+        key_id = 100 + idx
+        read_at = time.monotonic()
+        for n in token_counts:
+            ledger.record(uid, (n * 0.10) / 1_000_000, api_key_id=key_id)
+
+        for scope in ("account", "key"):
+            pre = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=read_at,
+                account_quota_usd=1.0 if scope == "account" else 2.0,
+                account_spent_usd=0.9899,
+                key_budget_daily_usd=1.0 if scope == "key" else None,
+                key_spent_today_usd=0.9899 if scope == "key" else 0.0,
+            )
+            res_pre, ref_pre = pre.admit()
+            if res_pre is not None:
+                res_pre.release()
+            assert (ref_pre is None) is expect_allowed
+
+        assert await ledger.flush()
+        landed_total = float(store.totals()[(uid, key_id, utc_day())][0])
+        post_read = time.monotonic()
+        for scope in ("account", "key"):
+            post = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=post_read,
+                account_quota_usd=1.0 if scope == "account" else 2.0,
+                account_spent_usd=0.9899 + landed_total,
+                key_budget_daily_usd=1.0 if scope == "key" else None,
+                key_spent_today_usd=(0.9899 + landed_total) if scope == "key" else 0.0,
+            )
+            res_post, ref_post = post.admit()
+            if res_post is not None:
+                res_post.release()
+            assert (ref_post is None) is expect_allowed
+
+    # 2. Order invariance (0.1 + 0.2 + 0.3 == 0.6 exact, never 0.6000000000000001).
+    for idx, order in enumerate([(0.1, 0.2, 0.3), (0.3, 0.2, 0.1)]):
+        uid = f"u-order-{idx}"
+        key_id = 200 + idx
+        start = time.monotonic()
+        for cost in order:
+            ledger.record(uid, cost, api_key_id=key_id)
+        for scope in ("account", "key"):
+            check = _check(
+                ledger,
+                user_id=uid,
+                key_id=key_id,
+                read_at=start,
+                account_quota_usd=0.61 if scope == "account" else 2.0,
+                account_spent_usd=0.0,
+                key_budget_daily_usd=0.61 if scope == "key" else None,
+                key_spent_today_usd=0.0,
+            )
+            recorded = ledger.recorded_costs(check)
+            assert type(recorded[0]) is float and recorded[0] == 0.6
+            assert check.refusal() is None
+            res, ref = check.admit()
+            assert ref is None and res is not None
+            res.release()
+        assert await ledger.flush()
+        # Landed entries within the window also sum in exact Decimal.
+        check_after = _check(
+            ledger,
+            user_id=uid,
+            key_id=key_id,
+            read_at=start,
+            account_quota_usd=0.61,
+            account_spent_usd=0.0,
+        )
+        assert ledger.recorded_costs(check_after)[0] == 0.6
+        assert check_after.refusal() is None
+
+    # 3. PG counter read (0.1) + unconfirmed (0.2) sums in Decimal so 0.3 + 0.01 <= 0.31.
+    ledger.record("u-pg-mem", 0.2, api_key_id=300)
+    combo = _check(
+        ledger,
+        user_id="u-pg-mem",
+        key_id=300,
+        read_at=time.monotonic(),
+        account_quota_usd=0.31,
+        account_spent_usd=0.1,
+    )
+    assert combo.refusal() is None
+    assert await ledger.flush()
+
+
+async def test_flush_zero_timeout_wakes_coalesced_write_without_stranding():
+    """``flush(timeout=0)`` during coalescing starts the writer instead of stranding pending costs."""
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+
+    t0 = ledger.record("u-warm", 0.01, api_key_id=1)
+    assert t0 is not None
+    await t0
+
+    ledger.record("u-flush-zero", 0.02, api_key_id=2)
+    assert ledger._coalesce_timer is not None
+    assert ledger._writer is None
+
+    drained = await ledger.flush(timeout=0)
+    assert drained is False
+    assert ledger._coalesce_timer is None
+    assert ledger._writer is not None
+
+    await asyncio.wait_for(ledger._writer, timeout=0.5)
+    assert ledger.unwritten() == (0, 0)
+    assert store.totals()[("u-flush-zero", 2, utc_day())] == (Decimal("0.020000"), 1)
+
+
+async def test_cross_project_and_org_headroom_matches_pre_and_post_flush():
+    """Project and organization headroom keep identical float association pre- and post-flush."""
+    from serving.utils import context as req_ctx
+
+    async def _run_project_case(*, before: bool) -> tuple[float, float, bool]:
+        store = _AtomicStore()
+        store.gate = asyncio.Event()
+        ledger = SpendLedger(store)
+        try:
+            spent = 0.01 if before else 0.04
+            common = {
+                "ledger": ledger,
+                "user_id": "u-proj-assoc",
+                "key_id": 1,
+                "read_at": time.monotonic(),
+                "account_quota_usd": 0.09,
+                "account_spent_usd": spent,
+            }
+            if before:
+                req_ctx.update({req_ctx.PROJECT_ID: "proj-a"})
+                try:
+                    ledger.record("u-proj-assoc", 0.03, api_key_id=1)
+                finally:
+                    req_ctx.reset_request_scope()
+            proj_check = SpendCheck(
+                **common,
+                project_id="proj-a",
+                project_budget_daily_usd=0.08,
+                project_spent_today_usd=spent,
+            )
+            first, r1 = proj_check.admit(0.02)
+            second, r2 = proj_check.admit(1.0)
+            assert first is not None and r1 is None
+            assert second is not None and r2 is None
+            other_check = SpendCheck(
+                **{**common, "key_id": 2},
+                project_id="proj-b",
+            )
+            third, _ = other_check.admit()
+            return first.amount, second.amount, third is not None
+        finally:
+            store.gate.set()
+            assert await ledger.flush()
+
+    before_proj = await _run_project_case(before=True)
+    after_proj = await _run_project_case(before=False)
+    assert before_proj == after_proj == (0.02, 0.02, True)
+
+    async def _run_org_case(*, before: bool) -> tuple[float, float, bool]:
+        store = _AtomicStore()
+        store.gate = asyncio.Event()
+        ledger = SpendLedger(store)
+        try:
+            spent = 0.01 if before else 0.04
+            common = {
+                "ledger": ledger,
+                "user_id": "u-org-assoc",
+                "key_id": 1,
+                "read_at": time.monotonic(),
+                "account_quota_usd": 0.09,
+                "account_spent_usd": spent,
+                "organization_id": "org-a",
+                "organization_limit_usd": 0.08,
+                "organization_spent_month_usd": spent,
+            }
+            if before:
+                ledger.record("u-org-assoc", 0.03, api_key_id=1)
+            org_check = SpendCheck(**common)
+            first, r1 = org_check.admit(0.02)
+            second, r2 = org_check.admit(1.0)
+            assert first is not None and r1 is None
+            assert second is not None and r2 is None
+            # Another account check outside the org sees the exact account reservations (0.04).
+            acct_only = SpendCheck(
+                ledger=ledger,
+                user_id="u-org-assoc",
+                key_id=2,
+                read_at=common["read_at"],
+                account_quota_usd=0.09,
+                account_spent_usd=spent,
+            )
+            third, _ = acct_only.admit()
+            return first.amount, second.amount, third is not None
+        finally:
+            store.gate.set()
+            assert await ledger.flush()
+
+    before_org = await _run_org_case(before=True)
+    after_org = await _run_org_case(before=False)
+    assert before_org == after_org == (0.02, 0.02, True)
+
+
+async def test_sub_microdollar_recorded_costs_matches_counter_while_billing_preserves_raw():
+    """Sub-microdollar charges round to 0 in recorded_costs/counters while billing_fields keeps raw."""
+    from serving.servers.usage_billing import billing_fields, spent_now
+
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    t0 = ledger.record("u-warm", 0.01)
+    assert t0 is not None
+    await t0
+
+    check = _check(
+        ledger,
+        user_id="u-submicro",
+        key_id=7,
+        read_at=time.monotonic(),
+        account_quota_usd=1.0,
+        account_spent_usd=0.0,
+    )
+    for _ in range(3):
+        ledger.record("u-submicro", 0.0000004, api_key_id=7)
+
+    assert ledger.recorded_costs(check)[0] == 0.0
+    reported = billing_fields(cost=0.0000004, check=spent_now(check))
+    assert reported["cost_usd"] == 0.0000004
+    assert reported["quota"]["spent_usd"] == 0.0
+    assert await ledger.flush()
+    assert store.totals()[("u-submicro", 7, utc_day())] == (Decimal("0.000000"), 3)

@@ -325,6 +325,14 @@ msgstr ""
 "`OPENINFRA_INGEST_TOKEN` 设置项控制；见 [OpenInfra](openinfra.md)"
 
 #: ../operator/distribution-customization.md
+msgid "`features.experiments: true`"
+msgstr ""
+
+#: ../operator/distribution-customization.md
+msgid "Enables the admin and research experiment APIs. Sampling also requires `experiments_enabled`. The feature defaults to off unless the gateway and console opt in with `HI_EXPERIMENTS_DEFAULT_ON=1`. An explicit site value wins. Leave the key absent while older replicas run. See [Rolling upgrades and rollback](experiments.md#rolling-upgrades-and-rollback) before upgrading or reverting."
+msgstr "启用管理端和科研平台实验 API。采样还需要开启 `experiments_enabled`。实验功能默认关闭，网关和控制台可以通过 `HI_EXPERIMENTS_DEFAULT_ON=1` 显式启用。显式站点设置优先。仍有旧版副本运行时请省略该键。升级或回退前请阅读[滚动升级与回滚](experiments.md#rolling-upgrades-and-rollback)。"
+
+#: ../operator/distribution-customization.md
 msgid "`features.public_stats: true`"
 msgstr ""
 
@@ -403,8 +411,10 @@ msgstr "启用 manifest"
 
 #: ../operator/distribution-customization.md:97
 msgid ""
-"Save the form or document in Admin Settings. It applies when backend "
-"settings refresh, normally within ten seconds. Old YAML manifests aren't "
+"Save the form or document in Admin Settings. It applies immediately on "
+"the worker handling the save and when backend settings refresh on other "
+"replicas, normally within ten seconds (experiments also fail closed after"
+" 60 seconds if database refresh fails). Old YAML manifests aren't "
 "imported; store their settings as this document, as [the upgrade "
 "notes](configuration.md#model-and-routing-documents-in-the-database) "
 "describe. If the stored document stops validating, the gateway ignores it"
@@ -412,7 +422,8 @@ msgid ""
 "neutral defaults apply, public sign-up closes, the RAG endpoints return "
 "`503`, and the console reports the configuration as incomplete."
 msgstr ""
-"在 Admin Settings 中保存表单或文档。后端刷新设置时它就会生效，通常在十秒以内。旧的 YAML manifest "
+"在 Admin Settings 中保存表单或文档。它会在处理保存的工作进程上立即生效，并在其他副本的后端刷新设置时生效，通常在十秒以内"
+"（若数据库刷新失败，实验功能也会在 60 秒后故障关闭）。旧的 YAML manifest "
 "不会被导入；请按照[升级说明](configuration.md#model-and-routing-documents-in-the-"
 "database)，把其中的设置改存为这份文档。如果保存的文档不再通过校验，网关会忽略它，直到管理员修正：先采用显式的 `SITE_*` "
 "设置项，再采用中性的默认值；公开注册关闭；RAG 端点返回 `503`；控制台报告配置不完整。"

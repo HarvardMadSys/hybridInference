@@ -49,6 +49,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     prompt_variant,
     reply,
     running_experiment,
@@ -62,6 +63,7 @@ _MESSAGES = [{"role": "user", "content": "Hi"}]
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 def _capture(
@@ -342,6 +344,23 @@ async def test_a_request_the_target_cannot_serve_is_declined_not_sent():
         await gw.close()
     assert candidate.calls == []
     assert gw.runner.counts == {"declined:capability": 1}
+
+
+async def test_a_declined_sample_keeps_no_text():
+    gw = await _gateway(
+        Upstream(model_config("candidate", context_length=16), text="B answer"),
+        _experiment(store_text=True),
+        store=FakeResultStore(persist_text=True),
+    )
+    try:
+        long = {"messages": [{"role": "user", "content": "word " * 200}]}
+        assert await _declined(gw, _capture(long)) == "capability"
+    finally:
+        await gw.close()
+    [row] = gw.store.merged().values()
+    assert (row.prompt_text, row.primary.response_text) == (None, None)
+    assert row.prompt_chars and row.primary.response_chars
+    assert row.primary.response_hash is not None
 
 
 async def test_a_request_with_no_place_for_the_prompt_change_is_declined_not_sent():

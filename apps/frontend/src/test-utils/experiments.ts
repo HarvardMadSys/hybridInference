@@ -177,6 +177,11 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
         shadow: arm(420),
         delta: { n: 80, mean: 118, median: 110, ci95_low: 90, ci95_high: 146 },
       },
+      decode_tps: {
+        primary: arm(120),
+        shadow: arm(90),
+        delta: { n: 25, mean: -30.25, median: -29, ci95_low: -41, ci95_high: -19.5 },
+      },
     },
     answers: { compared: 80, identical: 20, finish_reasons_differ: 3 },
     cost: { shadow_usd: 0.42, primary_usd: 1.37 },
@@ -199,6 +204,7 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
           declined: 4,
           latency_delta_ms: 320,
           ttft_delta_ms: 115,
+          decode_tps_delta: -31.5,
         },
         {
           key: 'responses',
@@ -209,6 +215,7 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
           declined: 2,
           latency_delta_ms: 280,
           ttft_delta_ms: 125,
+          decode_tps_delta: null,
         },
       ],
       stream: [
@@ -221,6 +228,7 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
           declined: 4,
           latency_delta_ms: 340,
           ttft_delta_ms: 120,
+          decode_tps_delta: -30.3,
         },
       ],
       primary_endpoint: [
@@ -233,6 +241,7 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
           declined: 6,
           latency_delta_ms: 310,
           ttft_delta_ms: 118,
+          decode_tps_delta: -30.3,
         },
       ],
       shadow_endpoint: [],
@@ -250,6 +259,8 @@ export function makeSummary(overrides: Partial<ExperimentSummary> = {}): Experim
         shadow_latency_p50: 1500,
         primary_ttft_p50: 300,
         shadow_ttft_p50: 420,
+        primary_decode_tps_p50: 120,
+        shadow_decode_tps_p50: 90,
       },
     ],
     ...overrides,

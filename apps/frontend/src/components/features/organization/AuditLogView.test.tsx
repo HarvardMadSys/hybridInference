@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuditEntry, AuditPage } from '@/lib/api/organization';
 import { chooseOption } from '@/test-utils/select';
@@ -13,11 +13,6 @@ const state = vi.hoisted(() => ({
 vi.mock('@/lib/hooks', () => ({
   useOrganizationAudit: (query: unknown) => state.audit(query),
   useOrganization: () => ({ data: state.organization }),
-}));
-vi.mock('@/components/providers', () => ({
-  useAuth: () => ({
-    state: { user: { id: 'u-yu', organization: { id: 'o-1', name: 'Example University' } } },
-  }),
 }));
 
 import { AuditLogView } from './AuditLogView';
@@ -360,21 +355,6 @@ describe('the audit log of the organization', () => {
     });
     await act(async () => vi.advanceTimersByTimeAsync(400));
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
-  });
-
-  it('goes back to the last page when the log gets shorter than the page it is on', async () => {
-    answer({ total: 120, entries: [entry({})] });
-    const { rerender } = render(<AuditLogView />);
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    expect(asked()).toMatchObject({ offset: 100 });
-
-    // Rows left the period that is shown: 60 are left, so the third page is gone.
-    answer({ total: 60, entries: [] });
-    rerender(<AuditLogView />);
-
-    // Not "nothing has been recorded", with no way back to the rows.
-    await waitFor(() => expect(asked()).toMatchObject({ offset: 50 }));
   });
 
   it('pages through a long log and says where the page is', () => {

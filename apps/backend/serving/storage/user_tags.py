@@ -142,12 +142,14 @@ async def lock_tag(conn: Any, tag: str) -> None:
 
 #: The accounts the automatic rule matches for tag ``$1``: ``$2`` window hours,
 #: ``$3`` hours with requests at least. A CTE, so the detection and its
-#: preview share one definition.
+#: preview share one definition. The hours are made distinct before they are
+#: counted: ``COUNT(DISTINCT ...)`` sorts every request of the window, and spills
+#: that sort to disk, where the distinct account-hours fit in a small hash.
 _ACTIVITY_CTE = """
-WITH activity AS (
-    SELECT l.user_id,
-           COUNT(DISTINCT FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600))::int
-               AS active_hours
+WITH request_hours AS (
+    SELECT DISTINCT
+           l.user_id,
+           FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600) AS hours_ago
     FROM api_logs l
     LEFT JOIN user_tag_members d
       ON d.user_id = l.user_id AND d.tag = $1 AND d.source = 'dismissed'
@@ -156,8 +158,12 @@ WITH activity AS (
       AND l.user_id IS NOT NULL
       AND l.batch_job_id IS NULL
       AND (d.user_id IS NULL OR l.timestamp > d.assigned_at)
-    GROUP BY l.user_id
-    HAVING COUNT(DISTINCT FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600)) >= $3
+),
+activity AS (
+    SELECT user_id, COUNT(*)::int AS active_hours
+    FROM request_hours
+    GROUP BY user_id
+    HAVING COUNT(*) >= $3
 ),
 matched AS (
     SELECT a.user_id, a.active_hours

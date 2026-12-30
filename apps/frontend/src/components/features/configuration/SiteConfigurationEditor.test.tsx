@@ -3,6 +3,8 @@ import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import type { ConfigEntry } from '@/lib/api/config';
 
 import { ConfigEntryField } from './ConfigEntryField';
@@ -75,6 +77,22 @@ const saved = () => JSON.parse((latest as { value: string }).value);
 afterEach(cleanup);
 
 describe('SiteConfigurationEditor', () => {
+  it('keeps a deployment opt-in out of unrelated edits and saves an explicit off', () => {
+    render(
+      <SiteConfigProvider initialConfig={{ ...buildTimeSiteConfig, experimentsDefaultOn: true }}>
+        <Harness entry={siteEntry('{"schema_version":1,"distribution":{"id":"demo"}}')} />
+      </SiteConfigProvider>,
+    );
+    const toggle = screen.getByRole('switch', { name: /^Experiments/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(screen.getByRole('switch', { name: /Organizations/ }));
+    expect(saved().features).toEqual({ organizations: false });
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({ organizations: false, experiments: false });
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({ organizations: false });
+  });
+
   it('turns organizations off with a switch, writing a document the backend accepts', () => {
     const card = renderSite(null);
     fireEvent.click(card.getByRole('switch', { name: /Organizations/ }));
@@ -89,6 +107,39 @@ describe('SiteConfigurationEditor', () => {
     });
     // Back on: nothing is left to save.
     fireEvent.click(card.getByRole('switch', { name: /Organizations/ }));
+    expect(latest).toBeUndefined();
+  });
+
+  it('controls join codes independently of public sign-up and experiments', () => {
+    const card = renderSite(
+      '{"schema_version":1,"distribution":{"id":"demo"},"features":{"public_signup":false,"experiments":true}}',
+    );
+    const toggle = card.getByRole('switch', { name: /^Join codes/ });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(toggle);
+    expect(saved().features).toEqual({
+      public_signup: false,
+      experiments: true,
+      join_codes: false,
+    });
+    fireEvent.click(toggle);
+    expect(latest).toBeUndefined();
+  });
+
+  it('turns experiments on with a switch, off by default', () => {
+    const card = renderSite(null);
+    expect(card.getByRole('switch', { name: /^Experiments/ })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    fireEvent.click(card.getByRole('switch', { name: /^Experiments/ }));
+    expect(saved()).toEqual({
+      schema_version: 1,
+      distribution: { id: 'neutral' },
+      features: { experiments: true },
+    });
+    // Back off: nothing is left to save.
+    fireEvent.click(card.getByRole('switch', { name: /^Experiments/ }));
     expect(latest).toBeUndefined();
   });
 

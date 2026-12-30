@@ -191,7 +191,11 @@ async def test_local_401_records_unavailability_and_trips_breaker(monkeypatch):
 
 
 async def test_ordinary_client_error_still_skips_the_breaker(monkeypatch, caplog):
-    """No regression: a user's own bad request stays exempt and stays quiet."""
+    """No regression: a user's own bad request stays exempt and stays quiet.
+
+    So does a content-policy 403, on this endpoint too: a remote runtime route can
+    carry the ``:local-<port>`` suffix, so it is no claim of ownership.
+    """
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
@@ -203,7 +207,7 @@ async def test_ordinary_client_error_still_skips_the_breaker(monkeypatch, caplog
         patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert,
         caplog.at_level(logging.INFO, logger="routing.routers"),
     ):
-        for code in (400, 422):
+        for code in (400, 403, 422):
             for _ in range(5):
                 registry.record_failure(
                     _LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(code)
@@ -219,33 +223,6 @@ async def test_ordinary_client_error_still_skips_the_breaker(monkeypatch, caplog
 
     assert [r for r in caplog.records if r.getMessage() == "client_error_skip_breaker"]
     assert not [r for r in caplog.records if r.getMessage() == "upstream_auth_misconfig"]
-    assert mock_alert.await_count == 0
-
-
-async def test_403_still_skips_the_breaker_on_any_endpoint(monkeypatch):
-    """A content-policy 403 must not open the circuit — on any endpoint.
-
-    Including one whose identifier carries the ``:local-<port>`` suffix, since a
-    remote runtime route can present exactly that (the admin ``route_id`` becomes
-    the ``endpoint_id`` verbatim) and reading it as an ownership claim is what
-    would let one refused prompt open the shared circuit for everyone.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry(alert_sink=ServingHealthAlertSink())
-    registry.record_success(_LOCAL_ENDPOINT)
-    baseline = registry.snapshot()[_LOCAL_ENDPOINT]["availability"]
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        for _ in range(5):
-            registry.record_failure(_LOCAL_ENDPOINT, reason="chat_exception", exc=_StatusError(403))
-        await _drain_alerts()
-
-    status = registry.snapshot()[_LOCAL_ENDPOINT]
-    assert status["circuit_state"] == _CircuitState.CLOSED
-    assert status["availability"] == baseline
-    assert status["consecutive_auth_rejections"] == 0
     assert mock_alert.await_count == 0
 
 

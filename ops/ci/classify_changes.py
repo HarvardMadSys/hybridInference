@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 CATEGORIES = (
     "backend",
     "frontend",
+    "frontend_benchmark",
     "docker_shared",
     "python_tests",
     "docs",
@@ -37,13 +38,11 @@ CATEGORIES = (
 # Docker images are emitted in this order so the matrix is deterministic.
 DOCKER_IMAGES = ("frontend", "backend")
 
-# Files whose blast radius is broad enough to force a full run. The repo-root
-# README is included because it is a COPY input to the backend image.
+# Files whose blast radius is broad enough to force a full run.
 FULL_FILES = frozenset(
     {
         "pyproject.toml",
         "uv.lock",
-        "README.md",
         "Makefile",
     }
 )
@@ -62,6 +61,11 @@ _OVERLAY_DOCS = re.compile(r"^distributions/[^/]+/content/docs/")
 FRONTEND_PREFIX = "apps/frontend/"
 BACKEND_SOURCE_PREFIX = "apps/backend/"
 BACKEND_TEST_PREFIX = "tests/"
+# Benchmarks run from a checkout. The Node harness has tests in Frontend
+# Quality but, unlike the application, is not an input to the Site UI builds.
+BENCHMARK_PREFIX = "benchmark/"
+FRONTEND_BENCHMARK_PREFIX = f"{BENCHMARK_PREFIX}frontend/"
+ROOT_README = "README.md"
 # The other distributions/ subtree that must not force a full run. A real
 # overlay does, because changing a deployment's registry or thresholds can
 # affect anything; the runnable example is a teaching artifact whose only
@@ -151,6 +155,7 @@ class Classification:
 
     backend: bool = False
     frontend: bool = False
+    frontend_benchmark: bool = False
     docker_shared: bool = False
     python_tests: bool = False
     docs: bool = False
@@ -203,7 +208,7 @@ def _is_docs(path: str) -> bool:
         or _OVERLAY_DOCS.match(path)
     ):
         return True
-    # Any markdown other than the repo-root README (handled by FULL_FILES).
+    # Any markdown other than the repo-root README (handled in `classify`).
     return path.endswith(".md")
 
 
@@ -278,6 +283,13 @@ def classify(files: Sequence[str] | None) -> Classification:
             if path.startswith(EXAMPLE_FRONTEND_PREFIX):
                 frontend(path)
             continue
+        # The repo-root README is documentation that Python tests read (its
+        # tutorial commands, and no proxy-header claims); no image copies it.
+        if path == ROOT_README:
+            result.backend = True
+            result.python_tests = True
+            hit("backend", path)
+            continue
         # 2. Documentation never triggers application checks, but the Sphinx
         #    source tree gates the docs build.
         if _is_docs(path):
@@ -288,16 +300,20 @@ def classify(files: Sequence[str] | None) -> Classification:
                 hit("docs_other", path)
             continue
         # 3. Narrow buckets (a path may hit more than one, e.g. frontend+docs).
+        if path.startswith(FRONTEND_BENCHMARK_PREFIX):
+            result.frontend_benchmark = True
+            hit("frontend_benchmark", path)
+            continue
         recognized = False
         if path.startswith(FRONTEND_PREFIX) or path.startswith(SITE_UI_CONTEXT_PREFIX):
             frontend(path)
             recognized = True
-        if path.startswith(BACKEND_SOURCE_PREFIX) or path.startswith(BACKEND_TEST_PREFIX):
+        if path.startswith((BACKEND_SOURCE_PREFIX, BACKEND_TEST_PREFIX, BENCHMARK_PREFIX)):
             result.backend = True
             result.python_tests = True
             hit("backend", path)
             recognized = True
-            # Tests exercise backend code but are not COPY inputs to an image.
+            # Tests and benchmarks are not COPY inputs to an image.
             if path.startswith(BACKEND_SOURCE_PREFIX):
                 result.docker_images.add("backend")
         if path in DOCKER_SHARED_FILES:
@@ -326,6 +342,7 @@ def classify(files: Sequence[str] | None) -> Classification:
 
     narrow = (
         result.frontend
+        or result.frontend_benchmark
         or result.backend
         or result.docker_shared
         or result.python_tests

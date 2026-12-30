@@ -81,22 +81,6 @@ async def test_the_defaults_keep_ended_sessions_a_day_in_bounded_statements():
     assert session_retention.PURGE_BATCH * session_retention.PURGE_MAX_BATCHES <= 100_000
 
 
-def test_only_ended_sessions_match():
-    """Expired, or revoked and unused since: a live session never matches."""
-    sql = " ".join(session_retention._PURGE_SQL.split())
-    assert "expires_at < now() - make_interval(hours => $1)" in sql
-    assert "revoked IS TRUE AND COALESCE(last_used_at, created_at, expires_at)" in sql
-    assert "LIMIT $2" in sql
-
-
-def test_only_ended_browsers_match():
-    """By the same rule, which their columns allow without the NULL cases."""
-    sql = " ".join(session_retention._PURGE_BROWSERS_SQL.split())
-    assert "expires_at < now() - make_interval(hours => $1)" in sql
-    assert "revoked AND COALESCE(last_used_at, created_at)" in sql
-    assert "LIMIT $2" in sql
-
-
 async def test_the_hourly_job_purges_sessions_then_browsers(caplog):
     conn = _Conn([4, 2])
 

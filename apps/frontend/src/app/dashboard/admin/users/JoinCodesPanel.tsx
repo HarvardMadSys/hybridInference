@@ -47,7 +47,7 @@ export function endOfDay(day: string): Date {
 }
 
 /** The sign-up link that fills *code* in. After the `#`, so no server logs it. */
-export function joinLink(code: string): string {
+function joinLink(code: string): string {
   return `${window.location.origin}/signup#code=${encodeURIComponent(code)}`;
 }
 

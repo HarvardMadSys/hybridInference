@@ -1,15 +1,19 @@
-"""Unit tests for the Anthropic public-display-id alias map."""
+"""Older client model names supported by docs/user/claude-code-setup.md."""
 
-from __future__ import annotations
+import pytest
 
-from serving.adapters.anthropic_aliases import ANTHROPIC_MODEL_ALIASES
+from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 
 
-def test_alias_map_has_required_entries():
-    required_aliases = {
-        "claude-3-5-sonnet-latest",
-        "claude-3-5-sonnet-20241022",
-        "claude-3-opus-latest",
-        "claude-3-opus-20240229",
-    }
-    assert required_aliases.issubset(ANTHROPIC_MODEL_ALIASES.keys())
+@pytest.mark.parametrize(
+    ("display_id", "registry_id"),
+    [
+        ("claude-sonnet-4-5", "claude-sonnet-4.6"),
+        ("claude-3-5-sonnet-20241022", "claude-sonnet-4.6"),
+        ("claude-3-5-sonnet-20240620", "claude-sonnet-4.6"),
+        ("claude-3-opus-latest", "claude-opus-4.7"),
+        ("claude-3-opus-20240229", "claude-opus-4.6"),
+    ],
+)
+def test_legacy_display_id_resolves_to_the_documented_model(display_id, registry_id):
+    assert resolve_anthropic_alias(display_id) == registry_id

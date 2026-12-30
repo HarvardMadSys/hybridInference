@@ -14,7 +14,7 @@ from typing import Any
 PAGES = 6
 
 
-PAGE_DELAY = 0.1
+PAGE_DELAY = 0.0
 
 
 OWNER = "alice"

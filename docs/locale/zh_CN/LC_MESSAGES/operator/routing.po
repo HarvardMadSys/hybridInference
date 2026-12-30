@@ -124,13 +124,16 @@ msgid ""
 "administrator enables such a route. `routewise` and `nimbus` models "
 "answer the same way. Inside a dispatch scope (a pool, a batch item's "
 "range, an exact dispatch) it's `AllCircuitsOpenError` instead, so the "
-"caller can look elsewhere."
+"caller can look elsewhere. On `/v1/messages`, a `fixed` model's "
+"Anthropic-format route that doesn't declare the media still gets the "
+"request when no other route can take it, because it forwards the media."
 msgstr ""
 "非文本输入只保留 `input_modalities` 覆盖它的路由。如果没有这样的路由，或者它们的权重都是 `0`，客户端会收到 `400` "
 "`invalid_request_error`，错误码为 "
 "`unsupported_input_modality`（`UnsupportedInputModalityError`），因为在管理员启用这样的路由之前，重试也无济于事。`routewise`"
 " 和 `nimbus` 模型的回应相同。在调度范围内（池、批处理条目的范围、精确调度）则抛出 "
-"`AllCircuitsOpenError`，让调用方去别处寻找路由。"
+"`AllCircuitsOpenError`，让调用方去别处寻找路由。在 `/v1/messages` 上，如果没有其他路由能接收这种输入，`fixed` 模型中未声明该输入的 "
+"Anthropic 格式路由仍会收到请求，因为它会原样转发媒体内容。"
 
 #: ../operator/routing.md:68
 msgid ""
@@ -649,6 +652,34 @@ msgstr ""
 "`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 的请求会转移到其他路由，不计入熔断器。"
 
 #: ../operator/routing.md:203
+msgid "A key's queue is shared fairly, so one caller who sends hundreds of requests at once doesn't hold everyone else back. Each slot that comes free goes to the waiting caller who has had the least time on that key, counting how long each caller's requests hold slots. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=false` serves the queue in arrival order instead; a change needs a restart."
+msgstr "同一个 key 的队列在调用方之间公平分配，因此一次发来几百个请求的调用方不会拖住其他人。空出的槽位会分给等待者中使用该 key 时间最少的调用方，时间按各调用方的请求占用槽位的时长计算。设置 `UPSTREAM_CONCURRENCY_FAIR_QUEUE=false` 则改为按到达顺序服务队列；修改后需要重启。"
+
+#: ../operator/routing.md:208
+msgid "A caller is an account, whatever API key it uses, or a client address when sign-in is off. Batch items count against their owner."
+msgstr "调用方指账户，不论使用哪个 API key；关闭登录时指客户端地址。批处理条目计入其所有者。"
+
+#: ../operator/routing.md:210
+msgid "Only time spent competing counts. A new or returning caller starts level with the others, and one who had the key to itself starts at most 30 seconds behind."
+msgstr "只计算竞争期间的时间。新来或回来的调用方与其他人从同一水平开始；此前独占该 key 的调用方最多落后 30 秒。"
+
+#: ../operator/routing.md:212
+msgid "No slot is kept idle: with room on the key, every request goes at once."
+msgstr "不会留出空闲槽位：key 还有余量时，所有请求立即发出。"
+
+#: ../operator/routing.md:213
+msgid "Heavy callers wait longer, so more of their requests time out, or go to the [offload route](#queue-wait-offload) if there is one."
+msgstr "用量大的调用方等待更久，因此会有更多请求超时；如果设有[卸载路由](#queue-wait-offload)，则转到该路由。"
+
+#: ../operator/routing.md:215
+msgid "It orders the queue of a provider key only. The line at a self-hosted engine with an [engine queue limit](#engine-queue-limit) stays in arrival order."
+msgstr "它只影响 provider key 的队列。设有[引擎队列上限](#engine-queue-limit)的自托管引擎，其队列仍按到达顺序。"
+
+#: ../operator/routing.md:217
+msgid "Time is counted per gateway process and lost on restart."
+msgstr "时间按网关进程统计，重启后清零。"
+
+#: ../operator/routing.md:203
 msgid ""
 "Self-hosted engines schedule their own work and bypass the cap. Mark each"
 " route with `deployment_type` in `route:` or the Admin Routing tab. It "
@@ -751,6 +782,14 @@ msgstr ""
 #: ../operator/routing.md
 msgid "Longest a request waits for a slot before failing over"
 msgstr "请求等待槽位的最长时间，超时后转去下一条路由"
+
+#: ../operator/routing.md:236
+msgid "`UPSTREAM_CONCURRENCY_FAIR_QUEUE`"
+msgstr "`UPSTREAM_CONCURRENCY_FAIR_QUEUE`"
+
+#: ../operator/routing.md:236
+msgid "Serves a full key's queue by who has had the least time on it; `false` serves it in arrival order"
+msgstr "已满的 key 按使用时间从少到多服务队列；`false` 时按到达顺序"
 
 #: ../operator/routing.md:221
 msgid "Queue-wait offload"
@@ -1133,12 +1172,12 @@ msgid "To add a local engine without a gateway restart, follow [Managing Nimbus 
 msgstr "如需在网关运行期间添加本地引擎，请参阅[在管理后台管理 Nimbus](#managing-nimbus-in-admin)。以下示例使用静态模型目录和外部套接字。"
 
 #: ../operator/routing.md:431
-msgid "Run Nimbus 0.3.0 on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
-msgstr "在网关主机上运行 Nimbus 0.3.0，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
+msgid "Install `llm-nimbus[server]>=0.4.0,<0.5` on the gateway host and run it with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
+msgstr "在网关主机上安装 `llm-nimbus[server]>=0.4.0,<0.5`，运行时指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
 
 #: ../operator/routing.md:437
-msgid "Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`, rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. If you used `fcfs`, `greedy` or `all_remote`, review the [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0) before restarting. Those policies were removed."
-msgstr "Nimbus 0.3.0 继续默认使用 `certified_commit`。如果启动命令指定了 `--policy`，请将 `fcfs_spillover` 改为 `eager`，将 `fcfs_cutoff` 改为 `lazy`。原有的 `fcfs`、`greedy` 和 `all_remote` 已移除。使用这些策略的部署请在重启前查看 [Nimbus 升级说明](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)。"
+msgid "`--policy` is `certified_commit` by default, or `eager` or `lazy`. If you upgrade from a release before 0.3.0, rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`. That release removed `fcfs`, `greedy` and `all_remote`: if you used one, review the [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0) before restarting."
+msgstr "`--policy` 默认为 `certified_commit`，也可以设为 `eager` 或 `lazy`。从 0.3.0 之前的版本升级时，请将 `fcfs_spillover` 改为 `eager`，将 `fcfs_cutoff` 改为 `lazy`。`fcfs`、`greedy` 和 `all_remote` 在 0.3.0 中移除，使用这些策略的部署请在重启前查看 [Nimbus 升级说明](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)。"
 
 #: ../operator/routing.md:442
 msgid "SGLang can run on another host. Use its address in both `--engine-url` and `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event address advertised by SGLang, set `--kv-events-endpoint` to a reachable ZeroMQ endpoint. For `GET /router/state`, use Nimbus's separate HTTP listener (`--listen`, default `127.0.0.1:8000`)."

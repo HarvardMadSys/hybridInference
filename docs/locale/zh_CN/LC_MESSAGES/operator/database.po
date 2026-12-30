@@ -207,6 +207,22 @@ msgstr ""
 "转义还是原始字节）。代理对（例如 JSON 中的 "
 "emoji）没有问题。批量路由和告警历史接收端点自行检查请求体（[中间件列表](../developer/architecture.md#1-middleware)）。"
 
+#: ../operator/database.md
+msgid "Changing database credentials"
+msgstr "修改数据库连接信息"
+
+#: ../operator/database.md
+msgid "The standalone stack uses `hybridinference` for the database and user by default. PostgreSQL creates that user as a superuser on first initialization. Only the database container can write the password volume. The gateway and migrations read the password through `DB_PASSWORD_FILE`. A nonempty `DB_PASSWORD` takes precedence."
+msgstr "独立部署时，数据库名和用户名都默认为 `hybridinference`。PostgreSQL 首次初始化时将此账号创建为超级用户。只有数据库容器可以写入密码卷。网关和迁移进程通过 `DB_PASSWORD_FILE` 读取密码。非空的 `DB_PASSWORD` 优先。"
+
+#: ../operator/database.md
+msgid "Back up the database and protect the login volume before changing credentials. Stop the gateway and disconnect other clients. To rename the database, connect to another database and run `ALTER DATABASE old_db RENAME TO new_db`. To rename the user, connect as a different superuser and run `ALTER ROLE old_user RENAME TO new_user`. Substitute your actual names. Use `\\password new_user` in psql to change the password."
+msgstr "修改凭证前请备份数据库并妥善保管凭证卷。停止网关并断开其他客户端。要改库名，请连接到另一个数据库并执行 `ALTER DATABASE old_db RENAME TO new_db`。要改用户名，请用另一个超级用户连接并执行 `ALTER ROLE old_user RENAME TO new_user`。请替换为实际名称。改密码时，在 psql 中执行 `\\password new_user`。"
+
+#: ../operator/database.md
+msgid "Verify the new login and run `make up` with the updated settings. Supply them on every subsequent run. Changing environment variables alone cannot rename a database or reset its password. If the login volume goes missing, restore it or supply the original credentials. The stack refuses to generate a new password for existing data."
+msgstr "验证新凭证后，每次运行都要提供更新后的连接信息，再执行 `make up`。仅修改环境变量无法重命名数据库或重置密码。凭证卷丢失时，请恢复该卷或提供原凭证。已有数据时，服务栈会拒绝生成新密码。"
+
 #: ../operator/database.md:46
 msgid "How the schema is created"
 msgstr "表结构是怎么创建出来的"
@@ -336,30 +352,38 @@ msgstr ""
 msgid "Accounts and sign-in"
 msgstr "账号与登录"
 
-#: ../operator/database.md
+#: ../operator/database.md:109
 msgid ""
 "`users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, "
 "`browser_session*`, `login_events`, `email_verification_tokens`, "
 "`password_reset_tokens`, `identity_auth_codes`, "
-"`api_key_authorization_codes`, `application_accounts`, `phone_auth_*`, "
-"`user_two_factor`, `two_factor_recovery_codes`, `user_identities`, "
-"`sso_*`, `orgs`, `org_sso_connections`, `org_memberships`"
+"`api_key_authorization_codes`, `application_accounts`, "
+"`application_account_links`, `phone_auth_*`, `user_two_factor`, "
+"`two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, "
+"`org_sso_connections`, `org_memberships`"
 msgstr ""
+"`users`, `projects`, `api_keys`, `account_quotas`, `auth_sessions`, "
+"`browser_session*`, `login_events`, `email_verification_tokens`, "
+"`password_reset_tokens`, `identity_auth_codes`, "
+"`api_key_authorization_codes`, `application_accounts`, "
+"`application_account_links`, `phone_auth_*`, `user_two_factor`, "
+"`two_factor_recovery_codes`, `user_identities`, `sso_*`, `orgs`, "
+"`org_sso_connections`, `org_memberships`"
 
-#: ../operator/database.md
+#: ../operator/database.md:109
 msgid ""
-"Accounts, projects, API keys with budgets and model allowlists, sessions,"
-" sign-in history, email verification and password reset links (stored as "
-"token hashes), phone codes, authenticators and recovery codes, single "
-"sign-on identities, [organizations](organizations.md) with their SSO "
-"connections and members, the hashed one-time codes of [API key "
-"authorization](api-key-authorization.md), and accounts applications "
-"created for their users, by the hash of each user's handle"
+"Accounts, projects, API keys with budgets and model allowlists, sessions, "
+"sign-in history, email verification and password reset links (stored as token"
+" hashes), phone codes, authenticators and recovery codes, single sign-on "
+"identities, [organizations](organizations.md) with their SSO connections and "
+"members, the hashed one-time codes of [API key authorization](api-key-"
+"authorization.md), and the accounts applications created for their users or "
+"their users linked, by the hash of each user's handle"
 msgstr ""
 "账号、项目、带预算和模型允许列表的 API "
 "key、会话、登录历史、邮箱验证和密码重置链接（以令牌哈希保存）、手机验证码、身份验证器和恢复码、单点登录身份、[机构](organizations.md)及其"
 " SSO 连接和成员、[API key 授权](api-key-"
-"authorization.md)的一次性码（已哈希），以及应用为其用户创建的账号（按每个用户 handle 的哈希记录）"
+"authorization.md)的一次性码（已哈希），以及应用为其用户创建的账号或用户关联的账号（按每个用户 handle 的哈希记录）"
 
 #: ../operator/database.md
 msgid "User tags"
@@ -1000,15 +1024,8 @@ msgid "Optional: pgAdmin"
 msgstr "可选：pgAdmin"
 
 #: ../operator/database.md:247
-msgid ""
-"pgAdmin is in the Compose file's `admin` profile. Pass the profile on "
-"every command, `make down` included, or set `COMPOSE_PROFILES=admin` in "
-"`.ops.env`; otherwise `make up` skips pgAdmin and `make down` leaves it "
-"running."
-msgstr ""
-"pgAdmin 位于 Compose 文件的 `admin` profile 中。每条命令都要带上这个 profile，包括 `make "
-"down`，或者在 `.ops.env` 中设置 `COMPOSE_PROFILES=admin`；否则 `make up` 会跳过 "
-"pgAdmin，`make down` 会让它继续运行。"
+msgid "pgAdmin is in the Compose file's `admin` profile. Pass the profile on every command, or set `COMPOSE_PROFILES=admin` in `.ops.env`; otherwise `make up` skips pgAdmin. `make down` always stops it on a standard source checkout; with a distribution or pinned images, it needs the profile too."
+msgstr "pgAdmin 位于 Compose 文件的 `admin` profile 中。每条命令都要带上这个 profile，或者在 `.ops.env` 中设置 `COMPOSE_PROFILES=admin`；否则 `make up` 会跳过 pgAdmin。在标准的源码检出中，`make down` 总会停止它；使用发行版或固定镜像时，停止它也要带上这个 profile。"
 
 #: ../operator/database.md:256
 msgid ""
@@ -1156,19 +1173,3 @@ msgstr ""
 "每个新请求都会重新读取这些文件。以只读方式为 uid 1000 挂载（控制台不以 root 运行），例如属组 1000、权限 `0440`，或 "
 "Kubernetes 的 `fsGroup: 1000`，放在同一个 Secret projection "
 "中让它们一起更新，并与网关协调证书轮换。网关本身必须强制 mTLS 并限制访问：控制台的检查保护不了暴露在别处的 pgAdmin。"
-
-#: ../operator/database.md
-msgid "Changing database credentials"
-msgstr "修改数据库连接信息"
-
-#: ../operator/database.md
-msgid "The standalone stack uses `hybridinference` for the database and user by default. PostgreSQL creates that user as a superuser on first initialization. Only the database container can write the password volume. The gateway and migrations read the password through `DB_PASSWORD_FILE`. A nonempty `DB_PASSWORD` takes precedence."
-msgstr "独立部署时，数据库名和用户名都默认为 `hybridinference`。PostgreSQL 首次初始化时将此账号创建为超级用户。只有数据库容器可以写入密码卷。网关和迁移进程通过 `DB_PASSWORD_FILE` 读取密码。非空的 `DB_PASSWORD` 优先。"
-
-#: ../operator/database.md
-msgid "Back up the database and protect the login volume before changing credentials. Stop the gateway and disconnect other clients. To rename the database, connect to another database and run `ALTER DATABASE old_db RENAME TO new_db`. To rename the user, connect as a different superuser and run `ALTER ROLE old_user RENAME TO new_user`. Substitute your actual names. Use `\\password new_user` in psql to change the password."
-msgstr "修改凭证前请备份数据库并妥善保管凭证卷。停止网关并断开其他客户端。要改库名，请连接到另一个数据库并执行 `ALTER DATABASE old_db RENAME TO new_db`。要改用户名，请用另一个超级用户连接并执行 `ALTER ROLE old_user RENAME TO new_user`。请替换为实际名称。改密码时，在 psql 中执行 `\\password new_user`。"
-
-#: ../operator/database.md
-msgid "Verify the new login and run `make up` with the updated settings. Supply them on every subsequent run. Changing environment variables alone cannot rename a database or reset its password. If the login volume goes missing, restore it or supply the original credentials. The stack refuses to generate a new password for existing data."
-msgstr "验证新凭证后，每次运行都要提供更新后的连接信息，再执行 `make up`。仅修改环境变量无法重命名数据库或重置密码。凭证卷丢失时，请恢复该卷或提供原凭证。已有数据时，服务栈会拒绝生成新密码。"

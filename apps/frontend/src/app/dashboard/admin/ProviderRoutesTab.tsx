@@ -57,7 +57,6 @@ import {
   canEditConcurrencyLimit,
   catalogRouterHeld,
   catalogRouterNote,
-  formatWeight,
   isSwitchableRouteStrategy,
   openRouterProviderOptionsFor,
   parseWeightDraft,
@@ -155,6 +154,47 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [offloadQueue, setOffloadQueue] = useState<OffloadQueueInfo | null>(null);
   const [offloadLoadError, setOffloadLoadError] = useState<string | null>(null);
 
+  // A list read that a local change overtakes would put the older rows back, so
+  // it is made again: `localChanges` counts what this page wrote into its rows.
+  // Reads are numbered as they are sent, and an answer older than the one on
+  // screen (`routesShown`, `weightsShown`) is dropped; a failed read drops nothing.
+  const localChanges = useRef(0);
+  const reads = useRef(0);
+  const routesShown = useRef(0);
+  const weightsShown = useRef(0);
+  const latestLoad = useRef(0);
+  const pendingReads = useRef(new Map<number, boolean>());
+  const readSettled = useCallback(async <T,>(read: () => Promise<T>, fullLoad = false) => {
+    let retriedFailure = false;
+    for (;;) {
+      const before = localChanges.current;
+      const order = ++reads.current;
+      pendingReads.current.set(order, fullLoad);
+      try {
+        const answer = await read();
+        if (localChanges.current === before) return { answer, order };
+      } catch (error) {
+        // A write still needs a fresh read if the one it overtook failed:
+        // older loads may already have stepped aside. Recover at most once.
+        if (localChanges.current === before || retriedFailure) throw error;
+        retriedFailure = true;
+      } finally {
+        pendingReads.current.delete(order);
+      }
+      // A failed read covers nothing. Yield only to a newer answer on screen
+      // or a pending read of the same data. Weights alone cannot refresh routes.
+      if (order < (fullLoad ? routesShown.current : weightsShown.current)) return null;
+      for (const [newer, includesRoutes] of pendingReads.current) {
+        if (newer > order && (!fullLoad || includesRoutes)) return null;
+      }
+    }
+  }, []);
+  const showWeights = useCallback((weights: RouteWeight[], order: number) => {
+    if (order < weightsShown.current) return;
+    weightsShown.current = order;
+    setRouteWeights(weights);
+  }, []);
+
   // Loaded on its own so a failure here costs the offload panel, not the whole
   // routes table. Refreshed after the edits that can change whether a stored
   // offload route is in force: a routing-policy switch and a weight change.
@@ -177,11 +217,22 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const loadRoutes = useCallback(async () => {
+    const load = ++latestLoad.current;
     setLoading(true);
     try {
-      const [resp, loadedWeights] = await Promise.all([listProviderRoutes(), listRouteWeights()]);
+      const result = await readSettled(
+        () => Promise.all([listProviderRoutes(), listRouteWeights()]),
+        true,
+      );
+      if (!result) return;
+      const {
+        answer: [resp, loadedWeights],
+        order,
+      } = result;
+      showWeights(loadedWeights, order);
+      if (order < routesShown.current) return;
+      routesShown.current = order;
       setRoutes(resp.routes);
-      setRouteWeights(loadedWeights);
       setProviderOptions(resp.provider_options);
       setOpenRouterProviderOptions(resp.openrouter_provider_options ?? []);
       const models = Array.from(new Set(resp.routes.map((route) => route.model_id))).sort();
@@ -191,11 +242,13 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       if (requested && !listed) setUnlistedModel(requested);
       setSelectedModel((current) => current || (listed ? requested : models[0]) || '');
     } catch (err) {
+      // A newer load reports for itself.
+      if (load !== latestLoad.current) return;
       toast.error(`Failed to load provider routes: ${routeErrorMessage(err)}`);
     } finally {
-      setLoading(false);
+      if (load === latestLoad.current) setLoading(false);
     }
-  }, [toast]);
+  }, [readSettled, showWeights, toast]);
 
   useEffect(() => {
     void loadRoutes();
@@ -325,6 +378,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     !selectedModel || loading || providerOptions.length === 0 || confirmation.busy;
 
   const updateRoute = useCallback((updated: ProviderRoute) => {
+    localChanges.current += 1;
     setRoutes((current) =>
       withModelLevels(current, updated).map((route) =>
         routeKey(route) === routeKey(updated) ? updated : route,
@@ -333,6 +387,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const replaceRouteWeight = useCallback((updated: RouteWeight) => {
+    localChanges.current += 1;
     setRouteWeights((current) => {
       const key = routeWeightKey(updated);
       const replaced = current.map((weight) => (routeWeightKey(weight) === key ? updated : weight));
@@ -343,6 +398,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const replaceModelRoutes = useCallback((modelId: string, updated: ProviderRoute[]) => {
+    localChanges.current += 1;
     setRoutes((current) => [...current.filter((route) => route.model_id !== modelId), ...updated]);
   }, []);
 
@@ -372,11 +428,13 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const refreshAfterRouteChange = useCallback(() => {
-    void listRouteWeights()
-      .then(setRouteWeights)
+    void readSettled(listRouteWeights)
+      .then((result) => {
+        if (result) showWeights(result.answer, result.order);
+      })
       .catch(() => undefined);
     void loadOffloadRoutes();
-  }, [loadOffloadRoutes]);
+  }, [loadOffloadRoutes, readSettled, showWeights]);
 
   const openAddForm = useCallback((trigger?: HTMLElement | null) => {
     createTriggerRef.current =
@@ -479,8 +537,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const handleRouteSaved = useCallback(
     (updated: ProviderRoute, target: ProviderRoute) => {
-      if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
       updateRoute(updated);
+      if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
       dropConcurrencyDraft(routeKey(target));
       dropConcurrencyDraft(routeKey(updated));
       setEditingRoute(null);
@@ -491,6 +549,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const handleRouteCreated = useCallback(
     (created: ProviderRoute, isNewModel: boolean) => {
+      localChanges.current += 1;
       setRoutes((current) => [...withModelLevels(current, created), created]);
       if (isNewModel) {
         router.refresh();
@@ -522,7 +581,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     (weightKey: string, effectiveWeight: number, value: string) => {
       // Typed back to the effective weight, it is no draft: a refresh (a Reset, say) shows through.
       setDraftWeights((current) => {
-        if (value === formatWeight(effectiveWeight)) {
+        if (value === String(effectiveWeight)) {
           if (!(weightKey in current)) return current;
           const next = { ...current };
           delete next[weightKey];
@@ -670,6 +729,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           try {
             const updated = await deleteProviderRoute(route.model_id, route.route_id);
             updateRoute(updated);
+            if (updated.endpoint_id !== route.endpoint_id) refreshAfterRouteChange();
             setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
             toast.success('Reset route to config');
           } finally {
@@ -677,7 +737,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           }
         },
       }),
-    [confirmRequest, toast, updateRoute],
+    [confirmRequest, refreshAfterRouteChange, toast, updateRoute],
   );
 
   // Weight writes return a weight row without the updated reasoning coverage.

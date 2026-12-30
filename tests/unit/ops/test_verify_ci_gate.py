@@ -106,13 +106,28 @@ def _pr_results_for(outputs: ClassificationOutputs) -> dict[str, str]:
         "changes": "success",
         "security": "success",
         "backend-quality": ran(flags["backend"]),
-        "frontend-quality": ran(flags["frontend"]),
+        "frontend-quality": ran(flags["frontend"] or flags["frontend_benchmark"]),
         "site-ui-containers": ran(flags["site_ui"]),
         "test": ran(flags["python_tests"]),
         "docs-build": ran(flags["docs"]),
         "docker-build": "success" if outputs.docker_matrix else "skipped",
         "tutorial-e2e": ran(flags["tutorial_e2e"]),
     }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "benchmark/frontend/run.mjs",
+        "benchmark/frontend/test/report.test.mjs",
+        "benchmark/frontend/package.json",
+    ],
+)
+def test_benchmark_harness_requires_frontend_quality_without_application_builds(path: str) -> None:
+    classification = json.dumps(classify([path]).as_workflow_outputs())
+    verify_gate("pull_request", classification, _results(**{"frontend-quality": "success"}))
+    with pytest.raises(ValueError, match="frontend-quality: expected success, got skipped"):
+        verify_gate("pull_request", classification, _results())
 
 
 @pytest.mark.parametrize(
@@ -194,7 +209,7 @@ def test_schedule_and_manual_require_all_app_jobs_and_docker(event_name: str) ->
 
 
 def test_schedule_rejects_partial_docker_plan() -> None:
-    with pytest.raises(ValueError, match="full three-image"):
+    with pytest.raises(ValueError, match="full run of both images"):
         verify_gate(
             "schedule",
             _classification(frontend=True, site_ui=True, matrix=("frontend",)),

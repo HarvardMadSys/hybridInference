@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,6 +19,25 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 #: line. The first event of a stream is far shorter; what goes on without a
 #: blank line is no event stream.
 _MAX_OPENING_BYTES = 64 * 1024
+
+_SSE_STANDARD_LINE_RE = re.compile(rb"(?:\A(?:\xef\xbb\xbf)?|[\r\n])(?:event:|data:|id:|retry:|:)")
+_SSE_EXT_HEAD_RE = re.compile(rb"\A(?:\xef\xbb\xbf)?[\r\n]*[^\r\n:\s\{\[\"<']{1,1024}:")
+_SSE_EXT_LINE_RE = re.compile(rb"(?:\A(?:\xef\xbb\xbf)?|[\r\n])[^\r\n:\s\{\[\"<']{1,1024}:(?!//)")
+
+
+def _is_sse_opening(buf: bytearray) -> bool:
+    """Return whether *buf* opens an SSE stream rather than a raw non-SSE body.
+
+    Once any line begins with a standard SSE field (``event:``, ``data:``,
+    ``id:``, ``retry:``) or comment (``:``), unknown sibling extension fields
+    of any character set or length never revoke SSE buffering. Also accepts
+    opening extension ``field: value`` lines (including a leading ``field://``
+    line followed by a non-URL extension field) while preserving 64 KiB
+    passthrough for single-line URLs, JSON, HTML, prose, and raw bytes.
+    """
+    return _SSE_STANDARD_LINE_RE.search(buf) is not None or (
+        _SSE_EXT_HEAD_RE.match(buf) is not None and _SSE_EXT_LINE_RE.search(buf) is not None
+    )
 
 
 class SSEFrameTooLarge(ValueError):
@@ -48,6 +68,7 @@ class SSEParser:
 
     __slots__ = (
         "_decoder",
+        "_decoder_dirty",
         "_discard_ended_with_nl",
         "_discarding",
         "_max_frame_chars",
@@ -78,6 +99,7 @@ class SSEParser:
         # replacement applies only to genuinely invalid bytes, and costs one
         # U+FFFD inside a field instead of every frame in the chunk.
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._decoder_dirty = False
         # The frame still waiting for its blank line, kept as the pieces it
         # arrived in and joined once, when it ends. Appending each read to one
         # string instead copied the whole frame per read, and searching all of
@@ -101,7 +123,15 @@ class SSEParser:
                 line. In ``discard`` mode the partial frame is dropped and
                 parsing resumes after the next blank line.
         """
-        decoded = self._decoder.decode(chunk, final=False)
+        if not self._decoder_dirty:
+            try:
+                decoded = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = self._decoder.decode(chunk, final=False)
+                self._decoder_dirty = bool(self._decoder.getstate()[0])
+        else:
+            decoded = self._decoder.decode(chunk, final=False)
+            self._decoder_dirty = bool(self._decoder.getstate()[0])
 
         # Providers use CRLF; normalise to LF so frame boundaries are stable.
         # A CRLF delimiter can straddle two chunks (chunk ends '\r', next starts
@@ -172,6 +202,8 @@ class SSEParser:
     @property
     def has_incomplete_utf8(self) -> bool:
         """Whether the incremental UTF-8 decoder still buffers an incomplete multibyte sequence."""
+        if self._decoder_dirty:
+            return True
         buffered, _ = self._decoder.getstate()
         return bool(buffered)
 
@@ -179,6 +211,31 @@ class SSEParser:
     def oversized_frames_dropped(self) -> int:
         """Number of unterminated frames discarded in ``discard`` mode."""
         return self._oversized_frames_dropped
+
+    def resolve_trailing_cr(self) -> list[SSEMessage]:
+        r"""Resolve a held trailing CR as a line end and emit a completed frame if any.
+
+        ``feed`` holds a final ``\r`` in case the next chunk opens with ``\n``
+        to form CRLF. When the stream aborts right after a bare-CR blank line
+        (``\r\r``) or LF+CR blank line (``\n\r``), that trailing ``\r``
+        completed the event before the error. Resolving it returns that
+        completed event while leaving genuinely incomplete frames unemitted.
+        """
+        if not self._pending_cr:
+            return []
+        self._pending_cr = ""
+        if self._discarding:
+            if self._discard_ended_with_nl:
+                self._discarding = False
+                self._discard_ended_with_nl = False
+            else:
+                self._discard_ended_with_nl = True
+            return []
+        messages: list[SSEMessage] = []
+        if self._pending and self._pending[-1].endswith("\n"):
+            self._add_frame(self._take_pending()[:-1], messages)
+            return messages
+        return self._append_pending("\n", messages)
 
     def flush(self) -> list[SSEMessage]:
         """Return the frame the end of the body left unterminated.
@@ -208,6 +265,7 @@ class SSEParser:
             self._discard_ended_with_nl = False
             self._pending_cr = ""
             self._decoder.reset()
+            self._decoder_dirty = False
             return []
         residue = self._take_pending() if self._pending else ""
         if self._pending_cr:
@@ -215,6 +273,7 @@ class SSEParser:
             residue += "\n"
         self._pending_cr = ""
         self._decoder.reset()
+        self._decoder_dirty = False
         if not residue or residue.isspace():
             return []
         message = self._parse_normalized_frame(residue)
@@ -317,12 +376,17 @@ class WholeEvents:
 
     __slots__ = ("_held", "_limit", "_sent")
 
-    def __init__(self) -> None:
+    def __init__(self, *, opening_limit: int = _MAX_OPENING_BYTES) -> None:
         # Grows in place: an event in many reads is not copied on each of them.
         self._held = bytearray()
-        self._limit = _MAX_OPENING_BYTES
+        self._limit = opening_limit
         # How much of what is held has been handed on already.
         self._sent = 0
+
+    @property
+    def in_passthrough(self) -> bool:
+        """Whether the buffer passed its limit and is handing bytes on as they come."""
+        return self._limit == 0
 
     def feed(self, chunk: bytes) -> bytes:
         """Return what has come up to the last blank line, and hold the rest."""
@@ -339,6 +403,10 @@ class WholeEvents:
                 end += 1
             self._limit = MAX_FRAME_CHARS
         elif len(held) > self._limit:
+            if 0 < self._limit < MAX_FRAME_CHARS and _is_sse_opening(held):
+                self._limit = MAX_FRAME_CHARS
+                if len(held) <= self._limit:
+                    return b""
             end = len(held)
             self._limit = 0
         else:
@@ -348,6 +416,33 @@ class WholeEvents:
         self._sent = 0 if self._limit else 2
         del held[: end - self._sent]
         return whole
+
+    def take_completed_cr(self) -> bytes:
+        """If buffered bytes end at a CR-terminated blank line, return and clear them."""
+        if (
+            self._limit
+            and len(self._held) - self._sent >= 2
+            and self._held.endswith((b"\r\r", b"\n\r"))
+        ):
+            return self.flush_complete()
+        return b""
+
+    def flush_complete(self) -> bytes:
+        """Return buffered complete events without trailing-CR holdback, dropping partial tail."""
+        held = self._held
+        if not held:
+            return b""
+        blank = max(held.rfind(ends) for ends in (b"\n\n", b"\n\r", b"\r\r"))
+        if blank >= 0:
+            end = blank + 2
+            if held[end - 1 : end + 1] == b"\r\n":
+                end += 1
+            ready = bytes(held[self._sent : end]) if end > self._sent else b""
+        else:
+            ready = b""
+        self._held.clear()
+        self._sent = 0
+        return ready
 
     def flush(self) -> bytes:
         """Return what is still held, as it came."""

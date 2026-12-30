@@ -53,7 +53,6 @@ from benchmark.common.contention import (
 )
 from benchmark.common.database import managed_database
 from benchmark.common.gateway_runner import _LatencyHistogram
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.reconcile import UsageContract, build_cluster_drain_state, reconcile_trial
 from benchmark.common.report import (
     build_manifest,
@@ -67,6 +66,7 @@ from benchmark.streaming.run import (
     _evaluate_trial as streaming_evaluate_trial,
     format_markdown_report as streaming_format_markdown_report,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1109,7 +1109,7 @@ def test_go_engine_multiworker_anti_aliasing_barrier_and_disconnect_reacquire(
     if shutil.which("go") is None:
         pytest.skip("go toolchain not installed")
 
-    engine_bin = compile_go_engine(tmp_path)
+    engine_bin = go_engine()
 
     # Start Go mock with primary + secondary ports so we have TWO distinct loopback targets.
     addr_file = tmp_path / "mock.addr"
@@ -1160,7 +1160,7 @@ def test_go_engine_multiworker_anti_aliasing_barrier_and_disconnect_reacquire(
                 pass
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -2499,7 +2499,7 @@ def test_go_engine_finite_window_account_parity_across_workers(tmp_path: Path) -
     if shutil.which("go") is None:
         pytest.skip("go toolchain not installed")
 
-    engine_bin = compile_go_engine(tmp_path)
+    engine_bin = go_engine()
     addr_file = tmp_path / "mock.addr"
     sec_addr_file = tmp_path / "mock_sec.addr"
     mock_proc = subprocess.Popen(
@@ -4977,9 +4977,7 @@ def test_ports_reconcile_late_mock_events_after_drain(
     records.write_text("[]")
     drain = MagicMock(return_value=({}, {"active_streams": 0}, {}, 0.05, False, []))
     monkeypatch.setattr(run, "_wait_backend_drain_cluster", drain)
-    monkeypatch.setattr(
-        run, "_snapshot_streaming_post_trial_async", AsyncMock(return_value=({}, [], 0))
-    )
+    monkeypatch.setattr(run, "snapshot_post_trial", AsyncMock(return_value=({}, [], 0)))
     monkeypatch.setattr(run, "merge_worker_probe_samples", lambda *a, **kw: ({}, []))
     audit = MagicMock(return_value={})
     monkeypatch.setattr(run, "reconcile_trial", audit)

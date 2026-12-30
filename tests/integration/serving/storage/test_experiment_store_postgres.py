@@ -12,6 +12,7 @@ from decimal import Decimal
 import pytest
 import pytest_asyncio
 
+from serving.experiments.observe import row_outcome, shadow_outcome
 from serving.storage import experiment_store
 from serving.storage.erasure_fence import establish_erasure_fence, fence_account_digest
 from serving.storage.experiment_store import (
@@ -398,6 +399,96 @@ async def test_the_summary_compares_the_arms(world):
     assert bucket["start"] == HOUR
     assert (bucket["samples"], bucket["both_ok"], bucket["shadow_failed"]) == (8, 2, 1)
     assert bucket["primary_latency_p50"] == 150
+
+
+async def test_throughput_compares_only_streams_measurable_in_both_arms(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+
+    Arm = tuple[int, int | None, int | None]
+
+    def arms(user: Arm, shadow: Arm, *, stream: bool = True):
+        """A sample of two OK arms, each given as (latency, time to first token, tokens)."""
+        return {
+            "stream": stream,
+            "primary": _ok(user[0], ttft_ms=user[1], completion_tokens=user[2]),
+            "shadow": _shadow(latency=shadow[0], ttft_ms=shadow[1], completion_tokens=shadow[2]),
+        }
+
+    samples = {
+        # 200 tokens over 2 s, and 200 over 4 s, after the first token of each.
+        "counted": arms((2100, 100, 201), (4100, 100, 201)),
+        # The first tokens are not the output's speed: 100 tok/s in both arms.
+        "slow-start": arms((2100, 100, 201), (7000, 5000, 201)),
+        # The shadow decoded for under 2 s, so neither arm counts.
+        "short-shadow": arms((2100, 100, 201), (2099, 100, 201)),
+        "short-user": arms((2099, 100, 201), (2100, 100, 201)),
+        "few-user-tokens": arms((2100, 100, 7), (2100, 100, 201)),
+        "few-shadow-tokens": arms((2100, 100, 201), (2100, 100, 7)),
+        "no-first-token-time": arms((2100, 100, 201), (2100, None, 201)),
+        "zero-first-token-time": arms((2100, 0, 201), (2100, 100, 201)),
+        "no-token-count": arms((2100, 100, None), (2100, 100, 201)),
+        "not-a-stream": arms((2100, 100, 201), (4100, 100, 201), stream=False),
+        "shadow-failed": {
+            **arms((2100, 100, 201), (4100, 100, 201)),
+            "shadow": _shadow("error", latency=4100, ttft_ms=100, completion_tokens=201),
+        },
+    }
+    for shadow_request_id, fields in samples.items():
+        assert await store.record(_sample(experiment_id, shadow_request_id, **fields))
+        await _stamp(pool, experiment_id, shadow_request_id, HOUR + timedelta(minutes=30))
+
+    summary = await store.summary(
+        experiment_id, since=HOUR, until=HOUR + timedelta(hours=1), bucket_seconds=3600
+    )
+
+    speed = summary["metrics"]["decode_tps"]
+    assert (speed["primary"]["n"], speed["primary"]["p50"]) == (2, 100)
+    assert (speed["shadow"]["n"], speed["shadow"]["p50"]) == (2, 75)
+    assert (speed["delta"]["n"], speed["delta"]["mean"]) == (2, -25)
+    streams = {row["key"]: row["decode_tps_delta"] for row in summary["breakdowns"]["stream"]}
+    assert streams == {"stream": -25, "non_stream": None}
+    (bucket,) = summary["buckets"]
+    assert (bucket["primary_decode_tps_p50"], bucket["shadow_decode_tps_p50"]) == (100, 75)
+
+
+async def test_throughput_excludes_fallback_wait_from_both_arms(world):
+    pool, tag, _ = world
+    store = ExperimentStore(pool, fence_secret=SECRET)
+    experiment_id = f"t-{tag}"
+
+    def log_row(attempt_ms: int, entry_ms: int, decode_ms: int) -> dict:
+        return {
+            "status_code": 200,
+            "latency_ms": entry_ms + decode_ms,
+            "ttft_ms": attempt_ms,
+            "metadata": {"ttft_from_entry_ms": entry_ms},
+            "usage": {"completion_tokens": 201},
+        }
+
+    for key, primary_ms, shadow_ms in (
+        ("counted", 2000, 4000),
+        ("short-primary", 1999, 4000),
+        ("short-shadow", 2000, 1999),
+    ):
+        primary, _ = row_outcome(log_row(100, 10_100, primary_ms))
+        shadow, _ = shadow_outcome(log_row(300, 1300, shadow_ms))
+        # The two writes must keep both clocks, even when the shadow finishes first.
+        for arm in ({"shadow": shadow}, {"primary": primary}):
+            assert await store.record(
+                _sample(experiment_id, key, stream=True, created_at=HOUR, **arm)
+            )
+
+    summary = await store.summary(
+        experiment_id, since=HOUR, until=HOUR + timedelta(hours=1), bucket_seconds=3600
+    )
+    speed = summary["metrics"]["decode_tps"]
+    assert (speed["delta"]["n"], speed["delta"]["mean"]) == (1, -50)
+    assert summary["metrics"]["ttft_ms"]["delta"]["mean"] == 200
+    assert summary["breakdowns"]["stream"][0]["decode_tps_delta"] == -50
+    (bucket,) = summary["buckets"]
+    assert (bucket["primary_decode_tps_p50"], bucket["shadow_decode_tps_p50"]) == (100, 50)
 
 
 async def test_an_empty_window_summarizes_to_zeros(world):

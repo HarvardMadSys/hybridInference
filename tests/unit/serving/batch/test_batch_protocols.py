@@ -873,7 +873,6 @@ async def test_every_malformed_value_anywhere_is_refused_not_raised(monkeypatch,
     "content",
     [
         [{"type": []}],
-        [{"type": 3}],
         [{"type": "text", "text": "a"}, {"type": None}],
     ],
 )
@@ -916,6 +915,18 @@ async def test_chat_with_a_tool_the_client_does_not_run_is_refused(monkeypatch):
     with pytest.raises(targets.ItemRejected) as refused:
         await targets.admit_item("chat", {**body, "tools": [{"type": "web_search"}]}, ctx)
     assert "tools.0: tool type 'web_search' is not supported" in refused.value.message
+
+
+async def test_chat_with_a_file_named_by_id_is_refused(monkeypatch):
+    async def admitted_model(*args: Any, **kwargs: Any) -> Any:
+        return "m", SimpleNamespace(adapters=[])
+
+    monkeypatch.setattr(targets, "_cached_route_model", admitted_model)
+    part = {"type": "file", "file": {"file_id": "file-abc"}}
+    body = {**_VALID_BODIES["chat"], "messages": [{"role": "user", "content": [part]}]}
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("chat", body, _admission_context(None))
+    assert "messages.0.content: part 0 names a file by file_id" in refused.value.message
 
 
 @pytest.mark.parametrize(

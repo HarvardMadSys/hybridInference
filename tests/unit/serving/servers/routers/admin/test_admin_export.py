@@ -172,6 +172,28 @@ def test_export_applies_a_filter_and_audits_it(name, value, predicates):
     assert store.log_admin_action.await_args.kwargs["details"][name] == value
 
 
+def test_export_refuses_a_range_that_ends_before_it_starts():
+    """An empty file would read as "no requests"; both bounds are inclusive, so
+    one instant is a range."""
+    store = AsyncMock()
+    client = _client(_make_mock_pool([[]]), store)
+    noon = "2024-01-02T12:00:00Z"
+
+    inverted = {"start_time": noon, "end_time": "2024-01-01T00:00:00Z"}
+    for response in (
+        client.get("/admin/export/requests", params=inverted),
+        client.post("/admin/export/requests/link", params=inverted),
+        # No end is now.
+        client.get("/admin/export/requests", params={"start_time": "9999-01-01T00:00:00Z"}),
+    ):
+        assert response.status_code == 422, response.text
+        assert "end_time" in response.json()["detail"]
+    store.log_admin_action.assert_not_awaited()
+
+    instant = client.get("/admin/export/requests", params={"start_time": noon, "end_time": noon})
+    assert instant.status_code == 200
+
+
 def test_export_takes_the_requests_of_every_account_a_search_names():
     """The accounts are looked up as /admin/recent-requests looks them up, by a
     substring of the id, name, email or login name, and their ids select the rows:

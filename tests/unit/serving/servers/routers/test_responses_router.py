@@ -401,7 +401,7 @@ async def test_streaming_tool_call_events(responses_client):
         async for chunk in r.aiter_bytes():
             collected += chunk
     text = collected.decode()
-    assert '"type": "function_call"' in text
+    assert '"type":"function_call"' in text or '"type": "function_call"' in text
     assert "event: response.function_call_arguments.done" in text
     assert "event: response.completed" in text
     completed = next(
@@ -494,6 +494,18 @@ async def test_another_user_cannot_read_a_stored_response(responses_client):
 
     assert g.status_code == 404
     assert "my secret" not in g.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escape", [r"\u0000", r"\ud800"])
+async def test_a_previous_response_id_no_row_can_have_is_a_404(responses_client, escape):
+    r = await responses_client.post(
+        "/v1/responses",
+        content=f'{{"model":"{TEXT_MODEL}","input":"hi","previous_response_id":"r{escape}"}}',
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert r.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -704,6 +716,54 @@ async def test_a_stream_the_client_leaves_is_kept_as_interrupted(monkeypatch, re
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello"},
     ]
+
+
+def _tool_chunk(arguments: str, *, index: int = 0, finish: str | None = None) -> dict[str, Any]:
+    chunk = _chunk(finish=finish)
+    call = {
+        "index": index,
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "write", "arguments": arguments},
+    }
+    chunk["choices"][0]["delta"] = {"tool_calls": [call]}
+    return chunk
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_cut_off_by_the_client_is_not_stored(monkeypatch, responses_store):
+    """Its arguments end mid-JSON: the next turn would replay a call no provider accepts."""
+    events = await _open_stream(
+        monkeypatch,
+        responses_store,
+        [_chunk("Hello"), _tool_chunk('{"a":1}'), _tool_chunk('{"path":"/t', index=1)],
+    )
+
+    await _read_until(events, "/t")
+    await events.aclose()
+    await _drain_background()
+
+    row = responses_store.data["resp_walked_away"]
+    assert row["response"]["status"] == "incomplete"
+    assert [item["type"] for item in row["response"]["output"]] == ["message", "function_call"]
+    assert [call["id"] for call in row["messages"][-1]["tool_calls"]] == ["call_0"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_the_model_finished_is_stored_when_the_client_leaves(
+    monkeypatch, responses_store
+):
+    """A call of a tool with no parameters may carry no arguments at all."""
+    events = await _open_stream(
+        monkeypatch, responses_store, [_tool_chunk("", finish="tool_calls"), _chunk("x")]
+    )
+
+    await _read_until(events, '"x"')
+    await events.aclose()
+    await _drain_background()
+
+    message = responses_store.data["resp_walked_away"]["messages"][-1]
+    assert [call["id"] for call in message["tool_calls"]] == ["call_0"]
 
 
 @pytest.mark.asyncio

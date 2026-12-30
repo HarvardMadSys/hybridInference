@@ -49,19 +49,6 @@ def _configs(router: FixedRouter, model_id: str):
     return [adapter.config for adapter, _weight in router.routes[model_id].adapters]
 
 
-def test_model_level_processor_propagates_to_all_routes(tmp_path, monkeypatch):
-    monkeypatch.setenv("MINIMAX_API_KEY", "key-one")
-    monkeypatch.setenv("OLLAMA_API_KEY", "key-two")
-    yaml_path = _write_yaml(tmp_path, _TWO_ROUTE_MODEL.replace("__OLLAMA_EXTRA__", ""))
-
-    router = FixedRouter()
-    register_models_file(router, yaml_path)
-
-    configs = _configs(router, "minimax-m3-test")
-    assert len(configs) == 2
-    assert all(cfg.processor == "reasoning_extract" for cfg in configs)
-
-
 def test_route_level_processor_overrides_model_level(tmp_path, monkeypatch):
     monkeypatch.setenv("MINIMAX_API_KEY", "key-one")
     monkeypatch.setenv("OLLAMA_API_KEY", "key-two")

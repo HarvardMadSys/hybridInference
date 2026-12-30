@@ -58,13 +58,6 @@ from starlette.exceptions import HTTPException
 from serving.config.experiments import SURFACE_MESSAGES
 from serving.experiments.prompts import change_prompt
 from serving.routing_runtime.checkout import acquire_shadow_target_lease
-from serving.servers.routers.anthropic_messages import (
-    MessagesConstraints,
-    MessagesError,
-    MessagesServices,
-    MessagesStream,
-    execute_messages,
-)
 from serving.servers.routers.completions import (
     ChatOptions,
     ChatServices,
@@ -79,6 +72,13 @@ from serving.servers.routers.responses import (
     execute_responses,
 )
 from serving.surfaces.context import UNTRACKED, ExecutionContext, read_only
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesServices,
+    MessagesStream,
+    execute_messages,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping

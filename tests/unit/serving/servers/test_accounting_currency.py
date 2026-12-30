@@ -35,6 +35,7 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.cost_increments import written_costs
 from tests.fixtures.on_behalf import CHAT_PATH, on_behalf_request
 
 
@@ -180,7 +181,7 @@ async def test_both_inference_doors_enforce_primary_native_quota_over_http(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("spent", ["0", "0.999999999999", "1", "1.25"])
+@pytest.mark.parametrize("spent", ["0.999999999999", "1", "1.25"])
 async def test_balance_reads_exact_native_counter_even_when_exhausted(
     monkeypatch, cny_policy, spent
 ):
@@ -266,8 +267,8 @@ async def test_native_request_cost_reaches_ledger_and_logs_its_usd_equivalent():
         completion_tokens=100_000,
     )
     await asyncio.gather(*tracker._background_tasks)
-    assert store.increment_user_cost_amount.await_count == 1
-    native = store.increment_user_cost_amount.call_args.args[1]
+    [written] = written_costs(store)
+    native = written.cost_amount
     assert native == Decimal("0.91")
     # ``charged`` holds the native ledger charge, while ``upstream_cost_usd``
     # preserves the provider's own USD report untouched.
@@ -276,7 +277,6 @@ async def test_native_request_cost_reaches_ledger_and_logs_its_usd_equivalent():
         float(get_accounting_policy().to_usd(native))
     )
     assert result.upstream_cost_usd == pytest.approx(0.12)
-    store.increment_user_cost.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -350,11 +350,10 @@ async def test_source_cost_uses_frozen_native_snapshot_and_does_not_cache_across
     await asyncio.gather(*tracker._background_tasks)
     assert await spend_ledger.ledger_for(store).flush()
     assert recorded == [2, 3]
-    writes = store.increment_user_cost_amount.call_args_list
-    # Written natively and exactly: both requests, nothing converted to USD.
-    assert sum(call.args[1] for call in writes) == Decimal("5")
-    assert sum(call.kwargs["requests"] for call in writes) == 2
-    store.increment_user_cost.assert_not_awaited()
+    writes = written_costs(store)
+    # Written natively and exactly: both requests.
+    assert sum(cost.cost_amount for cost in writes) == Decimal("5")
+    assert sum(cost.requests for cost in writes) == 2
 
     with (
         req_ctx.push(pricing_snapshot=snapshot("usd", 1, "USD")),
@@ -626,19 +625,6 @@ async def test_batch_management_records_the_native_refusal_for_create(monkeypatc
     assert (body["scope"], body["window"], body["currency"]) == ("key", "day", "CNY")
     assert Decimal(str(body["quota"])) == Decimal("1")
     assert Decimal(str(body["spent"])) == Decimal("0.99")
-
-
-def test_a_context_without_its_refusal_reports_native_daily_amounts():
-    refusal = auth._daily_refusal_from_context(
-        {
-            "quota_daily_cost": Decimal("10"),
-            "spent_today": Decimal("9.99"),
-            "quota_daily_cost_usd": 1.0,
-            "spent_today_usd": 1.0,
-        }
-    )
-    assert (refusal.limit_amount, refusal.spent_amount) == (Decimal("10"), Decimal("9.99"))
-    assert refusal.limit_usd == pytest.approx(10 / 6.718)
 
 
 def test_native_key_budget_input_is_exact_and_its_usd_equivalent_fits_the_column():

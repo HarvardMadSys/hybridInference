@@ -366,7 +366,7 @@ a `decline_reason`.
   row, it would insert a new one that no longer names the account.
 - **Text**: only with `store_text` and `DB_STORE_FULL_CONTENT`, bounded like
   `api_logs`; otherwise a length and a keyed hash, which still gives an
-  identical-answer rate.
+  identical-answer rate. A declined sample keeps no text.
 - **Deletion**: an account hard delete purges its rows once its tombstone is
   committed; an hourly job applies the retention and removes rows of deleted
   experiments after a one-hour grace. Until the retention setting has loaded,

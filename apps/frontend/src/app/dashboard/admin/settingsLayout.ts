@@ -238,7 +238,7 @@ export const ADVANCED_SETTINGS: Readonly<Record<string, readonly string[]>> = {
     'MODEL_QUEUE_STATUS_API_KEY',
   ],
   // The switches stay at the top: RouteWise as the default router, outbound
-  // concurrency control, caller affinity and prefill steering.
+  // concurrency control and its fair queue, caller affinity and prefill steering.
   routing: [
     // Outbound concurrency per remote account.
     'UPSTREAM_CONCURRENCY_INITIAL_LIMIT',

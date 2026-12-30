@@ -21,6 +21,7 @@ from fastapi import APIRouter, Request
 
 from serving.accounting import get_accounting_policy
 from serving.analytics.site_reports import site_reports
+from serving.auth.join_codes import join_codes_enabled
 from serving.auth.research_consent import public_terms
 from serving.auth.signup_policy import is_public_signup_enabled, research_consent_required
 from serving.config.app_config import get_config_health
@@ -28,6 +29,7 @@ from serving.config.distribution import DistributionConfigError, get_active_dist
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.config.sso import enabled_providers
+from serving.experiments.feature import experiments_default_on, feature_enabled
 from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.setup_state import refresh_setup_state
 from serving.utils.identity_tokens import public_email_clients, public_identity_clients
@@ -75,7 +77,7 @@ async def _deployment_state(
 # some console still in use. Consoles read a missing one as off.
 # Advertise consent collection only when the switch and policy are active.
 _OPT_IN_FEATURES = frozenset(
-    {"public_stats", "phone_auth", "openinfra", "research_consent", "rag_public"}
+    {"public_stats", "phone_auth", "openinfra", "research_consent", "rag_public", "experiments"}
 )
 # Feature flags that are on unless a deployment turns them off, each newer than
 # some console still in use. Consoles read a missing one as on.
@@ -88,7 +90,7 @@ def _public_features(features: dict[str, Any]) -> dict[str, Any]:
     Consoles parse ``features`` strictly, so an older console would reject the
     whole document, and with it every page, over a key it does not know.
     Omitting an opt-in flag (``public_stats``, ``phone_auth``, ``openinfra``,
-    ``rag_public``) while it is off, and an opt-out flag (``organizations``) while it is on,
+    ``rag_public``, ``experiments``) while it is off, and an opt-out flag (``organizations``) while it is on,
     keeps such a console working: it only ever sees the key on a deployment
     that changed the feature from its default, which needs a console that
     knows the feature anyway.
@@ -132,6 +134,16 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
     deployment_state = await _deployment_state(
         getattr(services, "router", None), services=services, site_invalid=site_invalid
     )
+    # Older consoles ignore new top-level fields but reject unknown features.
+    # Keep a deployment default out of the strict site document and distinguish
+    # it from both the effective policy and the sampling switch.
+    deployment_state["experiments_policy"] = {
+        "default_on": experiments_default_on(),
+        "enabled": feature_enabled(),
+    }
+    # Keep the effective flag outside the strict features object for older consoles.
+    if not join_codes_enabled():
+        deployment_state["join_codes_enabled"] = False
     if terms is not None:
         deployment_state["consent_terms"] = terms
     clients = public_identity_clients()
@@ -181,7 +193,7 @@ async def get_site_config(request: Request = None) -> dict[str, Any]:
         },
         "features": _public_features(
             {
-                **config.features.model_dump(),
+                **config.features.model_dump(exclude={"join_codes"}),
                 "public_stats": config.features.public_stats
                 and site_reports().public_stats is not None,
                 "public_signup": public_signup,

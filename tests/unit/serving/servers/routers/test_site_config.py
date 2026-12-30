@@ -271,6 +271,30 @@ async def test_rag_public_flag_is_sent_only_while_on(client, monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["true", "false", "null"])
+async def test_experiments_flag_is_sent_only_while_on(client, monkeypatch, tmp_path, value):
+    # Off is the default and is left out, like the other opt-in flags: an older
+    # console parses `features` strictly.
+    manifest = tmp_path / "distribution.yaml"
+    manifest.write_text(
+        f"schema_version: 1\ndistribution:\n  id: test\nfeatures:\n  experiments: {value}\n"
+    )
+    seed_site(monkeypatch, manifest)
+    get_settings.cache_clear()
+    get_distribution_config.cache_clear()
+
+    features = (await client.get("/site-config")).json()["features"]
+    assert features.get("experiments") == (True if value == "true" else None)
+    assert ("experiments" in features) is (value == "true")
+
+
+@pytest.mark.asyncio
+async def test_experiments_flag_is_omitted_without_a_manifest(client):
+    features = (await client.get("/site-config")).json()["features"]
+    assert "experiments" not in features
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_manifest", [False, True], ids=["neutral", "manifest"])
 async def test_reports_pending_setup_and_incomplete_configuration(
     client, monkeypatch, tmp_path, with_manifest

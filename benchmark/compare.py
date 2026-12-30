@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 from pathlib import Path
@@ -18,6 +19,13 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("protocol", ("run_spec", "traffic", "protocol")),
     ("input_profile", ("run_spec", "traffic", "input_profile")),
     ("router", ("run_spec", "routing", "router")),
+    ("routing.profile", ("run_spec", "routing", "profile")),
+    ("routing.routewise_candidates", ("run_spec", "routing", "routewise_candidates")),
+    ("routing.routewise_hedge", ("run_spec", "routing", "routewise_hedge")),
+    ("routing.nimbus_mode", ("run_spec", "routing", "nimbus_mode")),
+    ("routing.nimbus_cloud", ("run_spec", "routing", "nimbus_cloud")),
+    ("routing.frames_per_flush", ("run_spec", "routing", "frames_per_flush")),
+    ("routing.profile_cpu", ("run_spec", "routing", "profile_cpu")),
     ("workers", ("run_spec", "deployment", "workers")),
     ("topology", ("run_spec", "deployment", "topology")),
     ("loop", ("run_spec", "deployment", "loop")),
@@ -56,6 +64,17 @@ _COMPARABILITY_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("runtime.event_loop_class", ("runtime", "event_loop_class")),
     ("runtime.configured_http", ("runtime", "configured_http")),
     ("runtime.gc_enabled", ("runtime", "gc_enabled")),
+    (
+        "runtime.upstream_concurrency_initial_limit",
+        ("runtime", "upstream_concurrency_initial_limit"),
+    ),
+    (
+        "runtime.upstream_concurrency_max_limit",
+        ("runtime", "upstream_concurrency_max_limit"),
+    ),
+    ("runtime.gc_freeze_env", ("runtime", "gc_freeze_env")),
+    ("runtime.gc_thresholds_env", ("runtime", "gc_thresholds_env")),
+    ("runtime.gc_thresholds", ("runtime", "gc_thresholds")),
     ("database.durability", ("database", "durability")),
     ("engine.source_matches", ("engine", "source_matches")),
     ("engine.current_source_sha256", ("engine", "current_source_sha256")),
@@ -127,6 +146,65 @@ def _trial_cluster_cpu_percent(trial: dict[str, Any]) -> float | None:
     return float(sum(workers)) if workers else None
 
 
+def _valid_paired_ttft_p99(trial: dict[str, Any]) -> float | None:
+    """Return finite paired added_ttft_ms P99 for one trial, or None when unpaired/empty."""
+    att = (trial.get("streaming") or {}).get("added_ttft_ms")
+    if not isinstance(att, dict):
+        return None
+    if att.get("unpaired"):
+        return None
+    if "count" in att:
+        cnt = att.get("count")
+        if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt <= 0:
+            return None
+    p99 = att.get("p99")
+    if isinstance(p99, (int, float)) and not isinstance(p99, bool) and math.isfinite(float(p99)):
+        return float(p99)
+    return None
+
+
+def _map_paired_ttft_p99(trials: list[dict[str, Any]], *, use_positional: bool) -> dict[int, float]:
+    """Map repeat key (repeat_index or positional fallback) to valid added_ttft_ms P99."""
+    mapped: dict[int, float] = {}
+    for idx, trial in enumerate(trials):
+        if use_positional:
+            key = idx
+        else:
+            rep = trial.get("repeat_index")
+            if not isinstance(rep, int) or isinstance(rep, bool):
+                continue
+            key = rep
+        val = _valid_paired_ttft_p99(trial)
+        if val is not None:
+            mapped[key] = val
+    return mapped
+
+
+def _diff_paired_ttft(bt: list[dict[str, Any]], ct: list[dict[str, Any]]) -> dict[str, Any]:
+    has_repeat_index = any(
+        isinstance(t.get("repeat_index"), int) and not isinstance(t.get("repeat_index"), bool)
+        for t in (*bt, *ct)
+    )
+    use_positional = not has_repeat_index
+    b_map = _map_paired_ttft_p99(bt, use_positional=use_positional)
+    c_map = _map_paired_ttft_p99(ct, use_positional=use_positional)
+    common = sorted(b_map.keys() & c_map.keys())
+    b_vals = [b_map[k] for k in common]
+    c_vals = [c_map[k] for k in common]
+    diff = _diff_metric(b_vals, c_vals, direction="lower_is_better", unit="ms")
+    excluded_base = len(bt) - len(common)
+    excluded_candidate = len(ct) - len(common)
+    diff["excluded_base"] = excluded_base
+    diff["excluded_candidate"] = excluded_candidate
+    if not common:
+        diff["unpaired"] = True
+        diff["status"] = "unpaired"
+    elif excluded_base > 0 or excluded_candidate > 0:
+        diff["partially_unpaired"] = True
+        diff["status"] = "partially_unpaired"
+    return diff
+
+
 def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for trial in trials:
@@ -134,7 +212,11 @@ def _group_trials_by_key(trials: list[dict[str, Any]]) -> dict[str, list[dict[st
         if "streams" in key_obj and "target_rps" in key_obj:
             pat = key_obj.get("long_pattern", "smooth")
             role = key_obj.get("role", "mixed")
-            label = f"C={key_obj['streams']},R={key_obj['target_rps']},{pat},{role}"
+            cid = key_obj.get("case_id")
+            if cid:
+                label = f"{cid},C={key_obj['streams']},R={key_obj['target_rps']},{pat}"
+            else:
+                label = f"C={key_obj['streams']},R={key_obj['target_rps']},{pat},{role}"
         elif "concurrency" in key_obj:
             label = f"C={key_obj['concurrency']}"
         elif "target_rps" in key_obj:
@@ -179,6 +261,16 @@ def compare_runs(
                 "candidate": False,
             }
         )
+    for side, tdoc in (("base", base_trials_doc), ("candidate", cand_trials_doc)):
+        v_obj = tdoc.get("verdict") if isinstance(tdoc.get("verdict"), dict) else {}
+        if "routing_verified" in v_obj and v_obj.get("routing_verified") is not True:
+            mismatches.append(
+                {
+                    "field": f"{side}.verdict.routing_verified",
+                    "base": (base_trials_doc.get("verdict") or {}).get("routing_verified"),
+                    "candidate": (cand_trials_doc.get("verdict") or {}).get("routing_verified"),
+                }
+            )
     for side, mf in (("base", base_manifest), ("candidate", cand_manifest)):
         rt = mf.get("runtime") if isinstance(mf.get("runtime"), dict) else {}
         if rt.get("abort_reason") or rt.get("aborted_remaining_trials"):
@@ -243,12 +335,7 @@ def compare_runs(
                 direction="higher_is_better",
                 unit="fps",
             )
-            metrics["added_ttft_p99_ms"] = _diff_metric(
-                [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in bt],
-                [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in ct],
-                direction="lower_is_better",
-                unit="ms",
-            )
+            metrics["added_ttft_p99_ms"] = _diff_paired_ttft(bt, ct)
             metrics["itl_p99_ms"] = _diff_metric(
                 [float(t["streaming"]["itl_ms"]["p99"]) for t in bt],
                 [float(t["streaming"]["itl_ms"]["p99"]) for t in ct],
@@ -290,12 +377,7 @@ def compare_runs(
                     direction="higher_is_better",
                     unit="fps",
                 )
-                metrics["long_added_ttft_p99_ms"] = _diff_metric(
-                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in bt],
-                    [float(t["streaming"]["added_ttft_ms"]["p99"]) for t in ct],
-                    direction="lower_is_better",
-                    unit="ms",
-                )
+                metrics["long_added_ttft_p99_ms"] = _diff_paired_ttft(bt, ct)
                 metrics["long_itl_p99_ms"] = _diff_metric(
                     [float(t["streaming"]["itl_ms"]["p99"]) for t in bt],
                     [float(t["streaming"]["itl_ms"]["p99"]) for t in ct],
@@ -384,18 +466,25 @@ def compare_runs(
     scaling_summary: dict[str, Any] | None = None
     if isinstance(base_w, int) and isinstance(cand_w, int) and base_w > 0 and cand_w != base_w:
         scale_factor = cand_w / base_w
-        throughput_metric = (
-            "delivered_frames_per_sec" if scenario == "streaming" else "complete_rps"
-        )
-        fixed_ratio_by_key: dict[str, float | None] = {}
-        for pair in pairs:
-            m = pair["metrics"].get(throughput_metric) or {}
-            bm = (m.get("base") or {}).get("median")
-            cm = (m.get("candidate") or {}).get("median")
-            if isinstance(bm, (int, float)) and bm > 0 and isinstance(cm, (int, float)):
-                fixed_ratio_by_key[pair["key"]] = round(cm / bm, 4)
-            else:
-                fixed_ratio_by_key[pair["key"]] = None
+        # A mixed workload runs short requests, long streams or both.
+        candidates = {
+            "streaming": ["delivered_frames_per_sec"],
+            "mixed": ["short_complete_rps", "long_delivered_frames_per_sec"],
+        }.get(scenario, ["complete_rps"])
+        ratios: dict[str, dict[str, float | None]] = {}
+        for metric in candidates:
+            for pair in pairs:
+                if metric not in pair["metrics"]:
+                    continue
+                m = pair["metrics"][metric]
+                bm, cm = m["base"]["median"], m["candidate"]["median"]
+                ratios.setdefault(metric, {})[pair["key"]] = (
+                    round(cm / bm, 4) if bm and cm is not None else None
+                )
+        throughput_metric = next(iter(ratios), candidates[0])
+        fixed_ratio_by_key = {
+            pair["key"]: ratios.get(throughput_metric, {}).get(pair["key"]) for pair in pairs
+        }
 
         # Sustainable capacity scaling efficiency requires BOTH sides to be calibrated, valid,
         # reconciled (accounted=True), pass contention/target checks, and exhibit a strictly
@@ -511,6 +600,7 @@ def compare_runs(
             "worker_scale_factor": round(scale_factor, 4),
             "throughput_metric": throughput_metric,
             "fixed_workload_throughput_ratio_by_key": fixed_ratio_by_key,
+            "fixed_workload_throughput_ratios": ratios,
             "base_qualified_capacity": base_cap,
             "candidate_qualified_capacity": cand_cap,
             "sustainable_capacity_scaling_efficiency": sustained_eff,

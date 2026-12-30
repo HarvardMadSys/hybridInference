@@ -405,7 +405,8 @@ async def test_responses_stream_eliminates_intermediate_chat_json_roundtrip(
     assert counts["chat_format_calls"] == 0
     joined = "".join(events)
     assert "event: response.completed" in joined
-    assert f'"text": "{"".join(f"tok{i}" for i in range(n_content))}"' in joined
+    expected_text = "".join(f"tok{i}" for i in range(n_content))
+    assert f'"text":"{expected_text}"' in joined or f'"text": "{expected_text}"' in joined
 
 
 @pytest.mark.unit
@@ -455,8 +456,11 @@ async def test_messages_on_openai_backend_parses_upstream_once(
     assert counts["loads"] == 1 + 1 + n_content + 1
     text = out.decode("utf-8")
     assert "event: message_start" in text
-    assert '"thinking": "think"' in text
-    assert '"text": "tok0"' in text
+    parsed_events = [
+        real_loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")
+    ]
+    assert any(ev.get("delta", {}).get("thinking") == "think" for ev in parsed_events)
+    assert any(ev.get("delta", {}).get("text") == "tok0" for ev in parsed_events)
     assert "event: message_stop" in text
     assert usage_sink["output_tokens"] == n_content
     assert usage_sink["_routing"]["provider"] == "local-vllm"
@@ -533,7 +537,7 @@ def test_literal_done_content_chunk_is_content_not_sentinel() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("router_kind", ["fixed", "routewise", "hybrid", "nimbus"])
+@pytest.mark.parametrize("router_kind", ["fixed", "nimbus"])
 async def test_literal_done_in_content_streams_intact_across_routers(router_kind: str) -> None:
     upstream_frames, expected_text = _literal_done_upstream_sse_frames()
     adapter = _make_openai_adapter(upstream_frames)

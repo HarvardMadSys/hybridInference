@@ -7,6 +7,7 @@ import {
   formatPercent,
   formatPoints,
   formatSigned,
+  formatTps,
   formatUsd,
   labelOf,
   surfacesLabel,
@@ -50,6 +51,8 @@ describe('experimentText', () => {
     expect(formatPoints(0.02)).toBe('+2.0 pp');
     expect(formatMs(1234.4)).toBe('1,234 ms');
     expect(formatMs(12_345)).toBe('12.3 s');
+    expect(formatTps(41.26)).toBe('41.3 tok/s');
+    expect(formatTps(1234.4)).toBe('1,234 tok/s');
     expect(formatUsd(0.000123)).toBe('$0.000123');
     expect(formatUsd(0.42)).toBe('$0.4200');
     expect(formatUsd(12)).toBe('$12.00');

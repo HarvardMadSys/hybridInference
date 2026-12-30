@@ -6,22 +6,24 @@ import datetime as dt
 import json
 import os
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import MagicMock
 
+import asyncpg
 import pytest
 import pytest_asyncio
 from fastapi import Request
 
 from serving.servers.auth import hash_api_key, verify_api_key
+from serving.servers.routers import completions_logging
+from serving.servers.routers.completions_logging import CompletionsLogger
+from serving.storage import postgres_log
 from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.utils import calculate_cost
 from tests.fixtures import postgres
-
-if TYPE_CHECKING:
-    import asyncpg
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -182,6 +184,49 @@ async def test_sampling_parameters_are_stored_as_served(log_store: PostgresLogSt
         "req-numbers": (False, None, None),
         "req-plain": (True, 0.5, 0.9),
     }
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_second_write_fails_once_stores_every_row_once(
+    log_store: PostgresLogStore, monkeypatch
+):
+    """Sent again whole, it finds the rows of its first write stored and adds the others."""
+    monkeypatch.setattr(postgres_log, "_LOG_WRITE_MAX_CHARS", 1)  # a write per row
+    monkeypatch.setattr(completions_logging, "_LOG_RETRY_DELAYS_S", (0.0,), raising=False)
+    write = log_store._write_prepared
+    writes: list[int] = []
+
+    async def fail_the_second(prepared):
+        writes.append(len(prepared))
+        if len(writes) == 2:
+            raise asyncpg.ConnectionDoesNotExistError("connection was closed")
+        await write(prepared)
+
+    monkeypatch.setattr(log_store, "_write_prepared", fail_the_second)
+    logger = CompletionsLogger(log_store=log_store)
+    request_ids = [f"req-split-{i}" for i in range(3)]
+    for request_id in request_ids:
+        logger.schedule_log(
+            request_id,
+            {
+                "request_id": request_id,
+                "model_id": "integration-model",
+                "provider": "openai",
+                "prompt": [{"role": "user", "content": "hi"}],
+                "response": {"message": "ok"},
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                "latency_ms": 1,
+                "status_code": 200,
+                "params": {},
+                "metadata": {"user_id": "integration-user"},
+            },
+        )
+    await logger.stop()
+
+    async with log_store.pool.acquire() as conn:
+        stored = await conn.fetch("SELECT request_id FROM api_logs ORDER BY request_id")
+    assert [row["request_id"] for row in stored] == request_ids
+    assert logger.pending()["failed"] == 0
 
 
 @pytest.mark.parametrize("as_text", [False, True], ids=["structured", "text"])
@@ -653,7 +698,7 @@ async def test_verify_api_key_against_real_database(log_store: PostgresLogStore,
     # Increment the daily cost counter (verify_api_key reads from user_daily_cost,
     # not api_logs)
     cost = calculate_cost(usage, pricing) or 0.0
-    await op_store.increment_user_cost(user_id, cost)
+    await add_cost(op_store, user_id, cost)
 
     mock_request = MagicMock(spec=Request)
     result = await verify_api_key(

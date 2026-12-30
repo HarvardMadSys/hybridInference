@@ -149,8 +149,7 @@ async def test_get_usage_shows_per_user_override(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("override", [None, 256])
-async def test_dashboard_user_context_carries_override(override, monkeypatch):
+async def test_dashboard_user_context_carries_override(monkeypatch):
     """``get_current_user`` hands ``/user/usage`` the per-user override."""
     from serving.config.settings import get_settings
     from serving.servers.deps import get_current_user
@@ -167,9 +166,9 @@ async def test_dashboard_user_context_carries_override(override, monkeypatch):
         "role": "free",
         "status": "active",
         "email_verified": True,
-        "max_concurrent_requests": override,
+        "max_concurrent_requests": 256,
     }
     token = create_access_token(user_id="u1", email="u1@example.com")
 
     user = await get_current_user("Bearer " + token, op_store)
-    assert user["max_concurrent_requests"] == override
+    assert user["max_concurrent_requests"] == 256

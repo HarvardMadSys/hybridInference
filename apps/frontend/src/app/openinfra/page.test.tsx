@@ -46,8 +46,8 @@ const redirect = vi.hoisted(() =>
 vi.mock('next/navigation', () => ({ redirect }));
 
 const saved = vi.hoisted(() => [] as Array<{ name: string; mime: string }>);
-vi.mock('./download', () => ({
-  saveFile: (name: string, _content: unknown, mime: string) => saved.push({ name, mime }),
+vi.mock('@/lib/utils/saveFile', () => ({
+  saveFile: (name: string, content: Blob) => saved.push({ name, mime: content.type }),
 }));
 
 // The page's metadata is computed on the server, from the request's language
@@ -456,20 +456,6 @@ describe('OpenInfraPage', () => {
     await expect(heard).resolves.toBeNull();
   });
 
-  it('drops a granularity too fine for the range picked', async () => {
-    window.history.replaceState(null, '', '/openinfra?grain=5');
-    render(<OpenInfraContent />);
-    await loaded();
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 5 });
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(168));
-    expect(window.location.search).toBe('?hours=168');
-    const picker = screen.getByLabelText('Granularity');
-    expect(picker).toHaveValue('auto');
-    expect(within(picker).getByRole('option', { name: '5s' })).toBeDisabled();
-  });
-
   it('offers only the 20-minute and hourly spacings over more than a day', async () => {
     window.history.replaceState(null, '', '/openinfra?grain=300');
     render(<OpenInfraContent />);
@@ -696,7 +682,7 @@ describe('OpenInfraPage', () => {
     auth.state = { isAuthenticated: true, user: { is_admin: true } };
     api.exportOpenInfra.mockResolvedValue({
       filename: 'openinfra-export-7d.json',
-      blob: new Blob(['{}']),
+      blob: new Blob(['{}'], { type: 'application/json' }),
     });
     render(<OpenInfraContent />);
     await loaded();

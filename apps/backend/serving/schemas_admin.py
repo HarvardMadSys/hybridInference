@@ -1,6 +1,7 @@
 """Pydantic schemas for admin API endpoints."""
 
 import math
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
@@ -1058,7 +1059,10 @@ class AdminPerformanceMetricsResponse(BaseModel):
     refresh_error: str | None = None
 
 
-class AdminTtftScatterPoint(BaseModel):
+# A slotted dataclass, not a model: a scatter holds up to 120,000 of these, and a
+# model is three objects for the garbage collector where this is one.
+@dataclass(slots=True)
+class AdminTtftScatterPoint:
     """Single point on the TTFT-vs-input-length scatter plot."""
 
     prompt_tokens: int
@@ -3116,6 +3120,8 @@ class ExperimentItem(BaseModel):
     variant_problem: str | None = None
     warnings: list[str] = Field(default_factory=list)
     shadow_endpoints: list[str] = Field(default_factory=list)
+    #: The most shadows it can run at once in one process: its own cap, the
+    #: shared-capacity one or the global one, whichever is lowest.
     effective_max_in_flight: int
     applied_here: bool
     isolation_breaches: dict[str, int] = Field(default_factory=dict)
@@ -3167,6 +3173,28 @@ class ExperimentLimits(BaseModel):
     text_storage_available: bool
 
 
+class ExperimentWorkerStatus(BaseModel):
+    """Live experiments runtime state of the single gateway worker that answered."""
+
+    instance: str
+    runner_configured: bool
+    site_config_valid: bool
+    site_config_fresh: bool
+    settings_fresh: bool
+    snapshot_fresh: bool
+    kill_switch_loaded: bool
+    kill_switch_off: bool
+    feature_enabled: bool
+    enabled: bool
+    watching: bool
+    draining: bool = False
+    running: int = 0
+    in_flight: int = 0
+    pending_pairs: int = 0
+    unwritten: int = 0
+    finished: bool = True
+
+
 class ListExperimentsResponse(BaseModel):
     """Every experiment, the global settings, and the experiments that cannot be read."""
 
@@ -3176,6 +3204,7 @@ class ListExperimentsResponse(BaseModel):
     unreadable: list[UnreadableExperiment] = Field(default_factory=list)
     limits: ExperimentLimits
     research_source: str | None = None
+    worker: ExperimentWorkerStatus | None = None
 
 
 class DeleteExperimentResponse(BaseModel):
@@ -3290,6 +3319,7 @@ class ExperimentBreakdownRow(BaseModel):
     declined: int
     latency_delta_ms: float | None = None
     ttft_delta_ms: float | None = None
+    decode_tps_delta: float | None = None
 
 
 class ExperimentBucket(BaseModel):
@@ -3306,6 +3336,8 @@ class ExperimentBucket(BaseModel):
     shadow_latency_p50: float | None = None
     primary_ttft_p50: float | None = None
     shadow_ttft_p50: float | None = None
+    primary_decode_tps_p50: float | None = None
+    shadow_decode_tps_p50: float | None = None
 
 
 class ExperimentVersionCount(BaseModel):
@@ -3500,6 +3532,7 @@ __all__ = [
     "ExperimentTargetSpec",
     "ExperimentVariantSpec",
     "ExperimentVersionCount",
+    "ExperimentWorkerStatus",
     "HardDeleteUserRequest",
     "HardDeleteUserResponse",
     "ListAPIKeysResponse",

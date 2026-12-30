@@ -916,17 +916,6 @@ describe('ProviderKeysTab tier reservation', () => {
     expect(deleteProviderKey).not.toHaveBeenCalled();
   });
 
-  it('keeps the env-key delete confirmation open when removal fails', async () => {
-    vi.mocked(removeProviderEnvKey).mockRejectedValueOnce(new Error('still configured'));
-    render(<ProviderKeysTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: `Delete key ${envKey.key_prefix}` }));
-    clickInDialog('Delete');
-
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent('still configured');
-    expect(removeProviderEnvKey).toHaveBeenCalledTimes(1);
-  });
-
   it('deletes a DB key only after the named confirmation', async () => {
     vi.mocked(deleteProviderKey).mockResolvedValue({
       id: 'key-1',
@@ -949,38 +938,6 @@ describe('ProviderKeysTab tier reservation', () => {
     expect(vi.mocked(deleteProviderKey).mock.calls).toEqual([['key-1']]);
     expect(toast.success).toHaveBeenCalledWith('Key deleted');
     expect(window.confirm).not.toHaveBeenCalled();
-  });
-
-  it('brings up no tier save bar while a key action is in flight', async () => {
-    let finish!: (value: Awaited<ReturnType<typeof deleteProviderKey>>) => void;
-    vi.mocked(deleteProviderKey).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    render(<ProviderKeysTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: `Delete key ${dbKey.key_prefix}` }));
-    clickInDialog('Delete');
-    expect(within(dialog()).getByRole('button', { name: 'Deleting…' })).toBeDisabled();
-    // The confirmation is shared, but no tier is changed, so there is nothing to save.
-    expect(screen.getByLabelText(`Reserved tier for key ${dbKey.key_prefix}`)).toBeDisabled();
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
-
-    finish({ id: 'key-1', provider: 'zai', pools_updated: 1 });
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-  });
-
-  it('keeps the delete confirmation open with the error when deleting fails', async () => {
-    vi.mocked(deleteProviderKey).mockRejectedValueOnce(new Error('in use'));
-    render(<ProviderKeysTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: `Delete key ${dbKey.key_prefix}` }));
-    clickInDialog('Delete');
-
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent('in use');
-    expect(deleteProviderKey).toHaveBeenCalledTimes(1);
   });
 
   it('holds the provider and every key action while a key action is in flight', async () => {

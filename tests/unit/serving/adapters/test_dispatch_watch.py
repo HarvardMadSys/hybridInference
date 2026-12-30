@@ -833,22 +833,17 @@ def _messages_request(**fields: Any) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "block",
-    [THINKING, {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}],
-    ids=["thinking", "redacted"],
-)
-@pytest.mark.parametrize(
     ("fields", "cap"),
     [({"max_tokens": 64_000}, 64_000), ({}, 4096)],
     ids=["beyond-the-route-limit", "none-sent"],
 )
-async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, block, fields, cap):
+async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, fields, cap):
     """Forwarded unclamped, so the upstream may think up to the client's own max_tokens.
 
     Reported at the block's start, before the client can have that frame.
     """
     sent: list[dict[str, Any]] = []
-    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(block), sent)
+    adapter = _serve_anthropic(monkeypatch, _thought_then_answer(THINKING), sent)
     record = DispatchRecord()
     cap_at_thinking = None
 

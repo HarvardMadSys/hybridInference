@@ -1,0 +1,125 @@
+"""Unit tests for the loopback benchmark routing probe epoch isolation and telemetry."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from benchmark.routing.probe import install_routing_probe, uninstall_routing_probe
+from routing.routewise.router import RouteWiseRouter
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@pytest.fixture(autouse=True)
+def _isolate_routing_probe_wrappers() -> Iterator[None]:
+    """Restore wrapped router methods after every test."""
+    try:
+        yield
+    finally:
+        uninstall_routing_probe()
+
+
+@pytest.mark.unit
+def test_probe_cross_reset_reservation_epoch_isolation() -> None:
+    """Releasing a pre-reset reservation must not corrupt post-reset counters or mask active leaks."""
+    app = FastAPI()
+    app.state.services = SimpleNamespace(live_routing_table=None)
+    install_routing_probe(app, worker_id="w0", generation=1)
+
+    ended_claims: list[Any] = []
+    router = object.__new__(RouteWiseRouter)
+    router._health_registry = SimpleNamespace(  # type: ignore[assignment]
+        begin_dispatch=lambda ep: f"claim:{ep}:{len(ended_claims)}",
+        end_dispatch=lambda claim: ended_claims.append(claim),
+    )
+
+    def _commit(ep: str = "m:0") -> Any:
+        res = router._commit_candidate(
+            SimpleNamespace(endpoint_id=ep, provider_type="on_demand")  # type: ignore[arg-type]
+        )
+        assert res is not None
+        return res
+
+    with TestClient(app) as client:
+        snap_init = client.get("/__bench__/routing").json()
+        assert snap_init["reset_epoch"] == 0
+        assert snap_init["routewise_stale_epoch_releases"] == 0
+        assert snap_init["counters"]["routewise"]["stale_epoch_releases"] == 0
+
+        old = _commit("m:old")
+        handed_old_release = _commit("m:handed").hand_off()
+        assert client.post("/__bench__/routing/reset").status_code == 200
+
+        current = _commit("m:current")
+        snap_new = client.get("/__bench__/routing").json()
+        rw_new = snap_new["counters"]["routewise"]
+        assert snap_new["reset_epoch"] == 1
+        assert current.released is False
+        assert rw_new["commits"] == 1
+        assert rw_new["active_reservations"] == 1
+        assert rw_new["terminal_releases"] == 0
+        assert rw_new["unmatched_releases"] == 0
+        assert rw_new["stale_epoch_releases"] == 0
+
+        # Release pre-reset reservation: must run orig_cb, increment stale_epoch_releases only.
+        old.release()
+        assert len(ended_claims) == 1
+        old.release()  # idempotent: must not double-count or double-call orig_cb
+        assert len(ended_claims) == 1
+
+        snap_after_old = client.get("/__bench__/routing").json()
+        rw_after_old = snap_after_old["counters"]["routewise"]
+        assert current.released is False
+        assert snap_after_old["reset_epoch"] == 1
+        assert snap_after_old["routewise_stale_epoch_releases"] == 1
+        assert rw_after_old["commits"] == 1
+        assert rw_after_old["active_reservations"] == 1
+        assert rw_after_old["terminal_releases"] == 0
+        assert rw_after_old["unmatched_releases"] == 0
+        assert rw_after_old["stale_epoch_releases"] == 1
+
+        # Releasing a pre-reset handed-off reservation also stays isolated to stale_epoch_releases.
+        handed_old_release()
+        assert len(ended_claims) == 2
+        snap_after_handed = client.get("/__bench__/routing").json()
+        rw_after_handed = snap_after_handed["counters"]["routewise"]
+        assert rw_after_handed["active_reservations"] == 1
+        assert rw_after_handed["terminal_releases"] == 0
+        assert rw_after_handed["unmatched_releases"] == 0
+        assert rw_after_handed["stale_epoch_releases"] == 2
+        assert snap_after_handed["routewise_stale_epoch_releases"] == 2
+
+        # Release current-epoch reservation: must cleanly decrement active and increment terminal.
+        current.release()
+        assert len(ended_claims) == 3
+        assert current.released is True
+        snap_after_cur = client.get("/__bench__/routing").json()
+        rw_after_cur = snap_after_cur["counters"]["routewise"]
+        assert rw_after_cur["commits"] == 1
+        assert rw_after_cur["active_reservations"] == 0
+        assert rw_after_cur["terminal_releases"] == 1
+        assert rw_after_cur["unmatched_releases"] == 0
+        assert rw_after_cur["stale_epoch_releases"] == 2
+
+        # Subsequent reset increments reset_epoch and zeroes per-window stale_epoch_releases.
+        assert client.post("/__bench__/routing/reset").status_code == 200
+        snap_epoch2 = client.get("/__bench__/routing").json()
+        assert snap_epoch2["reset_epoch"] == 2
+        assert snap_epoch2["routewise_stale_epoch_releases"] == 0
+        assert snap_epoch2["counters"]["routewise"]["stale_epoch_releases"] == 0
+
+        # Missing reset_epoch key in probe state must not silently skip release accounting.
+        from benchmark.routing import probe as probe_mod
+
+        orphan = _commit("m:missing-epoch")
+        probe_mod._ACTIVE_STATE.pop("reset_epoch", None)
+        orphan.release()
+        assert len(ended_claims) == 4
+        assert probe_mod._ACTIVE_STATE["routewise_stale_epoch_releases"] == 1
+        assert client.post("/__bench__/routing/reset").status_code == 200
