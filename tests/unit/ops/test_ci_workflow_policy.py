@@ -21,7 +21,7 @@ TUTORIAL_BAKE = "./.github/actions/tutorial-bake"
 #: The one ``runs-on`` that may name a self-hosted runner, ci.yml's verbatim: a
 #: ``pull_request`` from a fork or from Dependabot runs on a fresh GitHub-hosted
 #: machine, any other event (a pull request from one of this repository's own
-#: branches included) on the self-hosted ``hybridInference`` runners (X64 ones,
+#: branches included) on the self-hosted ``chameleon`` runners (X64 ones,
 #: so the amd64 builds stay native).
 SELF_HOSTED_X64 = (
     "${{ (github.event_name == 'pull_request' && "
@@ -593,7 +593,7 @@ def test_compose_jobs_cannot_strand_docker_volumes() -> None:
 def test_the_test_database_leaves_no_volume_on_a_self_hosted_runner() -> None:
     """The runner removes service containers without `-v`.
 
-    postgres:15 declares its data directory a volume, so each dev push
+    The image declares its data directory a volume, so each dev push
     stranded anonymous volumes on the self-hosted runner. Mounting
     tmpfs at that path means Docker never creates one.
     """
@@ -618,7 +618,13 @@ def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() ->
     job = _workflow("ci.yml")["jobs"]["test"]
     assert job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, "db-1", "db-2"]
     postgres = job["services"]["postgres"]
-    assert postgres["image"] == "${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}"
+    # The database tests run on the PostgreSQL release the Compose stack ships.
+    compose = yaml.safe_load((ROOT / "deploy/docker/docker-compose.yml").read_text())
+    shipped = compose["services"]["postgres"]["image"]
+    assert postgres["image"] == f"${{{{ startsWith(matrix.shard, 'db-') && '{shipped}' || '' }}}}"
+    helper = (ROOT / "ops/dev/test-db-local.sh").read_text()
+    assert f'IMAGE="${{TEST_DB_LOCAL_IMAGE:-{shipped}}}"' in helper
+    assert f'"{shipped}"' in (ROOT / "benchmark/common/database.py").read_text()
     # Reachable from the runner alone, and only with the password.
     assert postgres["ports"] == ["127.0.0.1::5432/tcp"]
     assert "POSTGRES_HOST_AUTH_METHOD" not in postgres["env"]

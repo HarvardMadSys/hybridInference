@@ -6,7 +6,7 @@ Run these commands from the repository root on Linux with uv, Go (or a verified
 prebuilt Go engine binary) and Docker available. Each benchmark starts a local
 gateway worker and a local mock upstream. The Go load generator, mock, gateway
 runner, frozen run configuration, database isolation, and versioned reporting
-live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 15.
+live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 16.
 Keep reports outside the checkout and review machine metadata before sharing.
 
 ## Unified entrypoint (`make bench`)
@@ -20,11 +20,11 @@ report bundles (`manifest.json`, `trial.json`, `timeline.ndjson`,
 # Dry-run plan (validates RunSpec, CPU plan, and resource budgets without starting services)
 make bench ARGS="--suite smoke --plan-only"
 
-# Single-worker streaming smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker streaming smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/smoke
 make bench ARGS="--suite smoke --output $out"
 
-# Single-worker throughput smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker throughput smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/throughput-smoke
 make bench ARGS="--suite throughput-smoke --output $out"
 
@@ -362,7 +362,7 @@ make bench ARGS="--scenario mixed --router nimbus --nimbus-mode decline_50 --wor
 - **Environment dependencies (Linux)**: `uv` + synced Python `.venv` (includes
   `llm-nimbus[client]` and `llm-routewise`), Go toolchain (or matching
   `--engine-bin` / `BENCH_ENGINE_BIN`), Docker for `private-tmpfs`/`private-disk`
-  PostgreSQL 15, `taskset` when using a pinned `--cpu-plan` (which must include a
+  PostgreSQL 16, `taskset` when using a pinned `--cpu-plan` (which must include a
   dedicated `"nimbus"` CPU entry whenever Nimbus or `routing-smoke` runs), and a
   writable temp directory whose path fits Unix domain socket limits (`< 108` bytes).
 - **Suite scope (`routing-smoke`)**: Runs 11 non-duplicated cases per worker
@@ -462,7 +462,7 @@ By default (`--db-mode shared-local`), the streaming runner uses
 `ops/dev/test-db-local.sh` and resets data in a dedicated worktree-specific
 benchmark database. Only use `--db-name` for a disposable database containing
 `_test_` in its name. Pass `--db-mode private-tmpfs` or `--db-mode private-disk`
-to run against an isolated disposable PostgreSQL 15 container.
+to run against an isolated disposable PostgreSQL 16 container.
 
 ## Request throughput (legacy entrypoint)
 

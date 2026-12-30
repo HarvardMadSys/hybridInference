@@ -47,7 +47,8 @@ def _switches(calls):
 
 def test_an_accepted_deploy_is_pinned_and_recorded_only_after_acceptance(tmp_path, monkeypatch):
     args = arguments(tmp_path)
-    monkeypatch.setattr(ops, "_running_images", lambda _: OLD)
+    accepted = {"backend": "sha256:" + "e" * 64, "frontend": "sha256:" + "f" * 64}
+    monkeypatch.setattr(ops, "_running_images", Mock(side_effect=[OLD, accepted]))
     monkeypatch.setattr(ops, "command", Mock())
     seen = []
     monkeypatch.setattr(
@@ -63,6 +64,24 @@ def test_an_accepted_deploy_is_pinned_and_recorded_only_after_acceptance(tmp_pat
         f"BACKEND_IMAGE={args.backend_image}\nFRONTEND_IMAGE={args.frontend_image}\n"
     )
     assert pin.stat().st_mode & 0o777 == 0o600
+
+
+def test_deploying_the_running_release_again_keeps_the_rollback_target(tmp_path, monkeypatch):
+    args = arguments(tmp_path)
+    new = {"backend": "sha256:" + "e" * 64, "frontend": "sha256:" + "f" * 64}
+    running = OLD
+
+    def run(argv, **kwargs):
+        nonlocal running
+        if "--no-build" in argv:
+            running = new
+
+    monkeypatch.setattr(ops, "command", run)
+    monkeypatch.setattr(ops, "_running_images", lambda _: running)
+    monkeypatch.setattr(ops, "_wait", Mock())
+    ops.deploy(args)
+    ops.deploy(args)
+    assert json.loads((args.state / "previous.json").read_text()) == OLD
 
 
 @pytest.mark.parametrize(
