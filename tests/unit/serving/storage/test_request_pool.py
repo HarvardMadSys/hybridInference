@@ -66,6 +66,7 @@ def _call_args(name: str) -> tuple[list[Any], dict[str, Any]]:
         "get_user_cost_period": (["u1", "month"], {}),
         "session_is_live": (["u1", "sid"], {}),
         "get_key_spend": ([1], {}),
+        "get_key_spend_amount": ([1], {}),
     }.get(name, (["x"], {}))
 
 

@@ -1437,6 +1437,9 @@ REQUEST_PATH_READS = (
     "get_auth_context_with_spend",
     "get_auth_context_lightweight",
     "get_key_spend",
+    "get_key_spend_amount",
+    "get_project_spend",
+    "get_project_spend_amount",
     "session_is_live",
     "get_quota_context_for_user",
     "get_account_quota",
@@ -1445,6 +1448,8 @@ REQUEST_PATH_READS = (
     "get_model_visibility_override",
     "get_model_concurrency_exemption",
     "get_user_cost_today",
+    "get_user_cost_today_amount",
+    "get_user_cost_month_amount",
     "get_user_cost_period",
     "get_organization_month_spend",
     "get_organization_spend_scope",
@@ -2967,7 +2972,7 @@ class PostgresOperationalStore(
 
     async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
         """:meth:`get_key_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             row = await conn.fetchrow(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2::numeric)) FILTER ("
                 "         WHERE day = to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 0) "
@@ -3356,7 +3361,7 @@ class PostgresOperationalStore(
 
     async def get_project_spend(self, project_id: str) -> tuple[float, float]:
         """Read the project's current UTC daily and monthly spend."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, cost_usd FROM spend_counters "
                 "WHERE scope_id = $1 AND period IN ("
@@ -3374,7 +3379,7 @@ class PostgresOperationalStore(
 
     async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
         """:meth:`get_project_spend` in the native ledger amount, exact."""
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             rows = await conn.fetch(
                 "SELECT period, COALESCE(cost_amount, cost_usd * $2::numeric) AS amount "
                 "FROM spend_counters "
@@ -6005,7 +6010,7 @@ class PostgresOperationalStore(
             if period == "today"
             else "day >= to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"
         )
-        async with self._pool.acquire() as conn:
+        async with self._request_connection() as conn:
             value = await conn.fetchval(
                 "SELECT COALESCE(SUM(COALESCE(cost_amount, cost_usd * $2)), 0) "
                 f"FROM user_daily_cost WHERE user_id = $1 AND {predicate}",
