@@ -935,8 +935,8 @@ def test_fast_chat_route_dependency_and_override_real_http_framing(
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
         thread.start()
         try:
-            for _ in range(100):
-                if server.started:
+            for _ in range(1000):  # a busy runner needs more than a second
+                if server.started or not thread.is_alive():
                     break
                 time.sleep(0.01)
             assert server.started
