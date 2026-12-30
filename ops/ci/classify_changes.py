@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 CATEGORIES = (
     "backend",
     "frontend",
+    "frontend_benchmark",
     "docker_shared",
     "python_tests",
     "docs",
@@ -60,9 +61,10 @@ _OVERLAY_DOCS = re.compile(r"^distributions/[^/]+/content/docs/")
 FRONTEND_PREFIX = "apps/frontend/"
 BACKEND_SOURCE_PREFIX = "apps/backend/"
 BACKEND_TEST_PREFIX = "tests/"
-# The benchmark harness runs from a checkout: no image copies it and no
-# application code imports it, so only its Python tests can break.
+# Benchmarks run from a checkout. The Node harness has tests in Frontend
+# Quality but, unlike the application, is not an input to the Site UI builds.
 BENCHMARK_PREFIX = "benchmark/"
+FRONTEND_BENCHMARK_PREFIX = f"{BENCHMARK_PREFIX}frontend/"
 ROOT_README = "README.md"
 # The other distributions/ subtree that must not force a full run. A real
 # overlay does, because changing a deployment's registry or thresholds can
@@ -153,6 +155,7 @@ class Classification:
 
     backend: bool = False
     frontend: bool = False
+    frontend_benchmark: bool = False
     docker_shared: bool = False
     python_tests: bool = False
     docs: bool = False
@@ -297,6 +300,10 @@ def classify(files: Sequence[str] | None) -> Classification:
                 hit("docs_other", path)
             continue
         # 3. Narrow buckets (a path may hit more than one, e.g. frontend+docs).
+        if path.startswith(FRONTEND_BENCHMARK_PREFIX):
+            result.frontend_benchmark = True
+            hit("frontend_benchmark", path)
+            continue
         recognized = False
         if path.startswith(FRONTEND_PREFIX) or path.startswith(SITE_UI_CONTEXT_PREFIX):
             frontend(path)
@@ -335,6 +342,7 @@ def classify(files: Sequence[str] | None) -> Classification:
 
     narrow = (
         result.frontend
+        or result.frontend_benchmark
         or result.backend
         or result.docker_shared
         or result.python_tests
