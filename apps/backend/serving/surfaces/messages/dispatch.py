@@ -1048,6 +1048,29 @@ async def _unless_spilled(dispatch: Awaitable[Any], spill: _Spill | None) -> Any
         return _SPILLED
 
 
+@dataclass(slots=True, frozen=True)
+class _PromptFreeSendValidator:
+    """Prompt-free ``UPSTREAM_SEND_VALIDATOR`` carrying token size only, never the prompt."""
+
+    security_gate: Any
+    gate_model_id: str
+    dispatch_endpoint_id: str
+    prefill_tokens: int
+    caller_role_for_gate: str
+    model_role_exempt: bool
+
+    def __call__(self, adapter: Any, selected_api_key: Any = None) -> None:
+        self.security_gate.check_attempt(
+            model_id=self.gate_model_id,
+            endpoint_id=self.dispatch_endpoint_id,
+            adapter=adapter,
+            params={"_estimated_input_tokens": self.prefill_tokens},
+            caller_role=self.caller_role_for_gate,
+            model_role_exempt=self.model_role_exempt,
+            selected_api_key=selected_api_key,
+        )
+
+
 @dataclass(slots=True)
 class MessagesDispatchBinding:
     """Bound target, endpoint health claim, prefill accounting, and gate state for one dispatch."""
@@ -1153,6 +1176,17 @@ class MessagesDispatchBinding:
                 "_estimated_input_tokens": self.prefill_tokens,
             },
             caller_role=self.caller_role_for_gate,
+            model_role_exempt=self.model_role_exempt,
+        )
+
+    def make_upstream_send_validator(self) -> _PromptFreeSendValidator:
+        """Build a prompt-free send validator safe to store in connection-lifetime context."""
+        return _PromptFreeSendValidator(
+            security_gate=self.security_gate,
+            gate_model_id=self.gate_model_id,
+            dispatch_endpoint_id=self.dispatch_endpoint_id,
+            prefill_tokens=self.prefill_tokens,
+            caller_role_for_gate=self.caller_role_for_gate,
             model_role_exempt=self.model_role_exempt,
         )
 

@@ -150,6 +150,7 @@ from serving.servers.surface_http import (
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.surfaces.messages import preparation as _messages_preparation
 from serving.surfaces.messages.dispatch import (
     _CAPABILITY_GATE,  # noqa: F401
     _MESSAGES_RESPONSE_KEY,  # noqa: F401
@@ -184,9 +185,6 @@ from serving.surfaces.messages.preparation import (
     _FORWARDED_HEADERS,  # noqa: F401
     _REASONING_PARAMS,  # noqa: F401
     _REROUTE_SETTING_KEY,  # noqa: F401
-    _SMALL_MAXTOK_FLOOR,  # noqa: F401
-    _SMALL_MAXTOK_REROUTE_TARGET,  # noqa: F401
-    _SMALL_MAXTOK_THRESHOLD,  # noqa: F401
     _TOOL_SAFETY_SIGNATURES,  # noqa: F401
     _extract_forwarded_headers,  # noqa: F401
     _is_reasoning_model,  # noqa: F401
@@ -254,6 +252,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
+
+_SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
+_SMALL_MAXTOK_THRESHOLD = _messages_preparation._SMALL_MAXTOK_THRESHOLD
+_SMALL_MAXTOK_FLOOR = _messages_preparation._SMALL_MAXTOK_FLOOR
 
 # Streaming keepalive. Anthropic clients (e.g. Claude Code) drop a streaming
 # request after ~30s of silence, but slow upstream backends can take longer to
@@ -2710,10 +2712,9 @@ async def _execute_messages_bound(
                         all_served_names,
                     )
                 if dispatch_binding.enforces_security_gate:
+                    send_validator = dispatch_binding.make_upstream_send_validator()
                     stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = lambda a, k=None: (
-                        None
-                        if (sent_frames or health_success_recorded)
-                        else dispatch_binding.validate_upstream_send(a, k)
+                        None if (sent_frames or health_success_recorded) else send_validator(a, k)
                     )
                 with req_ctx.push(**stream_ctx_entries):
                     reader_task = asyncio.create_task(
@@ -3335,7 +3336,7 @@ async def _execute_messages_bound(
         if dispatch_binding.enforces_security_gate:
             dispatch_binding.check_initial_security_gate()
             ns_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = (
-                dispatch_binding.validate_upstream_send
+                dispatch_binding.make_upstream_send_validator()
             )
         with req_ctx.push(**ns_ctx_entries):
             resp = await _unless_spilled(

@@ -274,9 +274,13 @@ def test_dispatch_binding_prefill_health_and_security_gate_methods() -> None:
     assert failures[0][1]["caller_id"] == "account:u-1"
 
     binding.check_initial_security_gate()
-    binding.validate_upstream_send(adapter, "sk-1")
-    assert len(gate_calls) == 2
+    prompt_free_validator = binding.make_upstream_send_validator()
+    prompt_free_validator(adapter, "sk-1")
+    binding.validate_upstream_send(adapter, "sk-2")
+    assert len(gate_calls) == 3
     assert gate_calls[1]["selected_api_key"] == "sk-1"
+    assert "messages" not in gate_calls[1]
+    assert gate_calls[2]["selected_api_key"] == "sk-2"
 
     binding.release_unstarted_stream()
     assert ended == ["claim-1"]
