@@ -891,19 +891,6 @@ export async function removeProviderRoute(
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }
 
-/** Restore a deleted config route, with the edits and weight it had. */
-export async function restoreProviderRoute(
-  modelId: string,
-  routeId: string,
-): Promise<ListProviderRoutesResponse> {
-  const resp = await fetchWithAuth(
-    API_BASE,
-    providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'DELETE' },
-  );
-  return jsonOrThrow<ListProviderRoutesResponse>(resp);
-}
-
 /**
  * Delete a runtime-added route. When it is the last route of a catalog model,
  * the model leaves the model catalog with it, once the administrator confirms
