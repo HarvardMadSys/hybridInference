@@ -36,6 +36,7 @@ from serving.protocols.responses_translator import (
     assistant_message_from_chat,
     chat_response_to_responses,
     echo_problem,
+    file_reference_problem,
     new_response_id,
     now_ts,
     request_echo,
@@ -339,6 +340,12 @@ async def execute_responses(
     echo_refusal = echo_problem(body)
     if echo_refusal is not None:
         raise HTTPException(400, echo_refusal)
+    # Refuse references before translation drops them, including in already queued items.
+    file_problem = file_reference_problem(body.get("input"))
+    if file_problem is not None:
+        raise RoutingRefusal(
+            400, file_problem, "invalid_request_error", "unsupported_file_reference"
+        ).http_exception()
 
     try:
         intent = parse_reasoning(body, "responses")

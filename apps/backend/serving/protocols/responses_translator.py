@@ -47,6 +47,8 @@ __all__ = [
     "assistant_message_from_chat",
     "chat_response_to_responses",
     "echo_problem",
+    "file_reference_problem",
+    "file_reference_problem_for_part",
     "merge_leading_system_messages",
     "new_response_id",
     "request_echo",
@@ -75,6 +77,48 @@ def _fc_item_id() -> str:
 
 
 # --- request translation ---------------------------------------------------
+
+
+def file_reference_problem_for_part(
+    part: Any, index: int, field: str, part_index: int
+) -> str | None:
+    """Check one part so batch admission can use its existing walk of the input."""
+    if not isinstance(part, dict) or not part.get("file_id"):
+        return None
+    part_type = part.get("type")
+    if part_type not in ("input_file", "input_image"):
+        return None
+    return (
+        f"input.{index}.{field}.{part_index}.file_id is not supported for "
+        f"{part_type}; send text directly or use image_url without file_id"
+    )
+
+
+def file_reference_problem(input_value: Any) -> str | None:
+    """Locate the first file reference before translation drops it.
+
+    Only inspect the part lists translated by :func:`_content_parts_to_text_or_blocks`.
+    A ``file_id`` in function arguments, a result object or text is the caller's data.
+    """
+    if not isinstance(input_value, list):
+        return None
+    for index, item in enumerate(input_value):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind in (None, "message"):
+            field = "content"
+        elif kind == "function_call_output":
+            field = "output"
+        else:
+            continue
+        parts = item.get(field)
+        if not isinstance(parts, list):
+            continue
+        for part_index, part in enumerate(parts):
+            if problem := file_reference_problem_for_part(part, index, field, part_index):
+                return problem
+    return None
 
 
 def _content_parts_to_text_or_blocks(content: Any) -> Any:
