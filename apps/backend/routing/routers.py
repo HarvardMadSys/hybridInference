@@ -207,8 +207,6 @@ class RouteConfig:
     published: bool = True
     # The stored local engine is waiting on DNS. Keep Nimbus cloud policy active.
     nimbus_local_pending: bool = False
-    # A committed Nimbus policy cannot yet be enforced by this worker.
-    nimbus_policy_blocked: bool = False
 
 
 @dataclass(kw_only=True)
@@ -2116,9 +2114,6 @@ class FixedRouter:
 
     def check_dispatch_allowed(self, model_id: str) -> None:
         """Refuse dispatch while a committed model policy cannot be enforced here."""
-        route = self.routes.get(model_id)
-        if route is not None and route.nimbus_policy_blocked:
-            raise AllCircuitsOpenError(f"Waiting for the Nimbus policy for model {model_id}")
         if self._dispatch_gate is not None:
             check_entry = getattr(self._dispatch_gate, "check_model_entry", None)
             if callable(check_entry):
@@ -2396,7 +2391,7 @@ class FixedRouter:
         a batch item: only then are lab routes listed.
         """
         route = self.routes.get(model_id)
-        if not route or not route.published or not route.adapters or route.nimbus_policy_blocked:
+        if not route or not route.published or not route.adapters:
             return []
         if self._dispatch_gate is not None:
             tb = getattr(self._dispatch_gate, "transition_block_for", None)

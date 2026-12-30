@@ -1,4 +1,4 @@
-"""Unit tests for ``PublishedModelView`` and ``CatalogModelBaselineView`` projection caching."""
+"""Unit tests for ``PublishedModelView`` and ``_CatalogModelBaselineView`` projection caching."""
 
 from __future__ import annotations
 
@@ -21,8 +21,8 @@ from serving.routing_runtime import view as view_mod
 from serving.routing_runtime.seeding import CatalogModelSeed, CatalogRouteSeed
 from serving.routing_runtime.snapshot import RoutingModelSnapshot, SnapshotStamp
 from serving.routing_runtime.view import (
+    _build_catalog_baseline_view,
     _FrozenModelConfig,
-    build_catalog_baseline_view,
     build_readonly_routing_snapshot,
     resolve_readonly_model_view,
 )
@@ -366,7 +366,7 @@ def test_embedding_view_cache_and_invalidation(monkeypatch: pytest.MonkeyPatch) 
 def test_catalog_baseline_view_cache_and_capability_baseline_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``build_catalog_baseline_view`` caches clean seeds and bypasses cache for mutable baselines."""
+    """``_build_catalog_baseline_view`` caches clean seeds and bypasses cache for mutable baselines."""
     adapter = make_test_route_adapter("seed-model", "r1", 15421, provider="prov-seed")
     seed = CatalogModelSeed(
         model_id="seed-model",
@@ -395,8 +395,8 @@ def test_catalog_baseline_view_cache_and_capability_baseline_guard(
 
     monkeypatch.setattr(view_mod, "_redacted_model_config", _counting_redact)
 
-    b1 = build_catalog_baseline_view(seed)
-    b2 = build_catalog_baseline_view(seed)
+    b1 = _build_catalog_baseline_view(seed)
+    b2 = _build_catalog_baseline_view(seed)
     assert b1 is b2
     assert redact_calls == 1
 
@@ -424,7 +424,7 @@ def test_catalog_baseline_view_cache_and_capability_baseline_guard(
         ),
     )
 
-    lb1 = build_catalog_baseline_view(legacy_seed)
+    lb1 = _build_catalog_baseline_view(legacy_seed)
     assert lb1.routes[0].config.context_length == 4096
     # Simulate compiler.py restoring capability_baseline and popping the marker.
     legacy_adapter.config.context_length = 16384
@@ -432,8 +432,8 @@ def test_catalog_baseline_view_cache_and_capability_baseline_guard(
     restored_meta.pop("capability_baseline")
     legacy_adapter.config.route_metadata = restored_meta
 
-    lb2 = build_catalog_baseline_view(legacy_seed)
-    lb3 = build_catalog_baseline_view(legacy_seed)
+    lb2 = _build_catalog_baseline_view(legacy_seed)
+    lb3 = _build_catalog_baseline_view(legacy_seed)
     assert lb2.routes[0].config.context_length == 16384
     assert lb2 is lb3
 

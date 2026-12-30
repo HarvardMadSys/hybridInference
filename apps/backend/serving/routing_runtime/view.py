@@ -33,13 +33,10 @@ if TYPE_CHECKING:
     from .seeding import CatalogModelSeed
 
 __all__ = [
-    "CatalogModelBaselineView",
-    "CatalogRouteBaselineView",
     "PublishedEndpointView",
     "PublishedModelView",
     "ReadOnlyRoutingSnapshot",
     "RemovedRouteRecord",
-    "build_catalog_baseline_view",
     "build_readonly_routing_snapshot",
     "log_published_route_weight_divergence",
     "published_provider_status",
@@ -324,7 +321,7 @@ class RemovedRouteRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class CatalogRouteBaselineView:
+class _CatalogRouteBaselineView:
     """Immutable read-only projection of one boot-time ``CatalogRouteSeed``."""
 
     route_id: str
@@ -342,7 +339,7 @@ class CatalogRouteBaselineView:
 
 
 @dataclass(frozen=True, slots=True)
-class CatalogModelBaselineView:
+class _CatalogModelBaselineView:
     """Immutable read-only projection of one boot-time ``CatalogModelSeed``."""
 
     model_id: str
@@ -351,7 +348,7 @@ class CatalogModelBaselineView:
     required_role: str
     configured_strategy: str
     router_params: Mapping[str, Any]
-    routes: tuple[CatalogRouteBaselineView, ...]
+    routes: tuple[_CatalogRouteBaselineView, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,7 +403,6 @@ class PublishedModelView:
     nimbus_local_pending: bool
     transition_blocked: bool
     published: bool = True
-    nimbus_policy_blocked: bool = False
     security_gate_required_role: str | None = None
     reasoning_policy: CompiledReasoningPolicy | None = None
     uses_hybrid_composition: bool = False
@@ -423,7 +419,7 @@ class ReadOnlyRoutingSnapshot:
 
     models: Mapping[str, PublishedModelView]
     alias_to_canonical: Mapping[str, str]
-    catalog_baselines: Mapping[str, CatalogModelBaselineView]
+    catalog_baselines: Mapping[str, _CatalogModelBaselineView]
     disabled_providers: frozenset[str]
 
     def resolve_model(self, model_or_alias: str) -> PublishedModelView | None:
@@ -440,13 +436,6 @@ class ReadOnlyRoutingSnapshot:
         """Resolve a published chat or completion model view by canonical id or alias."""
         view = self.resolve_model(model_or_alias)
         if view is None or view.model_type == "embedding":
-            return None
-        return view
-
-    def resolve_embedding(self, model_or_alias: str) -> PublishedModelView | None:
-        """Resolve a published embedding model view by canonical id or alias."""
-        view = self.resolve_model(model_or_alias)
-        if view is None or view.model_type != "embedding":
             return None
         return view
 
@@ -491,20 +480,20 @@ def _seed_has_capability_baseline(seed: CatalogModelSeed) -> bool:
     return False
 
 
-def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineView:
+def _build_catalog_baseline_view(seed: CatalogModelSeed) -> _CatalogModelBaselineView:
     """Project a boot-time ``CatalogModelSeed`` into an adapter-free immutable view."""
     cacheable = not _seed_has_capability_baseline(seed)
     if cacheable:
         cached = getattr(seed, "_cached_baseline_view", None)
         if cached is not None:
             return cached
-    routes: list[CatalogRouteBaselineView] = []
+    routes: list[_CatalogRouteBaselineView] = []
     for r_seed in seed.routes:
         cfg = r_seed.adapter.config
         meta = getattr(cfg, "route_metadata", None) or {}
         upstream = str(meta.get("upstream_provider") or getattr(cfg, "provider", "openai_compat"))
         routes.append(
-            CatalogRouteBaselineView(
+            _CatalogRouteBaselineView(
                 route_id=r_seed.route_id,
                 endpoint_id=r_seed.endpoint_id,
                 yaml_weight=float(r_seed.yaml_weight),
@@ -523,7 +512,7 @@ def build_catalog_baseline_view(seed: CatalogModelSeed) -> CatalogModelBaselineV
                 config=_redacted_model_config(cfg),
             )
         )
-    view = CatalogModelBaselineView(
+    view = _CatalogModelBaselineView(
         model_id=seed.model_id,
         model_type=seed.model_type,
         aliases=tuple(seed.aliases),
@@ -724,7 +713,6 @@ def _project_bundle(
 
     admin_only = bool(bundle.route.admin_only)
     published = bool(getattr(bundle.route, "published", True))
-    nimbus_policy_blocked = bool(getattr(bundle.route, "nimbus_policy_blocked", False))
     cache_key = (
         policy,
         transition_blocked,
@@ -733,7 +721,6 @@ def _project_bundle(
         enforced_required_role,
         admin_only,
         published,
-        nimbus_policy_blocked,
         tuple(
             (
                 id(ep.adapter),
@@ -863,7 +850,6 @@ def _project_bundle(
         nimbus_local_pending=bundle.nimbus_local_pending,
         transition_blocked=transition_blocked,
         published=published,
-        nimbus_policy_blocked=nimbus_policy_blocked,
         security_gate_required_role=(policy.required_role if policy is not None else None),
         reasoning_policy=getattr(bundle, "reasoning_policy", None),
         uses_hybrid_composition=(
@@ -914,8 +900,8 @@ def build_readonly_routing_snapshot(
             ):
                 filtered_aliases[alias] = canonical
     seed_items = list(catalog_seeds.items()) if catalog_seeds is not None else []
-    baselines_map: dict[str, CatalogModelBaselineView] = {
-        mid: build_catalog_baseline_view(seed) for mid, seed in seed_items
+    baselines_map: dict[str, _CatalogModelBaselineView] = {
+        mid: _build_catalog_baseline_view(seed) for mid, seed in seed_items
     }
     return ReadOnlyRoutingSnapshot(
         models=MappingProxyType(models_map),

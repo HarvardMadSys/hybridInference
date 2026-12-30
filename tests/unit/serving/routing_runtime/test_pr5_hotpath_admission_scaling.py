@@ -295,7 +295,7 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
     full_snapshot_calls = 0
 
     orig_project = view_mod._project_bundle
-    orig_baseline = view_mod.build_catalog_baseline_view
+    orig_baseline = view_mod._build_catalog_baseline_view
     orig_reconciler_snapshot = _reconciler.readonly_snapshot
 
     def _spy_project(bundle: Any, **kwargs: Any) -> Any:
@@ -312,7 +312,7 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         return orig_reconciler_snapshot(*args, **kwargs)
 
     monkeypatch.setattr(view_mod, "_project_bundle", _spy_project)
-    monkeypatch.setattr(view_mod, "build_catalog_baseline_view", _spy_baseline)
+    monkeypatch.setattr(view_mod, "_build_catalog_baseline_view", _spy_baseline)
     monkeypatch.setattr(_reconciler, "readonly_snapshot", _spy_snapshot)
 
     app, _limiter, _ledger = _make_admission_app(

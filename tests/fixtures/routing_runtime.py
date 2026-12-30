@@ -451,9 +451,8 @@ def bind_versioned_reconciler(
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
-        del config_store, op_store, expected_bound_db_key_ids
+        del config_store, op_store
         observed = db.stamp_for(reconciler.canonical_model_id(model_id))
         if not built_stamp.same_epoch(observed):
             return False, True

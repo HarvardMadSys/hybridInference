@@ -1172,17 +1172,6 @@ class LiveRoutingTable:
                 return True
         return False
 
-    def _is_router_referenced_by_active_bundles_locked(self, target_router: Any) -> bool:
-        from serving.servers.routewise_compat import routewise_router_for
-
-        for active_bundle in self._bundles.values():
-            if (
-                active_bundle.router is target_router
-                or routewise_router_for(active_bundle.router) is target_router
-            ):
-                return True
-        return False
-
     def _register_router_stop_locked(
         self,
         router: Any,

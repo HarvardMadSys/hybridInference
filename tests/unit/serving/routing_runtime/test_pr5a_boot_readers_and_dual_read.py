@@ -181,7 +181,7 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
     assert comp_view is not None
     assert comp_view.model_type == "completion"
 
-    emb_view = snapshot.resolve_embedding("embed-alias")
+    emb_view = snapshot.resolve_model("embed-alias")
     assert emb_view is not None
     assert emb_view.model_id == "embed-1"
     assert len(emb_view.embedding_backend_configs) == 2
@@ -211,10 +211,9 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
     }
 
     # Baseline views expose immutable metadata without adapters.
-    baselines = reconciler.catalog_baseline_views()
+    baselines = reconciler.readonly_snapshot().catalog_baselines
     assert set(baselines) == {MODEL_ID, "base-complete", "embed-1"}
-    route_base = reconciler.catalog_route_baseline(MODEL_ID, "local")
-    assert route_base is not None
+    route_base = next(r for r in baselines[MODEL_ID].routes if r.route_id == "local")
     assert route_base.yaml_weight == 0.4
     assert route_base.config.api_key is None
 
@@ -788,8 +787,8 @@ async def test_apply_cached_routewise_model_settings_applies_to_published_bundle
 
 
 @pytest.mark.asyncio
-async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags() -> None:
-    """Explicitly staged (published=False) and Nimbus-flagged routes keep flags across boot seed."""
+async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_pending_flag() -> None:
+    """Explicitly staged (published=False) and Nimbus-pending routes keep flags across boot seed."""
     services, _db, _store, _ = make_runtime_world()
     router = services.router
 
@@ -809,7 +808,6 @@ async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags(
     nimbus_adapter = make_catalog_endpoint("nim", 9212, model_id="nimbus-flagged")
     router.register_route("nimbus-flagged", [(nimbus_adapter, 1.0)], required_role="free")
     router.routes["nimbus-flagged"].nimbus_local_pending = True
-    router.routes["nimbus-flagged"].nimbus_policy_blocked = True
 
     inputs = capture_catalog_inputs(
         router,
@@ -852,16 +850,12 @@ async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags(
     assert configured_source_models(router, None) == set()
     assert_same_version_dual_read_consistency(services)
 
-    # Nimbus route flags survive capture and seed verbatim.
+    # The Nimbus pending flag survives capture and seed verbatim.
     nimbus_bundle = rec.live_table.resolve("nimbus-flagged")
     assert nimbus_bundle is not None
     assert nimbus_bundle.route.nimbus_local_pending is True
     assert nimbus_bundle.nimbus_local_pending is True
-    assert nimbus_bundle.route.nimbus_policy_blocked is True
-    assert nimbus_bundle.route_table.eligible_adapters("nimbus-flagged") == []
     assert snap.models["nimbus-flagged"].nimbus_local_pending is True
-    assert snap.models["nimbus-flagged"].nimbus_policy_blocked is True
-    assert snap.models["nimbus-flagged"].eligible_endpoints == ()
     await rec.live_table.await_drain_tasks()
 
 
