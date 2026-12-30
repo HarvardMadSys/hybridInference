@@ -28,6 +28,7 @@ _RW_AGG_INT_KEYS = (
     "terminal_releases",
     "active_reservations",
     "unmatched_releases",
+    "stale_epoch_releases",
     "hand_offs",
     "hedge_plans",
     "hedge_dispatches",
@@ -667,6 +668,9 @@ def _check_worker_probes(ctx: _EvalCtx) -> dict[str, Any]:
             ctx.failures.append(f"routewise_leaked_reservations:{wid}={w_act}")
         if w_unmatched is not None and w_unmatched != 0:
             ctx.failures.append(f"routewise_unmatched_releases:{wid}={w_unmatched}")
+        w_stale = _int_field(rwc, "stale_epoch_releases")
+        if w_stale is not None and w_stale != 0:
+            ctx.failures.append(f"routewise_stale_epoch_releases:{wid}={w_stale}")
         if w_commits is not None and w_rel is not None and w_rel != w_commits:
             ctx.failures.append(
                 f"routewise_reservation_release_mismatch:{wid}(commits={w_commits},releases={w_rel})"
@@ -1879,6 +1883,7 @@ def evaluate_routing_case(
             ),
             "active_routewise_reservations": agg["routewise_active_reservations"],
             "unmatched_routewise_releases": agg["routewise_unmatched_releases"],
+            "stale_epoch_routewise_releases": agg["routewise_stale_epoch_releases"],
             "mock_active_streams": mock_stats.get("active_streams")
             if isinstance(mock_stats, Mapping)
             else None,

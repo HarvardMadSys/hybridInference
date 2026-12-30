@@ -3357,7 +3357,17 @@ def test_routewise_multi_failure_attribution_without_fallback_flag(
 @pytest.mark.unit
 def test_nimbus_sim_tokenizer_mode_and_reset_epoch_isolation() -> None:
     """Verify gitleaks-safe tokenizer_mode and epoch-isolated lease IDs/teardown across reset()."""
-    from llm_nimbus.server.leases import Acquire, Complete, Sent, encode, read_payload
+    from llm_nimbus.server.leases import (
+        Acquire,
+        Complete,
+        FirstToken,
+        Heartbeat,
+        Progress,
+        Release,
+        Sent,
+        encode,
+        read_payload,
+    )
 
     assert TOKENIZER_MODE == "chars"
 
@@ -3415,7 +3425,23 @@ def test_nimbus_sim_tokenizer_mode_and_reset_epoch_isolation() -> None:
                     sim.events_snapshot()["events"][-1].get("disconnected_before_release") is None
                 )
 
-                # Stale Sent/Complete after another reset must NOT pollute new epoch counters.
+                # Stale frames after another reset must NOT pollute new epoch counters,
+                # even if an old lease completed BEFORE reset (removing it from conn_leases)
+                # or late frames arrive on a different UDS connection.
+                pre_done_r, pre_done_w, pre_done_ev = await _acquire(20)
+                pre_done_w.write(
+                    encode(
+                        Complete(
+                            lease_id=pre_done_ev["lease_id"],
+                            output_tokens=2,
+                            cached_tokens_reported=0,
+                        )
+                    )
+                )
+                await pre_done_w.drain()
+                await asyncio.sleep(0.02)
+                assert sim.stats()["completed_total"] == 1
+
                 sim.reset()
                 cur_r, cur_w, cur_ev = await _acquire(3)
                 assert cur_ev["lease_id"].startswith("sim-lease-003-")
@@ -3429,11 +3455,44 @@ def test_nimbus_sim_tokenizer_mode_and_reset_epoch_isolation() -> None:
                         )
                     )
                 )
+                # Late frames for already-completed pre-reset lease & cross-connection lease IDs:
+                for writer_conn in (pre_done_w, cur_w):
+                    writer_conn.write(encode(Sent(lease_id=pre_done_ev["lease_id"])))
+                    writer_conn.write(
+                        encode(FirstToken(lease_id=pre_done_ev["lease_id"], total_tokens=1))
+                    )
+                    writer_conn.write(encode(Progress(items=[(pre_done_ev["lease_id"], 3)])))
+                    writer_conn.write(encode(Heartbeat(lease_ids=[pre_done_ev["lease_id"]])))
+                    writer_conn.write(
+                        encode(
+                            Complete(
+                                lease_id=pre_done_ev["lease_id"],
+                                output_tokens=3,
+                                cached_tokens_reported=0,
+                            )
+                        )
+                    )
+                    writer_conn.write(
+                        encode(
+                            Release(lease_id=pre_done_ev["lease_id"], ended="cancelled", abort=True)
+                        )
+                    )
+                    await writer_conn.drain()
                 await new_w.drain()
                 await asyncio.sleep(0.02)
-                assert sim.stats()["sent_total"] == 0
-                assert sim.stats()["completed_total"] == 0
+                st_after_stale = sim.stats()
+                assert st_after_stale["sent_total"] == 0
+                assert st_after_stale["first_token_total"] == 0
+                assert st_after_stale["progress_total"] == 0
+                assert st_after_stale["heartbeats_total"] == 0
+                assert st_after_stale["completed_total"] == 0
+                assert st_after_stale["released_total"] == 0
+                assert st_after_stale["aborted_total"] == 0
                 assert list(sim._active_leases) == [cur_ev["lease_id"]]
+
+                pre_done_w.close()
+                await pre_done_w.wait_closed()
+                _ = pre_done_r
 
                 # Genuine same-epoch disconnect without release MUST still record a leaked lease.
                 cur_w.close()
@@ -3587,13 +3646,20 @@ def test_probe_unmatched_releases_and_provider_reservation_released_attr() -> No
     assert rw_cnt2["unmatched_releases"] == 1
     assert rw_cnt2["stale_epoch_releases"] == 1
 
-    # Assertions fail on unmatched_releases > 0 and flag missing unmatched_releases.
+    # Assertions fail on unmatched_releases > 0, stale_epoch_releases > 0, and flag missing unmatched_releases.
     inp = _clean_w2_hedge_inputs()
     inp["routing_probes_by_worker"]["w0"]["counters"]["routewise"]["unmatched_releases"] = 1
     bad_res = evaluate_routing_case(**inp)
     assert bad_res["verified"] is False
     assert "routewise_unmatched_releases:w0=1" in bad_res["failures"]
     assert bad_res["resource_release"]["unmatched_routewise_releases"] == 1
+
+    inp_stale = _clean_w2_hedge_inputs()
+    inp_stale["routing_probes_by_worker"]["w0"]["counters"]["routewise"]["stale_epoch_releases"] = 2
+    stale_res = evaluate_routing_case(**inp_stale)
+    assert stale_res["verified"] is False
+    assert "routewise_stale_epoch_releases:w0=2" in stale_res["failures"]
+    assert stale_res["resource_release"]["stale_epoch_routewise_releases"] == 2
 
     inp_missing = _clean_w2_hedge_inputs()
     del inp_missing["routing_probes_by_worker"]["w0"]["counters"]["routewise"]["unmatched_releases"]
@@ -3639,21 +3705,39 @@ def test_stream_codec_runtime_telemetry_in_probe_and_gateway_runner(
     fake_mod = types.ModuleType("serving.protocols.stream_codec")
     fake_mod.get_stream_codec_backend = lambda: "msgspec"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "serving.protocols.stream_codec", fake_mod)
+    # Without a callable is_stream_batch_codec_enabled(), raw env vars must NOT be trusted.
     monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
-    assert resolve_stream_codec_runtime() == {
-        "batch_codec_enabled": True,
-        "active_stream_codec_backend": "msgspec",
-        "msgspec_json_enabled": None,
-    }
-
-    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", "rust")
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": False,
         "active_stream_codec_backend": "stdlib",
         "msgspec_json_enabled": None,
     }
 
-    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "1")
+    # With batch codec enabled but missing get_stream_codec_backend(), report "unknown" (never env or "stdlib").
+    delattr(fake_mod, "get_stream_codec_backend")
+    fake_mod.is_stream_batch_codec_enabled = lambda: True  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "unknown",
+        "msgspec_json_enabled": None,
+    }
+
+    # Unrecognized backend names must surface explicitly as "unknown:<name>", never silently as "stdlib".
+    fake_mod.get_stream_codec_backend = lambda: "pyo3"  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "unknown:pyo3",
+        "msgspec_json_enabled": None,
+    }
+
+    fake_mod.get_stream_codec_backend = lambda: "msgspec"  # type: ignore[attr-defined]
+    assert resolve_stream_codec_runtime() == {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": "msgspec",
+        "msgspec_json_enabled": None,
+    }
+
     fake_mod.get_stream_codec_backend = lambda: "python"  # type: ignore[attr-defined]
     assert resolve_stream_codec_runtime() == {
         "batch_codec_enabled": True,

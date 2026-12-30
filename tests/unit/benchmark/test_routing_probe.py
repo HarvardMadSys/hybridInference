@@ -116,6 +116,16 @@ def test_probe_cross_reset_reservation_epoch_isolation(monkeypatch: pytest.Monke
         assert snap_epoch2["routewise_stale_epoch_releases"] == 0
         assert snap_epoch2["counters"]["routewise"]["stale_epoch_releases"] == 0
 
+        # Missing reset_epoch key in probe state must not silently skip release accounting.
+        from benchmark.routing import probe as probe_mod
+
+        orphan = _commit("m:missing-epoch")
+        probe_mod._ACTIVE_STATE.pop("reset_epoch", None)
+        orphan.release()
+        assert len(ended_claims) == 4
+        assert probe_mod._ACTIVE_STATE["routewise_stale_epoch_releases"] == 1
+        assert client.post("/__bench__/routing/reset").status_code == 200
+
         # Guarded msgspec_json_enabled reports None when absent (even if parent package
         # previously bound a json_codec attribute) and bool when available.
         import serving.protocols as protocols_pkg
@@ -157,4 +167,14 @@ def test_probe_cross_reset_reservation_epoch_isolation(monkeypatch: pytest.Monke
             "batch_codec_enabled": False,
             "active_stream_codec_backend": "stdlib",
             "msgspec_json_enabled": False,
+        }
+
+        # Buttonless json_codec (exposing loads_json without is_stream_msgspec_enabled) resolves True.
+        buttonless_jc = types.ModuleType("serving.protocols.json_codec")
+        buttonless_jc.loads_json = lambda raw: raw  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "serving.protocols.json_codec", buttonless_jc)
+        assert resolve_stream_codec_runtime() == {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec",
+            "msgspec_json_enabled": True,
         }

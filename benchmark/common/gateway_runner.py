@@ -33,27 +33,31 @@ _LOOP_SAMPLE_INTERVAL_S = 0.01
 # Three piecewise linear bands covering 0..60,000 ms (~62 KiB fixed RAM):
 # [0,100) @ 0.1ms (1,000), [100,1000) @ 1ms (900), [1000,60000] @ 10ms (5,900).
 _B0_END, _B1_END, _HIST_LEN = 1000, 1900, 7800
-_DISABLED_CODEC_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def _resolve_msgspec_json_enabled() -> bool | None:
-    """Return ``serving.protocols.json_codec.is_stream_msgspec_enabled()`` when available."""
+    """Return whether ``serving.protocols.json_codec`` is active when available."""
     try:
         jc_mod = importlib.import_module("serving.protocols.json_codec")
     except ImportError:
         return None
     fn = getattr(jc_mod, "is_stream_msgspec_enabled", None)
-    return bool(fn()) if callable(fn) else None
+    if callable(fn):
+        return bool(fn())
+    if callable(getattr(jc_mod, "loads_json", None)):
+        return True
+    return None
 
 
 def resolve_stream_codec_runtime() -> dict[str, Any]:
     """Return actual resolved stream codec toggles and backend in effect.
 
     Reports ``batch_codec_enabled`` (bool), ``active_stream_codec_backend``
-    (``"stdlib" | "msgspec" | "rust"``), and ``msgspec_json_enabled``
-    (``bool | None``). Probes ``serving.protocols.stream_codec`` first and,
-    when absent or disabled, falls back to ``serving.protocols.json_codec`` so
-    manifests explicitly prove ``msgspec`` vs ``stdlib`` execution.
+    (``"stdlib" | "msgspec" | "rust" | "unknown" | "unknown:<name>"``), and
+    ``msgspec_json_enabled`` (``bool | None``). Probes actual loaded functions
+    on ``serving.protocols.stream_codec`` and ``serving.protocols.json_codec``
+    without falling back to raw environment variables or silently coercing
+    unrecognized backend names to ``"stdlib"``.
     """
     msgspec_json = _resolve_msgspec_json_enabled()
     try:
@@ -66,13 +70,7 @@ def resolve_stream_codec_runtime() -> dict[str, Any]:
         }
 
     enabled_fn = getattr(sc_mod, "is_stream_batch_codec_enabled", None)
-    if callable(enabled_fn):
-        batch_enabled = bool(enabled_fn())
-    else:
-        batch_enabled = (
-            os.environ.get("HI_STREAM_BATCH_CODEC", "1").strip().lower()
-            not in _DISABLED_CODEC_ENV_VALUES
-        )
+    batch_enabled = bool(enabled_fn()) if callable(enabled_fn) else False
     if not batch_enabled:
         return {
             "batch_codec_enabled": False,
@@ -81,12 +79,18 @@ def resolve_stream_codec_runtime() -> dict[str, Any]:
         }
 
     backend_fn = getattr(sc_mod, "get_stream_codec_backend", None)
-    raw_backend = (
-        str(backend_fn()).strip().lower()
-        if callable(backend_fn)
-        else os.environ.get("HI_STREAM_CODEC_BACKEND", "msgspec").strip().lower()
-    )
-    backend = raw_backend if raw_backend in ("msgspec", "rust") else "stdlib"
+    if not callable(backend_fn):
+        backend = "unknown"
+    else:
+        raw_backend = str(backend_fn()).strip().lower()
+        if raw_backend in ("msgspec", "rust", "stdlib"):
+            backend = raw_backend
+        elif raw_backend == "python":
+            backend = "stdlib"
+        elif raw_backend:
+            backend = f"unknown:{raw_backend}"
+        else:
+            backend = "unknown"
     return {
         "batch_codec_enabled": True,
         "active_stream_codec_backend": backend,

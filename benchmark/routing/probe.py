@@ -8,7 +8,6 @@ solve/probe/hedge/offload counters, and routing latency without changing product
 
 from __future__ import annotations
 
-import importlib
 import os
 import time
 from collections import Counter
@@ -189,16 +188,6 @@ _COUNTER_STATE_KEYS = (
 )
 
 
-def _resolve_msgspec_json_enabled() -> bool | None:
-    """Return ``serving.protocols.json_codec.is_stream_msgspec_enabled()`` when available."""
-    try:
-        json_codec = importlib.import_module("serving.protocols.json_codec")
-    except ImportError:
-        return None
-    fn = getattr(json_codec, "is_stream_msgspec_enabled", None)
-    return bool(fn()) if callable(fn) else None
-
-
 def _patch_method(cls: type[Any], attr: str, wrapper: Any) -> None:
     key = (cls, attr)
     if key not in _ORIGINAL_METHODS:
@@ -293,9 +282,12 @@ def install_routing_probe(
                     if released_once:
                         return
                     released_once = True
-                    if "reset_epoch" in state:
-                        if int(state["reset_epoch"]) != commit_epoch:
-                            state["routewise_stale_epoch_releases"] += 1
+                    if _ORIGINAL_METHODS:
+                        current_epoch = state.get("reset_epoch")
+                        if current_epoch is None or int(current_epoch) != commit_epoch:
+                            state["routewise_stale_epoch_releases"] = (
+                                int(state.get("routewise_stale_epoch_releases", 0)) + 1
+                            )
                         else:
                             state["routewise_terminal_releases"] += 1
                             if state["routewise_active_reservations"] <= 0:
@@ -448,7 +440,7 @@ def install_routing_probe(
             "routewise_stale_epoch_releases": int(state["routewise_stale_epoch_releases"]),
             "batch_codec_enabled": codec_rt["batch_codec_enabled"],
             "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
-            "msgspec_json_enabled": _resolve_msgspec_json_enabled(),
+            "msgspec_json_enabled": codec_rt["msgspec_json_enabled"],
             "live_routing_table_present": live_table is not None,
             "models": models,
             "inflight_bundle_leases": inflight_leases,

@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _BENCH_ID_RE = re.compile(r"\[bench_id:([^\]]{1,128})\]")
 _INT_TOKEN_RE = re.compile(r"\d+")
+_LEASE_ID_EPOCH_RE = re.compile(r"^sim-lease-(\d+)-\d+$")
 TOKENIZER_MODE = "chars"
 MAX_STORED_EVENTS = 200_000
 _VALID_MODES = ("admit_all", "decline_50", "decline_all", "tool_bypass")
@@ -71,6 +72,12 @@ _STAT_COUNTER_KEYS = (
     "missing_bench_id_acquires",
     "dropped_events",
 )
+
+
+def _lease_id_epoch(lease_id: str) -> int | None:
+    """Extract the reset epoch encoded in a simulator-minted ``lease_id``, if present."""
+    match = _LEASE_ID_EPOCH_RE.match(lease_id)
+    return int(match.group(1)) if match is not None else None
 
 
 def _stable_request_ordinal(bench_id: str, fallback_ordinal: int) -> int:
@@ -192,6 +199,13 @@ class NimbusLeaseSimulator:
             self.mode == "decline_50" and (ordinal % self.decline_every) == 1
         )
 
+    def _is_stale_lease(self, lease_id: str, conn_leases: set[tuple[int, str]]) -> bool:
+        """Return True when ``lease_id`` belongs to an earlier reset epoch."""
+        lease_epoch = _lease_id_epoch(lease_id)
+        if lease_epoch is not None:
+            return lease_epoch != self._epoch
+        return any(ep != self._epoch and lid == lease_id for ep, lid in conn_leases)
+
     def _record_event(self, ev: dict[str, Any]) -> None:
         if len(self._events) < MAX_STORED_EVENTS:
             self._events.append(ev)
@@ -248,7 +262,7 @@ class NimbusLeaseSimulator:
                 elif isinstance(frame, CancelAcquire):
                     self._counts["cancel_acquires_total"] += 1
                 elif isinstance(frame, (Sent, FirstToken)):
-                    if any(ep != self._epoch and lid == frame.lease_id for ep, lid in conn_leases):
+                    if self._is_stale_lease(frame.lease_id, conn_leases):
                         await writer.drain()
                         continue
                     fld = "sent" if isinstance(frame, Sent) else "first_token"
@@ -256,9 +270,15 @@ class NimbusLeaseSimulator:
                     if (rec := self._events_by_lease.get(frame.lease_id)) is not None:
                         rec[fld] = True
                 elif isinstance(frame, Progress):
-                    self._counts["progress_total"] += len(frame.items)
+                    current_items = sum(
+                        1 for lid, _ in frame.items if not self._is_stale_lease(lid, conn_leases)
+                    )
+                    self._counts["progress_total"] += current_items
                 elif isinstance(frame, Heartbeat):
-                    self._counts["heartbeats_total"] += 1
+                    if not frame.lease_ids or any(
+                        not self._is_stale_lease(lid, conn_leases) for lid in frame.lease_ids
+                    ):
+                        self._counts["heartbeats_total"] += 1
                     if frame.lease_ids:
                         writer.write(
                             encode(
@@ -270,7 +290,7 @@ class NimbusLeaseSimulator:
                         )
                 elif isinstance(frame, (Complete, Release)):
                     matched = [entry for entry in conn_leases if entry[1] == frame.lease_id]
-                    stale = False
+                    stale = self._is_stale_lease(frame.lease_id, conn_leases)
                     for entry in matched:
                         conn_leases.discard(entry)
                         if entry[0] != self._epoch:
