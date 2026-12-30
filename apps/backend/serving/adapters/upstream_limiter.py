@@ -662,7 +662,7 @@ class UpstreamSlot:
     answering (:meth:`first_token`), so no request context is needed to find it.
     """
 
-    __slots__ = ("_admission", "_bucket", "_released")
+    __slots__ = ("_admission", "_bucket", "_error_status", "_released")
 
     def __init__(
         self,
@@ -672,6 +672,7 @@ class UpstreamSlot:
         self._bucket = bucket
         self._admission = admission
         self._released = bucket is None and admission is None
+        self._error_status: int | None = None
 
     @property
     def held(self) -> bool:
@@ -694,17 +695,30 @@ class UpstreamSlot:
         if self._bucket is None:
             self._released = True
 
+    def note_error(self, status_code: int) -> None:
+        """Remember an error the upstream reported inside its answer, as *status_code*.
+
+        The slot stays held, for the body is still open. Its release then
+        reports this status however the request ends: a client that leaves on
+        the error, or a clean end of the body, does not hide it.
+        """
+        if not self._released:
+            self._error_status = status_code
+
     def release(self, *, status_code: int | None = None) -> None:
         """Return the slot and report the upstream outcome.
 
         Args:
             status_code: HTTP status the upstream answered with, 0 for a
                 non-HTTP failure, or None when the outcome is unknown and must
-                not move the AIMD state.
+                not move the AIMD state. An error noted before
+                (:meth:`note_error`) takes its place.
         """
         if self._released:
             return
         self._released = True
+        if self._error_status is not None:
+            status_code = self._error_status
         admission = self._admission
         self._admission = None
         if admission is not None:

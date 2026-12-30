@@ -100,6 +100,8 @@ async def test_an_error_event_counts_as_that_error_for_the_slot(monkeypatch, err
         relayed = b""
         async for chunk in stream:
             relayed += chunk
+            # The body is still open, so the slot is still taken.
+            assert [state["in_flight"] for state in limiter.snapshot().values()] == [1]
             if leaves:
                 await stream.aclose()
         assert relayed == body

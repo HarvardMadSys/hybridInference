@@ -1265,10 +1265,8 @@ class AnthropicAdapter(BaseAdapter):
                         if not reasoning_reported and _opens_reasoning(message):
                             reasoning_reported = True
                             report_hidden_reasoning(output_cap)
-                        # Released here, not when the body ends: a client that
-                        # leaves on the error would hide it from the limiter.
                         if (status := _error_status(message)) is not None:
-                            slot.release(status_code=status)
+                            slot.note_error(status)
 
                 async for chunk in resp.content.iter_any():
                     # Read before the bytes go on, not when the caller next pulls:
