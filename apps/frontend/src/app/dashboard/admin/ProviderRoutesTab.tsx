@@ -155,6 +155,20 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [offloadQueue, setOffloadQueue] = useState<OffloadQueueInfo | null>(null);
   const [offloadLoadError, setOffloadLoadError] = useState<string | null>(null);
 
+  // A list read that a local change overtakes would put the older rows back, so
+  // it is made again: `localChanges` counts what this page wrote into its rows.
+  // The other two count the reads, of which only the newest is shown.
+  const localChanges = useRef(0);
+  const routesRead = useRef(0);
+  const weightsRead = useRef(0);
+  const readSettled = useCallback(async <T,>(read: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      const before = localChanges.current;
+      const answer = await read();
+      if (localChanges.current === before) return answer;
+    }
+  }, []);
+
   // Loaded on its own so a failure here costs the offload panel, not the whole
   // routes table. Refreshed after the edits that can change whether a stored
   // offload route is in force: a routing-policy switch and a weight change.
@@ -177,11 +191,16 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const loadRoutes = useCallback(async () => {
+    const read = ++routesRead.current;
+    const weights = ++weightsRead.current;
     setLoading(true);
     try {
-      const [resp, loadedWeights] = await Promise.all([listProviderRoutes(), listRouteWeights()]);
+      const [resp, loadedWeights] = await readSettled(() =>
+        Promise.all([listProviderRoutes(), listRouteWeights()]),
+      );
+      if (read !== routesRead.current) return;
       setRoutes(resp.routes);
-      setRouteWeights(loadedWeights);
+      if (weights === weightsRead.current) setRouteWeights(loadedWeights);
       setProviderOptions(resp.provider_options);
       setOpenRouterProviderOptions(resp.openrouter_provider_options ?? []);
       const models = Array.from(new Set(resp.routes.map((route) => route.model_id))).sort();
@@ -191,11 +210,12 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       if (requested && !listed) setUnlistedModel(requested);
       setSelectedModel((current) => current || (listed ? requested : models[0]) || '');
     } catch (err) {
+      if (read !== routesRead.current) return;
       toast.error(`Failed to load provider routes: ${routeErrorMessage(err)}`);
     } finally {
-      setLoading(false);
+      if (read === routesRead.current) setLoading(false);
     }
-  }, [toast]);
+  }, [readSettled, toast]);
 
   useEffect(() => {
     void loadRoutes();
@@ -325,6 +345,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     !selectedModel || loading || providerOptions.length === 0 || confirmation.busy;
 
   const updateRoute = useCallback((updated: ProviderRoute) => {
+    localChanges.current += 1;
     setRoutes((current) =>
       withModelLevels(current, updated).map((route) =>
         routeKey(route) === routeKey(updated) ? updated : route,
@@ -333,6 +354,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const replaceRouteWeight = useCallback((updated: RouteWeight) => {
+    localChanges.current += 1;
     setRouteWeights((current) => {
       const key = routeWeightKey(updated);
       const replaced = current.map((weight) => (routeWeightKey(weight) === key ? updated : weight));
@@ -343,6 +365,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const replaceModelRoutes = useCallback((modelId: string, updated: ProviderRoute[]) => {
+    localChanges.current += 1;
     setRoutes((current) => [...current.filter((route) => route.model_id !== modelId), ...updated]);
   }, []);
 
@@ -372,11 +395,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   }, []);
 
   const refreshAfterRouteChange = useCallback(() => {
-    void listRouteWeights()
-      .then(setRouteWeights)
+    const read = ++weightsRead.current;
+    void readSettled(listRouteWeights)
+      .then((weights) => {
+        if (read === weightsRead.current) setRouteWeights(weights);
+      })
       .catch(() => undefined);
     void loadOffloadRoutes();
-  }, [loadOffloadRoutes]);
+  }, [loadOffloadRoutes, readSettled]);
 
   const openAddForm = useCallback((trigger?: HTMLElement | null) => {
     createTriggerRef.current =
@@ -479,8 +505,8 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const handleRouteSaved = useCallback(
     (updated: ProviderRoute, target: ProviderRoute) => {
-      if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
       updateRoute(updated);
+      if (updated.endpoint_id !== target.endpoint_id) refreshAfterRouteChange();
       dropConcurrencyDraft(routeKey(target));
       dropConcurrencyDraft(routeKey(updated));
       setEditingRoute(null);
@@ -491,6 +517,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const handleRouteCreated = useCallback(
     (created: ProviderRoute, isNewModel: boolean) => {
+      localChanges.current += 1;
       setRoutes((current) => [...withModelLevels(current, created), created]);
       if (isNewModel) {
         router.refresh();

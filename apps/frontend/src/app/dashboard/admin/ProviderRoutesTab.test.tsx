@@ -842,6 +842,43 @@ describe('ProviderRoutesTab', () => {
       );
     });
 
+    it('keeps a route change made while an engine edit reads the list again', async () => {
+      showRoutes([fixedRemote], {
+        ...emptyNimbus,
+        model: {
+          ...emptyNimbus.model,
+          active: true,
+          engines: [{ ...externalEngine, disabled: true }],
+        },
+      });
+      vi.mocked(listRouteWeights).mockResolvedValue([]);
+      const answers: ((value: Awaited<ReturnType<typeof listProviderRoutes>>) => void)[] = [];
+      const [engineSwitch] = await screen.findAllByRole('switch');
+      vi.mocked(listProviderRoutes).mockImplementation(
+        () => new Promise((resolve) => answers.push(resolve)),
+      );
+      fireEvent.click(engineSwitch);
+      await waitFor(() => expect(answers).toHaveLength(1));
+
+      const disabled = { ...fixedRemote, disabled: true };
+      vi.mocked(updateProviderRouteState).mockResolvedValue(disabled);
+      fireEvent.click(await screen.findByRole('button', { name: 'Disable' }));
+      expect(await screen.findByRole('button', { name: 'Enable' })).toBeInTheDocument();
+
+      const list = (routes: ProviderRoute[]) => ({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes,
+      });
+      await act(async () => answers[0](list([fixedRemote])));
+      expect(screen.getByRole('button', { name: 'Enable' })).toBeInTheDocument();
+
+      // Read again, so what the engine edit changed still arrives.
+      expect(answers).toHaveLength(2);
+      await act(async () => answers[1](list([{ ...disabled, provider_model_id: 'fresh-model' }])));
+      expect(screen.getByText(/fresh-model/)).toBeInTheDocument();
+    });
+
     it('saves Fixed remote and multi-engine local weights from a single bar', async () => {
       vi.mocked(setRouteWeight)
         .mockResolvedValueOnce({ ...fixedLocal, override_weight: 2, effective_weight: 2 })
@@ -1675,6 +1712,54 @@ describe('ProviderRoutesTab', () => {
     // Both writes kept the weight positive.
     expect(listProviderRoutes).toHaveBeenCalledTimes(1);
     expect(listModelProviderRoutes).not.toHaveBeenCalled();
+  });
+
+  describe('a list read that a local write overtakes', () => {
+    const fixedRoute = { ...route, strategy: 'fixed' };
+    const weight = (value: number) => ({
+      model_id: route.model_id,
+      strategy: 'fixed',
+      endpoint_id: route.endpoint_id,
+      provider: route.provider,
+      base_url: route.base_url,
+      yaml_weight: 1,
+      override_weight: value,
+      effective_weight: value,
+    });
+    const routeList = (routes: ProviderRoute[]) => ({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes,
+    });
+
+    it('keeps a weight saved while the weights were being read', async () => {
+      vi.mocked(listProviderRoutes).mockResolvedValue(routeList([fixedRoute]));
+      vi.mocked(listRouteWeights).mockResolvedValue([weight(1)]);
+      vi.mocked(updateProviderRouteState).mockResolvedValue(fixedRoute);
+      vi.mocked(setRouteWeight).mockResolvedValue(weight(3));
+      render(<ProviderRoutesTab />);
+      const input = await screen.findByLabelText(`Runtime weight for ${route.endpoint_id}`);
+
+      // Disabling reads the weights again; the answer is slow.
+      let answer!: (value: ReturnType<typeof weight>[]) => void;
+      vi.mocked(listRouteWeights).mockReturnValueOnce(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+      await waitFor(() => expect(listRouteWeights).toHaveBeenCalledTimes(2));
+
+      await waitFor(() => expect(input).toBeEnabled());
+      fireEvent.change(input, { target: { value: '3' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+      expect(await screen.findByText('Catalog 1 · Effective 3')).toBeInTheDocument();
+
+      vi.mocked(listRouteWeights).mockResolvedValue([weight(3)]);
+      await act(async () => answer([weight(1)]));
+
+      expect(screen.getByText('Catalog 1 · Effective 3')).toBeInTheDocument();
+    });
   });
 
   it('holds a weight Reset while that weight has an unsaved change', async () => {
