@@ -464,8 +464,6 @@ class RoutingSecurityGate:
         model_id: str,
         *,
         aliases: Sequence[str] = (),
-        epoch: str | None = None,
-        model_revision: int = 0,
     ) -> None:
         """Enforce persistent retirement for *model_id* so older leases cannot start attempts."""
         with self._lock:
@@ -500,10 +498,8 @@ class RoutingSecurityGate:
             prior = self._published_policies.get(canonical)
             self._published_policies[canonical] = _ModelSecurityPolicy(
                 model_id=canonical,
-                epoch=epoch if epoch is not None else (prior.epoch if prior else None),
-                model_revision=(
-                    model_revision if epoch is not None else (prior.model_revision if prior else 0)
-                ),
+                epoch=prior.epoch if prior else None,
+                model_revision=prior.model_revision if prior else 0,
                 required_role=prior.required_role if prior else "admin",
                 nimbus_active=prior.nimbus_active if prior else False,
                 cloud_max_input_tokens=prior.cloud_max_input_tokens if prior else None,

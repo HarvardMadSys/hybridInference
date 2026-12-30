@@ -100,14 +100,11 @@ class BrowserSessionFake:
         *,
         current_secret_hash: str,
         new_secret_hash: str,
-        expires_at: datetime | None = None,
     ) -> bool:
         row = self.browsers.get(browser_session_id)
         if row is None or row["revoked"] or row["secret_hash"] != current_secret_hash:
             return False
         row["secret_hash"] = new_secret_hash
-        if expires_at is not None and expires_at > row["expires_at"]:
-            row["expires_at"] = expires_at
         return True
 
     async def list_browser_session_accounts(self, browser_session_id: str) -> list[dict[str, Any]]:

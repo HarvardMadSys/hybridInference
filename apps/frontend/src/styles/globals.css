@@ -35,20 +35,6 @@
     animation: fade-in-up 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
-  @keyframes float-slow {
-    0%,
-    100% {
-      transform: translateY(0);
-    }
-    50% {
-      transform: translateY(-18px);
-    }
-  }
-
-  .animate-float-slow {
-    animation: float-slow 14s ease-in-out infinite;
-  }
-
   /* Admin console: content that appears on request (an editor, a disclosed
      detail, a save bar) fades in with a 2px settle. Opacity and transform
      only, so nothing around it is re-laid out while it runs. */
@@ -144,7 +130,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in-up,
-  .animate-float-slow,
   .animate-admin-reveal,
   .landing-art .art-flow {
     animation: none;

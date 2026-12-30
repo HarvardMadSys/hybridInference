@@ -69,7 +69,7 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
 
     _TRACKED_TASKS.clear()
     op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock(return_value=None, side_effect=side_effect)
+    op_store.increment_user_costs = AsyncMock(return_value=None, side_effect=side_effect)
     tracker = _make_cost_tracker(op_store)
 
     with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
@@ -90,4 +90,4 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     assert len(matching) == 1
     assert matching[0].success is success
     assert getattr(matching[0], "error_type", None) == error_type
-    op_store.increment_user_cost.assert_awaited_once()
+    op_store.increment_user_costs.assert_awaited_once()

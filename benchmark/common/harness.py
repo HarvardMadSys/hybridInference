@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import resource
 import socket
 import subprocess
@@ -39,14 +38,6 @@ TEST_DB_LOCAL_SH = REPO_ROOT / "ops" / "dev" / "test-db-local.sh"
 def default_bench_db_name(repo_root: Path = REPO_ROOT) -> str:
     """Derive a worktree-unique PostgreSQL database name containing ``_test_``."""
     return f"hi_bench_{hashlib.sha1(str(repo_root.resolve()).encode()).hexdigest()[:10]}_test_db"
-
-
-def _validate_db_name(db_name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_]+", db_name) or "_test_" not in db_name:
-        raise ValueError(
-            f"benchmark DB name {db_name!r} must use [A-Za-z0-9_] and contain '_test_'"
-        )
-    return db_name
 
 
 def raise_nofile_limit(target: int = 65536) -> tuple[int, int]:
@@ -155,71 +146,19 @@ class _RssPoller:
         return [{"elapsed_s": round(ts, 3), "rss_mb": val} for ts, val in self._samples]
 
 
-def _engine_build_ldflags(engine_src: Path = GO_ENGINE_SRC, repo_root: Path = REPO_ROOT) -> str:
-    h = hashlib.sha256()
-    with engine_src.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    src_sha = h.hexdigest()
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"], cwd=str(repo_root), text=True
-        ).strip()
-        dirty = bool(
-            subprocess.check_output(
-                ["git", "status", "--porcelain"], cwd=str(repo_root), text=True
-            ).strip()
-        )
-        git_commit = f"{commit}{'-dirty' if dirty else ''}"
-    except (OSError, subprocess.SubprocessError):
-        git_commit = "unknown"
-    build_ver = f"{git_commit}+{src_sha[:12]}"
-    return (
-        f"-X main.engineBuildVersion={build_ver} "
-        f"-X main.engineSourceSHA256={src_sha} "
-        f"-X main.engineGitCommit={git_commit}"
-    )
-
-
 def compile_go_engine(dst_dir: Path) -> Path:
     """Compile the self-contained Go mock+load engine into *dst_dir* with provenance ldflags."""
+    # Imported here: the cluster module imports this one.
+    from benchmark.common.cluster import engine_ldflags
+
     binary = dst_dir / "gateway_bench_engine"
-    ldflags = _engine_build_ldflags()
+    ldflags, *_ = engine_ldflags()
     subprocess.run(
         ["go", "build", "-ldflags", ldflags, "-o", str(binary), str(GO_ENGINE_SRC)],
         check=True,
         cwd=str(REPO_ROOT),
     )
     return binary
-
-
-def prepare_benchmark_database(db_name: str) -> None:
-    """Ensure local test Postgres is up and migrate the isolated benchmark DB."""
-    _validate_db_name(db_name)
-    subprocess.run(["bash", str(TEST_DB_LOCAL_SH), "up"], check=True, cwd=str(REPO_ROOT))
-    _migrate_db(db_name)
-
-
-def _migrate_db(db_name: str) -> None:
-    from tests.fixtures.postgres import FENCE_SECRET
-
-    _validate_db_name(db_name)
-    env = {
-        **os.environ,
-        "TEST_DB_HOST": BENCH_DB_HOST,
-        "TEST_DB_PORT": str(BENCH_DB_PORT),
-        "TEST_DB_USER": BENCH_DB_USER,
-        "TEST_DB_PASSWORD": BENCH_DB_PASSWORD,
-        "TEST_DB_NAME": db_name,
-        "TEST_DB_REQUIRED": "1",
-        "ERASURE_FENCE_SECRET": FENCE_SECRET,
-    }
-    subprocess.run(
-        [sys.executable, "-m", "tests.fixtures.postgres", "prepare", "--workers", "1"],
-        check=True,
-        cwd=str(REPO_ROOT),
-        env=env,
-    )
 
 
 async def _seed_db(

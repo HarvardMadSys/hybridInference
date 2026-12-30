@@ -58,8 +58,6 @@ try:
 except ImportError:  # RouteWise absent from a partial install
     routewise = None
 
-from serving.servers.routers.admin.metrics import _decode_throughput_tps
-
 router = APIRouter()
 router.include_router(alert_history.router)
 router.include_router(alerts.router)
@@ -103,4 +101,4 @@ router.include_router(users.router)
 router.include_router(user_projects.router)
 router.include_router(user_tags.router)
 
-__all__ = ["_decode_throughput_tps", "router"]
+__all__ = ["router"]

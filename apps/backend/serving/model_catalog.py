@@ -122,42 +122,6 @@ async def agent_visible_models(
     return visible
 
 
-def agent_model_reasoning_efforts(
-    router_exec: Any,
-    models: Sequence[str],
-    *,
-    app_services: Any | None = None,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
-) -> dict[str, list[str]]:
-    """The reasoning-effort values each of ``models`` accepts, for the ones that do.
-
-    Models that cannot take a reasoning effort are absent from the mapping
-    rather than present with an empty list: a consumer intersecting this
-    against its own runtime's vocabulary should reach "no knob here" by finding
-    nothing, which is also what it finds when talking to a gateway too old to
-    answer this at all. One shape for both, so the picker cannot render an
-    empty control in either case.
-
-    Use the public listing's published levels. An empty or unknown domain
-    leaves the model out of this mapping.
-
-    Args:
-        router_exec: Model registry.
-        models: Canonical ids to describe, normally the caller's visible list.
-        app_services: Optional service container for resolving the read-only snapshot.
-        routing_snapshot: Optional pre-captured read-only routing snapshot.
-
-    Returns:
-        ``{model_id: [values]}`` for those models declaring a domain.
-    """
-    return agent_model_reasoning(
-        router_exec,
-        models,
-        app_services=app_services,
-        routing_snapshot=routing_snapshot,
-    )[0]
-
-
 def agent_model_reasoning(
     router_exec: Any,
     models: Sequence[str],
@@ -165,7 +129,10 @@ def agent_model_reasoning(
     app_services: Any | None = None,
     routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
 ) -> tuple[dict[str, list[str]], dict[str, str | None]]:
-    """Read levels and strict defaults together for the already authorized models."""
+    """Read levels and strict defaults together for the already authorized models.
+
+    A model that takes no reasoning effort is absent from the levels, not listed empty.
+    """
     snapshot = (
         routing_snapshot
         if routing_snapshot is not None

@@ -447,8 +447,7 @@ models until configured. Documents reference secret settings as `${NAME}`.
 Admin route edits apply across processes without a restart, with in-flight
 requests keeping their router and feedback; catalog, routing-policy and
 alert-rule changes need a restart. See
-[Configuration](../operator/configuration.md) and the
-{download}`accepted design <../agents/specs/2026-11-08-database-only-configuration.md>`.
+[Configuration](../operator/configuration.md).
 
 ## Storage
 

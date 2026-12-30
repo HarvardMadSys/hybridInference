@@ -58,10 +58,10 @@ from serving.protocols.anthropic.token_count import (
     _unreadable_document_message,
 )
 from serving.protocols.request_limits import TooManyValues, messages_limit_problem
+from serving.quota import next_utc_midnight
 from serving.routing_runtime.checkout import checkout_model
 from serving.schemas import message_modalities  # noqa: F401
 from serving.servers.auth import (
-    _next_utc_midnight,
     verify_api_key,
     verify_api_key_for_balance,
 )
@@ -587,6 +587,6 @@ async def anthropic_user_balance(
             "balance_usd": round(policy.usd_value(unrounded), 4) if policy.native else remaining,
             "daily_limit_usd": round(policy.usd_value(daily_limit), 4),
             "spent_today_usd": round(policy.usd_value(spent_today), 4),
-            "reset_at": _next_utc_midnight().isoformat(),
+            "reset_at": next_utc_midnight().isoformat(),
         }
     )

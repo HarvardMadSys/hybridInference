@@ -13,7 +13,7 @@ import gc
 import logging
 import weakref
 from typing import TYPE_CHECKING, Any
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -26,6 +26,7 @@ from tests.fixtures.batch_dispatch import (
     _setup,
     _Upstream,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -83,16 +84,16 @@ async def test_cost_and_request_id_are_captured_and_logged_against_the_batch():
     assert row["metadata"]["user_agent"] == BATCH_USER_AGENT
     assert row["status_code"] == 200
     for _ in range(100):
-        if services.operational_store.increment_user_cost.await_count:
+        if services.operational_store.increment_user_costs.await_count:
             break
         await asyncio.sleep(0.001)
-    services.operational_store.increment_user_cost.assert_awaited_once_with(
+    [cost] = written_costs(services.operational_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests, cost.project_id) == (
         "owner-1",
         pytest.approx(0.0002),
-        day=ANY,
-        requests=1,
-        api_key_id=41,
-        project_id="proj_batch",
+        41,
+        1,
+        "proj_batch",
     )
 
 

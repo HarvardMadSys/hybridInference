@@ -23,6 +23,7 @@ from serving.storage.accounting_schema import require_accounting_schema
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.project_backfill import backfill_projects, default_project_id
 from tests.fixtures import migrations as mig, postgres
+from tests.fixtures.cost_increments import add_cost, add_native_cost
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -182,9 +183,9 @@ async def test_the_service_runs_after_the_organizations_are_dropped(database):
     assert _is_duplicate_name(refused.value)
 
     # Cost recording, in USD and in the ledger's own counters.
-    await store.increment_user_cost("u-password", 0.25, project_id="proj_named")
-    await store.increment_user_cost_amount(
-        "u-password", Decimal("0.5"), project_id=default_project_id("u-password")
+    await add_cost(store, "u-password", 0.25, project_id="proj_named")
+    await add_native_cost(
+        store, "u-password", Decimal("0.5"), project_id=default_project_id("u-password")
     )
     assert (await store.get_project_spend("proj_named"))[0] == pytest.approx(0.25)
     assert (await store.get_project_spend(default_project_id("u-password")))[0] == pytest.approx(

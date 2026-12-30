@@ -60,10 +60,6 @@ _UNKNOWN = {
 }
 
 
-def _current(doc: dict, state: dict | None) -> bool:
-    return is_manager_state_current(doc, state)
-
-
 async def _settings(store, op_store, strategy_key: str | None) -> dict[str, str]:
     """Read both documents and the cloud strategy at one committed revision."""
     keys = [SETTING_KEY, nimbus_routes.SETTING_KEY]
@@ -158,7 +154,7 @@ async def list_instances(
             model = {**model, "active": False}
         models = {path: names for path, names in models.items() if model_id in names}
     state = await manager_state()
-    current = _current(doc, state)
+    current = is_manager_state_current(doc, state)
     statuses = state["instances"] if current else {}
     return {
         "model": model,
@@ -340,7 +336,7 @@ class _Writer:
         return {
             "epoch": doc["epoch"],
             "revision": doc["revision"],
-            "manager_applied": _current(doc, state),
+            "manager_applied": is_manager_state_current(doc, state),
         }
 
 
@@ -571,5 +567,5 @@ async def save_model(
     return {
         "epoch": doc["epoch"],
         "revision": doc["revision"],
-        "manager_applied": _current(doc, state),
+        "manager_applied": is_manager_state_current(doc, state),
     }

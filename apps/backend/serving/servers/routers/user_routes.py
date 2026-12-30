@@ -94,7 +94,7 @@ from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage import account_rows, user_active_hours, user_activity
 from serving.storage.base import PasswordChangedError
-from serving.storage.utils import coerce_json_object
+from serving.storage.utils import coerce_json_object, like_escape
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
     TAG_QUOTA_MONTHLY_KEY,
@@ -174,11 +174,6 @@ _RECENT_REQUESTS_COUNT_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
-def _escape_ilike_substring_term(term: str) -> str:
-    """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-
-
 #: The model a request's row shows its user: the auto model it asked for, when
 #: an auto model served it (serving/auto_mode.py), and the logged model
 #: otherwise. A user is never shown which model served an auto request, so the
@@ -255,7 +250,7 @@ def _build_user_recent_requests_filters(
     where_clauses = ["user_id = $1"]
     params: list[Any] = [user_id]
     if model_id:
-        params.append(_escape_ilike_substring_term(model_id))
+        params.append(like_escape(model_id))
         where_clauses.append(f"{_SHOWN_MODEL_SQL} ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
     if api_key_id is not None:
         params.append(str(api_key_id))

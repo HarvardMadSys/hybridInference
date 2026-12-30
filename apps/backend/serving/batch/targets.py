@@ -94,7 +94,6 @@ from serving.protocols.text_completions import (
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for
 from serving.routing_runtime.view import (
     PublishedModelView,
-    ReadOnlyRoutingSnapshot,
     resolve_active_live_routing_table,
     resolve_readonly_model_view,
 )
@@ -274,8 +273,6 @@ class AdmissionContext:
     batch_routes: Any = None
     #: Active ``LiveRoutingTable`` when serving from published bundles.
     live_table: Any = None
-    #: Optional immutable routing snapshot for read-only batch admission.
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None
     _models: dict[tuple[str, str], str] = field(default_factory=dict)
     _views: dict[str, PublishedModelView | None] = field(default_factory=dict)
 
@@ -524,16 +521,10 @@ class AdapterRequirement:
 
 
 def _ctx_has_view_source(ctx: AdmissionContext) -> bool:
-    return (
-        getattr(ctx, "routing_snapshot", None) is not None
-        or getattr(ctx, "live_table", None) is not None
-    )
+    return getattr(ctx, "live_table", None) is not None
 
 
 def _ctx_resolve_view(ctx: AdmissionContext, name: str) -> PublishedModelView | None:
-    snapshot = getattr(ctx, "routing_snapshot", None)
-    if snapshot is not None:
-        return snapshot.resolve_model(name)
     live_table = getattr(ctx, "live_table", None)
     if live_table is None:
         return None
