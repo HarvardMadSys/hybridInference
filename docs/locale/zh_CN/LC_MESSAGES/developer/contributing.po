@@ -240,8 +240,8 @@ msgid "`make lint`"
 msgstr "`make lint`"
 
 #: ../developer/contributing.md
-msgid "`ruff format --check .`, `ruff check --no-fix .`, `pydocstyle`"
-msgstr "`ruff format --check .`、`ruff check --no-fix .`、`pydocstyle`"
+msgid "`ruff format --check .`, `ruff check --no-fix .`"
+msgstr "`ruff format --check .`、`ruff check --no-fix .`"
 
 #: ../developer/contributing.md
 msgid "`make test`"
@@ -270,24 +270,22 @@ msgstr "`format` + `check`"
 #: ../developer/contributing.md:164
 msgid ""
 "Nothing type-checks the backend. Ruff enforces style (line length 100, "
-"target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH` "
-"and `RUF`). pydocstyle checks Google-convention docstrings in "
-"`apps/backend` only (it skips `tests`, `.venv`, `node_modules`, "
-"`apps/frontend`, `ops` and `docs`)."
+"target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH`, "
+"`RUF` and `D`). The `D` rules check Google-convention docstrings everywhere "
+"except `tests`, `ops` and `docs`."
 msgstr ""
 "后端没有类型检查。Ruff 负责代码风格（行宽 100，目标 `py311`，规则 "
-"`E`、`W`、`F`、`I`、`UP`、`B`、`C4`、`SIM`、`TCH` 和 `RUF`）。pydocstyle 只检查 "
-"`apps/backend` 中的 Google 风格文档字符串（它跳过 "
-"`tests`、`.venv`、`node_modules`、`apps/frontend`、`ops` 和 `docs`）。"
+"`E`、`W`、`F`、`I`、`UP`、`B`、`C4`、`SIM`、`TCH`、`RUF` 和 `D`）。`D` 规则检查除 "
+"`tests`、`ops` 和 `docs` 以外所有代码的 Google 风格文档字符串。"
 
 #: ../developer/contributing.md:169
 msgid ""
-"The pre-commit hooks run ruff at the version CI uses, pydocstyle, "
+"The pre-commit hooks run ruff at the version CI uses, "
 "`gitleaks` secret scanning, the standard whitespace, YAML, JSON and TOML "
 "checks, and eslint and prettier for `apps/frontend`. `pre-commit run "
 "--all-files` runs them on the whole tree."
 msgstr ""
-"pre-commit 钩子会运行与 CI 相同版本的 ruff、pydocstyle、`gitleaks` 秘密扫描、标准的空白符以及 "
+"pre-commit 钩子会运行与 CI 相同版本的 ruff、`gitleaks` 秘密扫描、标准的空白符以及 "
 "YAML、JSON、TOML 检查，还有针对 `apps/frontend` 的 eslint 和 prettier。`pre-commit "
 "run --all-files` 会在整个仓库上运行它们。"
 
@@ -719,8 +717,8 @@ msgid "Backend Quality"
 msgstr "Backend Quality"
 
 #: ../developer/contributing.md
-msgid "`ruff format --check`, `ruff check --no-fix`, `pydocstyle`"
-msgstr "`ruff format --check`、`ruff check --no-fix`、`pydocstyle`"
+msgid "`ruff format --check`, `ruff check --no-fix`"
+msgstr "`ruff format --check`、`ruff check --no-fix`"
 
 #: ../developer/contributing.md
 msgid "Frontend Quality"

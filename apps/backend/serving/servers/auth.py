@@ -1710,6 +1710,8 @@ async def authenticate_stored_key(
         key_hash: ``api_keys.key_hash`` of the key the work was stored under,
             or ``None`` when it was stored while user auth was disabled.
         op_store: The operational store.
+        check_quota: ``False`` skips the cost quotas, for work that spends
+            nothing (validating a batch's input).
 
     Returns:
         The user context :func:`verify_api_key` would return for the key now.
@@ -1725,9 +1727,6 @@ async def authenticate_stored_key(
             account its daily or monthly cost quota.
         Exception: Whatever the store raised, unchanged: the answer is unknown,
             not no. Also raised without an operational store to ask.
-
-    ``check_quota`` False skips the cost quotas, for work that spends
-    nothing (validating a batch's input).
     """
     if not is_user_auth_enabled():
         return _anonymous_context()

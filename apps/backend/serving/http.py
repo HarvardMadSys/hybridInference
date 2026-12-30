@@ -913,6 +913,8 @@ class AsyncHTTPClient:
             single_attempt: Disable connection retries for a single-use engine grant.
             mode: Streaming mode - "sse" for Server-Sent Events, "ndjson" for
                   newline-delimited JSON, or "auto" to detect from Content-Type.
+            before_attempt: Called before each connection attempt, the retry
+                included; an error it raises stops the request.
 
         Yields:
             Lines from the response (SSE format or raw lines).

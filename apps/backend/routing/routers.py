@@ -2581,6 +2581,8 @@ class FixedRouter:
                 pin untouched; the prefill-aware draw still knows the caller.
             batch: Whether lab routes keep their weight
                 (``RoutingRequestOptions.batch``); otherwise they weigh 0.
+            affinity_key: The caller the affinity pin and the warm-prefix
+                discount belong to, when known.
 
         Returns:
             Selected adapter or None if no route configured / no match.
