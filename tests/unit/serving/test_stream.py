@@ -409,3 +409,15 @@ async def test_stream_queue_drain_ready_stops_before_exception_or_sentinel_and_w
     assert await queue.get() is sentinel
     assert queue.drain_ready(max_items=8, stop_at=(sentinel,)) == ["after"]
     assert queue._bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_queue_drain_ready_stops_before_done_frame():
+    """stop_before_done leaves data: [DONE] at the head so wrappers see it standalone."""
+    queue = StreamQueue(max_items=8)
+    for item in ("c1", "c2", "data: [DONE]\n\n"):
+        await queue.put(item)
+
+    assert queue.drain_ready(max_items=8, stop_before_done=True) == ["c1", "c2"]
+    assert await queue.get() == "data: [DONE]\n\n"
+    assert queue.empty()

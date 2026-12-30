@@ -338,3 +338,56 @@ async def test_chat_and_responses_coalesce_ready_burst_and_preserve_frames_befor
     assert "event: response.completed" in resp_text
     # Opening + burst + finalize coalesced into far fewer yields than the 9 individual SSE events.
     assert len(resp_yields) <= 3
+
+
+@pytest.mark.asyncio
+async def test_chat_wire_coalescing_keeps_done_standalone_for_playground_route_badge() -> None:
+    """Coalescing ready content chunks must keep [DONE] standalone so playground badges precede it."""
+    from serving.servers.routers import playground
+    from serving.servers.streaming_response import ClosingStreamingResponse
+
+    async def burst_with_done():
+        yield {"_routing": {"provider": "openai", "endpoint_id": "ep-1", "base_url": "http://up"}}
+        yield {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "tok1 "}, "finish_reason": None}],
+        }
+        yield {
+            "id": "u1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "tok2"}, "finish_reason": "stop"}],
+        }
+        yield "data: [DONE]\n\n"
+
+    session = _make_session()
+    stream = ChatStream(
+        session=session,
+        adapter_chunks=burst_with_done(),
+        buffered=False,
+        request_id="req-pg-done",
+        model="demo",
+        request_headers={},
+        provider_header=None,
+    )
+    await stream.prime()
+    wrapped = playground._with_route_frame(
+        ClosingStreamingResponse(stream.frames_bytes(), media_type="text/event-stream"),
+        stream,
+        show_host=False,
+    )
+    raw_yields: list[bytes | str] = []
+    async for chunk in wrapped.body_iterator:
+        raw_yields.append(chunk)
+
+    wire = b"".join(c if isinstance(c, bytes) else c.encode("utf-8") for c in raw_yields).decode(
+        "utf-8"
+    )
+    data_events = [line[6:] for line in wire.splitlines() if line.startswith("data: ")]
+    assert data_events[-1] == "[DONE]"
+    assert '"_playground_route"' in data_events[-2]
+    # tok1 and tok2 coalesced into one yield while [DONE] stayed standalone.
+    assert any(
+        isinstance(c, bytes) and b"tok1 " in c and b"tok2" in c and b"[DONE]" not in c
+        for c in raw_yields
+    )

@@ -59,6 +59,7 @@ from serving.stream import (
     StreamChunk,
     StreamQueue,
     StreamText,
+    _is_done_frame_item,
     format_sse_frame,
     make_role_chunk,
     new_completion_id,
@@ -793,12 +794,16 @@ class StreamSession:
 
                     wire_fmt = self._wire_coalesce_formatter
                     if wire_fmt is not None:
-                        if chunk_queue.empty():
+                        if chunk_queue.empty() or _is_done_frame_item(out):
                             single = wire_fmt(out)
                             if single:
                                 yield single
                             continue
-                        extra = chunk_queue.drain_ready(max_items=31, stop_sentinel=_SENTINEL)
+                        extra = chunk_queue.drain_ready(
+                            max_items=31,
+                            stop_sentinel=_SENTINEL,
+                            stop_before_done=True,
+                        )
                         if not extra:
                             single = wire_fmt(out)
                             if single:

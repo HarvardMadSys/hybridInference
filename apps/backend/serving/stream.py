@@ -186,11 +186,13 @@ class StreamQueue(asyncio.Queue):
         max_items: int = 32,
         stop_at: tuple[object, ...] = (),
         stop_sentinel: object = _NO_STOP_SENTINEL,
+        stop_before_done: bool = False,
     ) -> list[Any]:
         """Pop up to *max_items* already-queued normal items without blocking.
 
-        Stops before ``BaseException`` items, *stop_sentinel*, or any sentinel
-        in *stop_at*, leaving them at the head of the queue for normal
+        Stops before ``BaseException`` items, *stop_sentinel*, any sentinel
+        in *stop_at*, or (when *stop_before_done* is set) an SSE ``[DONE]``
+        terminator frame, leaving them at the head of the queue for normal
         control-flow handling.
         """
         q = self._queue
@@ -202,11 +204,21 @@ class StreamQueue(asyncio.Queue):
             if (
                 isinstance(nxt, BaseException)
                 or nxt is stop_sentinel
+                or (stop_before_done and _is_done_frame_item(nxt))
                 or (stop_at and any(nxt is s for s in stop_at))
             ):
                 break
             items.append(self.get_nowait())
         return items
+
+
+def _is_done_frame_item(item: Any) -> bool:
+    """Return whether *item* is an SSE ``data: [DONE]`` terminal line."""
+    if isinstance(item, str):
+        return item.startswith("data: [DONE]")
+    if isinstance(item, _RAW_BYTES_TYPES):
+        return bytes(item).startswith(b"data: [DONE]")
+    return False
 
 
 _FAST_CHUNK_KEYS = frozenset({"id", "object", "created", "model", "choices", "system_fingerprint"})
