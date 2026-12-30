@@ -66,7 +66,6 @@ async def test_only_live_routewise_owners_start_after_publication(
         "staged-rw": "RouteWiseRouter",
     }
     registry.managed_routers.return_value = [live_rw] if shared else [live_rw, staged_rw]
-    registry.runtime_override_for_router.return_value = None
 
     with (
         patch("serving.servers.bootstrap._init_db_pools", return_value=None),

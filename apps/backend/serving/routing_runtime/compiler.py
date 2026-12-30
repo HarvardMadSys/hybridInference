@@ -36,6 +36,7 @@ from .bundle import (
     close_exclusive_adapter,
 )
 from .credentials import (
+    ProviderKeyRows,
     ResolvedCredentials,
     adapter_sends_no_key,
     load_unsynced_provider,
@@ -413,6 +414,7 @@ class _CompileContext:
     adapter_factory: Callable[[str, dict[str, Any]], Any]
     load_provider_fn: Callable[[Any, str], Awaitable[None]]
     resolve_credentials_fn: Callable[..., Awaitable[ResolvedCredentials]]
+    key_rows: dict[str, ProviderKeyRows] = field(default_factory=dict)
     newly_created: list[tuple[Any, str]] = field(default_factory=list)
     unresolved: list[tuple[str, Any]] = field(default_factory=list)
     staged_creds: list[ResolvedCredentials] = field(default_factory=list)
@@ -647,7 +649,7 @@ async def _compile_runtime_candidate_entries(
                     pinned_provider=pinned_or_provider,
                 )
                 retry_set = getattr(ctx.services, "routing_retry_models", None)
-                if isinstance(retry_set, set):
+                if isinstance(retry_set, set) and or_fetch_error.retryable:
                     retry_set.add(ctx.model_id)
             ep_spec = EndpointSpec(
                 model_id=ctx.model_id,
@@ -682,6 +684,7 @@ async def _compile_runtime_candidate_entries(
                     api_key_id=args["api_key_id"],
                     restoring=not route_strict,
                     bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                    key_rows=ctx.key_rows,
                 )
             except (RoutingValidationError, RoutingBadRequestError):
                 prior = ctx.live_by_route.get(cand_rid) if not route_strict else None
@@ -858,7 +861,7 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
                     pinned_provider=pinned_or_provider,
                 )
                 retry_set = getattr(ctx.services, "routing_retry_models", None)
-                if isinstance(retry_set, set):
+                if isinstance(retry_set, set) and or_fetch_error.retryable:
                     retry_set.add(ctx.model_id)
             resolved_dep, resolved_inf = resolve_deployment_classification(
                 row.get("deployment_type")
@@ -913,6 +916,7 @@ async def _compile_pending_config_overrides(ctx: _CompileContext) -> None:
                     api_key_id=row.get("api_key_id"),
                     restoring=not route_strict,
                     bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                    key_rows=ctx.key_rows,
                 )
             except (RoutingValidationError, RoutingBadRequestError):
                 prior = ctx.live_by_route.get(route_id) if not route_strict else None
@@ -1059,6 +1063,7 @@ async def _compile_nimbus_engine_entries(
                 restoring=not ctx.strict,
                 nimbus_keyless=True,
                 bound_db_key_ids=ctx.snapshot.bound_db_key_ids,
+                key_rows=ctx.key_rows,
             )
             if engine.get("api_key_id") is not None:
                 ctx.staged_creds.append(creds)
@@ -1673,7 +1678,7 @@ async def compile_candidate_bundle_with_creds(
                 else:
                     catalog_np = {}
             else:
-                get_cat_np = getattr(registry, "get_catalog_nimbus_params", None)
+                get_cat_np = getattr(registry, "get_nimbus_params", None)
                 catalog_np = (get_cat_np(model_id) if callable(get_cat_np) else None) or {}
             if isinstance(catalog_np, Mapping):
                 remote_routewise = catalog_np.get("routewise") is not None
@@ -1907,12 +1912,11 @@ async def compile_validation_table(
     *,
     services: Any,
     live_table: LiveRoutingTable,
-    security_gate: RoutingSecurityGate,
+    compile_bundle_fn: Callable[..., Awaitable[Any]],
     catalog_seeds: Mapping[str, CatalogModelSeed],
     op_store: Any | None = None,
     strict: bool = True,
     openrouter_payload_fetcher: Any | None = None,
-    compile_bundle_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> tuple[FixedRouter | None, list[tuple[Any, str]]]:
     """Compile an isolated cloud validation route table without mutating live state.
 
@@ -1926,38 +1930,13 @@ async def compile_validation_table(
     cloud_snapshot = without_unusable_strategy(
         replace(snapshot, settings=stripped_settings), catalog_seeds.get(snapshot.model_id)
     )
-    if compile_bundle_fn is not None:
-        (
-            bundle,
-            unresolved,
-            newly_created,
-            _staged_creds,
-            _empty_pools,
-        ) = await compile_bundle_fn(
-            cloud_snapshot,
-            op_store=operational,
-            strict=strict,
-            validate_calibration=False,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
-    else:
-        (
-            bundle,
-            unresolved,
-            newly_created,
-            _staged_creds,
-            _empty_pools,
-        ) = await compile_candidate_bundle_with_creds(
-            cloud_snapshot,
-            services=services,
-            live_table=live_table,
-            security_gate=security_gate,
-            catalog_seeds=catalog_seeds,
-            op_store=operational,
-            strict=strict,
-            validate_calibration=False,
-            openrouter_payload_fetcher=openrouter_payload_fetcher,
-        )
+    bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
+        cloud_snapshot,
+        op_store=operational,
+        strict=strict,
+        validate_calibration=False,
+        openrouter_payload_fetcher=openrouter_payload_fetcher,
+    )
     if unresolved and strict:
         discard_unused_adapters(newly_created, live_table=live_table)
         raise RoutesNotResolvedError(snapshot.model_id, unresolved)
@@ -1985,47 +1964,25 @@ async def preflight_proposed_snapshot(
     *,
     services: Any,
     live_table: LiveRoutingTable,
-    security_gate: RoutingSecurityGate,
-    catalog_seeds: Mapping[str, CatalogModelSeed],
+    compile_bundle_fn: Callable[..., Awaitable[Any]],
     op_store: Any | None = None,
     strict: bool = True,
     required_route_ids: Sequence[str] = (),
     validate_calibration: bool = True,
     openrouter_payload_fetcher: Any | None = None,
-    compile_bundle_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> None:
     """Compile and validate *snapshot* completely offline with zero live side effects."""
     operational = op_store if op_store is not None else getattr(services, "operational_store", None)
     newly_created: list[tuple[Any, str]] = []
     try:
-        if compile_bundle_fn is not None:
-            bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
-                snapshot,
-                op_store=operational,
-                strict=strict,
-                required_route_ids=required_route_ids,
-                validate_calibration=validate_calibration,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
-            )
-        else:
-            (
-                bundle,
-                unresolved,
-                newly_created,
-                _creds,
-                _empty,
-            ) = await compile_candidate_bundle_with_creds(
-                snapshot,
-                services=services,
-                live_table=live_table,
-                security_gate=security_gate,
-                catalog_seeds=catalog_seeds,
-                op_store=operational,
-                strict=strict,
-                required_route_ids=required_route_ids,
-                validate_calibration=validate_calibration,
-                openrouter_payload_fetcher=openrouter_payload_fetcher,
-            )
+        bundle, unresolved, newly_created, _creds, _empty = await compile_bundle_fn(
+            snapshot,
+            op_store=operational,
+            strict=strict,
+            required_route_ids=required_route_ids,
+            validate_calibration=validate_calibration,
+            openrouter_payload_fetcher=openrouter_payload_fetcher,
+        )
         if unresolved and strict:
             raise RoutesNotResolvedError(snapshot.model_id, unresolved)
         if bundle is None and required_route_ids:

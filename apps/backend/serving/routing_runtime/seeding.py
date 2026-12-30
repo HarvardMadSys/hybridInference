@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
@@ -71,9 +71,6 @@ class CatalogModelSeed:
     configured_strategy: str
     router_params: Mapping[str, Any]
     routes: tuple[CatalogRouteSeed, ...]
-    _cached_baseline_view: Any = field(
-        default=None, init=False, repr=False, compare=False, hash=False
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +99,6 @@ class CatalogModelInput:
     is_runtime_only: bool = False
     published: bool = True
     nimbus_local_pending: bool = False
-    nimbus_policy_blocked: bool = False
 
 
 class SingleModelOffloadPolicySource:
@@ -381,7 +377,6 @@ def _capture_chat_model_input(
         is_runtime_only=is_runtime_only,
         published=bool(getattr(route, "published", True)),
         nimbus_local_pending=bool(getattr(route, "nimbus_local_pending", False)),
-        nimbus_policy_blocked=bool(getattr(route, "nimbus_policy_blocked", False)),
     )
 
 
@@ -418,7 +413,6 @@ def _capture_embedding_model_input(
         is_runtime_only=False,
         published=bool(getattr(route, "published", True)),
         nimbus_local_pending=bool(getattr(route, "nimbus_local_pending", False)),
-        nimbus_policy_blocked=bool(getattr(route, "nimbus_policy_blocked", False)),
     )
 
 
@@ -636,7 +630,6 @@ def _seed_one_chat_input(
         required_role=role_for_route,
         published=item.published,
         nimbus_local_pending=item.nimbus_local_pending,
-        nimbus_policy_blocked=item.nimbus_policy_blocked,
     )
     boot_table.routes[canonical] = boot_route
     for alias in aliases:
@@ -824,7 +817,6 @@ def _seed_one_embedding_input(
             emb_boot_table.embedding_routes[alias] = emb_boot_route
     emb_boot_route.published = item.published
     emb_boot_route.nimbus_local_pending = item.nimbus_local_pending
-    emb_boot_route.nimbus_policy_blocked = item.nimbus_policy_blocked
     emb_boot_route._catalog_or_runtime_baseline_role = seed.required_role
     boot_bundle = PublishedModelBundle(
         model_id=canonical,

@@ -763,11 +763,10 @@ async def test_routewise_patch_refreshes_canonical_and_alias_cache_once(admin_cl
     await services.live_routing_table.await_drain_tasks()
 
 
-def test_routewise_router_collection_rejects_invalid_runtime_override():
-    """Runtime-created models must satisfy the same concrete type invariant."""
+def test_routewise_router_collection_rejects_another_class_of_the_same_name():
+    """A model on the routewise strategy must be served by the real router class."""
     same_named_router = type("RouteWiseRouter", (), {})()
-    registry = ModelRouterRegistry(models_config={})
-    registry._router_overrides["runtime-model"] = "routewise"
+    registry = ModelRouterRegistry(models_config={"runtime-model": {"router": "routewise"}})
     registry._cache["runtime-model"] = same_named_router
     services = AppServices(router=MagicMock(), model_router_registry=registry)
 

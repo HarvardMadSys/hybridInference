@@ -19,7 +19,7 @@ export type ConfirmMode = 'code' | 'sso' | 'password';
  * from their authenticator app instead of their password. The gateway takes
  * the code from an account that has an authenticator and ignores the password.
  */
-export function useConfirmsByCode(): boolean {
+function useConfirmsByCode(): boolean {
   return useTwoFactor().status?.enabled === true;
 }
 

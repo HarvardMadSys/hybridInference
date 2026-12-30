@@ -8,10 +8,9 @@ The K=0 design is the simplest correct model for concurrency-limited
 subscriptions.  The upgrade path to K>0 (CAPQ-style queue with eviction)
 is clean because K=0 is the degenerate case of K>0.
 
-Thread safety: all reads and writes of mutable state (``_limit``, ``_active``,
-and the observability counters) are protected by a ``threading.Lock``.  Critical
-sections are short (no awaits held), matching the router-owned lock
-pattern used elsewhere in the codebase.
+Thread safety: all reads and writes of mutable state (``_limit`` and ``_active``)
+are protected by a ``threading.Lock``.  Critical sections are short (no awaits
+held), matching the router-owned lock pattern used elsewhere in the codebase.
 """
 
 from __future__ import annotations
@@ -36,10 +35,6 @@ class ConcurrencyManager:
         self._limit: int = int(limit)
         self._active: int = 0
         self._lock = threading.Lock()
-        # Observability counters.
-        self._total_acquired: int = 0
-        self._total_rejected: int = 0
-        self._peak_active: int = 0
 
     @property
     def limit(self) -> int:
@@ -64,10 +59,7 @@ class ConcurrencyManager:
         with self._lock:
             if self._active < self._limit:
                 self._active += 1
-                self._peak_active = max(self._peak_active, self._active)
-                self._total_acquired += 1
                 return True
-            self._total_rejected += 1
             return False
 
     def update_limit(self, limit: int) -> None:
@@ -82,20 +74,3 @@ class ConcurrencyManager:
         with self._lock:
             if self._active > 0:
                 self._active -= 1
-
-    def get_stats(self) -> dict[str, int]:
-        """Return observability snapshot.
-
-        Returns:
-            Dict with keys: limit, active, available, total_acquired,
-            total_rejected, peak_active.
-        """
-        with self._lock:
-            return {
-                "limit": self._limit,
-                "active": self._active,
-                "available": max(0, self._limit - self._active),
-                "total_acquired": self._total_acquired,
-                "total_rejected": self._total_rejected,
-                "peak_active": self._peak_active,
-            }

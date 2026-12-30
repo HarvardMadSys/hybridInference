@@ -15,9 +15,9 @@ shared with outbound admission, so a declared self-hosted LAN or cluster DNS
 endpoint receives both engine admission and local composition ownership. The
 address-derived endpoint ID does not change.
 
-The split is re-derived from the live route table on every read, because a route
-edit can move an endpoint between domains and ``ModelRouterRegistry.
-refresh_route_tables()`` is what publishes that edit. Freezing it at build time
+The split is re-derived from the router's own route table on every read, because
+stored weights and disabled providers loaded after construction reach it through
+``ModelRouterRegistry.refresh_route_tables()``. Freezing it at build time
 would keep a removed endpoint dispatchable and make a newly added one
 unreachable.
 

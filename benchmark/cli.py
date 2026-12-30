@@ -25,6 +25,7 @@ from benchmark.common.config import (
     TrafficSpec,
     auto_shared_cpu_plan,
     build_execution_plan,
+    is_routing_run,
     load_cpu_plan,
     parse_short_stages_spec,
     preset_run_spec,
@@ -837,8 +838,6 @@ def main(argv: list[str] | None = None) -> int:
 
             run_from_spec(spec, allocation)
         elif spec.experiment.scenario == "mixed":
-            from benchmark.common.config import is_routing_run
-
             is_routing = is_routing_run(spec)
             if is_routing:
                 from benchmark.routing.run import run_from_spec
@@ -991,7 +990,27 @@ def main(argv: list[str] | None = None) -> int:
         if not all_bundles_passed:
             return 1
 
-    return 1 if routing_failed else 0
+    bundles_passed = all(_bundle_passed(spec) for spec in specs if not is_routing_run(spec))
+    return 0 if bundles_passed and not routing_failed else 1
+
+
+def _bundle_passed(spec: RunSpec) -> bool:
+    """Whether the run's bundle on disk is valid and its requests are accounted for.
+
+    A missed delivery or target stays a finding in the report: capacity sweeps
+    look for it.
+    """
+    assert spec.observability.output_dir is not None
+    trial_path = spec.observability.output_dir / "trial.json"
+    if not trial_path.is_file():
+        return False
+    verdict = json.loads(trial_path.read_text(encoding="utf-8")).get("verdict") or {}
+    # Only the detail probe collects the evidence reconciliation needs.
+    unproven_ok = spec.observability.request_probe in ("light", "no-log")
+    accounted = verdict.get("accounted")
+    return verdict.get("valid") is True and (
+        accounted is True or (accounted is None and unproven_ok)
+    )
 
 
 def _protocol_run_passed(

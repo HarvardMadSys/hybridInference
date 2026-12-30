@@ -1,7 +1,7 @@
 import { DEFAULT_FILTER_STATE, filterStateToUrl } from './filterTypes';
 
 /** The admin Users tab. */
-export const USERS_PATH = '/dashboard/admin/users';
+const USERS_PATH = '/dashboard/admin/users';
 
 /** The address parameter naming an account whose details the Users tab opens on arrival. */
 export const OPEN_USER_PARAM = 'open';

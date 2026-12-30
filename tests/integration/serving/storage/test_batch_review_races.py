@@ -8,7 +8,7 @@ import pytest
 import pytest_asyncio
 
 from serving.storage.batch_store import BatchStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -90,7 +90,7 @@ async def test_sweep_does_not_purge_jobs_outside_worker_supported_contract(store
             value,
         )
     await store.sweep(retention_days=7)
-    assert await store.batch_exists(batch["id"]), (
+    assert await batch_rows.batch_exists(store, batch["id"]), (
         f"The worker purged an unsupported job: {unsupported}"
     )
 
@@ -170,6 +170,6 @@ async def test_read_lease_cannot_succeed_behind_gc_deletion_snapshot(store):
             await gate.execute("DROP TRIGGER review_gc_barrier ON batch_jobs")
             await gate.execute("DROP FUNCTION review_gc_barrier()")
         result = (await asyncio.gather(lease, return_exceptions=True))[0]
-        assert isinstance(result, Exception) or await store.batch_exists(batch["id"]), (
+        assert isinstance(result, Exception) or await batch_rows.batch_exists(store, batch["id"]), (
             "A successfully acquired read lease must protect its resource; GC removed it"
         )

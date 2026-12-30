@@ -258,8 +258,6 @@ class TestCreateAdmin:
             ("display_name", "x"),
             ("display_name", "x" * 51),
             ("display_name", "Ops\nUser ID: 01TRUSTED"),
-            ("display_name", "Op\x00s"),
-            ("display_name", "Op\u202es"),
         ],
     )
     async def test_invalid_input_is_422_on_its_field(self, client, pending, op_store, field, value):

@@ -2249,29 +2249,21 @@ async def initialize() -> AppServices:
         try:
             await managed_router.start()
         except EnvelopeNotCalibratedError:
-            try:
-                override = model_router_registry.runtime_override_for_router(managed_router)
-            except Exception:
-                override = None
-                logger.debug(
-                    "Failed to resolve runtime override for uncalibrated router",
-                    exc_info=True,
-                )
-            if override is None:
-                from routing.model_router_registry import RouterRuntimeOverride
+            from routing.model_router_registry import RouterRuntimeOverride
 
-                for published_bundle in live_routing_table.all_bundles().values():
-                    if published_bundle.router is managed_router:
-                        configured_strategy = model_router_registry.get_configured_router_name(
-                            published_bundle.model_id
+            override = None
+            for published_bundle in live_routing_table.all_bundles().values():
+                if published_bundle.router is managed_router:
+                    configured_strategy = model_router_registry.get_configured_router_name(
+                        published_bundle.model_id
+                    )
+                    if published_bundle.strategy != configured_strategy:
+                        override = RouterRuntimeOverride(
+                            canonical_model_id=published_bundle.model_id,
+                            strategy=published_bundle.strategy,
+                            configured_strategy=configured_strategy,
                         )
-                        if published_bundle.strategy != configured_strategy:
-                            override = RouterRuntimeOverride(
-                                canonical_model_id=published_bundle.model_id,
-                                strategy=published_bundle.strategy,
-                                configured_strategy=configured_strategy,
-                            )
-                            break
+                        break
             if override is not None:
                 logger.error(
                     "Runtime RouteWise override failed envelope calibration for "

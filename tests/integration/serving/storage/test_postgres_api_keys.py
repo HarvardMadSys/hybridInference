@@ -28,6 +28,7 @@ from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore, _lock_account_keys
 from tests.fixtures import postgres
+from tests.fixtures.cost_increments import add_cost
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -587,7 +588,7 @@ async def test_rotation_gives_one_key_a_new_secret_and_keeps_everything_else(key
         {"name": "eval", "budget_daily_usd": Decimal("2"), "allowed_models": ["m-a"]},
     )
     key_id = await _key_id(pool, "rot-old")
-    await store.increment_user_cost("u-admkey-rot", 1.5, api_key_id=key_id)
+    await add_cost(store, "u-admkey-rot", 1.5, api_key_id=key_id)
 
     rotated = await store.rotate_key(
         "u-admkey-rot",
@@ -1267,11 +1268,11 @@ async def test_a_requests_cost_lands_on_the_account_and_on_its_key(keys):
     await _key(pool, uid, "spend-b", "active")
     a, b = await _key_id(pool, "spend-a"), await _key_id(pool, "spend-b")
 
-    await store.increment_user_cost(uid, 0.25, day="2026-11-02", api_key_id=a)
-    await store.increment_user_cost(uid, 0.5, day="2026-11-02", api_key_id=a)
-    await store.increment_user_cost(uid, 1.0, day="2026-11-02", api_key_id=b)
+    await add_cost(store, uid, 0.25, day="2026-11-02", api_key_id=a)
+    await add_cost(store, uid, 0.5, day="2026-11-02", api_key_id=a)
+    await add_cost(store, uid, 1.0, day="2026-11-02", api_key_id=b)
     # Charged to the account but made with none of its keys (a grant, say).
-    await store.increment_user_cost(uid, 2.0, day="2026-11-02")
+    await add_cost(store, uid, 2.0, day="2026-11-02")
 
     account, per_key = await _counters(pool, uid)
     assert (str(account["cost_usd"]), account["requests"]) == ("3.750000", 4)
@@ -1292,10 +1293,10 @@ async def test_the_listing_shows_what_each_key_spent_today_and_this_month(keys):
             "to_char(date_trunc('month', NOW() AT TIME ZONE 'UTC') - interval '1 day', "
             "'YYYY-MM-DD')"
         )
-    await store.increment_user_cost(uid, 1.5, day=today, api_key_id=a)
+    await add_cost(store, uid, 1.5, day=today, api_key_id=a)
     if month_start != today:
-        await store.increment_user_cost(uid, 2.0, day=month_start, api_key_id=a)
-    await store.increment_user_cost(uid, 40.0, day=last_month, api_key_id=a)
+        await add_cost(store, uid, 2.0, day=month_start, api_key_id=a)
+    await add_cost(store, uid, 40.0, day=last_month, api_key_id=a)
 
     listed = {row["key_prefix"]: row for row in await store.list_account_keys(uid)}
 
@@ -1311,9 +1312,7 @@ async def test_removing_keys_removes_their_counters(keys):
     uid = "u-admkey-purge"
     await _user(store, uid)
     await _key(pool, uid, "purge-a", "active")
-    await store.increment_user_cost(
-        uid, 1.0, day="2026-11-02", api_key_id=await _key_id(pool, "purge-a")
-    )
+    await add_cost(store, uid, 1.0, day="2026-11-02", api_key_id=await _key_id(pool, "purge-a"))
 
     await store.revoke_key(uid, hard_delete=True)
 
@@ -1325,9 +1324,7 @@ async def test_a_hard_delete_erases_the_accounts_key_counters(keys):
     uid = "u-admkey-erase"
     await _user(store, uid)
     await _key(pool, uid, "erase-a", "active")
-    await store.increment_user_cost(
-        uid, 1.0, day="2026-11-02", api_key_id=await _key_id(pool, "erase-a")
-    )
+    await add_cost(store, uid, 1.0, day="2026-11-02", api_key_id=await _key_id(pool, "erase-a"))
     await store.delete_user(uid)
 
     wiped = await store.hard_delete_user(uid, claim_token=await store.begin_hard_delete_user(uid))
@@ -1431,12 +1428,10 @@ async def test_the_auth_lookup_carries_a_budgeted_keys_spend(keys):
     month_start = now.replace(day=1)
     last_month = (month_start - timedelta(days=1)).strftime("%Y-%m-%d")
     for key_id in (key_a, key_b):
-        await store.increment_user_cost(uid, 2.0, day=today, api_key_id=key_id)
-        await store.increment_user_cost(uid, 7.0, day=last_month, api_key_id=key_id)
+        await add_cost(store, uid, 2.0, day=today, api_key_id=key_id)
+        await add_cost(store, uid, 7.0, day=last_month, api_key_id=key_id)
         if month_start.strftime("%Y-%m-%d") != today:
-            await store.increment_user_cost(
-                uid, 3.0, day=month_start.strftime("%Y-%m-%d"), api_key_id=key_id
-            )
+            await add_cost(store, uid, 3.0, day=month_start.strftime("%Y-%m-%d"), api_key_id=key_id)
     earlier = 0.0 if month_start.strftime("%Y-%m-%d") == today else 3.0
     await store.update_key_settings(
         uid, f"{_PREFIX}-spend-a", {"budget_monthly_usd": Decimal("100")}
@@ -1466,10 +1461,10 @@ async def test_the_auth_lookup_carries_the_months_spend_under_a_monthly_quota(ke
     for uid, name in ((capped, "month"), (uncapped, "nomonth")):
         await _user(store, uid)
         await _key(pool, uid, name, "active")
-        await store.increment_user_cost(uid, 2.0, day=today)
-        await store.increment_user_cost(uid, 7.0, day=last_month)
+        await add_cost(store, uid, 2.0, day=today)
+        await add_cost(store, uid, 7.0, day=last_month)
         if month_start != today:
-            await store.increment_user_cost(uid, 3.0, day=month_start)
+            await add_cost(store, uid, 3.0, day=month_start)
     earlier = 0.0 if month_start == today else 3.0
     async with pool.acquire() as conn:
         await conn.execute(

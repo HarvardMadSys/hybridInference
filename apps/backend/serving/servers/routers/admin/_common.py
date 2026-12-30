@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter
+from serving.routing_runtime.view import resolve_active_live_routing_table
+from serving.storage.utils import like_escape
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -90,11 +92,6 @@ def _serialize_for_audit(data: dict[str, Any]) -> dict[str, Any]:
     return {key: _to_json_safe(value) for key, value in data.items()}
 
 
-def _escape_ilike_substring_term(term: str) -> str:
-    """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-
-
 # The accounts a typed search names, by any identifier the console shows (the first-run
 # administrator has a login name and no email).
 _NAMED_ACCOUNTS_SQL = "SELECT id FROM users WHERE " + " OR ".join(
@@ -116,7 +113,7 @@ async def accounts_named(pool: asyncpg.Pool, typed: str | None) -> tuple[str, ..
     if not typed:
         return None
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, _escape_ilike_substring_term(typed))
+        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, like_escape(typed))
     return tuple(sorted({*(row["id"] for row in rows), typed}))
 
 
@@ -346,6 +343,33 @@ def is_canonical_model(model_id: str, route: Any) -> bool:
         and bool(route.adapters)
         and route.adapters[0][0].config.id == model_id
     )
+
+
+def canonical_route(services: Any, model_id: str) -> Any | None:
+    """The live chat route published under *model_id*, or None for an alias or no such model."""
+    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
+    if active_table is not None:
+        bundle = active_table.resolve(model_id)
+        if (
+            bundle is None
+            or bundle.model_type == "embedding"
+            or bundle.model_id != model_id
+            or active_table.is_model_retired(bundle.model_id)
+        ):
+            return None
+        return bundle.route
+    route = services.router.routes.get(model_id)
+    if route is None or not is_canonical_model(model_id, route):
+        return None
+    return route
+
+
+def require_canonical_route(services: Any, model_id: str) -> Any:
+    """:func:`canonical_route`, or 404."""
+    route = canonical_route(services, model_id)
+    if route is None:
+        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
+    return route
 
 
 def nimbus_engine(adapter: Any) -> dict | None:

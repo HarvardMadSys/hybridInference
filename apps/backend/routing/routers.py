@@ -62,7 +62,7 @@ from routing.streaming import (
 )
 from routing.telemetry import adapter_pricing_snapshot, failed_attempt, routing_chunk
 from serving.adapters import attempt_context
-from serving.adapters.upstream_limiter import EngineHold
+from serving.adapters.upstream_limiter import EngineDeclined, EngineHold
 from serving.exceptions import operator_safe_error
 from serving.utils.logging import get_logger
 
@@ -207,8 +207,6 @@ class RouteConfig:
     published: bool = True
     # The stored local engine is waiting on DNS. Keep Nimbus cloud policy active.
     nimbus_local_pending: bool = False
-    # A committed Nimbus policy cannot yet be enforced by this worker.
-    nimbus_policy_blocked: bool = False
 
 
 @dataclass(kw_only=True)
@@ -1154,8 +1152,8 @@ class _DispatchReport:
 class FixedRouter:
     """Weighted random routing with automatic fallback.
 
-    Drop-in replacement for FixedRouter. Selects adapters via weighted
-    random selection and tries remaining adapters on failure.
+    Selects an adapter by weighted random draw and tries the remaining ones on
+    failure.
 
     Args:
         params: Optional Pydantic ``FixedParams`` (passed by the strategy
@@ -2116,9 +2114,6 @@ class FixedRouter:
 
     def check_dispatch_allowed(self, model_id: str) -> None:
         """Refuse dispatch while a committed model policy cannot be enforced here."""
-        route = self.routes.get(model_id)
-        if route is not None and route.nimbus_policy_blocked:
-            raise AllCircuitsOpenError(f"Waiting for the Nimbus policy for model {model_id}")
         if self._dispatch_gate is not None:
             check_entry = getattr(self._dispatch_gate, "check_model_entry", None)
             if callable(check_entry):
@@ -2396,7 +2391,7 @@ class FixedRouter:
         a batch item: only then are lab routes listed.
         """
         route = self.routes.get(model_id)
-        if not route or not route.published or not route.adapters or route.nimbus_policy_blocked:
+        if not route or not route.published or not route.adapters:
             return []
         if self._dispatch_gate is not None:
             tb = getattr(self._dispatch_gate, "transition_block_for", None)
@@ -2581,6 +2576,8 @@ class FixedRouter:
                 pin untouched; the prefill-aware draw still knows the caller.
             batch: Whether lab routes keep their weight
                 (``RoutingRequestOptions.batch``); otherwise they weigh 0.
+            affinity_key: The caller the affinity pin and the warm-prefix
+                discount belong to, when known.
 
         Returns:
             Selected adapter or None if no route configured / no match.
@@ -3396,18 +3393,20 @@ class FixedRouter:
             # provider, so a silent switch would produce misleading results.
             if pin_provider:
                 raise primary_error
+            # Whoever walks the fallbacks, the next request must not come back to
+            # the endpoint that failed. An admission decline is no failure of it.
+            if use_affinity and not isinstance(primary_error, EngineDeclined):
+                self._drop_affinity(
+                    model_id,
+                    endpoint_id_for_adapter(primary),
+                    affinity_key=affinity_key,
+                )
             if not allow_fallback:
                 # The caller owns the candidate order and dispatches one attempt
                 # per candidate, so walking the rest of the route here would try
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity:
-                self._drop_affinity(
-                    model_id,
-                    endpoint_id_for_adapter(primary),
-                    affinity_key=affinity_key,
-                )
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
             # scope and the request's modalities exactly as selection was. The
@@ -3852,18 +3851,20 @@ class FixedRouter:
             # Pin mode: never fallback — re-raise immediately.
             if pin_provider:
                 raise primary_error
+            # Whoever walks the fallbacks, the next request must not come back to
+            # the endpoint that failed. An admission decline is no failure of it.
+            if use_affinity and not isinstance(primary_error, EngineDeclined):
+                self._drop_affinity(
+                    model_id,
+                    endpoint_id_for_adapter(primary),
+                    affinity_key=affinity_key,
+                )
             if not allow_fallback:
                 # The caller owns the candidate order and dispatches one attempt
                 # per candidate, so walking the rest of the route here would try
                 # candidates out of the order it planned -- and would try the
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
-            if use_affinity:
-                self._drop_affinity(
-                    model_id,
-                    endpoint_id_for_adapter(primary),
-                    affinity_key=affinity_key,
-                )
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
             # produce a corrupt response: duplicate role/system events from

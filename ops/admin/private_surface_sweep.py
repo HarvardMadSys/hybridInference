@@ -39,8 +39,6 @@ GUARDS = {
 IGNORED_VALUES = {
     "/home/agent",
     "/home/somebody",
-    # Placeholder in docs/developer/staging.md ("/home/to/dir"), not a person.
-    "/home/to",
     # Synthetic user in tests and sanitized historical worktree examples.
     "/home/dev",
 }

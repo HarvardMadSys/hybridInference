@@ -10,7 +10,7 @@ import pytest
 from serving.batch import delivery
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -67,7 +67,9 @@ async def test_upload_download_does_not_silently_truncate_after_read_lease_expir
                 file_id,
             )
         await files.collect_garbage()
-        assert not await files.upload_exists(file_id), "The stale download's data must be collected"
+        assert not await batch_rows.upload_exists(files, file_id), (
+            "The stale download's data must be collected"
+        )
         with pytest.raises(delivery.DownloadInterrupted):
             async for part in stream:
                 received += part
@@ -142,7 +144,7 @@ async def test_suspended_download_renews_lease_and_resource_horizon(monkeypatch)
             assert asyncio.get_running_loop().time() < deadline, "Suspended download did not renew"
             await asyncio.sleep(0.02)
         await files.collect_garbage()
-        assert await files.upload_exists(file_id)
+        assert await batch_rows.upload_exists(files, file_id)
         async for part in stream:
             received += part
         assert received == payload
@@ -237,7 +239,7 @@ async def test_request_export_fails_while_owner_erasure_is_under_way(monkeypatch
                 "SELECT id FROM batch_items WHERE batch_id = $1 ORDER BY id LIMIT 2)",
                 batch_id,
             )
-        assert await store.batch_exists(batch_id)
+        assert await batch_rows.batch_exists(store, batch_id)
         with pytest.raises(delivery.DownloadInterrupted):
             async for chunk in stream:
                 received.append(chunk)

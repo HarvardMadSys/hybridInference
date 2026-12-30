@@ -1364,7 +1364,7 @@ async def test_failed_request_does_not_increment_quota_counter(
     assert r.status_code != 200
 
     await asyncio.sleep(0.05)
-    mock_operational_store.increment_user_cost.assert_not_awaited()
+    mock_operational_store.increment_user_costs.assert_not_awaited()
 
 
 # --- adapter selection under tier-reserved keys -----------------------------
