@@ -21,8 +21,8 @@ from typing import Any
 import pytest
 
 from routing.endpoint_health import is_client_error_status
+from routing.feedback import outcome_from_routing_metadata, record_routing_feedback
 from routing.routers import RoutingObservation
-from serving.servers.routers.completions_logging import CompletionsLogger
 from tests.fixtures.routewise import _make_router_with_two_api
 
 _ENDPOINT = "test-model:api-a"
@@ -193,16 +193,18 @@ class _Recorder:
 
 def _record(routing: dict[str, Any], **kwargs: Any) -> list[RoutingObservation]:
     recorder = _Recorder()
-    CompletionsLogger.__new__(CompletionsLogger).record_routing_observation(
+    record_routing_feedback(
         recorder,
-        "test-model",
-        routing,
-        request_id="req-1",
-        ttft_ms=None,
-        total_latency_ms=10.0,
-        prompt_tokens=0,
-        completion_tokens=0,
-        **kwargs,
+        outcome_from_routing_metadata(
+            model_id="test-model",
+            routing=routing,
+            request_id="req-1",
+            ttft_ms=None,
+            total_latency_ms=10.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            **kwargs,
+        ),
     )
     return recorder.observations
 
@@ -223,6 +225,6 @@ def test_a_malformed_recorded_status_reads_as_none(raw):
         "failed_attempts": [{"endpoint_id": "m:a", "error_type": "E", "status_code": raw}],
     }
 
-    first, _terminal = _record(routing, success=False)
+    first, _terminal = _record(routing, success=False, status_code=None, uncharged=False)
 
     assert first.status_code is None

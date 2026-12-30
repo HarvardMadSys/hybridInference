@@ -777,21 +777,26 @@ _RESPONSE_BUILDERS = {
     "MessagesError",
     "RouteWiseGateRefusal",
     "_refused_plan",
+    "_error_frame",
+    "error_factory",
 }
 _QUALIFIED_BUILDERS = {("internal_auth", "error"), ("quota", "exceeded_payload")}
 
 #: Builders where only some arguments become the response body:
 #: ``(positional_indices, keyword_names)``. A ``JSONResponse``'s body is its
-#: ``content`` (first positional or keyword), while Messages error/refusal
-#: builders take ``status`` first and ``message``/``detail`` second (or by
-#: keyword) alongside metadata keywords (``headers``, ``queued``,
-#: ``upstream_status``, ``only_refused``, ``rejection_error_code``). Any
-#: builder not listed here is checked on every argument.
+#: ``content`` (first positional or keyword). Messages error builders take
+#: ``status`` first, then ``message`` and ``error_type`` -- both rendered into
+#: the client's envelope -- alongside metadata keywords (``headers``,
+#: ``queued``, ``upstream_status``, ``only_refused``). RouteWise refusals render
+#: only ``detail``; ``rejection_error_code`` goes to the rejection log. Any
+#: builder not listed here (``_error_frame``, whose two arguments are both
+#: rendered into the SSE ``error`` event) is checked on every argument.
 _BODY_ARGS: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {
     "JSONResponse": ((0,), ("content",)),
-    "_anthropic_error": ((1,), ("message",)),
-    "_messages_error": ((1,), ("message",)),
-    "MessagesError": ((1,), ("message",)),
+    "_anthropic_error": ((1, 2), ("message", "error_type")),
+    "_messages_error": ((1, 2), ("message", "error_type")),
+    "MessagesError": ((1, 2), ("message", "error_type")),
+    "error_factory": ((1, 2), ("message", "error_type")),
     "RouteWiseGateRefusal": ((1,), ("detail",)),
     "_refused_plan": ((1,), ("detail",)),
 }
@@ -995,6 +1000,16 @@ def test_no_public_response_builder_is_handed_exception_text() -> None:
         'RouteWiseGateRefusal(status=400, detail=f"bad pricing: {exc}")',
         "_refused_plan(400, str(exc))",
         '_refused_plan(400, detail=f"bad pricing: {exc}")',
+        # error_type is rendered into the envelope too, not only message.
+        '_anthropic_error(400, "m", error_type=str(exc))',
+        '_messages_error(400, "m", error_type=str(exc))',
+        'MessagesError(status=400, message="m", error_type=str(exc))',
+        # The SSE error event a started stream ends with renders both arguments.
+        '_error_frame(str(exc), "m")',
+        '_error_frame("api_error", str(exc))',
+        # The error builder handed to preparation/streaming as a callable.
+        "error_factory(400, str(exc))",
+        'error_factory(400, "m", error_type=str(exc))',
     ],
 )
 def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
@@ -1016,6 +1031,7 @@ def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
         "JSONResponse(content={}, headers=str(exc.headers))",
         '_messages_error(429, "Rate limited", headers={"retry-after": str(exc.status)})',
         '_refused_plan(400, "Bad request", rejection_error_code=str(exc.status))',
+        '_messages_error(503, "m", queued=model_queued_cause(exc), only_refused=upstreams_only_refused(exc))',
         # Server-side logging, which this change deliberately keeps intact.
         'logger.warning("http_error", extra={"detail": str(exc)})',
     ],
