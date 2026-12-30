@@ -111,8 +111,9 @@ def _resolve_endpoint_scope(
 ) -> frozenset[str] | None:
     """Resolve a declared candidate range, which may be given as a live provider.
 
-    A composition whose route table can change under it -- an admin route edit,
-    followed by ``ModelRouterRegistry.refresh_route_tables()`` -- cannot freeze
+    A composition whose route table can change under it -- stored weights and
+    disabled providers loaded after construction reach it through
+    ``ModelRouterRegistry.refresh_route_tables()`` -- cannot freeze
     the local/cloud split at construction. Which endpoints a domain owns is a
     property of the *current* routes: a snapshot keeps dispatching to an endpoint
     that was removed and makes one that was added unreachable, so the split has to

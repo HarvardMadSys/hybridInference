@@ -216,6 +216,32 @@ def test_pick_adapter_for_role_and_header_forwarding_and_safety_checks() -> None
         }
     )
     assert not _is_tool_safety_check({"messages": [{"role": "user", "content": "Write tests"}]})
+    assert not _is_tool_safety_check(
+        {"system": [{"type": "image", "text": 99}], "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+
+def test_modality_filtering_and_empty_reroute_config_fallback(monkeypatch) -> None:
+    """_pick_dispatch_adapter filters modalities and _load_small_call_reroute tolerates empty env."""
+    from serving.config import app_config
+
+    monkeypatch.setenv("SMALL_MAXTOK_REASONING_THRESHOLD", "")
+    monkeypatch.setenv("SMALL_MAXTOK_REASONING_FLOOR", "not-an-int")
+    app_config.reset_state()
+    prep_mod._load_small_call_reroute()
+    assert prep_mod._SMALL_MAXTOK_THRESHOLD == 64
+    assert prep_mod._SMALL_MAXTOK_FLOOR == 512
+
+    text_only = _make_adapter("media-m", provider="p1")
+    text_only.config.input_modalities = ["text"]
+    table = FixedRouter()
+    table.register_route("media-m", [(text_only, 1.0)])
+    with pytest.raises(HTTPException) as exc_info:
+        prep_mod._pick_dispatch_adapter(
+            "media-m", "media-m", table, "pro", modalities=frozenset({"image"})
+        )
+    assert exc_info.value.status_code == 400
+    assert "image" in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio

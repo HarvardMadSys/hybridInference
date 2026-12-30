@@ -17,6 +17,7 @@ import {
   startTwoFactorSetup,
   type TwoFactorSetup,
 } from '@/lib/api/twoFactor';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 import { TwoFactorCodeInput } from './TwoFactorCode';
@@ -372,17 +373,8 @@ function ConfirmAuthenticator({
 function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void }) {
   const t = useT();
   const [copied, setCopied] = useState(false);
-  // A plain-http console (a LAN address) has no async clipboard.
-  const canCopy = typeof window !== 'undefined' && window.isSecureContext && !!navigator.clipboard;
 
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(codes.join('\n'));
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
-  };
+  const copy = async () => setCopied(await copyToClipboard(codes.join('\n')));
 
   return (
     <div className="space-y-4">
@@ -401,11 +393,9 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
         ))}
       </ul>
       <div className="flex justify-end gap-2">
-        {canCopy && (
-          <Button type="button" variant="secondary" onClick={() => void copy()}>
-            {copied ? t('two_factor.codes.copied', 'Copied') : t('two_factor.codes.copy', 'Copy')}
-          </Button>
-        )}
+        <Button type="button" variant="secondary" onClick={() => void copy()}>
+          {copied ? t('two_factor.codes.copied', 'Copied') : t('two_factor.codes.copy', 'Copy')}
+        </Button>
         <Button type="button" onClick={onDone}>
           {t('two_factor.codes.done', 'I have saved them')}
         </Button>

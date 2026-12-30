@@ -917,6 +917,11 @@ async def rotate_service_account_key(
 
 #: Another decision landed between this one's check and its write.
 DECIDED_MEANWHILE = "User is no longer pending approval"
+#: The same for a suspension or a reactivation.
+STATUS_CHANGED_MEANWHILE = (
+    "The account's status changed while this request ran, and nothing was written. "
+    "Reload the account and try again."
+)
 
 
 @router.post("/users/{user_id}/approve", response_model=ApproveUserResponse)
@@ -1594,9 +1599,14 @@ async def update_user(
         # could not be retried (suspended -> suspended is refused) and its
         # sessions would come back on resume. Resuming does not restore them.
         fields = {k: v for k, v in user_table_updates.items() if k != "status"}
-        await op_store.suspend_user(user_id, **fields)
+        if not await op_store.suspend_user(user_id, from_status=current_status, **fields):
+            raise HTTPException(409, STATUS_CHANGED_MEANWHILE)
     elif user_table_updates:
-        await op_store.update_user_fields(user_id, **user_table_updates)
+        # A status change is written only over the status it was checked
+        # against: the account may have been deleted since.
+        guard = {} if new_status is None else {"from_status": current_status}
+        if not await op_store.update_user_fields(user_id, **guard, **user_table_updates) and guard:
+            raise HTTPException(409, STATUS_CHANGED_MEANWHILE)
         if new_status == "active" or user_table_updates.get("suspension_message"):
             # Made active here, by the platform: if an organization had
             # removed this member, that removal is over, and the account's

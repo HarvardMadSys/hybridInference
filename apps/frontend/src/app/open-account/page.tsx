@@ -89,7 +89,9 @@ function OpenAccountContent() {
         setLoginName(name);
       }
       if (!signedIn) {
-        await login(name, data.password);
+        // Kept when another account was signed in here: the link works only once,
+        // so a page drawn afresh would have nothing left to go on with.
+        await login(name, data.password, { keepPage: true });
         if (researchConsent) await giveResearchConsent();
         setSignedIn(true);
       }

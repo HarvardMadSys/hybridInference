@@ -29,8 +29,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel, Field
 
 from serving import grants, organizations
-from serving.model_access import disabled_models_of
-from serving.model_catalog import agent_visible_models
+from serving.model_catalog import agent_owner_context, agent_visible_models
 from serving.routing_runtime.view import resolve_readonly_routing_snapshot
 from serving.servers.deps import (
     get_log_store,
@@ -43,7 +42,6 @@ from serving.servers.routers.internal_auth import (
     require_dispatch_token,
     require_store as _require_store,
 )
-from serving.user_tags import TAG_ALLOWED_MODELS_KEY
 
 #: The dispatch token guards the router, not each route in turn.
 #:
@@ -135,8 +133,9 @@ async def mint_grant(
         The effective grant, with its bearer token.
 
     Raises:
-        HTTPException: 400 for an unknown MCP server, 403 for an unusable
-            subject, 404 when internal endpoints are not configured.
+        HTTPException: 403 for an unusable subject, 404 when internal endpoints
+            are not configured, 409 when the attempt already has a grant with
+            another subject or scope.
     """
     store = _require_store(store)
     user = await _active_user(store, body.user_id)
@@ -153,20 +152,7 @@ async def mint_grant(
     visible = await agent_visible_models(
         router_exec,
         visibility_resolver=visibility_resolver,
-        user_ctx={
-            "role": user.get("role") or "free",
-            "user_id": user["id"],
-            # Without this the resolver's denylist check reads an absent
-            # key and passes, so a model the owner disabled resolves here
-            # as visible — and a grant gets minted for it.
-            "disabled_models": disabled_models_of(user),
-            # Likewise a user tag's model allowlist (serving.user_tags).
-            **(
-                {TAG_ALLOWED_MODELS_KEY: user[TAG_ALLOWED_MODELS_KEY]}
-                if user.get(TAG_ALLOWED_MODELS_KEY) is not None
-                else {}
-            ),
-        },
+        user_ctx=await agent_owner_context(store, user),
         **snapshot_kwargs,
     )
     effective_models = grants.clamp_models(body.allowed_models, visible=visible)
@@ -210,7 +196,9 @@ async def renew_grant(
     grant_id: str,
     store=Depends(get_operational_store),
 ) -> dict[str, Any]:
-    """Extend a live grant by another bounded step.
+    """Extend a live grant by another bounded step from now.
+
+    A grant minted for longer than the step keeps the expiry it has.
 
     Deliberately consults no attempt or lease state: after the split this
     gateway holds none. The control plane stops renewing when its own store
@@ -359,8 +347,8 @@ async def grant_usage(
     """Report what the grant's job has spent so far.
 
     **Informational attribution, not a limit.** Nothing consults this to decide
-    whether a call may proceed — that is the account's daily quota, enforced in
-    ``model_auth``. This exists so the control plane's UI can show an owner
+    whether a call may proceed — those are the account's and its Default
+    project's limits, enforced in :mod:`serving.grant_auth`. This exists so the control plane's UI can show an owner
     what a job cost, and reading it as a ceiling would reintroduce the per-job
     budget the design removed.
 

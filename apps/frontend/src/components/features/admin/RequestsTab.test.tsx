@@ -446,8 +446,11 @@ describe('RequestsTab session labelling', () => {
     render(<RequestsTab />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
-    fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-09-02' } });
+    // The gateway reads the days in UTC, whatever the browser's zone.
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
+    fireEvent.change(screen.getByLabelText('End date (UTC)'), { target: { value: '2026-09-02' } });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     // The log's timestamps have microseconds, and the gateway's end is inclusive.
@@ -498,7 +501,9 @@ describe('RequestsTab session labelling', () => {
 
     fireEvent.click(await screen.findByTitle(/^session 7c6b5a49/));
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
@@ -620,7 +625,7 @@ describe('RequestsTab client disconnect classification', () => {
 
     chooseOption('Filter by outcome', 'Client disconnects');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText(/Start date/i) ?? screen.getByLabelText('Start date'), {
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
       target: { value: '2026-06-01' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
@@ -862,6 +867,29 @@ describe('RequestsTab total and paging', () => {
     await waitFor(() => expect(within(pager).getByRole('button', { name: 'Next' })).toBeDisabled());
   });
 
+  it.each([
+    ['an exact total', { total: 20, total_exact: true }],
+    ['a total not counted', { total: 50, total_exact: false }],
+  ])('goes back to the last page when a reload finds this one gone, with %s', async (_, end) => {
+    mockPage({ total: 100, has_more: true });
+    render(<RequestsTab />);
+    await screen.findByText('100 entries');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await screen.findByText(/^51\D100 of 100$/);
+
+    vi.mocked(listRecentRequests).mockImplementation(async (limit, offset) => ({
+      requests: offset ? [] : [makeRequest({ request_id: 'left' })],
+      limit: limit ?? 50,
+      offset: offset ?? 0,
+      has_more: false,
+      ...end,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(0));
+    expect(await screen.findByText('Ada')).toBeVisible();
+    expect(screen.queryByText('Prev')).toBeNull();
+  });
+
   it('asks for a fresh total on Refresh, not on an ordinary load', async () => {
     mockPage({ total: 120, has_more: true });
 
@@ -1073,7 +1101,9 @@ describe('RequestsTab sources', () => {
 
     // Its export takes the same model as the list.
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
     await waitFor(() =>
       expect(exportRequests).toHaveBeenCalledWith(
@@ -1175,7 +1205,9 @@ describe('RequestsTab sources', () => {
 
     await screen.findByText('gpt-4o-mini');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
@@ -1452,7 +1484,9 @@ describe('RequestsTab research export', () => {
 
     await screen.findByText('gpt-4o-mini');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Research consent only' }));
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
@@ -1470,7 +1504,9 @@ describe('RequestsTab research export', () => {
 
       await screen.findByText('gpt-4o-mini');
       fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-      fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+      fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+        target: { value: '2026-09-01' },
+      });
       expect(screen.queryByRole('checkbox', { name: 'Research consent only' })).toBeNull();
       expect(screen.queryByRole('checkbox', { name: 'Include prompts and responses' })).toBeNull();
       fireEvent.click(screen.getByRole('button', { name: 'Export' }));

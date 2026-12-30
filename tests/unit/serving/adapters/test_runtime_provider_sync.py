@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
+from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 
 
@@ -459,3 +460,41 @@ async def test_a_keyless_route_that_cannot_be_stopped_fails_the_refresh_after_th
 
     assert stuck._key_pool is None
     assert other._key_pool.snapshot_keys() == ["own-env"]
+
+
+# --- an adapter kind that holds its one key itself, without a key pool ---------------
+
+
+def poolless_adapter(provider="a-gemini"):
+    """A route of a provider sorted, and so reconciled, before ``sync``."""
+    instance = GeminiAdapter(
+        ModelConfig(
+            id="g", name="G", provider=provider, base_url="http://localhost:9", api_key="gemini-env"
+        )
+    )
+    dynamic_keys.register_adapter_for_provider(provider, instance)
+    return instance
+
+
+async def test_an_adapter_without_a_pool_does_not_keep_keys_from_other_providers():
+    store = Store()
+    poolless_adapter()
+    other = adapter("own-env")
+    store.keys["shared"] = ("db-secret", True)
+
+    await dynamic_keys.reconcile_db_keys(store)
+
+    assert set(other._key_pool.snapshot_keys()) == {"own-env", "db-secret"}
+
+
+async def test_a_revoked_key_an_adapter_cannot_drop_is_reported_after_the_other_providers():
+    store = Store()
+    poolless_adapter()
+    other = adapter("own-env")
+    store.keys["shared"] = ("db-secret", True)
+    store.disabled = {dynamic_keys.env_key_hash("gemini-env")}
+
+    with pytest.raises(RuntimeError, match="revoked key: a-gemini"):
+        await dynamic_keys.reconcile_db_keys(store)
+
+    assert set(other._key_pool.snapshot_keys()) == {"own-env", "db-secret"}

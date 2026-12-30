@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.adapters.reasoning_effort import ResolvedReasoning
+from serving.protocols.json_codec import dumps_json_bytes
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
+from serving.stream import ContentSSEBytes, FramingSSEBytes
 from serving.utils.token_utils import (
     extract_cache_tokens,
     extract_reasoning_tokens,
@@ -1670,7 +1672,31 @@ class OpenAIToAnthropicStreamTranslator:
             yield _ACTIVITY_FRAME
 
     def _sse(self, event: str, payload: dict[str, Any]) -> bytes:
-        return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+        has_content = False
+        if event == "content_block_delta":
+            delta = payload.get("delta")
+            if isinstance(delta, dict):
+                has_content = any(
+                    isinstance(delta.get(k), str) and bool(delta[k])
+                    for k in ("text", "thinking", "partial_json")
+                )
+        elif event == "content_block_start":
+            cb = payload.get("content_block")
+            if isinstance(cb, dict):
+                has_content = cb.get("type") == "tool_use" or any(
+                    isinstance(cb.get(k), str) and bool(cb[k]) for k in ("text", "thinking")
+                )
+        elif event not in (
+            "message_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+            "ping",
+            "error",
+        ):
+            has_content = True
+        raw = b"event: " + event.encode("utf-8") + b"\ndata: " + dumps_json_bytes(payload) + b"\n\n"
+        return ContentSSEBytes(raw) if has_content else FramingSSEBytes(raw)
 
 
 # ---------------------------------------------------------------------------

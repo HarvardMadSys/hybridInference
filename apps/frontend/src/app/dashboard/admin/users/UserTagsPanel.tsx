@@ -185,7 +185,9 @@ function TagEditor({
   const toast = useAccountToast();
   const queryClient = useQueryClient();
   const saved = tag ? draftOf(tag) : null;
-  const [draft, setDraft] = useState<TagDraft>(() => draftOf(tag));
+  // Only the fields the administrator has changed; the others follow the saved tag.
+  const [edits, setEdits] = useState<Partial<TagDraft>>({});
+  const draft: TagDraft = { ...draftOf(tag), ...edits };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<UserTagPreview | null>(null);
@@ -206,7 +208,14 @@ function TagEditor({
 
   const change = (patch: Partial<TagDraft>) => {
     setError(null);
-    setDraft((prev) => ({ ...prev, ...patch }));
+    setEdits((prev) => {
+      const next = { ...prev, ...patch };
+      // A field set back to its saved value is no edit.
+      for (const key of Object.keys(next) as (keyof TagDraft)[]) {
+        if (saved && JSON.stringify(next[key]) === JSON.stringify(saved[key])) delete next[key];
+      }
+      return next;
+    });
     if ('windowHours' in patch || 'minActiveHours' in patch) setPreview(null);
   };
 
@@ -302,13 +311,13 @@ function TagEditor({
           Each limit is a ceiling: a member is held to the stricter of its own limit and the
           tag&apos;s. Leave a field empty to set none.
         </p>
+        {/* Text, not number fields: those read a typo as empty, which is no limit. */}
         <div className="mt-2 flex flex-wrap items-end gap-3">
           <label className="block">
             <span className={FORM_LABEL}>Daily quota ({money.currency})</span>
             <input
-              type="number"
-              min={0}
-              step="any"
+              type="text"
+              inputMode="decimal"
               value={draft.quotaDaily}
               onChange={(e) => change({ quotaDaily: e.target.value })}
               placeholder="None"
@@ -320,9 +329,8 @@ function TagEditor({
           <label className="block">
             <span className={FORM_LABEL}>Monthly quota ({money.currency})</span>
             <input
-              type="number"
-              min={0}
-              step="any"
+              type="text"
+              inputMode="decimal"
               value={draft.quotaMonthly}
               onChange={(e) => change({ quotaMonthly: e.target.value })}
               placeholder="None"
@@ -334,9 +342,8 @@ function TagEditor({
           <label className="block">
             <span className={FORM_LABEL}>Max concurrent requests</span>
             <input
-              type="number"
-              min={1}
-              step={1}
+              type="text"
+              inputMode="numeric"
               value={draft.maxConcurrent}
               onChange={(e) => change({ maxConcurrent: e.target.value })}
               placeholder="None"
