@@ -53,10 +53,12 @@ def _body(**changes) -> dict:
 async def test_a_call_the_small_budget_reroute_could_take_is_declined_as_rerouted(
     monkeypatch, enabled
 ):
+    from serving.surfaces.messages import preparation as messages_preparation
+
     async def reroute_enabled() -> bool:
         return enabled
 
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", reroute_enabled)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", reroute_enabled)
     # A reasoning model on the user's route, asked for a tiny budget.
     prod = Upstream(
         model_config("prod", supported_params=["temperature", "max_tokens", "thinking"]),

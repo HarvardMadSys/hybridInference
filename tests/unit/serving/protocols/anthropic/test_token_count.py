@@ -32,7 +32,7 @@ def test_token_count_module_has_zero_forbidden_imports_and_zero_closures() -> No
                 imported_roots.add(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_roots.add(node.module)
-    for forbidden in ("aiohttp", "httpx", "fastapi", "serving.storage", "routing"):
+    for forbidden in ("aiohttp", "httpx", "fastapi", "serving.storage", "routing", "sys"):
         assert not any(
             mod == forbidden or mod.startswith(f"{forbidden}.") for mod in imported_roots
         ), f"forbidden import in token_count.py: {imported_roots}"
@@ -59,8 +59,8 @@ def test_bounded_text_tokens_switches_to_char_heuristic_above_cap() -> None:
     assert _bounded_text_tokens(huge) == len(huge) // 4
 
 
-def test_estimate_request_input_tokens_folds_system_and_tools() -> None:
-    """Payload estimation folds system blocks and tool schemas and accepts custom estimator."""
+def test_estimate_request_input_tokens_folds_system_and_tools(monkeypatch) -> None:
+    """Payload estimation folds system blocks and tool schemas through module estimator."""
     assert _estimate_request_input_tokens(None) == 0
     seen: dict[str, Any] = {}
 
@@ -69,17 +69,20 @@ def test_estimate_request_input_tokens_folds_system_and_tools() -> None:
         seen["extra_texts"] = extra_texts
         return 42
 
+    monkeypatch.setattr(token_count, "estimate_prompt_tokens_bounded", _fake_bounded)
     payload = {
         "system": "Follow strict coding standards.",
         "messages": [{"role": "user", "content": "Explain the module."}],
         "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
     }
-    assert _estimate_request_input_tokens(payload, estimate_bounded=_fake_bounded) == 42
+    assert _estimate_request_input_tokens(payload) == 42
     assert seen["messages"][0] == {"role": "system", "content": "Follow strict coding standards."}
     assert any("Read" in t for t in seen["extra_texts"])
 
 
-def test_count_request_tokens_decodes_non_ascii_tool_arguments_and_respects_budget() -> None:
+def test_count_request_tokens_decodes_non_ascii_tool_arguments_and_respects_budget(
+    monkeypatch,
+) -> None:
     """count_tokens decodes escaped JSON tool arguments and passes COUNT_TOKENS_MAX_CHARS."""
     captured: dict[str, Any] = {}
 
@@ -94,6 +97,7 @@ def test_count_request_tokens_decodes_non_ascii_tool_arguments_and_respects_budg
         captured["extra_texts"] = extra_texts
         return 99
 
+    monkeypatch.setattr(token_count, "estimate_prompt_tokens_bounded", _spy)
     body = {
         "model": "claude-sonnet-4-6",
         "messages": [
@@ -118,7 +122,7 @@ def test_count_request_tokens_decodes_non_ascii_tool_arguments_and_respects_budg
             {"name": "Weather", "description": "天气查询", "input_schema": {"type": "object"}}
         ],
     }
-    assert _count_request_tokens(body, estimate_bounded=_spy) == 99
+    assert _count_request_tokens(body) == 99
     assert captured["max_chars"] == COUNT_TOKENS_MAX_CHARS
     assistant_msg = next(m for m in captured["messages"] if m["role"] == "assistant")
     assert assistant_msg["tool_calls"][0]["function"]["arguments"] == {"city": "北京"}

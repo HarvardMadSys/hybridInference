@@ -550,14 +550,16 @@ async def test_nimbus_messages_parity_matrix(monkeypatch, case: str, stream: boo
     table.register_route(MODEL, adapters)
 
     if case == "reroute":
+        from serving.surfaces.messages import preparation as messages_preparation
+
         source = _CloudStub("reasoning")
         source.config.id = "reasoning-source"
         source.config.supported_params = ["thinking", "max_tokens"]
         source.config.endpoint_id = "reasoning-source:paid"
         table.register_route("reasoning-source", [(source, 1.0)])
-        monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", MODEL)
-        monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_THRESHOLD", 64)
-        monkeypatch.setattr(anthropic_messages, "_reroute_enabled", AsyncMock(return_value=True))
+        monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", MODEL)
+        monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_THRESHOLD", 64)
+        monkeypatch.setattr(messages_preparation, "_reroute_enabled", AsyncMock(return_value=True))
 
     registry = ModelRouterRegistry(
         {
@@ -1707,8 +1709,10 @@ async def test_plain_alias_preserves_alias_input_across_nimbus_cloud_spill(monke
     cloud = _CloudStub("cloud-alias", prompt_price="0.5", completion_price="1.0")
     table = FixedRouter()
     table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    from serving.surfaces.messages import preparation as messages_preparation
+
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_preparation,
         "resolve_anthropic_alias",
         lambda name: MODEL if name == "glm-anthropic-alias" else name,
     )
@@ -2591,15 +2595,17 @@ async def test_routed_messages_unary_error_merges_attempt_sink_and_sanitizes_pre
         shared_fixed_router=table2,
     )
     rw2 = registry2.get_router(MODEL)
+    from serving.surfaces.messages import preparation as messages_preparation
+
     captured_prefill: list[Any] = []
-    orig_prefill_inputs = anthropic_messages.prefill_inputs
+    orig_prefill_inputs = messages_preparation.prefill_inputs
 
     def _spy_prefill_inputs(b: dict[str, Any]):
         msgs, tools = orig_prefill_inputs(b)
         captured_prefill.append((msgs, tools))
         return msgs, tools
 
-    monkeypatch.setattr(anthropic_messages, "prefill_inputs", _spy_prefill_inputs)
+    monkeypatch.setattr(messages_preparation, "prefill_inputs", _spy_prefill_inputs)
 
     app2, logger2, _tracker2 = _build_messages_app(
         table=table2, registry=registry2, log_store=AsyncMock(), op_store=AsyncMock()

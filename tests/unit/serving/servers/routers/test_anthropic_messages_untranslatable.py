@@ -167,9 +167,9 @@ async def test_a_body_the_translation_cannot_read_is_never_charged(
     The up-front check names the shape that was seen; this is the guarantee for
     the next one, so it is driven with that check switched off.
     """
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.protocols.anthropic import token_count as token_count_mod
 
-    monkeypatch.setattr(amod, "_shape_error", lambda body: None)
+    monkeypatch.setattr(token_count_mod, "_shape_error", lambda body: None)
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "3")
 
     for _ in range(5):
