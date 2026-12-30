@@ -33,6 +33,7 @@ from fastapi import APIRouter, Depends
 from pydantic import ValidationError
 
 from serving.config.app_config import config_value
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas_admin import ModelQueueResponse
 from serving.servers.deps import get_batch_store, get_services, verify_admin_access
 from serving.utils.admin_upstreams import (
@@ -111,6 +112,22 @@ async def fetch_status(url: str, api_key: str) -> Any:
         ) from None
 
 
+def _routes(services: Any) -> list[tuple[set[str], Any]]:
+    """Each chat or completion model's route, with the keys it is routed by, aliases included."""
+    router = getattr(services, "router", None)
+    table = resolve_active_live_routing_table(services, router)
+    if table is None:
+        routes = getattr(router, "routes", None) or {}
+        return [({route_key}, route) for route_key, route in routes.items()]
+    return [
+        ({bundle.model_id, *bundle.aliases}, bundle.route)
+        for bundle in table.all_bundles().values()
+        if bundle.model_type != "embedding"
+        and not table.is_model_retired(bundle.model_id)
+        and getattr(bundle.route, "published", True)
+    ]
+
+
 def gateway_models_by_served_name(
     services: Any, status_url: str
 ) -> dict[str, tuple[set[str], set[str]]]:
@@ -125,8 +142,7 @@ def gateway_models_by_served_name(
     if origin is None:
         return {}
     found: dict[str, tuple[set[str], set[str]]] = defaultdict(lambda: (set(), set()))
-    routes = getattr(getattr(services, "router", None), "routes", None) or {}
-    for route_key, route in routes.items():
+    for route_keys, route in _routes(services):
         for entry in getattr(route, "adapters", None) or ():
             adapter = entry[0] if isinstance(entry, tuple) else entry
             config = getattr(adapter, "config", None)
@@ -136,7 +152,7 @@ def gateway_models_by_served_name(
             served = getattr(config, "provider_model_id", None) or config.id
             canonical, keys = found[served]
             canonical.add(config.id)
-            keys.add(route_key)
+            keys.update(route_keys)
     return dict(found)
 
 

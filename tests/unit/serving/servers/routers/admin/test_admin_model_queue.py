@@ -25,6 +25,8 @@ from httpx import ASGITransport, AsyncClient
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin
 from serving.servers.routers.admin import model_queue
+from tests.fixtures.published_model_bundles import build_test_model_bundle, make_test_route_adapter
+from tests.fixtures.routing_runtime import make_default_world
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -308,3 +310,34 @@ def test_origin_matching_normalizes_trailing_dot_and_ignores_invalid_status_url(
     )
     assert matched == {"served/m1": ({"m1"}, {"m1"})}
     assert model_queue.gateway_models_by_served_name(services, "http://[bad/status") == {}
+
+
+async def test_models_are_read_from_the_published_routing_table():
+    """A started gateway keeps its routes there; ``router.routes`` is empty."""
+    services, _db, _op_store, _reconciler = make_default_world()
+    table = services.live_routing_table
+    for model_id, model_type in (
+        ("chat-live", "chat"),
+        ("chat-gone", "chat"),
+        ("embed-live", "embedding"),
+    ):
+        adapter = make_test_route_adapter(model_id, "r1", 8123, model_type=model_type)
+        elsewhere = make_test_route_adapter(model_id, "r2", 8124, model_type=model_type)
+        table.publish(
+            build_test_model_bundle(
+                services,
+                model_id,
+                [(adapter, 1.0), (elsewhere, 1.0)],
+                aliases=(f"{model_id}-alias",),
+                model_type=model_type,
+                embedding_adapter=adapter if model_type == "embedding" else None,
+            ),
+            services=services,
+        )
+    table.retire("chat-gone", services=services)
+    await table.await_drain_tasks()
+    services.router.routes.clear()
+
+    assert model_queue.gateway_models_by_served_name(services, "http://127.0.0.1:8123/status") == {
+        "chat-live": ({"chat-live"}, {"chat-live", "chat-live-alias"})
+    }
