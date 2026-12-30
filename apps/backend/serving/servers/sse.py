@@ -20,54 +20,21 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 #: blank line is no event stream.
 _MAX_OPENING_BYTES = 64 * 1024
 
-_SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
-_SSE_FIELD_HEAD_RE = re.compile(rb"[A-Za-z0-9_./-]{1,64}:")
-_SSE_BARE_FIELD_RE = re.compile(rb"[A-Za-z0-9_./-]{1,64}\Z")
+_SSE_STANDARD_LINE_RE = re.compile(rb"(?:\A(?:\xef\xbb\xbf)?|[\r\n])(?:event:|data:|id:|retry:|:)")
+_SSE_EXT_OPENING_RE = re.compile(rb"\A(?:\xef\xbb\xbf)?[\r\n]*[^\r\n:\s\{\[\"<']{1,1024}:(?!//)")
 
 
 def _is_sse_opening(buf: bytearray) -> bool:
-    """Return whether *buf* conforms to SSE line syntax before its first blank line.
+    """Return whether *buf* opens an SSE stream rather than a raw non-SSE body.
 
-    Skips an optional UTF-8 BOM and leading CR/LF bytes, then verifies each
-    line is a comment (``: ...``), a ``field: value`` line, or a short bare
-    field name (requiring at least one colon-bearing line so plain token lists
-    and non-SSE JSON/raw bodies still pass through at ``_MAX_OPENING_BYTES``).
+    Once any line begins with a standard SSE field (``event:``, ``data:``,
+    ``id:``, ``retry:``) or comment (``:``), unknown sibling extension fields
+    of any character set or length never revoke SSE buffering. Also accepts
+    an opening >64 KiB extension ``field: value`` line while preserving
+    64 KiB passthrough for JSON, HTML, prose, URLs, and unstructured raw bytes.
     """
-    n = len(buf)
-    pos = 3 if buf.startswith(b"\xef\xbb\xbf") else 0
-    while pos < n and buf[pos] in (0x0A, 0x0D):
-        pos += 1
-    if pos >= n:
-        return False
-
-    saw_colon_line = False
-    line_start = pos
-    for match in _SSE_EOL_RE.finditer(buf, pos):
-        line_end = match.start()
-        if line_end == line_start:
-            return saw_colon_line if match.end() == n else False
-        if buf[line_start] == 0x3A or _SSE_FIELD_HEAD_RE.match(
-            buf, line_start, min(line_end, line_start + 65)
-        ):  # ':' comment line
-            saw_colon_line = True
-        elif (
-            line_end - line_start <= 64
-            and _SSE_BARE_FIELD_RE.match(buf, line_start, line_end) is not None
-        ):
-            pass
-        else:
-            return False
-        line_start = match.end()
-
-    rem = n - line_start
-    if rem == 0:
-        return saw_colon_line
-    if buf[line_start] == 0x3A:
-        return True
-    if _SSE_FIELD_HEAD_RE.match(buf, line_start, min(n, line_start + 65)):
-        return True
-    return bool(
-        saw_colon_line and rem <= 64 and _SSE_BARE_FIELD_RE.match(buf, line_start, n) is not None
+    return (
+        _SSE_STANDARD_LINE_RE.search(buf) is not None or _SSE_EXT_OPENING_RE.match(buf) is not None
     )
 
 
@@ -428,6 +395,16 @@ class WholeEvents:
         self._sent = 0 if self._limit else 2
         del held[: end - self._sent]
         return whole
+
+    def take_completed_cr(self) -> bytes:
+        """If buffered bytes end at a CR-terminated blank line, return and clear them."""
+        if (
+            self._limit
+            and len(self._held) - self._sent >= 2
+            and self._held.endswith((b"\r\r", b"\n\r"))
+        ):
+            return self.flush_complete()
+        return b""
 
     def flush_complete(self) -> bytes:
         """Return buffered complete events without trailing-CR holdback, dropping partial tail."""

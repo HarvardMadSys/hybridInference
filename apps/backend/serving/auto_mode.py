@@ -1071,6 +1071,16 @@ def hide_served_model(selection: AutoSelection, *also: ModelConfig) -> None:
 
 
 _SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
+_NON_METADATA_SSE_EVENTS = frozenset(
+    {
+        "ping",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    }
+)
 
 
 def _split_sse_lines_with_eol(data: bytes) -> list[tuple[bytes, bytes]]:
@@ -1140,10 +1150,24 @@ class AnthropicStreamModelRenamer:
         if first_data_idx is None:
             return None
 
+        joined_data = b"\n".join(data_parts)
+        is_non_metadata = self._started_renamed and sse_event_name in _NON_METADATA_SSE_EVENTS
+        if (
+            is_non_metadata
+            and b"error" not in joined_data
+            and b"\\u0065" not in joined_data
+            and b"\\u0045" not in joined_data
+        ):
+            return None
+
         try:
-            data = json.loads(b"\n".join(data_parts))
+            data = json.loads(joined_data)
         except ValueError:
             return None
+        except RecursionError:
+            if is_non_metadata:
+                return None
+            raise
         if not isinstance(data, dict):
             return None
 
