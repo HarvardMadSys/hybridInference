@@ -110,6 +110,8 @@ export interface StreamEvent {
   content?: string;
   reasoning?: string;
   tokens?: number;
+  /** Those of `tokens` spent reasoning, whether or not they were streamed. */
+  reasoningTokens?: number;
   promptTokens?: number;
   cost?: UsageCost;
   finishReason?: string;
@@ -162,14 +164,35 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 /**
- * The prompt's token count and the charge in a usage block. The gateway adds the
- * charge to Chat Completions and Responses, not to Anthropic Messages.
+ * The reasoning tokens that are part of a usage block's output count. Some
+ * providers count them beside it instead, which shows in the total.
  */
-function usageFigures(usage: Record<string, unknown>, promptField: string): Partial<StreamEvent> {
-  const promptTokens = usage[promptField];
+function reasoningInOutput(usage: Record<string, unknown>, side: 'chat' | 'responses'): number {
+  const [prompt, output, details] =
+    side === 'chat'
+      ? [usage.prompt_tokens, usage.completion_tokens, usage.completion_tokens_details]
+      : [usage.input_tokens, usage.output_tokens, usage.output_tokens_details];
+  const reasoning = Number(usage.reasoning_tokens ?? asRecord(details).reasoning_tokens ?? 0);
+  const counted = Number(prompt ?? 0) + Number(output ?? 0);
+  const beside = Number(usage.total_tokens ?? 0) >= counted + reasoning;
+  return beside || reasoning > Number(output ?? 0) ? 0 : reasoning;
+}
+
+/**
+ * The prompt's and the reasoning's token counts and the charge in a usage block.
+ * The gateway adds the charge to Chat Completions and Responses, not to
+ * Anthropic Messages, whose usage has no reasoning count either.
+ */
+function usageFigures(
+  usage: Record<string, unknown>,
+  side: 'chat' | 'responses',
+): Partial<StreamEvent> {
+  const promptTokens = side === 'chat' ? usage.prompt_tokens : usage.input_tokens;
+  const reasoningTokens = reasoningInOutput(usage, side);
   const { cost, cost_usd, currency } = usage as UsageCost;
   return {
     ...(typeof promptTokens === 'number' && promptTokens ? { promptTokens } : {}),
+    ...(reasoningTokens ? { reasoningTokens } : {}),
     ...(cost != null || cost_usd != null ? { cost: { cost, cost_usd, currency } } : {}),
   };
 }
@@ -200,7 +223,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
     if (typeof usage.completion_tokens === 'number' && usage.completion_tokens) {
       result.tokens = usage.completion_tokens;
     }
-    Object.assign(result, usageFigures(usage, 'prompt_tokens'));
+    Object.assign(result, usageFigures(usage, 'chat'));
     const choices = Array.isArray(event.choices) ? event.choices : [];
     const choice = asRecord(choices[0]);
     if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
@@ -266,7 +289,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
       if (typeof usage.output_tokens === 'number' && usage.output_tokens) {
         result.tokens = usage.output_tokens;
       }
-      Object.assign(result, usageFigures(usage, 'input_tokens'));
+      Object.assign(result, usageFigures(usage, 'responses'));
       const { reason } = asRecord(response.incomplete_details);
       if (typeof reason === 'string' && reason) result.finishReason = chatFinishReason(reason);
       else if (typeof response.status === 'string') result.finishReason = response.status;
