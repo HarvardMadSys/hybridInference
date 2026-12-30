@@ -194,14 +194,47 @@ def test_events_are_held_again_after_a_blank_line_in_two_reads(blank):
         b"\xef\xbb\xbfevent: message_start\ndata: ",
         b"data: ",
         b": comment\ndata: ",
+        b"\nevent: message_start\ndata: ",
+        b"\r\nevent: message_start\r\ndata: ",
+        b"\revent: message_start\rdata: ",
+        b"x-trace: sample\nevent: message_start\ndata: ",
+        b"\xef\xbb\xbf\n: keepalive\nx-trace: sample\nevent: message_start\ndata: ",
     ],
 )
 def test_whole_events_holds_opening_sse_frame_past_64kib(prefix):
     """Opening SSE frames above 64 KiB stay buffered until their blank line up to MAX_FRAME_CHARS."""
     relay = WholeEvents()
     head = prefix + b"x" * (70 * 1024)
-    assert relay.feed(head) == b""
+    for pos in range(0, len(head), 4096):
+        assert relay.feed(head[pos : pos + 4096]) == b""
     assert relay.feed(b"\n\n") == head + b"\n\n"
+
+
+@pytest.mark.unit
+def test_whole_events_opening_line_check_handles_mid_field_cuts_and_non_sse_bodies():
+    """Line-structured SSE opening check holds mid-field cuts and passes non-SSE through at 64 KiB."""
+    from serving.servers.sse import MAX_FRAME_CHARS
+
+    # Split mid-field-name after a 70 KiB data: line or comment line.
+    for first_line in (b"data: " + b"x" * 70_000 + b"\nev", b": " + b"x" * 70_000 + b"\nev"):
+        relay = WholeEvents()
+        assert relay.feed(first_line) == b""
+        tail = b"ent: message_start\n\n"
+        assert relay.feed(tail) == first_line + tail
+
+    # Bare non-SSE token lists (no colon lines) and JSON documents still pass through past 64 KiB.
+    for non_sse in (
+        b'{"type":"message","content":"' + b"x" * 70_000 + b'"}',
+        b"token\n" * 12_000,
+    ):
+        relay_non = WholeEvents()
+        assert relay_non.feed(non_sse) == non_sse
+
+    # Explicit opening_limit=MAX_FRAME_CHARS holds arbitrary opening bytes up to MAX_FRAME_CHARS.
+    explicit = WholeEvents(opening_limit=MAX_FRAME_CHARS)
+    payload = b"\n" + b"x" * (70 * 1024)
+    assert explicit.feed(payload) == b""
+    assert explicit.feed(b"\n\n") == payload + b"\n\n"
 
 
 @pytest.mark.unit

@@ -1127,7 +1127,7 @@ class _MessagesLeafExecutor:
                     usage_sink=attempt_sink,
                     extra_headers=self._extra_headers,
                 )
-                whole = WholeEvents()
+                whole = WholeEvents(opening_limit=MAX_FRAME_CHARS)
                 message_ended = False
 
                 def _inspect_events(events: list[tuple[str, str]]) -> bool:
@@ -1148,18 +1148,36 @@ class _MessagesLeafExecutor:
                             raise stream_error(payload.get("error"))
                     return well_formed
 
-                async with contextlib.aclosing(raw_stream) as frames:
-                    async for frame in frames:
-                        raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else frame
-                        chunk = whole.feed(raw_bytes)
-                        if not chunk:
-                            continue
-                        blocks, passthrough_tail = _split_complete_sse_events(chunk)
-                        for block in blocks:
-                            _inspect_events(_parse_complete_sse_block(block))
-                            yield block
-                        if passthrough_tail:
-                            raise aiohttp.ClientError("Upstream SSE frame exceeded maximum size")
+                internal_error = False
+                try:
+                    async with contextlib.aclosing(raw_stream) as frames:
+                        async for frame in frames:
+                            raw_bytes = frame.encode("utf-8") if isinstance(frame, str) else frame
+                            chunk = whole.feed(raw_bytes)
+                            if not chunk:
+                                continue
+                            blocks, passthrough_tail = _split_complete_sse_events(chunk)
+                            for block in blocks:
+                                try:
+                                    _inspect_events(_parse_complete_sse_block(block))
+                                except Exception:
+                                    internal_error = True
+                                    raise
+                                yield block
+                            if passthrough_tail:
+                                internal_error = True
+                                raise aiohttp.ClientError(
+                                    "Upstream SSE frame exceeded maximum size"
+                                )
+                except Exception:
+                    if not internal_error:
+                        ready = whole.flush_complete()
+                        if ready:
+                            blocks, _ = _split_complete_sse_events(ready)
+                            for block in blocks:
+                                _inspect_events(_parse_complete_sse_block(block))
+                                yield block
+                    raise
 
                 residue = whole.flush()
                 eof_sse = _MessagesSSEParser()
@@ -5862,25 +5880,39 @@ async def _execute_messages_bound(
                 )
                 yield _error_frame(_ERROR_TYPE_BY_STATUS[stream_status_code], stream_error_message)
             except UpstreamSaturated as exc:
-                declined = isinstance(exc, EngineDeclined)
-                stream_failed = True
-                stream_exception = exc
-                stream_status_code = 503 if declined else 429
-                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
-                stream_error_operator = operator_safe_error(exc)
-                logger.warning(
-                    f"[{request_id}] Streaming dispatch failed: "
-                    + ("its engine declined it" if declined else "upstream concurrency saturated")
-                )
-                _record_dispatch_failure(
-                    dispatch_endpoint_id,
-                    reason="messages_stream_exception",
-                    detail=stream_error_operator,
-                    exc=exc,
-                )
-                yield _error_frame(
-                    "overloaded_error" if declined else "rate_limit_error", stream_error_message
-                )
+                pending_ready = _drain_completed_before_error()
+                if stream_failed:
+                    if pending_ready:
+                        yield pending_ready + b"\n\n"
+                else:
+                    declined = isinstance(exc, EngineDeclined)
+                    stream_failed = True
+                    stream_exception = exc
+                    stream_status_code = 503 if declined else 429
+                    stream_error_message = scrub_error_for_user(
+                        None, request_id, stream_status_code
+                    )
+                    stream_error_operator = operator_safe_error(exc)
+                    logger.warning(
+                        f"[{request_id}] Streaming dispatch failed: "
+                        + (
+                            "its engine declined it"
+                            if declined
+                            else "upstream concurrency saturated"
+                        )
+                    )
+                    _record_dispatch_failure(
+                        dispatch_endpoint_id,
+                        reason="messages_stream_exception",
+                        detail=stream_error_operator,
+                        exc=exc,
+                    )
+                    if pending_ready:
+                        yield pending_ready
+                    yield _error_frame(
+                        "overloaded_error" if declined else "rate_limit_error",
+                        stream_error_message,
+                    )
             except UnsupportedInputModalityError as exc:
                 # RouteWise found no enabled route that takes the request's
                 # media. Nothing was sent, so no endpoint is charged with it,

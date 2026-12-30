@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 from typing import Any
 
@@ -30,6 +31,9 @@ _ANTHROPIC_NON_CONTENT_EVENTS = frozenset(
         "message_stop",
         "error",
     }
+)
+_ANTHROPIC_RECOGNIZED_DATA_TYPES = _ANTHROPIC_NON_CONTENT_EVENTS | frozenset(
+    {"content_block_delta"}
 )
 
 # Zero-decode JSON-field probes for Anthropic SSE frames so ``has_non_empty_content``
@@ -59,19 +63,20 @@ def chunk_buffer_size(chunk: Any) -> int:
 def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
     """Return whether an Anthropic SSE ``bytes`` chunk carries generated content, or ``None``.
 
-    Returns ``None`` when *chunk* is not valid UTF-8 or carries no ``event:``
-    SSE header so :func:`has_non_empty_content` stays conservative for unknown
-    raw byte streams.
+    Returns ``None`` when *chunk* is not valid UTF-8 or carries neither an
+    ``event:`` SSE header nor a ``data:`` JSON payload with a recognized
+    Anthropic event ``type``, so :func:`has_non_empty_content` stays
+    conservative for unknown raw byte streams.
     """
     try:
         text = chunk.decode("utf-8")
     except UnicodeDecodeError:
         return None
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = normalized.split("\n")
-    if not any(line.startswith("event:") for line in lines):
-        return None
+    if normalized.startswith("\ufeff"):
+        normalized = normalized[1:]
 
+    recognized = False
     for block in normalized.split("\n\n"):
         if not block.strip():
             continue
@@ -84,9 +89,35 @@ def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
                 event_type = line[6:].strip()
             elif line.startswith("data:"):
                 data_lines.append(line[5:].lstrip())
+        parsed_payload: dict[str, Any] | None = None
+        if event_type is not None:
+            recognized = True
+        elif data_lines:
+            data_str = "\n".join(data_lines).strip()
+            if data_str.startswith("{") and data_str.endswith("}"):
+                try:
+                    candidate = json.loads(data_str)
+                except (ValueError, RecursionError):
+                    candidate = None
+                if isinstance(candidate, dict):
+                    inferred = candidate.get("type")
+                    if isinstance(inferred, str) and inferred in _ANTHROPIC_RECOGNIZED_DATA_TYPES:
+                        event_type = inferred
+                        parsed_payload = candidate
+                        recognized = True
         if event_type is None:
             continue
         if event_type == "content_block_delta":
+            if parsed_payload is not None:
+                delta = parsed_payload.get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                if any(
+                    isinstance(delta.get(k), str) and delta[k]
+                    for k in ("text", "thinking", "partial_json")
+                ):
+                    return True
+                continue
             data_str = "\n".join(data_lines).strip()
             if not data_str:
                 continue
@@ -96,6 +127,15 @@ def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
                 return True
             continue
         if event_type == "content_block_start":
+            if parsed_payload is not None:
+                cb = parsed_payload.get("content_block")
+                if not isinstance(cb, dict):
+                    continue
+                if cb.get("type") == "tool_use" or any(
+                    isinstance(cb.get(k), str) and cb[k] for k in ("text", "thinking")
+                ):
+                    return True
+                continue
             data_str = "\n".join(data_lines).strip()
             if not data_str:
                 continue
@@ -107,7 +147,7 @@ def _anthropic_sse_has_content(chunk: bytes) -> bool | None:
         if event_type in _ANTHROPIC_NON_CONTENT_EVENTS:
             continue
         return True
-    return False
+    return False if recognized else None
 
 
 def has_non_empty_content(chunk: Any) -> bool:

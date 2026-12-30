@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -19,13 +20,55 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 #: blank line is no event stream.
 _MAX_OPENING_BYTES = 64 * 1024
 
-_SSE_OPENING_PREFIXES = (b"event:", b"data:", b"id:", b"retry:", b":")
+_SSE_EOL_RE = re.compile(rb"\r\n|\n|\r")
+_SSE_FIELD_HEAD_RE = re.compile(rb"[A-Za-z0-9_./-]{1,64}:")
+_SSE_BARE_FIELD_RE = re.compile(rb"[A-Za-z0-9_./-]{1,64}\Z")
 
 
-def _looks_like_sse_opening(buf: bytearray) -> bool:
-    """Return whether *buf* starts with an SSE field or comment prefix."""
-    view = bytes(buf[3:10]) if buf.startswith(b"\xef\xbb\xbf") else bytes(buf[:7])
-    return view.startswith(_SSE_OPENING_PREFIXES)
+def _is_sse_opening(buf: bytearray) -> bool:
+    """Return whether *buf* conforms to SSE line syntax before its first blank line.
+
+    Skips an optional UTF-8 BOM and leading CR/LF bytes, then verifies each
+    line is a comment (``: ...``), a ``field: value`` line, or a short bare
+    field name (requiring at least one colon-bearing line so plain token lists
+    and non-SSE JSON/raw bodies still pass through at ``_MAX_OPENING_BYTES``).
+    """
+    n = len(buf)
+    pos = 3 if buf.startswith(b"\xef\xbb\xbf") else 0
+    while pos < n and buf[pos] in (0x0A, 0x0D):
+        pos += 1
+    if pos >= n:
+        return False
+
+    saw_colon_line = False
+    line_start = pos
+    for match in _SSE_EOL_RE.finditer(buf, pos):
+        line_end = match.start()
+        if line_end == line_start:
+            return saw_colon_line if match.end() == n else False
+        if buf[line_start] == 0x3A or _SSE_FIELD_HEAD_RE.match(
+            buf, line_start, min(line_end, line_start + 65)
+        ):  # ':' comment line
+            saw_colon_line = True
+        elif (
+            line_end - line_start <= 64
+            and _SSE_BARE_FIELD_RE.match(buf, line_start, line_end) is not None
+        ):
+            pass
+        else:
+            return False
+        line_start = match.end()
+
+    rem = n - line_start
+    if rem == 0:
+        return saw_colon_line
+    if buf[line_start] == 0x3A:
+        return True
+    if _SSE_FIELD_HEAD_RE.match(buf, line_start, min(n, line_start + 65)):
+        return True
+    return bool(
+        saw_colon_line and rem <= 64 and _SSE_BARE_FIELD_RE.match(buf, line_start, n) is not None
+    )
 
 
 class SSEFrameTooLarge(ValueError):
@@ -350,10 +393,10 @@ class WholeEvents:
 
     __slots__ = ("_held", "_limit", "_sent")
 
-    def __init__(self) -> None:
+    def __init__(self, *, opening_limit: int = _MAX_OPENING_BYTES) -> None:
         # Grows in place: an event in many reads is not copied on each of them.
         self._held = bytearray()
-        self._limit = _MAX_OPENING_BYTES
+        self._limit = opening_limit
         # How much of what is held has been handed on already.
         self._sent = 0
 
@@ -372,7 +415,7 @@ class WholeEvents:
                 end += 1
             self._limit = MAX_FRAME_CHARS
         elif len(held) > self._limit:
-            if self._limit == _MAX_OPENING_BYTES and _looks_like_sse_opening(held):
+            if 0 < self._limit < MAX_FRAME_CHARS and _is_sse_opening(held):
                 self._limit = MAX_FRAME_CHARS
                 if len(held) <= self._limit:
                     return b""
