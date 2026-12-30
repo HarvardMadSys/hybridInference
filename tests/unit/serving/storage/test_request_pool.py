@@ -1004,6 +1004,11 @@ def test_request_pool_callers_never_mutate_session_state():
             "f'SELECT {_USER_SELECT}, ut.tag_policies FROM users {_USER_TAGS_JOIN} WHERE id = $1'",
         ): "Pure SELECT interpolating _USER_SELECT and audited _USER_TAGS_JOIN constant (scanned statically).",
     }
+    # As this Python writes them: patch releases of 3.12 quote an f-string differently.
+    audited_dynamic_sql = {
+        (rel_file, qualname, ast.unparse(ast.parse(expr_src, mode="eval"))): reason
+        for (rel_file, qualname, expr_src), reason in audited_dynamic_sql.items()
+    }
 
     discovered_sites: list[str] = []
     violations: list[str] = []

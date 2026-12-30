@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import defaultdict
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
@@ -2308,6 +2309,26 @@ class TestNamesStillBeingRemoved:
         monkeypatch.setattr(upstream, attr, slow)
 
     @staticmethod
+    def _removed_once_seen(
+        monkeypatch, upstream: FakeQdrant, attr: str, seconds: float
+    ) -> defaultdict[str, asyncio.Event]:
+        """As :meth:`_slowed`, but a name stays until its event, returned by name, is set.
+
+        On *seconds* alone, a process that stalls for longer applies the change
+        and its removal in one go, and a test that waits to see the name never does.
+        """
+        apply = getattr(upstream, attr)
+        seen: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
+
+        async def slow(*args):
+            await seen[args[-1]].wait()
+            await asyncio.sleep(seconds)
+            return await apply(*args)
+
+        monkeypatch.setattr(upstream, attr, slow)
+        return seen
+
+    @staticmethod
     async def _until(predicate) -> None:
         async with asyncio.timeout(5):
             while not predicate():
@@ -2415,7 +2436,7 @@ class TestNamesStillBeingRemoved:
         mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
         mock_upstream.create_status = mock_upstream.delete_status = 500
         mock_upstream.create_delay = 0.1
-        self._slowed(monkeypatch, mock_upstream, "_delete", 0.1)
+        seen = self._removed_once_seen(monkeypatch, mock_upstream, "_delete", 0.1)
         names = ["a", "b", "c"]
 
         first = [
@@ -2427,6 +2448,7 @@ class TestNamesStillBeingRemoved:
             while pending:
                 listed = (await client.get("/v1/qdrant/collections")).json()["result"]
                 for n in sorted(pending & {c["name"] for c in listed["collections"]}):
+                    seen[_scoped(n)].set()
                     created = await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)
                     again.append(created.status_code)
                     pending.discard(n)
@@ -2447,7 +2469,7 @@ class TestNamesStillBeingRemoved:
         mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
         mock_upstream.index_status = mock_upstream.delete_status = 500
         self._slowed(monkeypatch, mock_upstream, "_apply_index", 0.1)
-        self._slowed(monkeypatch, mock_upstream, "_apply_drop", 0.1)
+        seen = self._removed_once_seen(monkeypatch, mock_upstream, "_apply_drop", 0.1)
         fields = ["x", "y", "z"]
 
         first = [(await self._index(client, field)).status_code for field in fields]
@@ -2456,6 +2478,7 @@ class TestNamesStillBeingRemoved:
             while pending:
                 info = (await client.get("/v1/qdrant/collections/mine")).json()["result"]
                 for field in sorted(pending & set(info["payload_schema"])):
+                    seen[field].set()
                     again.append((await self._index(client, field)).status_code)
                     pending.discard(field)
                 await asyncio.sleep(0.005)

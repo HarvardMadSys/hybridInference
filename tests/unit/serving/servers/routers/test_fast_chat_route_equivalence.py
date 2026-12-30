@@ -400,6 +400,19 @@ def _normalized_headers(resp: httpx.Response) -> list[tuple[str, str]]:
     )
 
 
+def _normalized_body(body: bytes) -> bytes:
+    """Return *body* without what differs from one request to the next: its id and its second.
+
+    Only a ``created`` the gateway stamped now: one the upstream sent is compared.
+    """
+
+    def stamp(match: re.Match[bytes]) -> bytes:
+        return b'"created":<now>' if abs(int(match[1]) - time.time()) < 60 else match[0]
+
+    body = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", body)
+    return re.sub(rb'"created":(\d+)', stamp, body)
+
+
 async def _run_dual(
     monkeypatch: pytest.MonkeyPatch,
     fast_app: FastAPI,
@@ -479,12 +492,6 @@ async def _run_dual(
     return fast_resp, native_resp
 
 
-def _normalized_stream(content: bytes) -> bytes:
-    """An SSE body without what two streams never share: the id and the second they began in."""
-    content = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", content)
-    return re.sub(rb'"created": ?[0-9]{10}', b'"created":<now>', content)
-
-
 def _assert_equivalent(fast_resp: httpx.Response, native_resp: httpx.Response) -> None:
     """Assert identical status, comparable headers, X-Request-ID presence, and body."""
     assert fast_resp.status_code == native_resp.status_code, (
@@ -500,7 +507,9 @@ def _assert_equivalent(fast_resp: httpx.Response, native_resp: httpx.Response) -
         if "content-length" in fast_resp.headers:
             assert int(fast_resp.headers["content-length"]) == len(fast_resp.content)
     elif fast_resp.headers.get("content-type", "").startswith("text/event-stream"):
-        assert _normalized_stream(fast_resp.content) == _normalized_stream(native_resp.content)
+        norm_fast = _normalized_body(fast_resp.content)
+        norm_native = _normalized_body(native_resp.content)
+        assert norm_fast == norm_native
     else:
         assert fast_resp.content == native_resp.content
 
