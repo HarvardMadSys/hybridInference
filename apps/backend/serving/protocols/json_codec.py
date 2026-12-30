@@ -71,3 +71,8 @@ def dumps_json_str(obj: Any) -> str:
 def format_sse_data_bytes(obj: dict[str, Any]) -> bytes:
     r"""Format a JSON-serializable dict as one ``data: ...\n\n`` SSE frame in bytes."""
     return b"data: " + dumps_json_bytes(obj) + b"\n\n"
+
+
+def format_sse_event_bytes(event_type: str, obj: dict[str, Any]) -> bytes:
+    r"""Format a typed SSE event ``event: <type>\ndata: <json>\n\n`` in UTF-8 bytes."""
+    return b"event: " + event_type.encode("utf-8") + b"\ndata: " + dumps_json_bytes(obj) + b"\n\n"

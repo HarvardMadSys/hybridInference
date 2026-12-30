@@ -25,6 +25,7 @@ from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from serving.surfaces.messages import settlement as messages_settlement
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.anthropic_upstream import record_upstream
 from tests.fixtures.request_bodies import (
@@ -768,7 +769,9 @@ async def test_a_streaming_refusal_ends_in_a_rate_limit_error_event(
         yield b""  # an async generator, like the real one
 
     monkeypatch.setattr(AnthropicAdapter, "stream_messages", refused)
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+    )
 
     body = {
         "model": NATIVE_MODEL,
