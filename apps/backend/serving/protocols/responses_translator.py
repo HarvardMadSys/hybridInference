@@ -1232,8 +1232,22 @@ class ResponsesStreamTranslator:
         )
         self._text_segments.append({"item_id": item_id, "output_index": text_oi, "text": text})
 
-    def finalize(self) -> Iterator[str]:
+    def _cut_off(self, arguments: str) -> bool:
+        """Whether a call holding *arguments* was still being written when the stream stopped."""
+        if self._finish_reason is not None:
+            return False
+        try:
+            json.loads(arguments)
+        except ValueError:
+            return True
+        return False
+
+    def finalize(self, *, interrupted: bool = False) -> Iterator[str]:
         """Emit the closing events and the terminal ``response.completed``.
+
+        With *interrupted* (the stream was left before its end), a tool call
+        whose arguments were not all written is left out: the client never
+        received it whole, and no provider accepts it in a later turn.
 
         On a prior upstream error, emits ``response.failed`` + ``error``
         instead. Populates :attr:`final_response` / :attr:`assistant_message`.
@@ -1277,6 +1291,8 @@ class ResponsesStreamTranslator:
         for idx in self._tool_order:
             st = self._tool_calls[idx]
             st["arguments"] = st["arguments"].text
+            if interrupted and self._cut_off(st["arguments"]):
+                continue
             item = {
                 "type": "function_call",
                 "id": st["item_id"],

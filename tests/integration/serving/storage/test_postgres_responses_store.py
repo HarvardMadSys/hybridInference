@@ -72,6 +72,15 @@ async def _save(store: ResponseStore, user: str, rid: str | None = None, **overr
     return rid
 
 
+async def test_an_id_text_cannot_hold_names_no_response(store, users):
+    alice, _ = users
+    for rid in ("resp_\x00", "resp_\ud800"):
+        assert await store.get_response(rid, user_id=alice) is None
+        assert await store.get_conversation(rid, user_id=alice) is None
+        assert await store.conversation_size(rid, user_id=alice) is None
+        assert await store.delete(rid, user_id=alice) is False
+
+
 async def _row(store: ResponseStore, rid: str) -> dict | None:
     """The stored row, whoever owns it, its JSON decoded."""
     async with store._pool.acquire() as conn:

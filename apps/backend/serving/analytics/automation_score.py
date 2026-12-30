@@ -70,7 +70,7 @@ async def aggregate_user_activity(
 
     hour_rows = await conn.fetch(
         f"""
-        SELECT user_id, extract(hour FROM timestamp)::int AS hour, count(*) AS n
+        SELECT user_id, extract(hour FROM timestamp AT TIME ZONE 'UTC')::int AS hour, count(*) AS n
         FROM api_logs WHERE {scope}
         GROUP BY user_id, hour
         """,

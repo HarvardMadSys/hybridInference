@@ -26,6 +26,7 @@ from routing.routers import (
     UnsupportedInputModalityError,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
@@ -38,6 +39,7 @@ from tests.fixtures.completions import (
     _mk_cfg,
     _wait_for_db_log_kwargs,
 )
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -1152,6 +1154,37 @@ def _build_ttft_app(model_id: str, adapter: BaseAdapter, mock_log_store, monkeyp
     install_error_handlers(app)
     app.include_router(completions.router)
     return app
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_answering_with_a_web_page_is_a_502(monkeypatch, mock_log_store):
+    """A 200 that is not JSON is an upstream fault: to the client, the log and the key pool."""
+    answer_with_a_web_page(monkeypatch)
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="web-page",
+            name="web-page",
+            provider="p",
+            base_url="https://upstream.invalid/v1",
+            api_keys=["k1"],
+        )
+    )
+    app = _build_ttft_app("web-page", adapter, mock_log_store, monkeypatch)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "web-page", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == 502
+    logged = await _wait_for_db_log_kwargs(mock_log_store)
+    assert logged is not None
+    assert logged["status_code"] == 502
+    # Counted against the key, not as a success that clears its failures.
+    assert adapter._key_pool is not None
+    assert adapter._key_pool._keys[0].consecutive_failures == 1
 
 
 @pytest.mark.asyncio

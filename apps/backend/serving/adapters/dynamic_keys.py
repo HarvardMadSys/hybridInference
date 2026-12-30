@@ -1661,6 +1661,7 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
     """Publish the full credential snapshot (including additions and relaxations) after builds."""
     global _credential_mutation_seq
     unstopped: set[str] = set()
+    unrevoked: set[str] = set()
     with _lock:
         if _is_stale_provider_snapshot_locked(snapshot):
             return
@@ -1702,7 +1703,11 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
                             _attach_key_to_adapter_locked(adapter, key, disabled)
                         pool = getattr(adapter, "_key_pool", None)
                     if pool is None:
-                        raise RuntimeError("Provider adapter cannot apply its credential snapshot")
+                        # An adapter kind without a key pool keeps the key it was
+                        # built with. Reported once every other provider has its keys.
+                        if current - desired:
+                            unrevoked.add(provider)
+                        continue
                 present = set(pool.snapshot_keys())
                 for key in present - desired:
                     pool.remove_key(key)
@@ -1722,6 +1727,10 @@ def commit_db_keys_snapshot(snapshot: DbKeysSnapshot) -> None:
             _apply_min_roles_locked(provider)
         _advance_commit_stamp_locked(snapshot.epoch, snapshot.provider_revision)
         _credential_mutation_seq += 1
+    if unrevoked:
+        raise RuntimeError(
+            "Provider adapter cannot stop using a revoked key: " + ", ".join(sorted(unrevoked))
+        ) from snapshot.unread
     if unstopped:
         raise RuntimeError(
             "Provider adapter cannot stop sending requests without a key: "

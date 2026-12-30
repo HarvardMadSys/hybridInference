@@ -969,19 +969,18 @@ class SharedSpendLedger:
 
     async def _resolve_abandoned(self) -> None:
         """Turn admissions known to have ended into release members; keep the rest waiting."""
-        # Admissions abandoned while the statuses are read were not asked about:
-        # they stay on the list for the next pass.
-        asked = list(self._abandoned)
-        if not asked:
+        if not self._abandoned:
             return
-        xids = sorted({x for entry in asked for x in entry.xids})
+        entries = list(self._abandoned)
+        xids = sorted({x for entry in entries for x in entry.xids})
         try:
             status = await self._backend.transaction_status(xids)
         except Exception:
             logger.warning("Reading admission transaction status failed", exc_info=True)
             return
-        waiting: list[_Abandoned] = []
-        for entry in asked:
+        # Those abandoned during the await were not asked about: they wait.
+        waiting = self._abandoned[len(entries) :]
+        for entry in entries:
             states = [status.get(x) for x in entry.xids]
             if "in progress" in states:
                 waiting.append(entry)
@@ -995,7 +994,7 @@ class SharedSpendLedger:
                     project_id=entry.project_id,
                     kind="release",
                 )
-        self._abandoned = waiting + self._abandoned[len(asked) :]
+        self._abandoned = waiting
 
     def _next_batch(self) -> tuple[SettlementBatch | None, str]:
         if self._replay:
@@ -1522,9 +1521,12 @@ class SharedSpendLedger:
             if remaining <= 0:
                 return False
             if self._retry is not None:
-                self._retry.cancel()
-                self._retry = None
+                # Cancelled only once it is replaced: a flush that ends here,
+                # out of time or cancelled, leaves it armed.
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                if self._retry is not None and loop.time() < deadline:
+                    self._retry.cancel()
+                    self._retry_now()
                 continue
             if self._start_write() is None:
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))

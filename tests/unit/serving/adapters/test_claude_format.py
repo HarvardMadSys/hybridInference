@@ -17,6 +17,8 @@ from typing import Any
 import pytest
 
 from serving.adapters import claude_format as fmt
+from serving.adapters.base import ModelConfig
+from serving.protocols.structured_output import requested_format, with_instruction
 
 
 def _tool_call(call_id: str, name: str, args: str = "{}") -> dict[str, Any]:
@@ -346,7 +348,7 @@ def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncate
 
     routing = {"provider": "vertex", "base_url": "https://v.example", "endpoint_id": "v:1"}
     tool_chunk, final_chunk, sentinel = state.final_chunks(
-        adapter, completion_id="chatcmpl-shared-id", routing=routing
+        adapter, completion_id="chatcmpl-shared-id", messages=[], tools=None, routing=routing
     )
     assert tool_chunk["id"] == "chatcmpl-shared-id"
     assert tool_chunk["tool_calls"][0]["function"]["arguments"] == '{"q": "hi'
@@ -363,3 +365,59 @@ def test_chat_stream_state_shares_completion_id_and_preserves_length_on_truncate
 
 
 # --- data URLs ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", " \n", [], [{"type": "text", "text": ""}]],
+    ids=["empty", "blank", "none", "part"],
+)
+def test_an_empty_tool_result_has_no_text_block(content):
+    """Anthropic rejects an empty text block, but takes a result without content."""
+    converted = fmt.convert_messages(
+        [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [_tool_call("c1", "t")]},
+            _tool("c1", content),
+        ]
+    )
+
+    _claude_rules_hold(converted)
+    assert converted[2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "c1", "is_error": False}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("messages", "params", "before"),
+    [
+        ([{"role": "user", "content": "hi"}], {}, ""),
+        ([{"role": "system", "content": "be brief"}], {}, "be brief\n\n"),
+        ([], {"system": [{"type": "text", "text": "be brief"}]}, None),
+    ],
+    ids=["no-system", "system-message", "system-blocks"],
+)
+def test_a_json_schema_is_described_in_the_system_prompt(messages, params, before):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    params = {
+        **params,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "c", "schema": schema}},
+    }
+    config = ModelConfig(id="c", name="c", provider="claude", base_url="https://mock")
+
+    system = fmt.chat_fields(config, messages, params, {})["system"]
+
+    if before is None:
+        assert system[0] == {"type": "text", "text": "be brief"}
+        system = system[1]["text"]
+    else:
+        assert system.startswith(before + "Respond with")
+    assert json.dumps(schema, separators=(",", ":")) in system
+
+
+def test_a_retry_that_describes_the_format_is_not_told_it_again():
+    params = {"response_format": {"type": "json_object"}}
+    messages = with_instruction([{"role": "user", "content": "hi"}], requested_format(params))
+    config = ModelConfig(id="c", name="c", provider="claude", base_url="https://mock")
+
+    assert "system" not in fmt.chat_fields(config, messages, params, {})
