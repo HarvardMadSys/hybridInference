@@ -429,6 +429,24 @@ async def test_an_image_no_route_can_take_is_refused_before_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_an_undeclared_native_route_with_an_open_circuit_is_worth_a_retry(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """It took images before the outage and will again: not a 400."""
+    native = _native_adapter("other", BACKUP_URL)
+    anthropic_compat_router.register_route(
+        DUAL_MODEL, [(_adapter("zai", PRIMARY_URL), 0.9), (native, 0.1)]
+    )
+    _open_circuit(anthropic_compat_router, native)
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert r.status_code == 503, r.text
+    assert urls == []
+
+
+@pytest.mark.asyncio
 async def test_a_batch_item_waits_for_a_muted_image_route(anthropic_compat_router):
     """A route of the batch range may come back, so the item is retried, not failed."""
     from fastapi import HTTPException
