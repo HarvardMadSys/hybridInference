@@ -414,7 +414,7 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
     queue and shutdown drain as chat and embeddings. The quota cost increment
     stays outside this assertion.
     """
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as settlement_mod
 
     store = _store()
     cl = CompletionsLogger(log_store=store)
@@ -426,8 +426,8 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
         created.append(task)
         return task
 
-    monkeypatch.setattr(amod.asyncio, "create_task", _capture_create_task)
-    amod._schedule_log_store_task(
+    monkeypatch.setattr(asyncio, "create_task", _capture_create_task)
+    settlement_mod._schedule_log_store_task(
         request_id="amsg-1",
         model_id="claude",
         provider="anthropic",

@@ -68,6 +68,7 @@ class SSEParser:
 
     __slots__ = (
         "_decoder",
+        "_decoder_dirty",
         "_discard_ended_with_nl",
         "_discarding",
         "_max_frame_chars",
@@ -98,6 +99,7 @@ class SSEParser:
         # replacement applies only to genuinely invalid bytes, and costs one
         # U+FFFD inside a field instead of every frame in the chunk.
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._decoder_dirty = False
         # The frame still waiting for its blank line, kept as the pieces it
         # arrived in and joined once, when it ends. Appending each read to one
         # string instead copied the whole frame per read, and searching all of
@@ -121,7 +123,15 @@ class SSEParser:
                 line. In ``discard`` mode the partial frame is dropped and
                 parsing resumes after the next blank line.
         """
-        decoded = self._decoder.decode(chunk, final=False)
+        if not self._decoder_dirty:
+            try:
+                decoded = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = self._decoder.decode(chunk, final=False)
+                self._decoder_dirty = bool(self._decoder.getstate()[0])
+        else:
+            decoded = self._decoder.decode(chunk, final=False)
+            self._decoder_dirty = bool(self._decoder.getstate()[0])
 
         # Providers use CRLF; normalise to LF so frame boundaries are stable.
         # A CRLF delimiter can straddle two chunks (chunk ends '\r', next starts
@@ -192,6 +202,8 @@ class SSEParser:
     @property
     def has_incomplete_utf8(self) -> bool:
         """Whether the incremental UTF-8 decoder still buffers an incomplete multibyte sequence."""
+        if self._decoder_dirty:
+            return True
         buffered, _ = self._decoder.getstate()
         return bool(buffered)
 
@@ -253,6 +265,7 @@ class SSEParser:
             self._discard_ended_with_nl = False
             self._pending_cr = ""
             self._decoder.reset()
+            self._decoder_dirty = False
             return []
         residue = self._take_pending() if self._pending else ""
         if self._pending_cr:
@@ -260,6 +273,7 @@ class SSEParser:
             residue += "\n"
         self._pending_cr = ""
         self._decoder.reset()
+        self._decoder_dirty = False
         if not residue or residue.isspace():
             return []
         message = self._parse_normalized_frame(residue)

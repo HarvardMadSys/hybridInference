@@ -24,11 +24,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AttemptDispatchState",
+    "check_dispatch_guard",
+    "clear_dispatch_guard",
     "get_attempt_state",
     "get_bundle_lease",
+    "get_dispatch_guard",
     "is_attempt_field_set",
     "push_attempt_state",
     "push_bundle_lease",
+    "push_dispatch_guard",
     "raw_attempt_state",
     "resolve_attempt_field",
     "validate_upstream_send",
@@ -61,6 +65,12 @@ _attempt_explicit_fields: ContextVar[frozenset[str]] = ContextVar(
 # Separate ContextVar for the active request's ``_BundleLease`` so per-step
 # stream wrapping never touches or resets request or attempt context.
 _bundle_lease: ContextVar[Any | None] = ContextVar("routing_bundle_lease", default=None)
+# Separate ContextVar for pre-dispatch attempt guards (e.g. shadow kill switches)
+# so outer stream wrappers never touch or reset router-owned AttemptDispatchState
+# across generator yields.
+_dispatch_guard: ContextVar[Callable[[], None] | None] = ContextVar(
+    "attempt_dispatch_guard", default=None
+)
 
 
 def raw_attempt_state() -> AttemptDispatchState | None:
@@ -111,6 +121,57 @@ def push_attempt_state(**updates: Any) -> Iterator[None]:
     finally:
         _attempt_explicit_fields.reset(explicit_token)
         _attempt_state.reset(state_token)
+
+
+def get_dispatch_guard() -> Callable[[], None] | None:
+    """Return the active pre-dispatch guard callback, if any."""
+    return _dispatch_guard.get()
+
+
+def check_dispatch_guard() -> None:
+    """Invoke the active pre-dispatch guard callback, if one is installed."""
+    guard = _dispatch_guard.get()
+    if callable(guard):
+        guard()
+
+
+@contextmanager
+def push_dispatch_guard(guard: Callable[[], None] | None) -> Iterator[None]:
+    """Push *guard* into its own ContextVar without touching router attempt state.
+
+    When an outer guard is already installed, the inner guard runs first and
+    then the outer guard.
+    """
+    if guard is None:
+        yield
+        return
+    outer = _dispatch_guard.get()
+    if outer is None or outer is guard:
+        effective: Callable[[], None] = guard
+    else:
+
+        def effective() -> None:
+            guard()
+            outer()
+
+    token = _dispatch_guard.set(effective)
+    try:
+        yield
+    finally:
+        _dispatch_guard.reset(token)
+
+
+@contextmanager
+def clear_dispatch_guard() -> Iterator[None]:
+    """Clear the active dispatch guard in its own ContextVar without touching attempt state."""
+    if _dispatch_guard.get() is None:
+        yield
+        return
+    token = _dispatch_guard.set(None)
+    try:
+        yield
+    finally:
+        _dispatch_guard.reset(token)
 
 
 def validate_upstream_send(adapter: Any, *, api_key: str | None = None) -> None:

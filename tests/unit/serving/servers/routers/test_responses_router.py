@@ -475,7 +475,7 @@ async def test_streaming_tool_call_events(responses_client):
         async for chunk in r.aiter_bytes():
             collected += chunk
     text = collected.decode()
-    assert '"type": "function_call"' in text
+    assert '"type":"function_call"' in text or '"type": "function_call"' in text
     assert "event: response.function_call_arguments.done" in text
     assert "event: response.completed" in text
     completed = next(

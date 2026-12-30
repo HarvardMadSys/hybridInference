@@ -174,10 +174,12 @@ def _limiter():
 @pytest.fixture
 def logged(monkeypatch) -> list[dict[str, Any]]:
     """Every log row the surface writes, in order."""
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
     rows: list[dict[str, Any]] = []
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs)
+    )
     return rows
 
 
