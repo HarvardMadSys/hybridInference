@@ -159,6 +159,37 @@ async def test_the_refresh_loop_runs_until_stopped() -> None:
     assert runtime.get_cached("signup_enabled") == (True, False)
 
 
+@pytest.mark.asyncio
+async def test_seconds_since_refresh_tracks_start_and_successful_refreshes_only(clock) -> None:
+    store = _store([_row("experiments_enabled", "True", "bool")])
+    runtime = RuntimeSettings(store)
+
+    # Before refresh or start_refresh: None (not falsely stale in unit tests).
+    assert runtime.seconds_since_refresh() is None
+
+    # start_refresh() initializes the baseline so the first 10s after boot are not stale.
+    runtime.start_refresh(interval_seconds=60.0)
+    try:
+        assert runtime.seconds_since_refresh() == 0.0
+        clock[0] += 10.0
+        assert runtime.seconds_since_refresh() == 10.0
+
+        # A failed refresh must not reset the freshness timestamp.
+        store.list_settings = AsyncMock(side_effect=RuntimeError("db down"))
+        clock[0] += 55.0
+        with pytest.raises(RuntimeError, match="db down"):
+            await runtime.refresh()
+        assert runtime.seconds_since_refresh() == 65.0
+
+        # A successful refresh resets the age back to 0.
+        store.list_settings = AsyncMock(return_value=[_row("experiments_enabled", "False", "bool")])
+        await runtime.refresh()
+        assert runtime.seconds_since_refresh() == 0.0
+        assert runtime.get_cached("experiments_enabled") == (True, False)
+    finally:
+        await runtime.stop_refresh()
+
+
 # --- environment import ------------------------------------------------------
 
 
