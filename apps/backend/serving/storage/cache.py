@@ -359,12 +359,16 @@ class CachedOperationalStore(OperationalStore):
 
     # -- user writes (invalidate user cache) ---------------------------------
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, and its auth entries if a field they carry changed."""
-        await self._store.update_user_fields(user_id, **fields)
+        updated = await self._store.update_user_fields(user_id, from_status=from_status, **fields)
+        # Also when nothing was written: the status the caller read may be a cached one.
         await self._cache.delete(self._user_key(user_id))
         if fields.keys() & {"role", "status", "max_concurrent_requests"}:
             await self.invalidate_user_auth_caches(user_id)
+        return updated
 
     async def promote_listed_account(
         self,
@@ -388,12 +392,15 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return promoted
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, its sessions and its keys' auth entries."""
-        await self._store.suspend_user(user_id, **fields)
+        suspended = await self._store.suspend_user(user_id, from_status=from_status, **fields)
         await self._cache.delete(self._user_key(user_id))
         await self._forget_sessions(user_id)
         await self.invalidate_user_auth_caches(user_id)
+        return suspended
 
     async def update_user_last_login(self, user_id: str) -> None:
         """Delegate then invalidate user cache."""
