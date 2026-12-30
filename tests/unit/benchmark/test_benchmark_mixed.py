@@ -32,7 +32,6 @@ from benchmark.common.config import (
     preset_run_spec,
     validate_run_spec,
 )
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.reconcile import UsageContract, reconcile_mixed_trial
 from benchmark.common.report import (
     attach_mixed_baselines,
@@ -51,6 +50,7 @@ from benchmark.mixed.run import (
     rebase_mixed_timelines,
     verify_account_contention_owners,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -502,7 +502,7 @@ def test_go_mixed_independent_response_plans_controls_burst_recovery_and_negativ
     tmp_path: Path,
 ) -> None:
     """Exercise Go mixed on real loopback Mock: independent TTFTs, single controls, burst, recovery, silence, and reset interference."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=50.0, interval_ms=15.0, frames=8) as mock_url:
         # 1. Mixed run with distinct long TTFT (120ms) vs short TTFT (5ms) on ONE Mock.
         long_rec_f = tmp_path / "m1-long.json"
@@ -1320,7 +1320,7 @@ def test_mixed_trial_negatives_missed_dispatch_silence_omission_and_catchup_drop
             self.wfile.write(json.dumps(payload).encode("utf-8"))
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _LateMockHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         mock_url = f"http://127.0.0.1:{srv.server_address[1]}"
         initial = [
@@ -2501,7 +2501,7 @@ def test_review_findings_3_and_8_go_engine_tail_bucket_and_short_drain_timeout(
     tmp_path: Path,
 ) -> None:
     """Real Go mixed counterexamples for finding #3 (1s/1s/1s tail bucket) and #8 (short drainCtx)."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=10.0, interval_ms=15.0, frames=6) as mock_url:
         # Finding #3: low:1s, overload:1s, recovery:1s emits 3 midpoint-attributed stage buckets incl. tail!
         out_rec = subprocess.check_output(
@@ -2805,7 +2805,7 @@ def test_review_v2_findings_2_5_6_drain_timeout_nan_budgets_and_completions_comp
             self.wfile.write(json.dumps({"active_streams": 0, "in_flight": 0}).encode("utf-8"))
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _IdleMockHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         mock_url = f"http://127.0.0.1:{srv.server_address[1]}"
         _, _, _, _, timed_out, drain_errs = _wait_cluster_drain(

@@ -38,7 +38,7 @@ from benchmark.common.config import (
     validate_run_spec,
 )
 from benchmark.common.gateway_runner import _BenchTelemetry, resolve_stream_codec_runtime
-from benchmark.common.harness import BENCH_MODEL_ID, compile_go_engine
+from benchmark.common.harness import BENCH_MODEL_ID
 from benchmark.common.reconcile import UsageContract, reconcile_mixed_trial, reconcile_trial
 from benchmark.common.report import (
     _aggregate_run_verdict,
@@ -66,6 +66,7 @@ from benchmark.routing.specs import (
     build_routewise_case,
     build_routing_smoke_cases,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -94,7 +95,7 @@ def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = N
 def _compiled_engine(tmp_path: Path) -> Iterator[Path]:
     if shutil.which("go") is None:
         pytest.skip("go toolchain unavailable")
-    yield compile_go_engine(tmp_path)
+    yield go_engine()
 
 
 def _fake_engine_info() -> EngineInfo:
@@ -2121,7 +2122,7 @@ def test_go_engine_catches_spliced_stream_across_endpoints(tmp_path: Path) -> No
             self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _SplicingHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         with _compiled_engine(tmp_path) as engine_bin:
             long_rec = tmp_path / "splice-long.json"
@@ -3820,7 +3821,7 @@ def test_go_mock_probe_prompt_pin_and_short_stream_nimbus_scoping(tmp_path: Path
     if shutil.which("go") is None:
         pytest.skip("go toolchain not in PATH")
 
-    engine_bin = compile_go_engine(tmp_path)
+    engine_bin = go_engine()
     case = RoutingCaseSpec(
         case_id="short_stream_scoping_test",
         strategy="fixed",
@@ -4051,8 +4052,8 @@ def test_tool_bypass_decorrelates_stream_mode_across_even_workers() -> None:
         return ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
 
     s0, s1 = _make_server(0), _make_server(1)
-    t0 = threading.Thread(target=s0.serve_forever, daemon=True)
-    t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+    t0 = threading.Thread(target=s0.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t1 = threading.Thread(target=s1.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t0.start()
     t1.start()
     try:

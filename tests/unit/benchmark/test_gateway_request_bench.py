@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from benchmark.throughput import run as bench
+from tests.fixtures.go_engine import go_engine
 
 
 def test_schedule_and_cohort_are_distinct():
@@ -104,7 +105,7 @@ def test_database_deltas_never_export_query_text():
 def test_open_loop_and_short_stream(tmp_path):
     """A full in-flight bound drops arrivals instead of becoming a closed loop."""
     base = bench.base
-    binary = base.compile_go_engine(tmp_path)
+    binary = go_engine()
     args = Namespace(ttft_ms=100, frames=4, frame_interval_ms=0)
     mock, url = base._start_mock(binary, tmp_path, args)
     try:

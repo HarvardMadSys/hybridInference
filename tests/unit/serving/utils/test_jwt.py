@@ -66,16 +66,12 @@ class TestJWTVerification:
 
     def test_verify_expired_token(self):
         """Test verification of expired token raises jwt.ExpiredSignatureError."""
-        import time
 
         token = create_access_token(
             user_id="user_123",
             email="test@example.com",
-            expires_delta=timedelta(seconds=1),
+            expires_delta=timedelta(seconds=-1),
         )
-
-        # Wait for token to expire
-        time.sleep(2)
 
         # CRITICAL: PyJWT raises jwt.ExpiredSignatureError, not JWTError
         with pytest.raises(jwt.ExpiredSignatureError):

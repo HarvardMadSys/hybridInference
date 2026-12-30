@@ -21,7 +21,6 @@ from benchmark.cli import _protocol_run_passed, main as bench_cli_main, parse_ar
 from benchmark.common import probe as bench_probe
 from benchmark.common.cluster import EngineInfo
 from benchmark.common.config import RunSpec, preset_run_spec
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.probe import _SamplePhaseObserver
 from benchmark.common.protocol_suite import (
     _transport_ok,
@@ -67,6 +66,7 @@ from serving.servers.routers.anthropic_messages import _estimate_request_input_t
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.storage.pools import DatabaseBusyError
 from serving.utils import context, tokens
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1968,7 +1968,7 @@ def go_engine_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Compile benchmark/common/engine.go once for loopback protocol tests."""
     if shutil.which("go") is None:
         pytest.skip("go toolchain not available")
-    return compile_go_engine(tmp_path_factory.mktemp("go_proto_bin"))
+    return go_engine()
 
 
 @contextlib.contextmanager
@@ -2096,7 +2096,7 @@ def _running_mock_and_messages_proxy(
                 return
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _TranslatingHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         yield mock_url, f"http://127.0.0.1:{srv.server_address[1]}"
     finally:
@@ -2518,7 +2518,7 @@ def test_go_engine_strict_stream_validation_and_disconnect_errors_loopback(
             self.wfile.write(out)
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _FaultHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         # 1. Chat JSON bad finish_reason -> Result != ok

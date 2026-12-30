@@ -93,7 +93,7 @@ async def upstream(monkeypatch):
     server = Upstream()
     app = web.Application()
     app.router.add_route("POST", "/{tail:.*}", server.handle)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
