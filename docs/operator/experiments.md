@@ -527,7 +527,8 @@ deleted.
 
 Images, audio, video and files sent inline as base64 are not kept with the
 prompt: a marker such as `data:image/png;base64,[omitted: 183204 chars]` stands
-for each. The request log keeps them, under the sample's `primary_request_id`.
+for each. If the request was logged, the request log has them, up to its own size
+limit and retention, under the sample's `primary_request_id`.
 
 ### The summary
 

@@ -39,6 +39,7 @@ import contextlib
 import contextvars
 import dataclasses
 import json
+import re
 import secrets
 import time
 from collections import Counter
@@ -1208,41 +1209,54 @@ def _status_of(log_data: Mapping[str, Any]) -> int | None:
 
 #: Inline media shorter than this is kept: a marker would save next to nothing.
 _MIN_OMITTED_MEDIA_CHARS = 1024
-#: How far a data URL's media type may reach before its comma.
-_MAX_DATA_URL_PREFIX_CHARS = 256
+#: The start of a base64 data URL, up to its data.
+_BASE64_DATA_URL = re.compile(r"data:[^,\s]{0,256};base64,", re.IGNORECASE)
 #: How deep a content part is followed for its media (a tool result's image is four deep).
 _MAX_PART_DEPTH = 8
 
 
-def _media_marker(data: str) -> str:
-    """What stands for *data*, a ``data:`` URL or bare base64: its media type and length."""
-    prefix = ""
-    if data.startswith("data:"):
-        prefix = data[: data.find(",", 0, _MAX_DATA_URL_PREFIX_CHARS) + 1] or "data:"
-    return f"{prefix}[omitted: {len(data)} chars]"
+def _holds_no_media(part_type: Any) -> bool:
+    """Whether a part of this type is text, or a model's own: kept whole."""
+    return isinstance(part_type, str) and (
+        part_type in ("text", "thinking", "redacted_thinking") or part_type.endswith("tool_use")
+    )
+
+
+def _media_marker(node: dict[str, Any] | list[Any], key: Any, value: str) -> str | None:
+    """What stands for *value*, held by *node* under *key*, or None when it is not inline media.
+
+    Media is a base64 data URL, or bare base64 where a part is defined to hold
+    it: a file's ``file_data``, a base64 source and an audio part's ``data``.
+    """
+    if len(value) < _MIN_OMITTED_MEDIA_CHARS or key in ("text", "content"):
+        return None
+    omitted = f"[omitted: {len(value)} chars]"
+    if url := _BASE64_DATA_URL.match(value):
+        return url.group() + omitted
+    if key == "file_data" or (
+        key == "data"
+        and isinstance(node, dict)
+        and (node.get("type") == "base64" or "format" in node)
+    ):
+        return omitted
+    return None
 
 
 def _without_inline_media(node: Any, depth: int = 0) -> Any:
     """*node*, a message's content or a part of it, with a marker for the data of inline media.
 
-    Text stays as it was sent, a plain-text document's included, and so do links
-    to media. *node* is not modified; only what changes is copied.
+    Text stays as it was sent, a plain-text document's and a tool's included,
+    and so do links to media. *node* is not modified; only what changes is copied.
     """
     if depth >= _MAX_PART_DEPTH or not isinstance(node, dict | list):
         return node
+    if isinstance(node, dict) and _holds_no_media(node.get("type")):
+        return node
     out = node
-    holds_text = isinstance(node, dict) and node.get("type") == "text"
     for key, value in node.items() if isinstance(node, dict) else enumerate(node):
         if isinstance(value, str):
-            if (
-                holds_text
-                or isinstance(node, list)
-                or key == "text"
-                or len(value) < _MIN_OMITTED_MEDIA_CHARS
-                or not (key in ("data", "file_data") or value.startswith("data:"))
-            ):
-                continue
-            new: Any = _media_marker(value)
+            # A bare string in the content itself is text.
+            new: Any = (_media_marker(node, key, value) if depth else None) or value
         else:
             new = _without_inline_media(value, depth + 1)
         if new is not value:
@@ -1257,7 +1271,7 @@ def _prompt_text(messages: list[dict[str, Any]]) -> str | None:
 
     A client sends its images again on every turn, and base64 does not compress
     in the database: kept here, they would outweigh every sample's text. The
-    request log has them, under the sample's ``primary_request_id``.
+    request log has them, if it has the request (``primary_request_id``).
 
     Messages past :data:`LOGGED_CONTENT_MAX_CHARS` are left out: the store
     bounds the text there anyway.
