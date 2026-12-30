@@ -17,7 +17,6 @@ import anyio
 from serving.config.app_config import config_value
 from serving.servers.streaming_state import (
     REQUEST_TIMEOUT_SCOPE_STATE_KEY,
-    STREAMING_RESPONSE_MARKER_HEADER,
     STREAMING_RESPONSE_SCOPE_STATE_KEY,
 )
 
@@ -154,18 +153,12 @@ class TimeoutMiddleware:
                         raw_headers = list(raw_headers)
                     state = scope.get("state") or {}
                     is_streaming = bool(state.get(STREAMING_RESPONSE_SCOPE_STATE_KEY))
-                    strip_marker = False
-                    for name, value in raw_headers:
-                        lower_name = name.lower()
-                        if lower_name == STREAMING_RESPONSE_MARKER_HEADER:
-                            is_streaming = True
-                            strip_marker = True
-                        elif (
-                            not is_streaming
-                            and lower_name == b"content-type"
+                    if not is_streaming:
+                        is_streaming = any(
+                            name.lower() == b"content-type"
                             and value.lower().startswith(b"text/event-stream")
-                        ):
-                            is_streaming = True
+                            for name, value in raw_headers
+                        )
                     if is_streaming:
                         # Streams are legitimately long-lived, but not immortal:
                         # give them a separate cap so stuck bodies can't occupy
@@ -177,14 +170,7 @@ class TimeoutMiddleware:
                             if stream_timeout_s is None
                             else anyio.current_time() + stream_timeout_s
                         )
-                    if strip_marker:
-                        headers = [
-                            (name, value)
-                            for name, value in raw_headers
-                            if name.lower() != STREAMING_RESPONSE_MARKER_HEADER
-                        ]
-                        message = {**message, "headers": headers}
-                    elif headers_materialized:
+                    if headers_materialized:
                         message = {**message, "headers": raw_headers}
                 return send(message)
 
