@@ -1,12 +1,13 @@
 """Base adapter interface and shared utilities for LLM providers."""
 
 import functools
+import json
 import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Iterable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, ParamSpec, TypeVar, cast
 from urllib.parse import urlsplit
@@ -15,6 +16,7 @@ from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
 from serving.stream import StreamChunk, make_stream_chunk, new_completion_id
 from serving.utils.logging import get_logger
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 logger = get_logger(__name__)
 
@@ -57,6 +59,22 @@ def converts_client_body(convert: Callable[_P, _R]) -> Callable[_P, _R]:
             ) from exc
 
     return converted
+
+
+def estimate_request_prompt_tokens(messages: list[dict[str, Any]], tools: Any = None) -> int:
+    """Estimate the prompt a request is charged for when the upstream reports none.
+
+    All of its text, as for a cut-off request: the messages, the tool calls,
+    results and reasoning in them, and *tools*, the definitions sent along.
+    Bounded, so it may run on the event loop.
+    """
+    tool_texts: tuple[str, ...] = ()
+    if isinstance(tools, list) and tools:
+        with suppress(TypeError, ValueError, RecursionError):
+            tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    return estimate_prompt_tokens_bounded(
+        messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
+    )
 
 
 ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
