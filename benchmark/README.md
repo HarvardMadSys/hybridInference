@@ -88,6 +88,13 @@ Each run directory contains:
 - `summary.md` — human-readable summary table, reconciliation audit totals,
   disconnect-check status, and failure reasons linked to each trial.
 
+`python -m benchmark` exits with `1` when a run writes no bundle, or its verdict
+has `valid` other than `true` or `accounted=false`. `accounted=null` also fails
+the run unless `--request-probe` is `light` or `no-log`, which collect too
+little evidence to reconcile. For streaming, throughput and mixed runs,
+`delivery_pass` and `target_pass` do not change the exit code. `--protocol-checks`
+and routing runs have stricter gates, described below.
+
 ### Request tracing, Mock attempts, pricing, and reconciliation
 
 Both streaming (`load`) and throughput (`requests` — short JSON and short
@@ -142,6 +149,9 @@ uv run python -m benchmark.common.contention --workers 2 --accounting shared --o
   count, independent of order. Only that run's reproduction command includes it.
   With the light probe, dispatch counts remain available, but per-worker
   execution counts are unknown.
+- For a mixed run, `scaling.fixed_workload_throughput_ratios` gives a ratio for
+  each active side (`short_complete_rps`, `long_delivered_frames_per_sec`);
+  `throughput_metric` names the one in `fixed_workload_throughput_ratio_by_key`.
 - Scaling comparisons require bounded queue evidence during the measurement
   window. A missing or failing `steady_queue_pass` or a failed disconnect check
   limits the comparison to fixed workloads.
