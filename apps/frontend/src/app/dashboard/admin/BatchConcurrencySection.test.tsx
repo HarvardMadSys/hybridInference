@@ -16,6 +16,7 @@ vi.mock('@/lib/api/admin', async () => {
 });
 
 import { listBatchModelLimits, updateBatchModelLimit } from '@/lib/api/admin';
+import { typeInto } from '@/test-utils/typeInto';
 
 function row(
   overrides: Partial<AdminBatchModelLimit> & { model_id: string },
@@ -73,10 +74,10 @@ describe('BatchConcurrencySection', () => {
     expect(screen.getByText('Loading...')).toBeInTheDocument();
     expect(await screen.findByText('glm-4.7')).toBeInTheDocument();
     // An empty input is the default, named by its placeholder.
-    expect(capOf('glm-4.7')).toHaveValue(null);
+    expect(capOf('glm-4.7')).toHaveValue('');
     expect(capOf('glm-4.7')).toHaveAttribute('placeholder', 'Default (4)');
-    expect(capOf('qwen3.6-35b')).toHaveValue(8);
-    expect(capOf('deepseek-v4')).toHaveValue(0);
+    expect(capOf('qwen3.6-35b')).toHaveValue('8');
+    expect(capOf('deepseek-v4')).toHaveValue('0');
     const glm = screen.getByText('glm-4.7').closest('tr') as HTMLElement;
     expect(within(glm).getByText('3')).toBeInTheDocument();
     expect(within(glm).getByText('120')).toBeInTheDocument();
@@ -106,7 +107,7 @@ describe('BatchConcurrencySection', () => {
     expect(updateBatchModelLimit).toHaveBeenCalledTimes(1);
     // Nothing left to save, and the row shows what the backend returned.
     await waitFor(() => expect(saveButton()).toBeNull());
-    expect(capOf('glm-4.7')).toHaveValue(6);
+    expect(capOf('glm-4.7')).toHaveValue('6');
     const glm = screen.getByText('glm-4.7').closest('tr') as HTMLElement;
     expect(within(glm).getByText('2')).toBeInTheDocument();
   });
@@ -125,7 +126,19 @@ describe('BatchConcurrencySection', () => {
 
     await waitFor(() => expect(updateBatchModelLimit).toHaveBeenCalledWith('glm-4.7', null));
     await waitFor(() => expect(saveButton()).toBeNull());
-    expect(capOf('glm-4.7')).toHaveValue(null);
+    expect(capOf('glm-4.7')).toHaveValue('');
+  });
+
+  it('refuses a cap that is not a number instead of clearing it', async () => {
+    vi.mocked(listBatchModelLimits).mockResolvedValue(
+      listing(row({ model_id: 'glm-4.7', max_concurrency: 2, effective_concurrency: 2 })),
+    );
+    render(<BatchConcurrencySection onToast={onToast} />);
+
+    await loaded();
+    typeInto(capOf('glm-4.7'), '2o');
+    expect(capOf('glm-4.7')).toHaveAttribute('aria-invalid', 'true');
+    expect(updateBatchModelLimit).not.toHaveBeenCalled();
   });
 
   it('pauses a model with a cap of 0', async () => {
@@ -141,7 +154,7 @@ describe('BatchConcurrencySection', () => {
     clickSave();
 
     await waitFor(() => expect(saveButton()).toBeNull());
-    expect(capOf('glm-4.7')).toHaveValue(0);
+    expect(capOf('glm-4.7')).toHaveValue('0');
     expect(updateBatchModelLimit).toHaveBeenCalledWith('glm-4.7', 0);
   });
 
@@ -247,7 +260,7 @@ describe('BatchConcurrencySection', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'glm-4.7 could not be saved: write failed',
     );
-    expect(capOf('glm-4.7')).toHaveValue(2);
+    expect(capOf('glm-4.7')).toHaveValue('2');
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     clickSave();
     await waitFor(() => expect(saveButton()).toBeNull());
@@ -303,7 +316,7 @@ describe('BatchConcurrencySection', () => {
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Batch Concurrency' }));
 
-    expect(capOf('glm-4.7')).toHaveValue(2);
+    expect(capOf('glm-4.7')).toHaveValue('2');
     expect(saveButton()).toBeNull();
     expect(updateBatchModelLimit).not.toHaveBeenCalled();
   });

@@ -1181,6 +1181,60 @@ describe('PlaygroundPage', () => {
     });
   });
 
+  it('runs a tool call with the server as the session has it now', async () => {
+    stubWindowWidth(true);
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) => {
+      if (path === '/internal/playground/models') return MODELS;
+      if (path === '/internal/playground/mcp/tools') {
+        const tools = [{ name: 'search', description: 'Docs', inputSchema: { type: 'object' } }];
+        return { ok: true, json: async () => ({ tools }) };
+      }
+      if (path === '/internal/playground/mcp/call') return errorResponse('Unauthorized', 401);
+      return sseResponse([
+        frame({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, id: 'c1', function: { name: 'search', arguments: '{}' } }],
+              },
+            },
+          ],
+        }),
+      ]);
+    });
+    const connect = async (token: string) => {
+      fireEvent.click(screen.getByRole('button', { name: '+ Add MCP server' }));
+      fireEvent.change(screen.getByLabelText('MCP server URL'), {
+        target: { value: 'https://mcp.example/mcp' },
+      });
+      chooseOption('Authentication', 'Access token / API key');
+      fireEvent.change(screen.getByLabelText('access token'), { target: { value: token } });
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    };
+    const sentTokens = () =>
+      fetchWithAuth.mock.calls
+        .filter(([, path]) => path === '/internal/playground/mcp/call')
+        .map(([, , init]) => JSON.parse(init.body).headers.Authorization);
+
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    await connect('expired');
+    fireEvent.click(screen.getByRole('checkbox', { name: /search/ }));
+    await sendPrompt('look it up');
+    fireEvent.click(await screen.findByRole('button', { name: 'Run' }));
+    await screen.findByText('Unauthorized');
+
+    await connect('fresh');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(sentTokens()).toEqual(['Bearer expired', 'Bearer fresh']));
+    await screen.findByText('Unauthorized');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Remove .*mcp\.example/ }));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
   it('connects an MCP server from the dialog with a Bearer token and a description', async () => {
     stubWindowWidth(true);
     fetchWithAuth.mockImplementation(async (_base: string, path: string) => {

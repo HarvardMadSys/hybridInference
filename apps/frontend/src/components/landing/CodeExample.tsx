@@ -3,6 +3,7 @@
 import { useState } from 'react';
 
 import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { buildCurlExample } from './curlExample';
 import { useT } from '@/components/providers/useT';
 import { LANDING_SECTION, LANDING_SECTION_BODY } from './landingStyles';
@@ -20,13 +21,9 @@ export function CodeExample(): JSX.Element | null {
   const curlExample = buildCurlExample(branding);
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(curlExample);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard API unavailable; do nothing.
-    }
+    if (!(await copyToClipboard(curlExample))) return; // The command is still selectable.
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   }
 
   return (

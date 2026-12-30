@@ -1,6 +1,7 @@
 import { memo, useState, type ReactNode } from 'react';
 import type { Components } from 'react-markdown';
 import type { Element } from 'hast';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { BoundedMarkdown } from './BoundedMarkdown';
 
 /** The text and declared language of a fenced code block's `<code>` child. */
@@ -20,13 +21,9 @@ function CodeBlock({ node, children }: { node?: Element; children: ReactNode }) 
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // A plain-http console has no clipboard; selecting the block still works.
-    }
+    if (!(await copyToClipboard(text))) return; // Selecting the block still works.
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (
