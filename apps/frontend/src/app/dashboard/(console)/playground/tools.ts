@@ -20,7 +20,6 @@ export interface McpServer {
 export interface SelectedTool {
   serverId: string;
   serverUrl: string;
-  serverHeaders: Record<string, string>;
   tool: McpTool;
   /** Unique and wire-safe within this selection; the model sees only this. */
   wire: string;
@@ -53,7 +52,6 @@ export function selectedTools(servers: McpServer[], selection: ServerSelection[]
     tools.push({
       serverId: server.id,
       serverUrl: server.url,
-      serverHeaders: server.headers,
       tool,
       wire,
     });
@@ -65,7 +63,7 @@ export function findTool(tools: SelectedTool[], name: string): SelectedTool | un
   return tools.find((tool) => tool.wire === name);
 }
 
-/** Attach the server and id the model's tool call refers to, once it names one. */
+/** Attach the tool and server the model's tool call refers to, once it names one. */
 export function resolveToolCall(call: ToolCall, tools: SelectedTool[]): ToolCall {
   if (call.serverUrl) return call;
   const tool = findTool(tools, call.name);
@@ -74,8 +72,12 @@ export function resolveToolCall(call: ToolCall, tools: SelectedTool[]): ToolCall
     ...call,
     mcpName: tool.tool.name,
     serverUrl: tool.serverUrl,
-    serverHeaders: tool.serverHeaders,
   };
+}
+
+/** The session's server for a call; undefined once it was removed. */
+export function serverFor(call: ToolCall, servers: McpServer[]): McpServer | undefined {
+  return servers.find((server) => server.url === call.serverUrl);
 }
 
 export function chatTools(tools: SelectedTool[]): Record<string, unknown>[] {

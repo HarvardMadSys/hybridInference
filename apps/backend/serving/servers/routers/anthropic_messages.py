@@ -1,15 +1,14 @@
 """Anthropic Messages API northbound HTTP router.
 
-Serves ``/v1/messages``, ``/anthropic/v1/messages``, ``/v1/messages/count_tokens``,
-``/anthropic/v1/messages/count_tokens``, ``/anthropic/user/balance``, and the
-path-aware HTTP / validation exception handlers. Request preparation, routing,
-streaming, and post-dispatch billing/settlement live in
-:mod:`serving.surfaces.messages` and :mod:`serving.protocols.anthropic`.
+Serves ``/v1/messages``, ``/anthropic/v1/messages``, ``count_tokens``,
+``/anthropic/user/balance``, and the path-aware exception handlers; execution and
+protocol translation live in ``serving.surfaces.messages`` and ``serving.protocols.anthropic``.
 """
 
 from __future__ import annotations
 
 import asyncio  # noqa: F401
+import json
 import sys
 import time  # noqa: F401
 from typing import TYPE_CHECKING, Any
@@ -32,6 +31,7 @@ from serving.batch.attempts import (
     note_request_id,  # noqa: F401
     observe_billing,  # noqa: F401
 )
+from serving.config.batch_routes import batch_endpoint_scope  # noqa: F401
 from serving.exceptions import (
     conceal_served_model,
     generic_message_for_status,
@@ -95,26 +95,21 @@ from serving.surfaces.messages import (
 from serving.surfaces.messages.dispatch import _RoutedMessagesDispatcher  # noqa: F401
 from serving.surfaces.messages.execution import (
     _KEEPALIVE_INTERVAL,  # noqa: F401
-    _STREAM_SENTINEL,  # noqa: F401
     MALFORMED_BODY,
     MessagesConstraints,
-    MessagesDispatch,  # noqa: F401
     MessagesError,
     MessagesOutcome,
     MessagesResponse,  # noqa: F401
     MessagesServices,
     MessagesStream,
-    _execute_messages_bound,  # noqa: F401
-    _execute_messages_entry,  # noqa: F401
-    _load_stream_limits,  # noqa: F401
     _log_rejection,  # noqa: F401
-    _messages_error,  # noqa: F401
-    _rejection_source,  # noqa: F401
     execute_messages,
 )
 from serving.surfaces.messages.preparation import (
     _is_tool_safety_check,  # noqa: F401
+    _load_small_call_reroute,  # noqa: F401
     _maybe_reroute_small_reasoning_call,  # noqa: F401
+    _modality_problem,  # noqa: F401
     _pick_adapter_for_role,  # noqa: F401
     _pick_dispatch_adapter,  # noqa: F401
     _reroute_enabled,  # noqa: F401
@@ -124,7 +119,6 @@ from serving.surfaces.messages.preparation import (
 )
 from serving.surfaces.messages.routewise_gate import (
     apply_reasoning_effort as _apply_reasoning_effort,  # noqa: F401
-    copied_containers as _copied_containers,  # noqa: F401
     copy_messages_body as _copy_of,  # noqa: F401
     openai_response_format_from_output_config as _openai_response_format_from_output_config,  # noqa: F401
 )
@@ -151,8 +145,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 router = APIRouter()
 
-# Dynamic app_config-backed globals (kept synced by _messages_execution._load_stream_limits
-# and _messages_preparation._load_small_call_reroute without ast.ImportFrom binding).
+# Dynamic app_config-backed globals (synced by _messages_execution and _messages_preparation).
 _MAX_STREAM_IDLE = _messages_execution._MAX_STREAM_IDLE
 _MAX_FIRST_FRAME_IDLE = _messages_execution._MAX_FIRST_FRAME_IDLE
 _SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
@@ -216,16 +209,10 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
     drop_tracebacks([exc])
 
     if is_anthropic:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={
-                "type": "error",
-                "error": {
-                    "type": _ERROR_TYPE_BY_STATUS.get(exc.status_code, "api_error"),
-                    "message": safe_detail_text(exc.detail, exc.status_code),
-                },
-            },
-            headers=dict(exc.headers or {}),
+        return _anthropic_error(
+            exc.status_code,
+            safe_detail_text(exc.detail, exc.status_code),
+            headers=dict(exc.headers or {}) or None,
         )
     from serving.servers.middleware.error import _build_error_response
 
@@ -345,6 +332,16 @@ async def anthropic_aware_validation_exception_handler(
     )
 
 
+class _MessagesJSONResponse(JSONResponse):
+    r"""JSON response preserving lone ``\ud83d``-style surrogate escapes."""
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return json.dumps(content, allow_nan=False, separators=(",", ":")).encode("ascii")
+
+
 def render_messages_http(
     outcome: MessagesOutcome, *, first_frame: bytes | None = None
 ) -> JSONResponse | StreamingResponse:
@@ -366,10 +363,10 @@ def render_messages_http(
             headers=outcome.headers,
         )
     if isinstance(outcome, MessagesError):
-        return JSONResponse(
+        return _MessagesJSONResponse(
             status_code=outcome.status, content=outcome.body(), headers=outcome.headers
         )
-    return JSONResponse(content=outcome.body)
+    return _MessagesJSONResponse(content=outcome.body)
 
 
 async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:

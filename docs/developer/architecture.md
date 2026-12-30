@@ -407,6 +407,7 @@ trying factories from [backend extensions](backend-extensions.md) first.
 | --- | --- | --- |
 | `openai_compat.py` | `OpenAICompatAdapter` | Every OpenAI-compatible service, including local vLLM, SGLang and Ollama, which have no adapter of their own |
 | `openrouter.py` | `OpenRouterAdapter` | OpenRouter; see [OpenRouter routes](../operator/adding-models.md#openrouter-routes) |
+| `opencode_go.py` | `OpenCodeGoAdapter` | OpenCode Go; see [OpenCode Go routes](../operator/adding-models.md#opencode-go-routes) |
 | `anthropic.py` | `AnthropicAdapter` | The Anthropic Messages API directly |
 | `claude.py` | `ClaudeAdapter` | Claude served through Google Vertex |
 | `gemini.py` | `GeminiAdapter` | The Gemini API |

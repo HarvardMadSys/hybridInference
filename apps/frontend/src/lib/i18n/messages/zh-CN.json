@@ -2183,6 +2183,10 @@
     "source": "{size} · {lines} lines · uploaded {created} · kept until {expires}",
     "text": "{size} · {lines} 行 · 上传于 {created} · 保留到 {expires}"
   },
+  "batches.files.newest_only": {
+    "source": "Only your newest {count} files are listed. Delete some of them to see older ones.",
+    "text": "仅列出最新的 {count} 个文件。删除其中一些后即可看到更早的文件。"
+  },
   "batches.files.title": {
     "source": "Uploaded files",
     "text": "已上传文件"

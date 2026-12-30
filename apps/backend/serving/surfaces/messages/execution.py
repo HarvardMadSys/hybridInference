@@ -59,6 +59,7 @@ from serving.exceptions import (
     model_queued_cause,
     operator_safe_error,
     scrub_error_for_user,
+    upstreams_only_refused,
 )
 from serving.grant_auth import ledger_attribution
 from serving.observability import detached_tasks
@@ -174,6 +175,7 @@ def _messages_error(
     headers: dict[str, str] | None = None,
     queued: UpstreamModelQueued | None = None,
     upstream_status: int | None = None,
+    only_refused: bool = False,
 ) -> MessagesError:
     """Build a :class:`MessagesError` value with auto-mode served models concealed."""
     return MessagesError(
@@ -183,6 +185,7 @@ def _messages_error(
         headers=headers,
         queued=queued,
         upstream_status=upstream_status,
+        upstreams_only_refused=only_refused,
     )
 
 
@@ -299,6 +302,8 @@ class MessagesError:
     queued: UpstreamModelQueued | None = field(default=None, repr=False, compare=False)
     #: The provider's own HTTP status behind this error, when a provider answered.
     upstream_status: int | None = field(default=None, repr=False, compare=False)
+    #: Every provider asked refused the request, so none can have charged for it.
+    upstreams_only_refused: bool = field(default=False, repr=False, compare=False)
 
     def body(self) -> dict[str, Any]:
         """The Anthropic error envelope."""
@@ -905,6 +910,7 @@ async def _execute_unary_messages(
             error_type=err_type,
             queued=model_queued_cause(exc),
             upstream_status=exc.status,
+            only_refused=upstreams_only_refused(exc),
         )
     except KeyPoolExhausted as exc:
         no_key = isinstance(exc, KeyPoolEmpty)

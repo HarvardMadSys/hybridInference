@@ -1058,6 +1058,18 @@ msgid "`GeminiAdapter`"
 msgstr "`GeminiAdapter`"
 
 #: ../developer/architecture.md
+msgid "`opencode_go.py`"
+msgstr "`opencode_go.py`"
+
+#: ../developer/architecture.md
+msgid "`OpenCodeGoAdapter`"
+msgstr "`OpenCodeGoAdapter`"
+
+#: ../developer/architecture.md
+msgid "OpenCode Go; see [OpenCode Go routes](../operator/adding-models.md#opencode-go-routes)"
+msgstr "OpenCode Go；见 [OpenCode Go 路由](../operator/adding-models.md#opencode-go-routes)"
+
+#: ../developer/architecture.md
 msgid "The Gemini API"
 msgstr "Gemini API"
 

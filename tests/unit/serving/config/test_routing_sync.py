@@ -17,14 +17,16 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, OffloadPolicy
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import app_config, live, revisions
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.offload_routes import encode_offload_policy, offload_route_setting_key
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.config.weight_overrides import WeightOverrideResolver
 from serving.routing_runtime import (
     provider_specs as runtime_provider_specs,
     specs as runtime_specs,
@@ -646,6 +648,121 @@ async def test_boot_and_edits_keep_unchanged_routers_and_routes(world):
     assert _live_router(world, "rt-model") is edited_runtime_router
     assert _live_router(world, "rw-config") is edited_config_router
     assert _adapters(world, "rt-model") == edited
+
+
+async def test_a_weight_change_elsewhere_leaves_the_live_limits_of_an_edited_model(world):
+    """The router start built is retired, but shares its state with the live one."""
+    db, services = world.db, world.services
+    config = world.router.routes["rw-config"].adapters[0][0].config
+    config.provider_type = "concurrency"
+    config.concurrency = {"limit": 2}
+    config.concurrency_pool = "gpu"
+    world.registry._configs["rw-config"]["router"] = "routewise"
+    boot_router = world.registry.get_router("rw-config")
+    services.operational_store.list_all_weight_overrides = AsyncMock(return_value=[])
+    services.weight_override_resolver = WeightOverrideResolver(services.operational_store)
+    sync = await _boot(world)
+
+    db.put_config("rw-config", "rw-config:local-7101", 7102, concurrency_limit=8)
+    assert await sync.refresh()
+    live_router = _live_router(world, "rw-config")
+    assert live_router is not boot_router
+    state = live_router.runtime_state
+    profiles = dict(state.latency_profiles)
+    assert state.concurrency_pools["gpu"].limit == 8
+
+    # Another process changes the weight of a model unrelated to it.
+    services.operational_store.list_all_weight_overrides.return_value = [
+        {"model_id": "z-model", "endpoint_id": "z-model:local-7201", "weight": 0.5}
+    ]
+    db.bump("z-model")
+    assert await sync.refresh()
+
+    assert _live_router(world, "rw-config") is live_router
+    assert state.concurrency_pools["gpu"].limit == 8
+    assert state.latency_profiles == profiles
+
+
+async def test_a_provider_disabled_elsewhere_leaves_the_routewise_candidates(world, monkeypatch):
+    db, store = world.db, world.services.operational_store
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    dynamic_keys.register_known_provider("zai")
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    db.put_candidate("rt-model", 8002, provider="zai", base_url="https://api.z.ai/api/paas/v4")
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.keys["k2"] = ("zai", "zai-db-key-1234567890", "active")
+    sync = await _boot(world)
+
+    def providers() -> set[str]:
+        candidates = _live_router(world, "rt-model").route_candidates["rt-model"]
+        return {candidate.adapter.config.provider for candidate in candidates}
+
+    assert providers() == {"chutes", "zai"}
+    for disabled, left in (([{"provider": "zai"}], {"chutes"}), ([], {"chutes", "zai"})):
+        store.list_disabled_providers = AsyncMock(return_value=disabled)
+        db.bump(PROVIDERS)
+        assert await sync.refresh()
+        assert providers() == left
+
+
+async def test_a_stored_conflict_is_reported_as_a_failure_until_it_is_fixed(world, caplog):
+    """Two stored settings that contradict each other do not resolve by waiting."""
+    db = world.db
+    sync = await _boot(world)
+    db.settings[offload_route_setting_key("cfg-model")] = encode_offload_policy(
+        OffloadPolicy(route_id="cfg-model:offload", wait_seconds=2.0)
+    )
+    db.settings["model_router_strategy:cfg-model"] = "routewise"
+    db.bump("cfg-model")
+
+    assert not await sync.refresh()
+
+    assert sync.state == "failed" and sync.failed == {"cfg-model"} and not sync.deferred
+    assert live.COORDINATOR.reporter.set_group.call_args.args[1]["error_keys"] == ["cfg-model"]
+    assert "cannot switch to routewise while an offload route is set" in caplog.text
+
+    del db.settings[offload_route_setting_key("cfg-model")]
+    db.bump("cfg-model")
+    assert await sync.refresh()
+    assert sync.state == "applied" and _live_strategy(world, "cfg-model") == "routewise"
+
+
+@pytest.mark.parametrize(
+    ("upstream_id", "status", "retried"),
+    [("vendor/gone", 404, False), ("no-vendor", 200, False), ("vendor/model", 503, True)],
+)
+async def test_a_price_lookup_is_repeated_only_while_it_can_succeed(
+    world, monkeypatch, upstream_id, status, retried
+):
+    """A model OpenRouter does not list is not rebuilt by every refresh."""
+    response = SimpleNamespace(
+        status=status, reason="", text=AsyncMock(return_value=""), json=AsyncMock(return_value={})
+    )
+    session = SimpleNamespace(get=Mock(return_value=Context(response)))
+    monkeypatch.setattr(
+        runtime_specs.aiohttp, "ClientSession", lambda *_args, **_kwargs: Context(session)
+    )
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    world.db.keys["k1"] = ("openrouter", "openrouter-db-key-1234567890", "active")
+    world.db.put_runtime_model("rt-model", "fixed")
+    world.db.put_candidate(
+        "rt-model",
+        8001,
+        provider="openrouter[deepinfra]",
+        base_url="https://openrouter.ai/api/v1",
+        provider_model_id=upstream_id,
+        api_key_id="k1",
+    )
+    sync = await _boot(world)
+    assert _has_live_model(world, "rt-model")
+    await sync.refresh()
+
+    reconcile = AsyncMock(wraps=world.services.routing_reconciler.reconcile_model)
+    monkeypatch.setattr(world.services.routing_reconciler, "reconcile_model", reconcile)
+    assert await sync.refresh()
+
+    assert reconcile.await_count == int(retried)
 
 
 async def test_a_route_pinning_a_deleted_key_stalls_neither_models_nor_revocation(world):
