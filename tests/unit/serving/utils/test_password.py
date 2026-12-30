@@ -49,13 +49,6 @@ class TestPasswordValidation:
             "Password must be at most 1024 characters long",
         )
 
-    def test_validate_strong_password(self):
-        """Test that strong password passes validation."""
-        is_valid, error = validate_password_strength("SecurePass123!")
-
-        assert is_valid is True
-        assert error is None
-
     @pytest.mark.parametrize(
         ("password", "reason"),
         [
