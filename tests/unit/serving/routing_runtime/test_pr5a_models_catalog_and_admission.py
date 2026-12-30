@@ -659,7 +659,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "claude-3-5-sonnet-latest",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "claude-sonnet-4.6"
     )
@@ -668,7 +668,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "claude-sonnet-4-6[1m]",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "claude-sonnet-4.6"
     )
@@ -677,7 +677,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "strict-alias",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "strict-think"
     )
@@ -686,7 +686,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "embed-alias",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "embed-v1"
     )
@@ -846,7 +846,7 @@ async def test_deleted_models_stay_hidden_even_with_stale_mirror_ghosts_and_empt
             "strict-think",
             router=services.router,
             embedding_adapters=services.embedding_adapters,
-            routing_snapshot=snap,
+            model_view_lookup=snap.resolve_model,
         )
         is None
     )
@@ -855,7 +855,7 @@ async def test_deleted_models_stay_hidden_even_with_stale_mirror_ghosts_and_empt
             "ghost-embed",
             router=services.router,
             embedding_adapters=services.embedding_adapters,
-            routing_snapshot=snap,
+            model_view_lookup=snap.resolve_model,
         )
         is None
     )

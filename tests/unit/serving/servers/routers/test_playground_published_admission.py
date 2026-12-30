@@ -217,7 +217,9 @@ async def test_playground_reprices_one_reservation_and_releases_both_slots(
                 surface="chat",
                 router=services.router,
                 embedding_adapters={},
-                routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+                model_view_lookup=resolve_readonly_routing_snapshot(
+                    services, services.router
+                ).resolve_model,
             )
             active = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
             expected = increased if scenario == "increase" else minimum
@@ -628,7 +630,9 @@ async def test_playground_rechecks_price_after_loading_quota(cancel_while_loadin
                 surface="chat",
                 router=services.router,
                 embedding_adapters={},
-                routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+                model_view_lookup=resolve_readonly_routing_snapshot(
+                    services, services.router
+                ).resolve_model,
             )
             assert float(expected_v2) == pytest.approx(0.1173, abs=1e-6)
             assert float(reserved) == pytest.approx(float(expected_v2), abs=1e-6)
