@@ -511,7 +511,11 @@ def test_python_tests_signal_controls_only_the_pytest_job() -> None:
     assert "needs.changes.outputs.backend == 'true'" in jobs["backend-quality"]["if"]
 
 
-def test_site_ui_signal_reaches_the_container_job_and_the_gate() -> None:
+@pytest.mark.parametrize(
+    ("signal", "job"),
+    [("site_ui", "site-ui-containers"), ("frontend_benchmark", "frontend-quality")],
+)
+def test_classification_signal_reaches_its_job_and_the_gate(signal: str, job: str) -> None:
     workflow = _workflow("ci.yml")
     jobs = workflow["jobs"]
     changes = jobs["changes"]
@@ -522,10 +526,10 @@ def test_site_ui_signal_reaches_the_container_job_and_the_gate() -> None:
         if step.get("name") == "Verify exact required CI job results"
     )
 
-    assert changes["outputs"]["site_ui"] == "${{ steps.validate.outputs.site_ui }}"
-    assert '"site_ui":' in validate["env"]["CLASSIFICATION_JSON"]
-    assert '"site_ui":' in gate["env"]["CLASSIFICATION_JSON"]
-    assert "needs.changes.outputs.site_ui == 'true'" in jobs["site-ui-containers"]["if"]
+    assert changes["outputs"][signal] == "${{ steps.validate.outputs." + signal + " }}"
+    assert f'"{signal}":' in validate["env"]["CLASSIFICATION_JSON"]
+    assert f'"{signal}":' in gate["env"]["CLASSIFICATION_JSON"]
+    assert f"needs.changes.outputs.{signal} == 'true'" in jobs[job]["if"]
 
 
 def test_site_ui_container_job_cannot_strand_containers() -> None:

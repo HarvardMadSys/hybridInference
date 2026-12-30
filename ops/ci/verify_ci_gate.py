@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 BOOLEAN_OUTPUTS = (
     "backend",
     "frontend",
+    "frontend_benchmark",
     "docker_shared",
     "python_tests",
     "docs",
@@ -177,6 +178,8 @@ def verify_gate(event_name: str, classification_payload: str, job_results_payloa
     if event_name == "pull_request":
         for job, category in APP_JOB_CATEGORIES.items():
             should_run = classification.booleans["full"] or classification.booleans[category]
+            if job == "frontend-quality":
+                should_run = should_run or classification.booleans["frontend_benchmark"]
             expected[job] = "success" if should_run else "skipped"
         expected["docker-build"] = "success" if classification.docker_matrix else "skipped"
     else:
