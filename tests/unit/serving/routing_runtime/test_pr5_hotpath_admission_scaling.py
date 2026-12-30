@@ -1,9 +1,8 @@
 """Scaling and semantics regression tests for hot-path inference admission (PR 5 Item 1).
 
 Proves that ``enforce_user_concurrency`` (and ``_admit_spend``) never project
-the full routing catalog, unrelated models, unrelated endpoints, or
-``catalog_seeds`` on fixed-model, alias, Anthropic display-alias, embedding,
-or Auto requests, while preserving permissions, disabled providers/routes,
+the full routing catalog, unrelated models or unrelated endpoints on
+fixed-model, alias, Anthropic display-alias, embedding, or Auto requests, while preserving permissions, disabled providers/routes,
 effective weights, Auto reachability, Thinking metadata, and spend reservation.
 """
 
@@ -291,20 +290,14 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
     monkeypatch.setattr(auto_mode_mod, "auto_mode_enabled", AsyncMock(return_value=True))
 
     projected_models: list[str] = []
-    baseline_models: list[str] = []
     full_snapshot_calls = 0
 
     orig_project = view_mod._project_bundle
-    orig_baseline = view_mod._build_catalog_baseline_view
     orig_reconciler_snapshot = _reconciler.readonly_snapshot
 
     def _spy_project(bundle: Any, **kwargs: Any) -> Any:
         projected_models.append(bundle.model_id)
         return orig_project(bundle, **kwargs)
-
-    def _spy_baseline(seed: Any) -> Any:
-        baseline_models.append(seed.model_id)
-        return orig_baseline(seed)
 
     def _spy_snapshot(*args: Any, **kwargs: Any) -> Any:
         nonlocal full_snapshot_calls
@@ -312,7 +305,6 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         return orig_reconciler_snapshot(*args, **kwargs)
 
     monkeypatch.setattr(view_mod, "_project_bundle", _spy_project)
-    monkeypatch.setattr(view_mod, "_build_catalog_baseline_view", _spy_baseline)
     monkeypatch.setattr(_reconciler, "readonly_snapshot", _spy_snapshot)
 
     app, _limiter, _ledger = _make_admission_app(
@@ -324,11 +316,10 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
     def _reset_counts() -> None:
         nonlocal full_snapshot_calls
         projected_models.clear()
-        baseline_models.clear()
         full_snapshot_calls = 0
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # 1. Fixed canonical model -> must project ONLY target-chat (1 bundle), 0 baselines, 0 full snapshots.
+        # 1. Fixed canonical model -> must project ONLY target-chat (1 bundle), 0 full snapshots.
         _reset_counts()
         r_fixed = await client.post(
             "/v1/chat/completions",
@@ -340,16 +331,12 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         )
         assert r_fixed.status_code == 200
         assert r_fixed.json() == {"normal_in_flight": 0, "exempt_in_flight": 1}
-        assert (
-            full_snapshot_calls == 0
-            and baseline_models == []
-            and projected_models == ["target-chat"]
-        ), (
+        assert full_snapshot_calls == 0 and projected_models == ["target-chat"], (
             f"unrelated_count={unrelated_count}: full_snapshot_calls={full_snapshot_calls}, "
-            f"projected_count={len(projected_models)}, baseline_count={len(baseline_models)}"
+            f"projected_count={len(projected_models)}"
         )
 
-        # 2. Catalog alias -> must project ONLY target-chat (1 bundle), 0 baselines, 0 full snapshots.
+        # 2. Catalog alias -> must project ONLY target-chat (1 bundle), 0 full snapshots.
         _reset_counts()
         r_alias = await client.post(
             "/v1/chat/completions",
@@ -362,7 +349,6 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         assert r_alias.status_code == 200
         assert r_alias.json() == {"normal_in_flight": 0, "exempt_in_flight": 1}
         assert full_snapshot_calls == 0
-        assert baseline_models == []
         assert projected_models == ["target-chat"]
 
         # 3. Anthropic display alias ("claude-3-5-sonnet-latest" -> "claude-sonnet-4.6").
@@ -377,10 +363,9 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         )
         assert r_anth.status_code == 200
         assert full_snapshot_calls == 0
-        assert baseline_models == []
         assert projected_models == ["claude-sonnet-4.6"]
 
-        # 4. Embedding alias -> must project ONLY target-embed (1 bundle), 0 baselines, 0 full snapshots.
+        # 4. Embedding alias -> must project ONLY target-embed (1 bundle), 0 full snapshots.
         _reset_counts()
         r_emb = await client.post(
             "/v1/embeddings",
@@ -388,10 +373,9 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         )
         assert r_emb.status_code == 200
         assert full_snapshot_calls == 0
-        assert baseline_models == []
         assert projected_models == ["target-embed"]
 
-        # 5. Auto model -> must project ONLY the 2 candidates of its tier, 0 unrelated fillers, 0 baselines.
+        # 5. Auto model -> must project ONLY the 2 candidates of its tier, 0 unrelated fillers.
         _reset_counts()
         r_auto = await client.post(
             "/v1/chat/completions",
@@ -403,7 +387,6 @@ async def test_hotpath_admission_work_is_constant_as_unrelated_models_scale(
         )
         assert r_auto.status_code == 200
         assert full_snapshot_calls == 0
-        assert baseline_models == []
         assert sorted(projected_models) == ["auto-cand-free", "claude-sonnet-4.6"]
         assert not any(mid.startswith("filler-") for mid in projected_models)
 

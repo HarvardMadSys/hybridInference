@@ -35,6 +35,7 @@ from .compiler import (
     without_unusable_strategy,
 )
 from .credentials import (
+    ProviderKeyRows,
     ResolvedCredentials,
     commit_bundle_key_pools,
     load_unsynced_provider,
@@ -197,8 +198,8 @@ class RoutingReconciler:
         return self._catalog_seeds
 
     def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
-        """Return an adapter-free immutable snapshot of live bundles and catalog baselines."""
-        return self.live_table.readonly_snapshot(catalog_seeds=dict(self._catalog_seeds))
+        """Return an adapter-free immutable snapshot of live bundles."""
+        return self.live_table.readonly_snapshot()
 
     def release_catalog_seeds_for_shutdown(self) -> None:
         """Drop strong references to catalog baseline seeds and inputs during process shutdown."""
@@ -411,6 +412,7 @@ class RoutingReconciler:
         restoring: bool = True,
         nimbus_keyless: bool = False,
         bound_db_key_ids: frozenset[str] | set[str] | None = None,
+        key_rows: dict[str, ProviderKeyRows] | None = None,
     ) -> ResolvedCredentials:
         """Resolve credential material privately without mutating live pools pre-publish."""
         return await resolve_route_credentials(
@@ -420,6 +422,7 @@ class RoutingReconciler:
             restoring=restoring,
             nimbus_keyless=nimbus_keyless,
             bound_db_key_ids=bound_db_key_ids,
+            key_rows=key_rows,
         )
 
     async def compile_validation_table(

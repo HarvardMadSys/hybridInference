@@ -183,7 +183,7 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
 
     emb_view = snapshot.resolve_model("embed-alias")
     assert emb_view is not None
-    assert emb_view.model_id == "embed-1"
+    assert (emb_view.model_id, emb_view.model_type) == ("embed-1", "embedding")
     assert len(emb_view.embedding_backend_configs) == 2
 
     # Boot-stage permission handling: DB visibility override tightens free->pro on boot bundle
@@ -210,12 +210,10 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
         "deepseek-v4-pro",
     }
 
-    # Baseline views expose immutable metadata without adapters.
-    baselines = reconciler.readonly_snapshot().catalog_baselines
-    assert set(baselines) == {MODEL_ID, "base-complete", "embed-1"}
-    route_base = next(r for r in baselines[MODEL_ID].routes if r.route_id == "local")
-    assert route_base.yaml_weight == 0.4
-    assert route_base.config.api_key is None
+    # The boot seeds keep the catalog weights.
+    seeds = reconciler.catalog_seeds
+    assert set(seeds) == {MODEL_ID, "base-complete", "embed-1"}
+    assert {r.route_id: r.yaml_weight for r in seeds[MODEL_ID].routes}["local"] == 0.4
 
 
 @pytest.mark.asyncio
@@ -964,8 +962,8 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
 
 
 @pytest.mark.asyncio
-async def test_readonly_snapshot_redacts_extra_query_and_copies_catalog_seeds() -> None:
-    """Read-only projections strip extra_query credentials and snapshot catalog_seeds defensively."""
+async def test_readonly_snapshot_redacts_extra_query() -> None:
+    """Read-only projections strip extra_query credentials."""
     services, _db, _store, _rec = make_default_world()
     router = services.router
     ep = make_catalog_endpoint("ep-secret", 9160, model_id="secret-q-model")
@@ -988,25 +986,11 @@ async def test_readonly_snapshot_redacts_extra_query_and_copies_catalog_seeds() 
 
     snap = rec.readonly_snapshot()
     ep_cfg = snap.models["secret-q-model"].endpoints[0].config
-    base_cfg = snap.catalog_baselines["secret-q-model"].routes[0].config
     assert ep_cfg.api_key is None
     assert ep_cfg.extra_headers == {}
     assert ep_cfg.extra_query == {}
-    assert base_cfg.api_key is None
-    assert base_cfg.extra_headers == {}
-    assert base_cfg.extra_query == {}
-    # Mutating the source catalog_seeds mapping after snapshot creation does not affect snapshot.
+    # The adapter's own config is untouched.
     assert ep.config.extra_query == {"key": "query-secret-token", "api-key": "another-secret"}
-
-    class _MutatingSeeds(dict):
-        def items(self):
-            snapshot = list(super().items())
-            self["late-added"] = snapshot[0][1]
-            return snapshot
-
-    mutating = _MutatingSeeds(rec._catalog_seeds)
-    snap2 = rec.live_table.readonly_snapshot(catalog_seeds=mutating)
-    assert "secret-q-model" in snap2.catalog_baselines
     await rec.live_table.await_drain_tasks()
 
 

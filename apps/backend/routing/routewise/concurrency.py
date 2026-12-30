@@ -8,10 +8,9 @@ The K=0 design is the simplest correct model for concurrency-limited
 subscriptions.  The upgrade path to K>0 (CAPQ-style queue with eviction)
 is clean because K=0 is the degenerate case of K>0.
 
-Thread safety: all reads and writes of mutable state (``_limit`` and
-``_active``) are protected by a ``threading.Lock``.  Critical sections are short
-(no awaits held), matching the router-owned lock pattern used elsewhere in the
-codebase.
+Thread safety: all reads and writes of mutable state (``_limit`` and ``_active``)
+are protected by a ``threading.Lock``.  Critical sections are short (no awaits
+held), matching the router-owned lock pattern used elsewhere in the codebase.
 """
 
 from __future__ import annotations

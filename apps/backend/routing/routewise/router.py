@@ -1005,8 +1005,14 @@ class RouteWiseRouter:
             self._runtime_state.latency_history_priors_ms = self._latency_history_priors_ms
 
     def refresh_route_table(self) -> None:
-        """Rebuild under the decision lock, preserving prior valid state if validation fails."""
+        """Rebuild under the decision lock, preserving prior valid state if validation fails.
+
+        A router replaced by a newer bundle does nothing: rebuilding from its own
+        older table would overwrite the runtime state it still shares with the owner.
+        """
         with self._route_commit_lock:
+            if not self._staged_runtime_state and self._runtime_state.active_owner is not self:
+                return
             prev_route_candidates = self.route_candidates
             prev_model_pools = self._model_routewise_pools
             prev_endpoint_adapter = self._endpoint_adapter

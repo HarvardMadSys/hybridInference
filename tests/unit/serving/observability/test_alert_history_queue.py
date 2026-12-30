@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -225,7 +226,7 @@ async def test_shutdown_waits_for_detached_producer_tasks(monkeypatch):
     assert hooks.active() is None
 
 
-async def test_shutdown_producer_wait_is_bounded():
+async def test_shutdown_producer_wait_is_bounded(monkeypatch):
     from routing import endpoint_health
 
     async def forever():
@@ -234,10 +235,18 @@ async def test_shutdown_producer_wait_is_bounded():
     task = asyncio.get_running_loop().create_task(forever())
     endpoint_health._ALERT_TASKS.add(task)
     try:
-        started = time.monotonic()
-        settled = await runtime_mod.wait_for_producers(0.2)
-        assert settled is False
-        assert time.monotonic() - started < 0.6
+        # The wait's own clock: each wait takes the time it asked for.
+        waits: list[float] = []
+
+        async def wait(_tasks, *, timeout):
+            waits.append(timeout)
+
+        monkeypatch.setattr(runtime_mod, "time", SimpleNamespace(monotonic=lambda: sum(waits)))
+        monkeypatch.setattr(
+            runtime_mod, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait": wait})
+        )
+        assert await runtime_mod.wait_for_producers(0.6) is False
+        assert sum(waits) == pytest.approx(0.6)
     finally:
         task.cancel()
         endpoint_health._ALERT_TASKS.discard(task)

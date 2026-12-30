@@ -10,7 +10,6 @@ None of the objects exposed here carry an executable ``BaseAdapter``,
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -30,7 +29,6 @@ if TYPE_CHECKING:
 
     from .bundle import LiveRoutingTable, PublishedModelBundle
     from .reasoning import CompiledReasoningPolicy
-    from .seeding import CatalogModelSeed
 
 __all__ = [
     "PublishedEndpointView",
@@ -321,37 +319,6 @@ class RemovedRouteRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class _CatalogRouteBaselineView:
-    """Immutable read-only projection of one boot-time ``CatalogRouteSeed``."""
-
-    route_id: str
-    endpoint_id: str
-    yaml_weight: float
-    provider: str
-    upstream_provider: str
-    route_provider: str
-    key_provider: str
-    registered_kind: str
-    base_url: str
-    provider_model_id: str
-    deployment_type: str
-    config: _FrozenModelConfig
-
-
-@dataclass(frozen=True, slots=True)
-class _CatalogModelBaselineView:
-    """Immutable read-only projection of one boot-time ``CatalogModelSeed``."""
-
-    model_id: str
-    model_type: Literal["chat", "completion", "embedding"]
-    aliases: tuple[str, ...]
-    required_role: str
-    configured_strategy: str
-    router_params: Mapping[str, Any]
-    routes: tuple[_CatalogRouteBaselineView, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class PublishedEndpointView:
     """Immutable read-only projection of one endpoint inside a published bundle."""
 
@@ -415,11 +382,10 @@ class PublishedModelView:
 
 @dataclass(frozen=True, slots=True)
 class ReadOnlyRoutingSnapshot:
-    """Lock-consistent immutable snapshot of all published models and catalog baselines."""
+    """Lock-consistent immutable snapshot of all published models."""
 
     models: Mapping[str, PublishedModelView]
     alias_to_canonical: Mapping[str, str]
-    catalog_baselines: Mapping[str, _CatalogModelBaselineView]
     disabled_providers: frozenset[str]
 
     def resolve_model(self, model_or_alias: str) -> PublishedModelView | None:
@@ -470,61 +436,6 @@ class ReadOnlyRoutingSnapshot:
                 ):
                     entries.append((alias, view))
         return tuple(entries)
-
-
-def _seed_has_capability_baseline(seed: CatalogModelSeed) -> bool:
-    for r_seed in seed.routes:
-        meta = getattr(r_seed.adapter.config, "route_metadata", None)
-        if isinstance(meta, Mapping) and "capability_baseline" in meta:
-            return True
-    return False
-
-
-def _build_catalog_baseline_view(seed: CatalogModelSeed) -> _CatalogModelBaselineView:
-    """Project a boot-time ``CatalogModelSeed`` into an adapter-free immutable view."""
-    cacheable = not _seed_has_capability_baseline(seed)
-    if cacheable:
-        cached = getattr(seed, "_cached_baseline_view", None)
-        if cached is not None:
-            return cached
-    routes: list[_CatalogRouteBaselineView] = []
-    for r_seed in seed.routes:
-        cfg = r_seed.adapter.config
-        meta = getattr(cfg, "route_metadata", None) or {}
-        upstream = str(meta.get("upstream_provider") or getattr(cfg, "provider", "openai_compat"))
-        routes.append(
-            _CatalogRouteBaselineView(
-                route_id=r_seed.route_id,
-                endpoint_id=r_seed.endpoint_id,
-                yaml_weight=float(r_seed.yaml_weight),
-                provider=str(getattr(cfg, "provider", "")),
-                upstream_provider=upstream,
-                route_provider=str(meta.get("route_provider") or upstream),
-                key_provider=str(meta.get("key_provider") or upstream),
-                registered_kind=str(
-                    getattr(r_seed.adapter, "registered_kind", None)
-                    or meta.get("adapter_kind")
-                    or getattr(cfg, "provider", "openai_compat")
-                ),
-                base_url=str(getattr(cfg, "base_url", "")),
-                provider_model_id=str(getattr(cfg, "provider_model_id", None) or cfg.id),
-                deployment_type=str(getattr(cfg, "deployment_type", "provider_api")),
-                config=_redacted_model_config(cfg),
-            )
-        )
-    view = _CatalogModelBaselineView(
-        model_id=seed.model_id,
-        model_type=seed.model_type,
-        aliases=tuple(seed.aliases),
-        required_role=seed.required_role,
-        configured_strategy=seed.configured_strategy,
-        router_params=_freeze_mapping(seed.router_params),
-        routes=tuple(routes),
-    )
-    if cacheable:
-        with contextlib.suppress(AttributeError, TypeError):
-            object.__setattr__(seed, "_cached_baseline_view", view)
-    return view
 
 
 def _redacted_config_for_bundle_adapter(
@@ -861,11 +772,7 @@ def _project_bundle(
     return view
 
 
-def build_readonly_routing_snapshot(
-    live_table: LiveRoutingTable,
-    *,
-    catalog_seeds: Mapping[str, CatalogModelSeed] | None = None,
-) -> ReadOnlyRoutingSnapshot:
+def build_readonly_routing_snapshot(live_table: LiveRoutingTable) -> ReadOnlyRoutingSnapshot:
     """Capture a lock-consistent immutable ``ReadOnlyRoutingSnapshot`` from *live_table*."""
     with live_table._lock:
         bundles = dict(live_table._bundles)
@@ -899,14 +806,9 @@ def build_readonly_routing_snapshot(
                 and not live_table.is_model_retired(alias)
             ):
                 filtered_aliases[alias] = canonical
-    seed_items = list(catalog_seeds.items()) if catalog_seeds is not None else []
-    baselines_map: dict[str, _CatalogModelBaselineView] = {
-        mid: _build_catalog_baseline_view(seed) for mid, seed in seed_items
-    }
     return ReadOnlyRoutingSnapshot(
         models=MappingProxyType(models_map),
         alias_to_canonical=MappingProxyType(filtered_aliases),
-        catalog_baselines=MappingProxyType(baselines_map),
         disabled_providers=disabled_providers,
     )
 

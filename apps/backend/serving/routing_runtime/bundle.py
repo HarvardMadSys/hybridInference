@@ -1100,13 +1100,9 @@ class LiveRoutingTable:
                 return True
         return self.security_gate.is_model_retired(model_or_alias)
 
-    def readonly_snapshot(
-        self,
-        *,
-        catalog_seeds: Mapping[str, Any] | None = None,
-    ) -> ReadOnlyRoutingSnapshot:
+    def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
         """Capture an immutable, adapter-free read-only snapshot of this table."""
-        return build_readonly_routing_snapshot(self, catalog_seeds=catalog_seeds)
+        return build_readonly_routing_snapshot(self)
 
     def _bump_model_generation_locked(self, canonical_model_id: str) -> int:
         self._generation_seq += 1
