@@ -774,8 +774,12 @@ class ExperimentStore:
     # -- writes ---------------------------------------------------------------
 
     def keeps_text(self, sample: ExperimentResult) -> bool:
-        """Whether a write of *sample* stores its prompt and answers."""
-        return self.persist_text and sample.store_text
+        """Whether a write of *sample* stores its prompt and answers.
+
+        A declined sample has no second answer to read against the user's, so its
+        text would only repeat what the request log holds.
+        """
+        return self.persist_text and sample.store_text and sample.decline_reason is None
 
     def digest(self, text: str | None) -> tuple[int | None, int | None]:
         """An answer's length and keyed hash, as a write of its text would store them."""

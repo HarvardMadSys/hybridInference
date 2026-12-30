@@ -191,7 +191,7 @@ class FakeResultStore:
         self._key = b"k" * 32
 
     def keeps_text(self, sample: ExperimentResult) -> bool:
-        return self.persist_text and sample.store_text
+        return self.persist_text and sample.store_text and sample.decline_reason is None
 
     def digest(self, text: str | None) -> tuple[int | None, int | None]:
         if text is None:

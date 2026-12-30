@@ -184,6 +184,22 @@ def test_answers_hash_alike_apart_from_their_outer_whitespace():
     assert isinstance(answer_hash("\ud800", key), int)
 
 
+def test_a_declined_sample_keeps_no_text_only_lengths_and_hashes():
+    store = ExperimentStore(_pool(), persist_text=True, fence_secret=SECRET)
+    asked = {
+        "store_text": True,
+        "prompt_text": "the prompt",
+        "prompt_chars": 10,
+        "primary": ArmOutcome(response_text="an answer"),
+    }
+    kept = store.row_values(_sample(**asked))
+    assert (kept["prompt"], kept["primary_response"]) == ("the prompt", "an answer")
+    declined = store.row_values(_sample(**asked, decline_reason="capability"))
+    assert (declined["prompt"], declined["primary_response"]) == (None, None)
+    for column in ("prompt_chars", "primary_response_chars", "primary_response_hash"):
+        assert declined[column] == kept[column] is not None
+
+
 def test_a_digest_stands_in_for_the_text_it_was_taken_from():
     store = ExperimentStore(_pool(), fence_secret=SECRET)
     chars, digest = store.digest(" yes\n")
