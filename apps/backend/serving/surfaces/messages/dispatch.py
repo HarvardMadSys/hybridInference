@@ -1192,24 +1192,6 @@ class MessagesDispatchBinding:
             model_role_exempt=self.model_role_exempt,
         )
 
-    def validate_upstream_send(
-        self,
-        adapter: Any,
-        selected_api_key: Any = None,
-    ) -> None:
-        """Validate an outbound key/connection send against the bound security gate."""
-        if not self.enforces_security_gate:
-            return
-        self.security_gate.check_attempt(
-            model_id=self.gate_model_id,
-            endpoint_id=self.dispatch_endpoint_id,
-            adapter=adapter,
-            params={"_estimated_input_tokens": self.prefill_tokens},
-            caller_role=self.caller_role_for_gate,
-            model_role_exempt=self.model_role_exempt,
-            selected_api_key=selected_api_key,
-        )
-
 
 def bind_messages_dispatch(
     execution: BoundRequestExecution,

@@ -279,11 +279,12 @@ def test_dispatch_binding_prefill_health_and_security_gate_methods() -> None:
     binding.check_initial_security_gate()
     prompt_free_validator = binding.make_upstream_send_validator()
     prompt_free_validator(adapter, "sk-1")
-    binding.validate_upstream_send(adapter, "sk-2")
+    binding.make_upstream_send_validator()(adapter, "sk-2")
     assert len(gate_calls) == 3
     assert gate_calls[1]["selected_api_key"] == "sk-1"
     assert "messages" not in gate_calls[1]
     assert gate_calls[2]["selected_api_key"] == "sk-2"
+    assert "messages" not in gate_calls[2]
 
     binding.release_unstarted_stream()
     assert ended == ["claim-1"]
