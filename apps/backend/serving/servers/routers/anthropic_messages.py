@@ -3149,7 +3149,7 @@ async def anthropic_messages(
         raise
     except Exception:
         body = MALFORMED_BODY
-    outcome = await execute_messages(
+    executing = execute_messages(
         body,
         ExecutionContext(
             user_ctx=read_only(user_ctx),
@@ -3168,6 +3168,10 @@ async def anthropic_messages(
         ),
         MessagesConstraints.online(),
     )
+    try:
+        outcome = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return JSONResponse(status_code=499, content=None)
     return await serve_messages_http(request, outcome, _streams)
 
 

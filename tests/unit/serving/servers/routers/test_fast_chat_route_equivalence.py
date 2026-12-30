@@ -1031,6 +1031,8 @@ async def test_equivalence_client_disconnect_499_cleanup(monkeypatch: pytest.Mon
 
     async def _run_disconnect(app: FastAPI, closed_bucket: list[bool]) -> httpx.Response:
         async def _disconnecting_await(_request: Any, coro: Any) -> Any:
+            if coro.__name__ == "execute_chat":
+                return await coro  # the client leaves later, during priming
             coro.close()
             raise ClientDisconnectedError()
 

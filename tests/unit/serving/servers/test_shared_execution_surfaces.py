@@ -29,6 +29,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, embeddings, responses
 from serving.servers.routers.completions_cost import CostTracker
 from serving.servers.routers.completions_logging import CompletionsLogger
+from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
 from tests.fixtures.auto_mode_gateway import (
     MID,
     _anthropic,
@@ -964,6 +965,52 @@ async def test_a_primed_stream_the_client_left_is_still_finalized(
     assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"
 
 
+async def _post_and_leave(
+    app: FastAPI, path: str, body: dict[str, Any], started: asyncio.Event
+) -> list[dict[str, Any]]:
+    """Post *body*, disconnect once *started* is set, and return the messages sent."""
+    payload = json.dumps(body).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"test"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(payload)).encode()),
+        ],
+        "client": ("127.0.0.1", 5001),
+        "server": ("test", 80),
+    }
+    delivered = False
+    disconnect = asyncio.Event()
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message):
+        sent.append(message)
+
+    app_task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    disconnect.set()
+    await asyncio.wait_for(app_task, timeout=2.0)
+    return sent
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("surface", "path", "body"),
@@ -1038,50 +1085,107 @@ async def test_client_disconnect_while_priming_cancels_upstream_immediately(
             closed.set()
 
     monkeypatch.setattr(adapter, "stream_chat_completion", slow_prefill_stream)
-    payload = json.dumps(body).encode()
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode(),
-        "root_path": "",
-        "query_string": b"",
-        "headers": [
-            (b"host", b"test"),
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(payload)).encode()),
-        ],
-        "client": ("127.0.0.1", 5001),
-        "server": ("test", 80),
-    }
-    delivered = False
-    disconnect = asyncio.Event()
-
-    async def receive():
-        nonlocal delivered
-        if not delivered:
-            delivered = True
-            return {"type": "http.request", "body": payload, "more_body": False}
-        await disconnect.wait()
-        return {"type": "http.disconnect"}
-
-    sent: list[dict[str, Any]] = []
-
-    async def send(message):
-        sent.append(message)
-
-    app_task = asyncio.create_task(gateway.app(scope, receive, send))
-    await asyncio.wait_for(started.wait(), timeout=2.0)
-    disconnect.set()
-    await asyncio.wait_for(app_task, timeout=2.0)
+    sent = await _post_and_leave(gateway.app, path, body, started)
 
     assert closed.is_set()
     assert load.in_flight(MID) == 0
     assert saved == []
     assert any(m.get("type") == "http.response.start" and m.get("status") == 499 for m in sent)
+    rows = await _rows(gateway.log_store)
+    assert [row["status_code"] for row in rows] == [499]
+    assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"
+
+
+def _with_spend_check(user: dict[str, Any], ledger: SpendLedger) -> dict[str, Any]:
+    check = SpendCheck(
+        ledger=ledger,
+        user_id=user["user_id"],
+        key_id=None,
+        read_at=0.0,
+        account_quota_usd=100.0,
+        account_spent_usd=0.0,
+    )
+    return {**user, SPEND_CHECK_KEY: check}
+
+
+def _reply_never_comes(started: asyncio.Event, closed: asyncio.Event):
+    async def reply(*_args: Any, **_kwargs: Any) -> Any:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    return reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/v1/chat/completions", _chat(MID), id="chat"),
+        pytest.param("/completion", _chat(MID), id="compat"),
+        pytest.param("/v1/completions", {"model": MID, "prompt": "hi"}, id="text"),
+        pytest.param(
+            "/v1/responses", {"model": MID, "input": "hi", "store": False}, id="responses"
+        ),
+        pytest.param("/v1/messages", _anthropic(MID), id="messages"),
+        pytest.param(
+            "/internal/playground/responses",
+            {"model": MID, "input": "hi", "store": False},
+            id="playground-responses",
+        ),
+        pytest.param("/internal/playground/messages", _anthropic(MID), id="playground-messages"),
+        pytest.param("/v1/embeddings", {"model": "emb", "input": "hi"}, id="embeddings"),
+    ],
+)
+async def test_client_disconnect_cancels_a_non_streaming_request_immediately(
+    gateway, monkeypatch, path, body
+):
+    """A client leaving before a whole answer frees everything the request held."""
+    from serving.servers.deps import get_current_user
+    from serving.servers.routers import playground
+
+    load = _capture_interactive_load(gateway, monkeypatch)
+    started, closed = asyncio.Event(), asyncio.Event()
+    adapter = gateway.adapters[MID]
+    monkeypatch.setattr(type(adapter), "serves_text_completions", True, raising=False)
+    monkeypatch.setattr(adapter, "chat_completion", _reply_never_comes(started, closed))
+    embedder = _Embedder()
+    monkeypatch.setattr(embedder, "embeddings", _reply_never_comes(started, closed))
+    gateway.router.register_embedding_route(
+        "emb", [(embedder, 1.0)], aliases=[], required_role="free"
+    )
+    services = gateway.app.state.services
+    services.embedding_adapters = {"emb": embedder}
+    gateway.app.include_router(embeddings.router)
+    gateway.app.include_router(playground.router)
+    ledger = SpendLedger(object())
+    caller = _with_spend_check(INTERNAL, ledger)
+    held: list[Any] = []
+    real_admit = ledger.admit
+
+    def admit(*args: Any, **kwargs: Any) -> Any:
+        held.append(args)
+        return real_admit(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "admit", admit)
+    gateway.app.dependency_overrides[verify_api_key] = lambda: caller
+
+    async def playground_check(*_args: Any) -> SpendCheck:
+        return caller[SPEND_CHECK_KEY]
+
+    monkeypatch.setattr(playground, "_prepare_playground_spend_check", playground_check)
+    gateway.app.dependency_overrides[get_current_user] = lambda: caller
+
+    sent = await _post_and_leave(gateway.app, path, body, started)
+
+    assert closed.is_set()
+    assert [m["status"] for m in sent if m["type"] == "http.response.start"] == [499]
+    assert load.in_flight(body["model"]) == 0
+    assert [slot.in_use for slot in services.user_concurrency_limiter._slots.values()] == [0]
+    assert held
+    assert ledger._reserved_users == {}
     rows = await _rows(gateway.log_store)
     assert [row["status_code"] for row in rows] == [499]
     assert rows[0]["metadata"]["terminal_state"] == "client_disconnect"

@@ -267,7 +267,10 @@ async def create_response(
     # what it serves the request from: this frame keeps none of it while the
     # answer is awaited, which an upstream can take minutes to start.
     del body
-    result = await executing
+    try:
+        result = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     return await render_responses_http(result, request, streams=_streams)
 
 
