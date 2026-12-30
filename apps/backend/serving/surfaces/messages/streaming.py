@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -163,6 +164,13 @@ class MessagesCloudSpillRunner:
 
 
 @dataclass(slots=True)
+class _StreamSendGateState:
+    """Single-boolean flag flipped once a stream emits frames or records health success."""
+
+    committed: bool = False
+
+
+@dataclass(slots=True)
 class MessagesStreamLedger:
     """Mutable per-request streaming accounting and error state.
 
@@ -182,6 +190,7 @@ class MessagesStreamLedger:
     stream_error_operator: str | None = None
     stream_exception: BaseException | None = None
     prefill_lease: Any = None
+    send_gate_state: _StreamSendGateState = field(default_factory=_StreamSendGateState)
 
 
 @dataclass(slots=True, frozen=True)
@@ -332,41 +341,64 @@ class MessagesStreamRequest:
 
 @dataclass(slots=True)
 class _MessagesStreamHandle:
-    """Lifecycle bridge between :class:`MessagesStream` and the outer stream generator."""
+    """Cycle-free lifecycle bridge between :class:`MessagesStream` and the outer stream generator."""
 
-    req: MessagesStreamRequest
+    req: MessagesStreamRequest | None
+    owns_endpoint_lifecycle: bool
+    health_registry: Any
+    dispatch_claim: Any
     gen_started: bool = False
-    messages_stream: Any | None = None
+    messages_stream_ref: weakref.ReferenceType[Any] | None = None
+
+    @property
+    def messages_stream(self) -> Any | None:
+        """Dereference the weak reference to the owning :class:`MessagesStream`."""
+        return self.messages_stream_ref() if self.messages_stream_ref is not None else None
 
     def is_started(self) -> bool:
         """Return whether the outer stream generator has started iterating."""
         return self.gen_started
 
+    def clear(self) -> None:
+        """Drop per-request references immediately upon stream completion or teardown."""
+        self.req = None
+        self.health_registry = None
+        self.dispatch_claim = None
+        self.messages_stream_ref = None
+
     def release_unstarted(self) -> None:
         """Release the health dispatch claim when the stream is closed before starting."""
-        if self.req.owns_endpoint_lifecycle:
-            self.req.health_registry.end_dispatch(self.req.dispatch_claim)
+        try:
+            if self.owns_endpoint_lifecycle and self.health_registry is not None:
+                self.health_registry.end_dispatch(self.dispatch_claim)
+        finally:
+            self.clear()
 
 
 @dataclass(slots=True, frozen=True)
 class _StreamSendValidator:
-    """Closure-free ``UPSTREAM_SEND_VALIDATOR`` callback for streaming attempts."""
+    """Prompt-free ``UPSTREAM_SEND_VALIDATOR`` callback for streaming attempts."""
 
-    ledger: MessagesStreamLedger
-    req: MessagesStreamRequest
+    state: _StreamSendGateState
+    security_gate: Any
+    gate_model_id: str
+    dispatch_endpoint_id: str
+    prefill_tokens: int
+    caller_role_for_gate: str
+    model_role_exempt: bool
 
     def __call__(self, adapter: Any, selected_api_key: Any = None) -> None:
         """Enforce security-gate attempt check before any frame or success is recorded."""
-        if self.ledger.sent_frames or self.ledger.health_success_recorded:
+        if self.state.committed:
             return
-        assert self.req.security_gate is not None
-        self.req.security_gate.check_attempt(
-            model_id=self.req.gate_model_id,
-            endpoint_id=self.req.dispatch_endpoint_id,
+        assert self.security_gate is not None
+        self.security_gate.check_attempt(
+            model_id=self.gate_model_id,
+            endpoint_id=self.dispatch_endpoint_id,
             adapter=adapter,
-            params={"_estimated_input_tokens": self.req.prefill_tokens},
-            caller_role=self.req.caller_role_for_gate,
-            model_role_exempt=self.req.model_role_exempt,
+            params={"_estimated_input_tokens": self.prefill_tokens},
+            caller_role=self.caller_role_for_gate,
+            model_role_exempt=self.model_role_exempt,
             selected_api_key=selected_api_key,
         )
 
@@ -400,6 +432,7 @@ def account_messages_sse_events(
             ledger.usage_reported = True
         if not ledger.health_success_recorded and _is_content_delta(event_type, payload):
             ledger.health_success_recorded = True
+            ledger.send_gate_state.committed = True
             if req.owns_endpoint_lifecycle:
                 req.health_registry.record_success(
                     req.dispatch_endpoint_id, caller_id=req_ctx.caller()
@@ -445,6 +478,7 @@ def drain_completed_before_error(
         ready = renamer.feed(ready)
     if ready:
         ledger.sent_frames = True
+        ledger.send_gate_state.committed = True
     return ready
 
 
@@ -683,7 +717,13 @@ async def run_messages_stream_gen(
             and not req.is_shadow_dispatch
         ):
             stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = _StreamSendValidator(
-                ledger=ledger, req=req
+                state=ledger.send_gate_state,
+                security_gate=req.security_gate,
+                gate_model_id=req.gate_model_id,
+                dispatch_endpoint_id=req.dispatch_endpoint_id,
+                prefill_tokens=req.prefill_tokens,
+                caller_role_for_gate=req.caller_role_for_gate,
+                model_role_exempt=req.model_role_exempt,
             )
         with req_ctx.push(**stream_ctx_entries):
             reader_task = asyncio.create_task(
@@ -790,6 +830,7 @@ async def run_messages_stream_gen(
                     chunk = renamer.feed(chunk)
                 if chunk:
                     ledger.sent_frames = True
+                    ledger.send_gate_state.committed = True
                     yield chunk
                     last_sent = time.monotonic()
                 elif time.monotonic() - last_sent >= keepalive_interval:
@@ -980,15 +1021,22 @@ async def run_messages_stream_gen(
 async def _stream_outer_gen(handle: _MessagesStreamHandle) -> AsyncGenerator[bytes, None]:
     """Bind task ownership, iterate the inner stream state machine, and release stream lease."""
     handle.gen_started = True
-    if handle.messages_stream is not None:
-        handle.messages_stream.bind_current_task()
+    ms = handle.messages_stream
+    if ms is not None:
+        ms.bind_current_task()
+    req = handle.req
+    handle.req = None
+    assert req is not None
     try:
-        async with contextlib.aclosing(run_messages_stream_gen(handle.req, handle)) as inner_frames:
+        async with contextlib.aclosing(run_messages_stream_gen(req, handle)) as inner_frames:
+            del req
             async for frame in inner_frames:
                 yield frame
     finally:
-        if handle.messages_stream is not None:
-            handle.messages_stream.release_stream_lease()
+        ms = handle.messages_stream
+        handle.clear()
+        if ms is not None:
+            ms.release_stream_lease()
 
 
 def build_messages_stream(
@@ -998,14 +1046,19 @@ def build_messages_stream(
     stream_cls: type[Any],
 ) -> Any:
     """Create and hand off a :class:`MessagesStream` backed by the closure-free generator."""
-    handle = _MessagesStreamHandle(req=req)
+    handle = _MessagesStreamHandle(
+        req=req,
+        owns_endpoint_lifecycle=req.owns_endpoint_lifecycle,
+        health_registry=req.health_registry,
+        dispatch_claim=req.dispatch_claim,
+    )
     messages_stream = stream_cls(
         _stream_outer_gen(handle),
         headers=dict(SSE_RESPONSE_HEADERS),
         started=handle.is_started,
         release_unstarted=handle.release_unstarted,
     )
-    handle.messages_stream = messages_stream
+    handle.messages_stream_ref = weakref.ref(messages_stream)
     messages_stream.wait_for_admission = (
         req.resolved is not None and req.admission_spill is not None
     )
