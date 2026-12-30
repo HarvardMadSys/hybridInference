@@ -26,10 +26,7 @@ from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.config import app_config
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.routing_runtime.bundle import LiveRoutingTable, PublishedModelBundle
-from serving.routing_runtime.refresh import (
-    _reload_effective_route_state,
-    reload_effective_route_resolvers,
-)
+from serving.routing_runtime.refresh import reload_effective_route_resolvers
 from serving.routing_runtime.seeding import spec_from_existing_adapter
 from serving.routing_runtime.snapshot import SnapshotStamp
 from serving.routing_runtime.specs import CompiledEndpoint
@@ -273,18 +270,6 @@ class TestBootstrapInitialization:
             "model-b",
         ]
 
-    @pytest.mark.asyncio
-    async def test_reload_effective_route_state_retries_failed_rebuild(self):
-        resolver = SimpleNamespace(load_all=AsyncMock(side_effect=[True, False]))
-        registry = MagicMock()
-        registry.refresh_route_tables.side_effect = [RuntimeError("rebuild failed"), None]
-
-        with pytest.raises(RuntimeError, match="rebuild failed"):
-            await _reload_effective_route_state(resolver, registry)
-
-        assert await _reload_effective_route_state(resolver, registry) is True
-        assert registry.refresh_route_tables.call_count == 2
-
     @pytest.mark.parametrize(
         "attr", ["weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"]
     )
@@ -297,19 +282,17 @@ class TestBootstrapInitialization:
             events.append("read")
             started.set()
             await release.wait()
+            events.append("published")
             return True
 
-        registry = SimpleNamespace(refresh_route_tables=lambda: events.append("rebuild"))
-        services = SimpleNamespace(
-            model_router_registry=registry, **{attr: SimpleNamespace(load_all=load_all)}
-        )
+        services = SimpleNamespace(**{attr: SimpleNamespace(load_all=load_all)})
         refresh = asyncio.create_task(reload_effective_route_resolvers(services))
         await asyncio.wait_for(started.wait(), timeout=5)
         # Release the refresh only after the admin path has attempted to reload.
         asyncio.get_running_loop().call_soon(release.set)
         await reload_effective_route_resolvers(services)
         await refresh
-        assert events == ["read", "rebuild", "read", "rebuild"]
+        assert events == ["read", "published", "read", "published"]
 
     @pytest.mark.asyncio
     async def test_initialize_with_database(self, mock_env, monkeypatch):

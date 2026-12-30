@@ -1,9 +1,8 @@
-"""Process-local routing transition locks and effective route resolver refresh helpers."""
+"""Process-local routing transition locks and the reload of the effective route resolvers."""
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 from typing import Any
 
 __all__ = [
@@ -20,46 +19,27 @@ def model_router_transition_lock(services: Any, canonical_model_id: str) -> asyn
     )
 
 
-@dataclass(slots=True)
-class _EffectiveRouteRefreshState:
-    """Serialize snapshot publication and remember a failed RouteWise rebuild."""
-
-    rebuild_pending: bool = False
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-def _effective_refresh_state(resolver: Any) -> _EffectiveRouteRefreshState:
-    """Share one lock and rebuild flag across periodic and admin reloads."""
-    state = getattr(resolver, "_effective_refresh_state", None)
-    if state is None:
-        state = _EffectiveRouteRefreshState()
-        resolver._effective_refresh_state = state
-    return state
-
-
-async def _reload_effective_route_state(resolver: Any, model_router_registry: Any | None) -> bool:
-    """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
-    refresh_state = _effective_refresh_state(resolver)
+async def _reload_resolver(resolver: Any) -> None:
+    """Reload one resolver, after any reload of it already in flight."""
+    lock = getattr(resolver, "_effective_reload_lock", None)
+    if lock is None:
+        lock = resolver._effective_reload_lock = asyncio.Lock()
     # Concurrent reads can publish an older snapshot over a newer one or make
     # the weight resolver discard the newer read as a concurrent admin write.
-    async with refresh_state.lock:
-        if await resolver.load_all():
-            refresh_state.rebuild_pending = True
-        if not refresh_state.rebuild_pending:
-            return False
-        if model_router_registry is not None:
-            model_router_registry.refresh_route_tables()
-        refresh_state.rebuild_pending = False
-        return True
+    async with lock:
+        await resolver.load_all()
 
 
 async def reload_effective_route_resolvers(services: Any) -> None:
-    """Apply committed weights and exclusions before publishing new route tables."""
-    registry = getattr(services, "model_router_registry", None)
+    """Read the committed weights, exclusions and offload policies into their resolvers.
+
+    No router is rebuilt here: each published bundle has its own detached route
+    table, and ``RoutingReconciler`` replaces the bundle of a model that changed.
+    """
     offload = getattr(services, "offload_route_resolver", None)
     if offload is not None:
         await offload.load_all()
     for attr in ("weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"):
         resolver = getattr(services, attr, None)
         if callable(getattr(resolver, "load_all", None)):
-            await _reload_effective_route_state(resolver, registry)
+            await _reload_resolver(resolver)
