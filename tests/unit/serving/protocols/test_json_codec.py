@@ -202,8 +202,8 @@ def test_format_sse_event_bytes_and_annotated_frames() -> None:
 
 
 @pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
-def test_responses_stream_translator_bytes_coalescing_and_line_separators(marker: str) -> None:
-    """ResponsesStreamTranslator feed_bytes/feed_batch_bytes coalesce events and escape line breaks."""
+def test_responses_stream_translator_iter_bytes_and_line_separators(marker: str) -> None:
+    """ResponsesStreamTranslator iter_feed_bytes/iter_finalize_bytes emit per-event UTF-8 bytes."""
     t_str = ResponsesStreamTranslator(
         response_id="resp_1",
         created_at=1700000000,
@@ -227,167 +227,100 @@ def test_responses_stream_translator_bytes_coalescing_and_line_separators(marker
         "choices": [{"index": 0, "delta": {"content": " tail"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
     }
-    batch_wire = t_bytes.feed_batch_bytes([c1, c2]) + t_bytes.finalize_bytes()
-    assert b"\xe2\x80\xa8" not in batch_wire
-    assert b"\xe2\x80\xa9" not in batch_wire
-    assert b"\xc2\x85" not in batch_wire
+    byte_events = [
+        *t_bytes.iter_feed_bytes(c1),
+        *t_bytes.iter_feed_bytes(c2),
+        *t_bytes.iter_finalize_bytes(),
+    ]
+    joined_wire = b"".join(byte_events)
+    assert b"\xe2\x80\xa8" not in joined_wire
+    assert b"\xe2\x80\xa9" not in joined_wire
+    assert b"\xc2\x85" not in joined_wire
     if marker == "界":
-        assert marker.encode("utf-8") in batch_wire
+        assert marker.encode("utf-8") in joined_wire
 
-    resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=batch_wire)
+    resp = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=joined_wire)
     data_lines = [line for line in resp.iter_lines() if line.startswith("data: ")]
     parsed = [json.loads(line[6:]) for line in data_lines]
     assert any(p.get("delta") == f"a{marker}b" for p in parsed)
     assert parsed[-1]["type"] == "response.completed"
 
-    # String feed() produces the exact same sequence of event types and text.
+    # Per-event yield count and structure match string feed()/finalize() 1-to-1.
     str_events = [*t_str.feed(c1), *t_str.feed(c2), *t_str.finalize()]
-    assert len(str_events) == len(parsed)
+    assert len(str_events) == len(byte_events) == len(parsed)
 
 
 @pytest.mark.asyncio
-async def test_chat_and_responses_coalesce_ready_burst_and_preserve_frames_before_error() -> None:
-    """Ready bursts coalesce into fewer wire yields while preserving frames before an exception."""
-    ready_burst = [
-        {"_routing": {"provider": "openai", "endpoint_id": "ep-1", "base_url": "http://up"}},
+async def test_responses_stream_delivers_preceding_text_when_same_burst_has_malformed_tool_call() -> (
+    None
+):
+    """Same-burst text followed by non-str tool arguments delivers hello-prefix and stops before tail."""
+    burst = [
         {
             "id": "u1",
             "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "tok1 "}, "finish_reason": None}],
+            "choices": [{"index": 0, "delta": {"content": "hello-prefix"}, "finish_reason": None}],
         },
         {
             "id": "u1",
             "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "tok2 "}, "finish_reason": None}],
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "fn", "arguments": {"bad": 1}},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
         },
         {
             "id": "u1",
             "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "tok3"}, "finish_reason": None}],
+            "choices": [{"index": 0, "delta": {"content": "after-error"}, "finish_reason": "stop"}],
         },
     ]
 
-    async def burst_then_boom():
-        for chunk in ready_burst:
+    async def burst_stream():
+        for chunk in burst:
             yield chunk
-        raise RuntimeError("upstream reset after burst")
 
     session = _make_session()
     stream = ChatStream(
         session=session,
-        adapter_chunks=burst_then_boom(),
+        adapter_chunks=burst_stream(),
         buffered=False,
-        request_id="req-burst",
+        request_id="req-resp-p1",
         model="demo",
         request_headers={},
         provider_header=None,
     )
     await stream.prime()
-    yields: list[bytes] = []
-    async for wire in stream.frames_bytes():
-        yields.append(wire)
+    delivered: list[bytes] = []
+    with pytest.raises(TypeError, match="arguments delta is dict"):
+        async for wire in _response_events(
+            stream.chunks(),
+            response_store=None,
+            body={},
+            model="demo",
+            response_id="resp_p1",
+            created_at=1700000000,
+            previous_response_id=None,
+            store=False,
+            convo_messages=[],
+            user_id="u-1",
+        ):
+            delivered.append(wire)
     await stream.aclose()
 
-    full_wire = b"".join(yields).decode("utf-8")
-    assert "tok1 " in full_wire and "tok2 " in full_wire and "tok3" in full_wire
-    assert '"error"' in full_wire
-    # 1 head role yield + 1 coalesced yield for tok1..tok3 + 1 error yield = at most 3 yields (vs 5).
-    assert len(yields) <= 3
-
-    # Also verify /v1/responses chunk_batches() coalesces a normal multi-frame burst cleanly.
-    async def clean_burst():
-        for chunk in ready_burst:
-            yield chunk
-        yield {
-            "id": "u1",
-            "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
-        }
-        yield "data: [DONE]\n\n"
-
-    resp_session = _make_session()
-    resp_stream = ChatStream(
-        session=resp_session,
-        adapter_chunks=clean_burst(),
-        buffered=False,
-        request_id="req-resp-burst",
-        model="demo",
-        request_headers={},
-        provider_header=None,
-    )
-    await resp_stream.prime()
-    resp_yields: list[bytes] = []
-    async for wire in _response_events(
-        resp_stream.chunk_batches(),
-        response_store=None,
-        body={},
-        model="demo",
-        response_id="resp_burst",
-        created_at=1700000000,
-        previous_response_id=None,
-        store=False,
-        convo_messages=[],
-        user_id="u-1",
-    ):
-        resp_yields.append(wire)
-    await resp_stream.aclose()
-
-    resp_text = b"".join(resp_yields).decode("utf-8")
-    assert "tok1 " in resp_text and "tok2 " in resp_text and "tok3" in resp_text
-    assert "event: response.completed" in resp_text
-    # Opening + burst + finalize coalesced into far fewer yields than the 9 individual SSE events.
-    assert len(resp_yields) <= 3
-
-
-@pytest.mark.asyncio
-async def test_chat_wire_coalescing_keeps_done_standalone_for_playground_route_badge() -> None:
-    """Coalescing ready content chunks must keep [DONE] standalone so playground badges precede it."""
-    from serving.servers.routers import playground
-    from serving.servers.streaming_response import ClosingStreamingResponse
-
-    async def burst_with_done():
-        yield {"_routing": {"provider": "openai", "endpoint_id": "ep-1", "base_url": "http://up"}}
-        yield {
-            "id": "u1",
-            "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "tok1 "}, "finish_reason": None}],
-        }
-        yield {
-            "id": "u1",
-            "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": "tok2"}, "finish_reason": "stop"}],
-        }
-        yield "data: [DONE]\n\n"
-
-    session = _make_session()
-    stream = ChatStream(
-        session=session,
-        adapter_chunks=burst_with_done(),
-        buffered=False,
-        request_id="req-pg-done",
-        model="demo",
-        request_headers={},
-        provider_header=None,
-    )
-    await stream.prime()
-    wrapped = playground._with_route_frame(
-        ClosingStreamingResponse(stream.frames_bytes(), media_type="text/event-stream"),
-        stream,
-        show_host=False,
-    )
-    raw_yields: list[bytes | str] = []
-    async for chunk in wrapped.body_iterator:
-        raw_yields.append(chunk)
-
-    wire = b"".join(c if isinstance(c, bytes) else c.encode("utf-8") for c in raw_yields).decode(
-        "utf-8"
-    )
-    data_events = [line[6:] for line in wire.splitlines() if line.startswith("data: ")]
-    assert data_events[-1] == "[DONE]"
-    assert '"_playground_route"' in data_events[-2]
-    # tok1 and tok2 coalesced into one yield while [DONE] stayed standalone.
-    assert any(
-        isinstance(c, bytes) and b"tok1 " in c and b"tok2" in c and b"[DONE]" not in c
-        for c in raw_yields
-    )
+    delivered_text = b"".join(delivered).decode("utf-8")
+    assert "hello-prefix" in delivered_text
+    assert "after-error" not in delivered_text
+    assert session._final_text == "hello-prefix"

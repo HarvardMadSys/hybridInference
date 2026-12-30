@@ -387,37 +387,86 @@ async def test_reusable_timeout_task_hop_cancels_active_task_not_creator():
 
 
 @pytest.mark.asyncio
-async def test_stream_queue_drain_ready_stops_before_exception_or_sentinel_and_wakes_putter():
-    """drain_ready pops ready data items, stops before Exception/sentinel, and frees queue space."""
-    sentinel = object()
-    err = RuntimeError("mid-stream boom")
-    queue = StreamQueue(max_items=4)
-    for item in ("c1", "c2", err, sentinel):
-        await queue.put(item)
-    assert queue.full()
+async def test_fast_chat_chunk_upper_bound_never_underestimates_all_null_or_max_ints():
+    """_fast_chat_chunk_upper_bound stays >= exact stream_chunk_size across all-null and worst-case fields."""
+    from serving.stream import (
+        _fast_chat_chunk_upper_bound,
+        _stream_chunk_upper_bound,
+        stream_chunk_size,
+    )
 
-    # Blocked putter waiting for space in the full queue.
-    putter = asyncio.create_task(queue.put("after"))
-    await asyncio.sleep(0)
-    assert not putter.done()
+    worst_all_null = {
+        "id": None,
+        "object": None,
+        "created": -1_000_000_000_000,
+        "model": None,
+        "system_fingerprint": None,
+        "choices": [
+            {
+                "index": 1_000_000,
+                "finish_reason": None,
+                "logprobs": None,
+                "delta": {
+                    "role": None,
+                    "content": None,
+                    "reasoning_content": None,
+                    "reasoning": None,
+                    "thinking": None,
+                },
+            }
+        ],
+    }
+    created_one_null = {
+        **worst_all_null,
+        "created": 1,
+        "choices": [{**worst_all_null["choices"][0], "index": 0}],
+    }
+    all_empty_strings = {
+        "id": "",
+        "object": "",
+        "created": -1_000_000_000_000,
+        "model": "",
+        "system_fingerprint": "",
+        "choices": [
+            {
+                "index": 1_000_000,
+                "finish_reason": "",
+                "logprobs": None,
+                "delta": {
+                    "role": "",
+                    "content": "",
+                    "reasoning_content": "",
+                    "reasoning": "",
+                    "thinking": "",
+                },
+            }
+        ],
+    }
+    escaped_unicode = {
+        "id": "chatcmpl-\x00-\n",
+        "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "model": "glm-4.7-🚀",
+        "system_fingerprint": "fp_1",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": None,
+                "logprobs": None,
+                "delta": {"role": "assistant", "content": '你好\x01"\n\\🚀'},
+            }
+        ],
+    }
 
-    drained = queue.drain_ready(max_items=8, stop_at=(sentinel,))
-    assert drained == ["c1", "c2"]
-    await asyncio.wait_for(putter, timeout=1.0)
-    assert await queue.get() is err
-    assert queue.drain_ready(max_items=8, stop_at=(sentinel,)) == []
-    assert await queue.get() is sentinel
-    assert queue.drain_ready(max_items=8, stop_at=(sentinel,)) == ["after"]
-    assert queue._bytes == 0
+    for sample in (worst_all_null, created_one_null, all_empty_strings, escaped_unicode):
+        exact = stream_chunk_size(sample)
+        fast = _fast_chat_chunk_upper_bound(sample)
+        assert fast is not None
+        assert fast >= exact, f"fast={fast} < exact={exact} for {sample}"
+        assert _stream_chunk_upper_bound(sample) >= exact
 
-
-@pytest.mark.asyncio
-async def test_stream_queue_drain_ready_stops_before_done_frame():
-    """stop_before_done leaves data: [DONE] at the head so wrappers see it standalone."""
-    queue = StreamQueue(max_items=8)
-    for item in ("c1", "c2", "data: [DONE]\n\n"):
-        await queue.put(item)
-
-    assert queue.drain_ready(max_items=8, stop_before_done=True) == ["c1", "c2"]
-    assert await queue.get() == "data: [DONE]\n\n"
-    assert queue.empty()
+    # Exact backpressure boundary: queue with max_bytes == exact size must report full().
+    exact_null_size = stream_chunk_size(created_one_null)
+    queue = StreamQueue(max_items=16, max_bytes=exact_null_size)
+    await queue.put(created_one_null)
+    assert queue.full() is True

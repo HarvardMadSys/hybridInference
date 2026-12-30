@@ -104,7 +104,6 @@ class StreamText:
 #: rest of a generation that may run for an hour.
 STREAM_QUEUE_MAX_ITEMS = 256
 STREAM_QUEUE_MAX_BYTES = 1 << 20
-_NO_STOP_SENTINEL = object()
 
 
 class StreamQueue(asyncio.Queue):
@@ -180,46 +179,6 @@ class StreamQueue(asyncio.Queue):
                 self._approx_count -= 1
         return item
 
-    def drain_ready(
-        self,
-        *,
-        max_items: int = 32,
-        stop_at: tuple[object, ...] = (),
-        stop_sentinel: object = _NO_STOP_SENTINEL,
-        stop_before_done: bool = False,
-    ) -> list[Any]:
-        """Pop up to *max_items* already-queued normal items without blocking.
-
-        Stops before ``BaseException`` items, *stop_sentinel*, any sentinel
-        in *stop_at*, or (when *stop_before_done* is set) an SSE ``[DONE]``
-        terminator frame, leaving them at the head of the queue for normal
-        control-flow handling.
-        """
-        q = self._queue
-        if not q:
-            return []
-        items: list[Any] = []
-        while q and len(items) < max_items:
-            nxt = q[0]
-            if (
-                isinstance(nxt, BaseException)
-                or nxt is stop_sentinel
-                or (stop_before_done and _is_done_frame_item(nxt))
-                or (stop_at and any(nxt is s for s in stop_at))
-            ):
-                break
-            items.append(self.get_nowait())
-        return items
-
-
-def _is_done_frame_item(item: Any) -> bool:
-    """Return whether *item* is an SSE ``data: [DONE]`` terminal line."""
-    if isinstance(item, str):
-        return item.startswith("data: [DONE]")
-    if isinstance(item, _RAW_BYTES_TYPES):
-        return bytes(item).startswith(b"data: [DONE]")
-    return False
-
 
 _FAST_CHUNK_KEYS = frozenset({"id", "object", "created", "model", "choices", "system_fingerprint"})
 _FAST_CHOICE_KEYS = frozenset({"index", "delta", "finish_reason", "logprobs"})
@@ -250,8 +209,12 @@ def _fast_chat_chunk_upper_bound(item: dict[str, Any]) -> int | None:
     if type(delta) is not dict or len(delta) > 5 or not (delta.keys() <= _FAST_DELTA_KEYS):
         return None
 
-    # Fixed JSON framing, keys, quotes, colons, spaces, and SSE "data: ...\n\n" <= 264 bytes.
-    total = 264
+    # Worst-case stdlib json.dumps framing across all 6 top-level keys, all 4
+    # choice keys, and all 5 delta keys when every nullable field is ``None``
+    # ("null" = 4 bytes each, strictly >= empty string "" = 2 bytes), ``created``
+    # is -1_000_000_000_000 (14 bytes), ``index`` is 1_000_000 (7 bytes), plus
+    # SSE "data: ...\n\n" (8 bytes) is 281 bytes; 304 never underestimates.
+    total = 304
     for s in (
         item.get("id"),
         item.get("object"),

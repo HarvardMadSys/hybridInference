@@ -1052,35 +1052,11 @@ class ResponsesStreamTranslator:
 
     def feed(self, chunk: StreamChunk) -> Iterator[str]:
         """Process one chat stream chunk; yield Responses SSE events."""
-        for raw in self._iter_chunk_bytes(chunk):
+        for raw in self.iter_feed_bytes(chunk):
             yield raw.decode("utf-8")
 
-    def feed_bytes(self, chunk: StreamChunk) -> bytes:
-        """Process one chat stream chunk and return coalesced UTF-8 SSE wire bytes."""
-        it = self._iter_chunk_bytes(chunk)
-        first = next(it, None)
-        if first is None:
-            return b""
-        second = next(it, None)
-        if second is None:
-            return first
-        buf = bytearray(first)
-        buf.extend(second)
-        for rest in it:
-            buf.extend(rest)
-        return bytes(buf)
-
-    def feed_batch_bytes(self, chunks: list[StreamChunk]) -> bytes:
-        """Process a ready batch of chat stream chunks into one coalesced UTF-8 byte buffer."""
-        if len(chunks) == 1:
-            return self.feed_bytes(chunks[0])
-        buf = bytearray()
-        for chunk in chunks:
-            for raw in self._iter_chunk_bytes(chunk):
-                buf.extend(raw)
-        return bytes(buf)
-
-    def _iter_chunk_bytes(self, chunk: StreamChunk) -> Iterator[bytes]:
+    def iter_feed_bytes(self, chunk: StreamChunk) -> Iterator[bytes]:
+        """Process one chat stream chunk; yield each Responses SSE event as UTF-8 bytes."""
         if isinstance(chunk, dict):
             yield from self._process_obj(chunk)
             return
@@ -1286,14 +1262,11 @@ class ResponsesStreamTranslator:
 
     def finalize(self, *, interrupted: bool = False) -> Iterator[str]:
         """Emit the closing events and the terminal ``response.completed``."""
-        for raw in self._iter_finalize_bytes(interrupted=interrupted):
+        for raw in self.iter_finalize_bytes(interrupted=interrupted):
             yield raw.decode("utf-8")
 
-    def finalize_bytes(self, *, interrupted: bool = False) -> bytes:
-        """Emit all closing events coalesced into a single UTF-8 byte buffer."""
-        return b"".join(self._iter_finalize_bytes(interrupted=interrupted))
-
-    def _iter_finalize_bytes(self, *, interrupted: bool = False) -> Iterator[bytes]:
+    def iter_finalize_bytes(self, *, interrupted: bool = False) -> Iterator[bytes]:
+        """Emit each closing event and terminal ``response.completed`` as UTF-8 bytes."""
         # Close a still-open text block (no tool call followed it).
         if self._cur_text_id is not None:
             yield from self._close_text_block()

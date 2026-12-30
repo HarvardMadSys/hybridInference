@@ -1374,16 +1374,8 @@ class ChatStream:
         """The first structured item already read, then the rest unserialized; closed when done."""
         return self._frames(serialize=False)
 
-    def chunk_batches(self) -> AsyncIterator[Any]:
-        """Unserialized items, draining ready post-commit batches in one yield when backed by StreamSession."""
-        return self._frames(serialize=False, batch_ready=True)
-
     async def _frames(
-        self,
-        *,
-        serialize: bool = True,
-        as_bytes: bool = False,
-        batch_ready: bool = False,
+        self, *, serialize: bool = True, as_bytes: bool = False
     ) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
@@ -1394,37 +1386,12 @@ class ChatStream:
             bind_task()
         shape = self.frame_shape
         formatter = format_sse_bytes if as_bytes else format_sse_frame
-        raw_session = getattr(self, "session", None)
-        live_session = (
-            raw_session
-            if raw_session is not None and self._tail is getattr(self, "_sse", None)
-            else None
-        )
         try:
             if self._head is not None:
                 head = shape(self._head) if shape is not None else self._head
                 if head is not None:
                     yield formatter(head) if serialize else head
-            if live_session is not None:
-                if serialize and as_bytes:
-                    if shape is None:
-                        live_session.enable_wire_coalescing(format_sse_bytes)
-                    else:
-
-                        def _shaped_wire(item: Any) -> bytes | None:
-                            shaped = shape(item)
-                            return None if shaped is None else format_sse_bytes(shaped)
-
-                        live_session.enable_wire_coalescing(_shaped_wire)
-                elif not serialize and batch_ready and shape is None:
-                    live_session.enable_chunk_batching()
             async for data in self._tail:
-                if serialize and as_bytes and isinstance(data, bytes):
-                    yield data
-                    continue
-                if not serialize and batch_ready and isinstance(data, list):
-                    yield data
-                    continue
                 if shape is not None:
                     data = shape(data)
                     if data is None:
