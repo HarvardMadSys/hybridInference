@@ -326,9 +326,7 @@ _RESULT_BYTES_TRACKED = 4096
 # did not run). The response that did not fit was never stored, so these
 # failures are the only lasting record that the budget was spent.
 RESULT_BUDGET_SPENT_MESSAGE = "The batch's responses reached their storage limit of {budget} bytes"
-_RESULT_BUDGET_SPENT_PATTERN = (
-    RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0].replace("%", r"\%").replace("_", r"\_") + "%"
-)
+_RESULT_BUDGET_SPENT_PATTERN = like_escape(RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0]) + "%"
 
 
 class _ResultCount(NamedTuple):
