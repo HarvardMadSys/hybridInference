@@ -78,6 +78,9 @@ class _FakeInternalUserStore:
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
 
+    async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+        return []
+
     async def get_organization(self, _org_id: str) -> dict[str, Any] | None:
         return None
 

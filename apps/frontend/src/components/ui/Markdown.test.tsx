@@ -1,7 +1,8 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { plainHttpClipboard } from '@/test-utils/clipboard';
 import { Markdown } from './Markdown';
 
 afterEach(cleanup);
@@ -39,6 +40,14 @@ describe('Markdown', () => {
     for (const pre of pres) expect(pre.className).toContain('[&_code]:bg-transparent');
     expect(screen.getByText('Code')).toBeInTheDocument();
     expect(screen.getByText('python')).toBeInTheDocument();
+  });
+
+  it('copies a code block on a plain-http console', async () => {
+    const copied = plainHttpClipboard();
+    render(<Markdown text={'```python\nprint(1)\n```'} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(copied.text).toBe('print(1)\n');
   });
 
   it('shades table headers and gives the table its own scroll region', () => {

@@ -37,6 +37,7 @@ from serving.spend_ledger import (
     utc_day,
 )
 from serving.storage.base import CostIncrement, CostWriteOutcomeUnknown
+from serving.utils import context as req_ctx
 
 pytestmark = pytest.mark.asyncio
 
@@ -275,6 +276,18 @@ async def test_a_failed_write_is_retried_and_counted_meanwhile():
     assert _check(ledger, account_quota_usd=0.505).refusal() is not None
     assert await ledger.flush()
     assert store.totals() == {("u1", None, utc_day()): (Decimal("0.500000"), 1)}
+
+
+async def test_a_flush_that_runs_out_of_time_leaves_the_retry_armed():
+    store = _AtomicStore()
+    store.fail_next = [ConnectionError("db down")]
+    ledger = SpendLedger(store)
+    await asyncio.wait({ledger.record("u1", 0.5)})
+
+    assert not await ledger.flush(timeout=0.02)
+
+    assert ledger._retry is not None  # nothing else would write it
+    assert await ledger.flush()
 
 
 async def test_an_unknown_outcome_is_not_written_again_but_still_counted(caplog):
@@ -608,6 +621,52 @@ async def test_recorded_costs_count_a_write_confirmed_after_the_read(clock):
     assert ledger.recorded_costs(_check(ledger, read_at=clock.now)) == (0.0,) * 6
 
 
+async def test_recorded_costs_of_a_long_stream_keep_every_write_since_its_read(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    ledger.record("u1", 9.0)  # in what the stream's gate reads
+    assert await ledger.flush()
+    clock.now += 1
+    stream = _check(
+        ledger, key_id=7, project_id="proj_a", account_quota_usd=100.0, read_at=clock.now
+    )
+    reservation, _ = stream.admit()
+    clock.now += 1
+    with req_ctx.push(**{req_ctx.PROJECT_ID: "proj_a"}):
+        ledger.record("u1", 0.5, api_key_id=7)
+    ledger.record("u1", 0.25)
+    ledger.record("someone-else", 9.0)
+    assert await ledger.flush()
+
+    clock.now += LANDED_WINDOW_SECONDS + 1
+    ledger.record("u1", 0.125)
+    assert await ledger.flush()
+
+    assert len(ledger._landed) == 1  # the writes themselves are not kept for it
+    assert ledger.recorded_costs(stream) == (0.875, 0.875, 0.5, 0.5, 0.5, 0.5)
+    # A request admitted now has them in the counters it read.
+    assert ledger.recorded_costs(_check(ledger, read_at=clock.now + 1)) == (0.0,) * 6
+    reservation.release()
+    assert ledger._open_reads == {}
+
+
+async def test_requests_admitted_on_one_read_keep_its_costs_until_the_last_ends(clock):
+    store = _AtomicStore()
+    ledger = SpendLedger(store)
+    check = _check(ledger, read_at=clock.now)
+    first, _ = check.admit()
+    second, _ = check.admit()
+    ledger.record("u1", 0.5)
+    assert await ledger.flush()
+    clock.now += LANDED_WINDOW_SECONDS + 1
+
+    first.release()
+
+    assert ledger.recorded_costs(check)[0] == 0.5
+    second.release()
+    assert ledger._open_reads == {}
+
+
 async def test_post_write_burst_coalesces_and_flush_wakes_immediately(monkeypatch):
     monkeypatch.setattr(spend_ledger, "_WRITE_COALESCE_WINDOW_S", 3600.0)
     store = _AtomicStore()
@@ -661,23 +720,16 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     """A permanently closed asyncpg pool stops retries without hanging and preserves owed spend."""
     import asyncpg
 
-    class _FakeClosedPool:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def is_closing(self) -> bool:
-            return self.closed
-
     class _PoolStore:
         atomic_cost_increments = True
 
         def __init__(self) -> None:
-            self._pool = _FakeClosedPool()
+            self.closed = False
             self.calls = 0
 
         async def increment_user_costs(self, increments) -> None:
             self.calls += 1
-            if self._pool.closed:
+            if self.closed:
                 raise asyncpg.InterfaceError("pool is closed")
 
     store = _PoolStore()
@@ -691,12 +743,13 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     ledger.record("u-closed", 0.02)
     assert ledger._coalesce_timer is not None
     assert ledger.unwritten() == (0.02, 1)
-    store._pool.closed = True
+    store.closed = True
 
-    # flush() returns False immediately without hanging, cancels timers, and preserves owed spend.
+    # flush() makes the one attempt the pool refuses, then returns False without hanging,
+    # cancels timers, and preserves owed spend.
     ok = await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5)
     assert ok is False
-    assert store.calls == 1
+    assert store.calls == 2
     assert ledger._coalesce_timer is None
     assert ledger._retry is None
     assert ledger.unwritten() == (0.02, 1)
@@ -706,8 +759,8 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert report["finished"] is False
     assert report["confirmed"] is False
 
-    # Even if InterfaceError("pool is closed") surfaces mid-write before is_closing flips,
-    # the failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
+    # When the ledger's first write meets InterfaceError("pool is closed"), the
+    # failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
     class _RaceClosedStore:
         atomic_cost_increments = True
 
@@ -742,7 +795,7 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert t_pin is not None
     await t_pin
     pin_ledger.record("u-pin", 0.02)
-    pin_store._pool.closed = True
+    pin_store.closed = True
     caplog.clear()
     await asyncio.wait_for(sl_mod.flush_all(timeout=1.0), timeout=0.5)
     assert pin_ledger.unwritten() == (0.02, 1)

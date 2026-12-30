@@ -1624,6 +1624,34 @@ async def test_adding_a_tombstoned_key_clears_its_env_tombstone(client, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_a_key_that_cannot_be_stored_leaves_its_env_copy_disabled(client, monkeypatch):
+    http, store = client
+    raw = "env-zai-unstored-mmmmmmmm"
+    monkeypatch.setenv("ZAI_API_KEY", raw)
+    adapter = _env_adapter("zai", [raw])
+    key_hash = dynamic_keys.env_key_hash(raw)
+    disabled = await http.post(
+        "/admin/provider-keys/disable-env",
+        json={"provider": "zai", "env_key_id": f"env:{key_hash[:32]}"},
+        headers=AUTH,
+    )
+    assert disabled.status_code == 200, disabled.text
+    monkeypatch.setattr(
+        store.services.operational_store,
+        "add_provider_key",
+        AsyncMock(side_effect=RuntimeError("database unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await http.post(
+            "/admin/provider-keys", json={"provider": "zai", "api_key": raw}, headers=AUTH
+        )
+
+    assert ("zai", key_hash) in store.disabled
+    assert adapter._key_pool.snapshot_keys() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["disable", "delete"])
 async def test_adding_a_removed_env_key_leaves_its_env_copy_removed(client, monkeypatch, ending):
     """The database key serves on its own, and nothing serves the value after it.
@@ -2711,6 +2739,10 @@ async def test_a_failed_read_never_relaxes_a_stricter_cached_tier(client, confir
     assert pool.snapshot_min_roles()[api_key] == "internal"
     # The row already carries the release, so the retry only has to reconcile.
     assert store.rows[key_id].min_role == "free"
+    # The saved change is on record, with the tier still enforced.
+    assert store.audit[-1]["action"] == "set_provider_key_min_role"
+    assert store.audit[-1]["details"]["min_role"] == "free"
+    assert store.audit[-1]["details"]["enforced_min_role"] == "internal"
 
     # A later successful read applies the release.
     store.fail_min_roles_for.discard("zai")

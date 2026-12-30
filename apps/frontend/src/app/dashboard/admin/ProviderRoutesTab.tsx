@@ -57,7 +57,6 @@ import {
   canEditConcurrencyLimit,
   catalogRouterHeld,
   catalogRouterNote,
-  formatWeight,
   isSwitchableRouteStrategy,
   openRouterProviderOptionsFor,
   parseWeightDraft,
@@ -522,7 +521,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     (weightKey: string, effectiveWeight: number, value: string) => {
       // Typed back to the effective weight, it is no draft: a refresh (a Reset, say) shows through.
       setDraftWeights((current) => {
-        if (value === formatWeight(effectiveWeight)) {
+        if (value === String(effectiveWeight)) {
           if (!(weightKey in current)) return current;
           const next = { ...current };
           delete next[weightKey];
@@ -669,6 +668,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           setResettingKey(key);
           try {
             const updated = await deleteProviderRoute(route.model_id, route.route_id);
+            if (updated.endpoint_id !== route.endpoint_id) refreshAfterRouteChange();
             updateRoute(updated);
             setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
             toast.success('Reset route to config');
@@ -677,7 +677,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
           }
         },
       }),
-    [confirmRequest, toast, updateRoute],
+    [confirmRequest, refreshAfterRouteChange, toast, updateRoute],
   );
 
   // Weight writes return a weight row without the updated reasoning coverage.
