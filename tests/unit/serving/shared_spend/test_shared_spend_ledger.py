@@ -804,7 +804,7 @@ async def test_a_handoff_sees_a_refused_plain_increment_as_unconfirmed():
     assert (report["finished"], report["confirmed"]) == (True, False)
 
 
-def test_receipt_ids_sort_by_time_and_stay_apart_within_a_moment(monkeypatch):
+async def test_receipt_ids_sort_by_time_and_stay_apart_within_a_moment(monkeypatch):
     moment = 1_800_000_000_000_000_000
     monkeypatch.setattr("serving.shared_spend.store.time.time_ns", lambda: moment)
     first = [new_receipt_id() for _ in range(1000)]

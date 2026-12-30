@@ -1309,7 +1309,7 @@ class SharedSpendLedger:
 
         self._drop_from_queue(batch, source)
         if result.outcome in ("conflict", "invalid"):
-            # Never expected: ids are random and payloads built here. Nothing
+            # Never expected: ids are unique and payloads built here. Nothing
             # was written; everything stays counted here and is reported.
             self._stats.members_unaccounted += len(batch.members)
             self._set_aside.extend(batch.increments)

@@ -1296,7 +1296,7 @@ class Member:
 
 
 def new_receipt_id() -> str:
-    """A fresh id for a reservation or a settlement batch: 32 hex digits that sort by time.
+    """A fresh id for a reservation or a request's settlement batch: 32 hex digits that sort by time.
 
     The milliseconds since 1970, then 80 random bits, so ids made at the same
     moment by any number of processes stay apart. Both are primary keys, and
