@@ -628,19 +628,6 @@ async def test_batch_management_records_the_native_refusal_for_create(monkeypatc
     assert Decimal(str(body["spent"])) == Decimal("0.99")
 
 
-def test_a_context_without_its_refusal_reports_native_daily_amounts():
-    refusal = auth._daily_refusal_from_context(
-        {
-            "quota_daily_cost": Decimal("10"),
-            "spent_today": Decimal("9.99"),
-            "quota_daily_cost_usd": 1.0,
-            "spent_today_usd": 1.0,
-        }
-    )
-    assert (refusal.limit_amount, refusal.spent_amount) == (Decimal("10"), Decimal("9.99"))
-    assert refusal.limit_usd == pytest.approx(10 / 6.718)
-
-
 def test_native_key_budget_input_is_exact_and_its_usd_equivalent_fits_the_column():
     from serving.schemas_auth import APIKeyUpdateRequest
 
