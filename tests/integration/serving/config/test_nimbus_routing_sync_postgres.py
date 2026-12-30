@@ -1410,6 +1410,49 @@ async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, mo
         assert gone.json()["deleted_keys"] == 1
 
 
+async def test_deleting_a_built_in_provider_takes_its_models_stored_state_with_it(
+    workers, monkeypatch
+):
+    (worker, _), store, pool = workers
+    monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
+    model_id = "catalog-model"
+    spec = provider_definitions.ConfigProviderSpec(
+        provider="chutes",
+        adapter_kind="chutes",
+        default_base_url="",
+        model_ids=frozenset([model_id]),
+    )
+    monkeypatch.setattr(
+        provider_definitions, "_configured_provider_specs", lambda: {"chutes": spec}
+    )
+    catalog = json.dumps(
+        {"models": [{"id": model_id, "provider": "chutes", "base_url": "https://one.example/v1"}]}
+    )
+    config = AppConfigStore(pool)
+    await config.write([ConfigRow("MODEL_CATALOG", catalog)])
+    await app_config.load(config, bootstrap=False)
+    app_config.attach(config)
+    strategy_key = f"model_router_strategy:{model_id}"
+    await store.set_setting(strategy_key, "fixed", "str", None)
+    await _add_canary(store, model_id=model_id)
+    path = "/admin/provider-definitions/chutes"
+
+    async with _client(worker, provider_definitions.router) as client:
+        refused = await client.delete(path)
+        assert refused.status_code == 409, refused.text
+        assert model_id in refused.json()["detail"]
+        assert (await config.fetch_all())["MODEL_CATALOG"].value == catalog
+        assert await store.list_disabled_providers() == []
+
+        await store.delete_provider_route_candidate_with_config(model_id, f"{model_id}:canary")
+        deleted = await client.delete(path)
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["removed_models"] == 1
+    assert model_id not in (await config.fetch_all())["MODEL_CATALOG"].value
+    assert await store.get_setting(strategy_key) is None
+
+
 @pytest.mark.parametrize("meanwhile", ["delete", "rename", "route"])
 async def test_a_provider_edit_does_not_undo_what_happened_during_its_probe(
     workers, monkeypatch, meanwhile

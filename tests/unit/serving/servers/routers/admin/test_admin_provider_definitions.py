@@ -32,6 +32,21 @@ class FakeProviderDefinitionStore:
         self.deleted_keys: list[str] = []
         self.disabled_providers: list[str] = []
         self.settings: dict[str, str] = dict(settings or {})
+        self.route_candidates: list[dict[str, object]] = []
+
+    def on_connection(self, _connection):
+        return self
+
+    async def list_provider_route_candidates_for_model(self, model_id: str):
+        return [row for row in self.route_candidates if row["model_id"] == model_id]
+
+    async def delete_runtime_model_state(self, model_id: str, setting_keys) -> bool:
+        kept = [row for row in self.route_candidates if row["model_id"] != model_id]
+        removed = len(kept) != len(self.route_candidates)
+        self.route_candidates = kept
+        for key in setting_keys:
+            self.settings.pop(key, None)
+        return removed
 
     async def get_setting(self, key: str):
         if key not in self.settings:
@@ -1898,13 +1913,14 @@ async def registry_api(monkeypatch):
 
     from serving.config import app_config
     from serving.servers.middleware.exception_handler import install_exception_handlers
-    from tests.fixtures.app_config_store import FakeAppConfigStore, row
+    from tests.fixtures.app_config_store import RoutingConfigStore, row
     from tests.fixtures.console_admin import sign_in_console_admin
 
     # Before anything reads the settings, which keep what they first read.
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
-    config_store = FakeAppConfigStore([row("MODEL_CATALOG", json.dumps(_KIMI_CATALOG))])
+    store = _KeyStore()
+    config_store = RoutingConfigStore(store, [row("MODEL_CATALOG", json.dumps(_KIMI_CATALOG))])
     await app_config.load(config_store, bootstrap=False)
     app_config.attach(config_store)
     kimi = provider_definitions.ConfigProviderSpec(
@@ -1942,7 +1958,6 @@ async def registry_api(monkeypatch):
     from routing.routers import FixedRouter
     from serving.servers.deps import AppServices
 
-    store = _KeyStore()
     store.settings[_KIMI_NAME_KEY] = "Kimi Coding"
     disabled_live: list[str] = []
     app = FastAPI()
@@ -2047,6 +2062,72 @@ async def test_deleting_a_built_in_provider_is_asked_for_then_confirmed(registry
     assert registry_api.store.disabled_providers == ["kimi"]
     assert registry_api.audits[-1]["action"] == "provider_definition.delete"
     assert registry_api.audits[-1]["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_built_in_provider_stays_while_a_model_it_would_drop_has_another_route(
+    registry_api,
+):
+    """Dropped from the catalog, the model would stop serving on its other provider too."""
+    from tests.fixtures.console_admin import PASSWORD
+
+    registry_api.sign_in()
+    other = {"model_id": "kimi-only", "route_id": "kimi-only:other", "provider": "chutes"}
+    registry_api.store.route_candidates = [other]
+
+    refused = await _delete(registry_api, "kimi", PASSWORD)
+
+    assert refused.status_code == 409, refused.text
+    assert "kimi-only" in refused.json()["detail"]
+    _kimi_untouched(registry_api)
+    assert registry_api.store.route_candidates == [other]
+    registry_api.store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_route_added_while_a_built_in_provider_is_deleted_keeps_both(
+    registry_api, monkeypatch
+):
+    from tests.fixtures.console_admin import PASSWORD
+
+    registry_api.sign_in()
+    confirm = provider_definitions._confirm_recording_refusal
+
+    async def confirm_while_a_route_is_added(*args, **kwargs):
+        await confirm(*args, **kwargs)
+        registry_api.store.route_candidates = [
+            {"model_id": "kimi-only", "route_id": "kimi-only:other", "provider": "chutes"}
+        ]
+
+    monkeypatch.setattr(
+        provider_definitions, "_confirm_recording_refusal", confirm_while_a_route_is_added
+    )
+
+    refused = await _delete(registry_api, "kimi", PASSWORD)
+
+    assert refused.status_code == 409, refused.text
+    _kimi_untouched(registry_api)
+    assert len(registry_api.store.route_candidates) == 1
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_built_in_provider_clears_what_its_models_kept_at_runtime(registry_api):
+    """A leftover row would refuse a new model of the same id."""
+    from serving.servers.routers.admin.provider_routes import _model_strategy_setting_key
+    from tests.fixtures.console_admin import PASSWORD
+
+    registry_api.sign_in()
+    strategy_key = _model_strategy_setting_key("kimi-only")
+    registry_api.store.settings[strategy_key] = "fixed"
+    registry_api.store.route_candidates = [
+        {"model_id": "kimi-only", "route_id": "kimi-only:added", "provider": "kimi"}
+    ]
+
+    deleted = await _delete(registry_api, "kimi", PASSWORD)
+
+    assert deleted.status_code == 200, deleted.text
+    assert registry_api.store.route_candidates == []
+    assert strategy_key not in registry_api.store.settings
 
 
 @pytest.mark.asyncio
