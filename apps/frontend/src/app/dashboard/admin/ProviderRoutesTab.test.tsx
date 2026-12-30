@@ -951,7 +951,59 @@ describe('ProviderRoutesTab', () => {
         await act(async () => reads[1].fail(new Error('gateway down')));
         await act(async () => reads[0].answer(routeList('older-model')));
 
+        expect(reads).toHaveLength(2);
         expect(screen.getByText(/older-model/)).toBeInTheDocument();
+      });
+
+      async function disableDuringTwoLoads() {
+        const { reads, editEngine } = await holdRouteReads();
+        await editEngine();
+        await editEngine();
+        vi.mocked(updateProviderRouteState).mockResolvedValue({ ...fixedRemote, disabled: true });
+        vi.mocked(listRouteWeights).mockResolvedValue(weights(5));
+        fireEvent.click(screen.getByRole('button', { name: 'Disable' }));
+        await waitFor(() => expect(weightInput()).toHaveValue(5));
+        return reads;
+      }
+
+      it('retries only the newest full load even when a weight-only read starts later', async () => {
+        const reads = await disableDuringTwoLoads();
+        await act(async () => {
+          reads[0].answer(routeList('oldest-model'));
+          reads[1].answer(routeList('older-model'));
+        });
+        expect(reads).toHaveLength(3);
+        await act(async () => reads[2].answer(routeList('fresh-model', true)));
+        expect(screen.getByText(/fresh-model/)).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Enable' })).toBeEnabled();
+      });
+
+      it('recovers the routes once when the newer full load fails after Disable', async () => {
+        const reads = await disableDuringTwoLoads();
+        await act(async () => reads[1].fail(new Error('gateway down')));
+        await act(async () => reads[0].answer(routeList('stale-model')));
+
+        expect(reads).toHaveLength(3);
+        expect(screen.queryByText(/stale-model/)).not.toBeInTheDocument();
+        expect(weightInput()).toHaveValue(5);
+        expect(screen.getByRole('button', { name: 'Enable' })).toBeEnabled();
+        await act(async () => reads[2].answer(routeList('fresh-model', true)));
+        expect(screen.getByText(/fresh-model/)).toBeVisible();
+        expect(reads).toHaveLength(3);
+      });
+
+      it('stops after a failed recovery even if another edit overtook it', async () => {
+        const reads = await disableDuringTwoLoads();
+        await act(async () => reads[0].answer(routeList('stale-model')));
+        await act(async () => reads[1].fail(new Error('gateway down')));
+        expect(reads).toHaveLength(3);
+
+        vi.mocked(updateProviderRouteState).mockResolvedValue(fixedRemote);
+        fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
+        await screen.findByRole('button', { name: 'Disable' });
+        await act(async () => reads[2].fail(new Error('still down')));
+        expect(reads).toHaveLength(3);
+        expect(toast.error).toHaveBeenCalledWith('Failed to load provider routes: still down');
       });
 
       /** Disable a route during an engine edit's read, which is then made again. */
@@ -1841,6 +1893,46 @@ describe('ProviderRoutesTab', () => {
       routes,
     });
 
+    it('does not retry superseded weight reads and can refresh again after a failure', async () => {
+      vi.mocked(listProviderRoutes).mockResolvedValue(
+        routeList([fixedRoute, { ...quotaRoute, strategy: 'fixed' }]),
+      );
+      vi.mocked(updateProviderRouteState).mockImplementation(async (_model, _id, { disabled }) => ({
+        ...fixedRoute,
+        disabled,
+      }));
+      render(<ProviderRoutesTab />);
+      const input = await screen.findByLabelText(`Runtime weight for ${route.endpoint_id}`);
+
+      type Weights = ReturnType<typeof weight>[];
+      const pending: ReturnType<typeof deferred<Weights>>[] = [];
+      vi.mocked(listRouteWeights)
+        .mockClear()
+        .mockImplementation(() => {
+          const read = deferred<Weights>();
+          pending.push(read);
+          return read.promise;
+        });
+      // Each read finishes one write late. Retrying all of them doubles up on the next read.
+      for (const name of ['Disable', 'Enable', 'Disable']) {
+        const older = pending.splice(0);
+        await act(async () => {
+          fireEvent.click(screen.getAllByRole('button', { name })[0]);
+        });
+        await act(async () => older.forEach((read) => read.resolve([weight(2)])));
+      }
+      expect(updateProviderRouteState).toHaveBeenCalledTimes(3);
+      expect(listRouteWeights).toHaveBeenCalledTimes(3);
+      expect(input).toHaveValue(1);
+
+      await act(async () => pending[0].reject(new Error('gateway down')));
+      expect(listRouteWeights).toHaveBeenCalledTimes(3);
+      vi.mocked(listRouteWeights).mockResolvedValue([weight(5)]);
+      fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
+      await waitFor(() => expect(input).toHaveValue(5));
+      expect(listProviderRoutes).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps a weight saved while the weights were being read', async () => {
       vi.mocked(listProviderRoutes).mockResolvedValue(routeList([fixedRoute]));
       vi.mocked(listRouteWeights).mockResolvedValue([weight(1)]);
@@ -1867,6 +1959,7 @@ describe('ProviderRoutesTab', () => {
       vi.mocked(listRouteWeights).mockResolvedValue([weight(3)]);
       await act(async () => answer([weight(1)]));
 
+      expect(listRouteWeights).toHaveBeenCalledTimes(3);
       expect(screen.getByText('Catalog 1 · Effective 3')).toBeInTheDocument();
     });
   });

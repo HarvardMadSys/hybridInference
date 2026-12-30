@@ -163,12 +163,25 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const routesShown = useRef(0);
   const weightsShown = useRef(0);
   const latestLoad = useRef(0);
-  const readSettled = useCallback(async <T,>(read: () => Promise<T>) => {
+  const readSettled = useCallback(async <T,>(read: () => Promise<T>, fullLoad?: number) => {
+    let retriedFailure = false;
     for (;;) {
       const before = localChanges.current;
       const order = ++reads.current;
-      const answer = await read();
-      if (localChanges.current === before) return { answer, order };
+      try {
+        const answer = await read();
+        if (localChanges.current === before) return { answer, order };
+      } catch (error) {
+        // A write still needs a fresh read if the one it overtook failed:
+        // older loads may already have stepped aside. Recover at most once.
+        if (localChanges.current === before || retriedFailure) throw error;
+        retriedFailure = true;
+      }
+      // Only the newest covering read needs to retry. Every read gets weights,
+      // but a weights-only refresh cannot replace a full route load.
+      const superseded =
+        fullLoad === undefined ? order < reads.current : fullLoad < latestLoad.current;
+      if (superseded) return null;
     }
   }, []);
   const showWeights = useCallback((weights: RouteWeight[], order: number) => {
@@ -202,10 +215,15 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     const load = ++latestLoad.current;
     setLoading(true);
     try {
+      const result = await readSettled(
+        () => Promise.all([listProviderRoutes(), listRouteWeights()]),
+        load,
+      );
+      if (!result) return;
       const {
         answer: [resp, loadedWeights],
         order,
-      } = await readSettled(() => Promise.all([listProviderRoutes(), listRouteWeights()]));
+      } = result;
       showWeights(loadedWeights, order);
       if (order < routesShown.current) return;
       routesShown.current = order;
@@ -406,7 +424,9 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   const refreshAfterRouteChange = useCallback(() => {
     void readSettled(listRouteWeights)
-      .then(({ answer, order }) => showWeights(answer, order))
+      .then((result) => {
+        if (result) showWeights(result.answer, result.order);
+      })
       .catch(() => undefined);
     void loadOffloadRoutes();
   }, [loadOffloadRoutes, readSettled, showWeights]);
