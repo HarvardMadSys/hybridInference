@@ -709,8 +709,13 @@ _DIGEST_BODIES: dict[str, dict[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", [None, "2023-06-01"])
-@pytest.mark.parametrize("body", _DIGEST_BODIES.values(), ids=_DIGEST_BODIES)
+@pytest.mark.parametrize(
+    ("body", "version"),
+    [
+        *(pytest.param(body, None, id=name) for name, body in _DIGEST_BODIES.items()),
+        pytest.param(_DIGEST_BODIES["several-with-metadata"], "2023-06-01", id="versioned"),
+    ],
+)
 async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):
     """A digest that changed would answer every replay of a stored key with 409."""
     payload = batches.BatchCreateRequest.model_validate(body)

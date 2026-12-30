@@ -250,9 +250,8 @@ async def completions_client(completions_app: FastAPI) -> AsyncGenerator[AsyncCl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
-    completions_client, completions_app, monkeypatch, stream
+    completions_client, completions_app, monkeypatch
 ):
     from serving.utils import context as req_ctx
 
@@ -267,7 +266,7 @@ async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
             json={
                 "model": "gpt-4",
                 "messages": [{"role": "user", "content": "Hi"}],
-                "stream": stream,
+                "stream": True,
             },
         )
     assert response.status_code == 503

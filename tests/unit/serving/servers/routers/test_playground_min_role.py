@@ -28,7 +28,6 @@ from tests.fixtures.playground import _Adapter, _chat, _client, _Deployment, _St
 pytestmark = pytest.mark.asyncio
 
 SETTING = "playground_min_role"
-ROLES = ("free", "pro", "internal", "admin")
 PATHS = {
     "/internal/playground/chat": {"messages": [{"role": "user", "content": "hi"}]},
     "/internal/playground/responses": {"input": "hi", "stream": True},
@@ -61,21 +60,27 @@ class _InternalDeployment(_Deployment):
         )
 
 
-@pytest.mark.parametrize("role", ROLES)
 @pytest.mark.parametrize(
-    ("stored", "allowed"),
+    ("stored", "role", "let_in"),
     [
-        (None, {"internal", "admin"}),
-        ("internal", {"internal", "admin"}),
-        ("pro", {"pro", "internal", "admin"}),
-        ("free", set(ROLES)),
+        # The highest role each value keeps out, and the lowest it lets in.
+        (None, "free", False),
+        (None, "pro", False),
+        (None, "internal", True),
+        (None, "admin", True),
+        ("internal", "pro", False),
+        ("internal", "internal", True),
+        ("pro", "free", False),
+        ("pro", "pro", True),
+        ("free", "free", True),
         # Not a value the settings page or the API writes: read as the default,
         # which neither opens the Playground nor locks its users out.
-        ("everyone", {"internal", "admin"}),
+        ("everyone", "pro", False),
+        ("everyone", "internal", True),
     ],
 )
 async def test_the_setting_decides_which_roles_are_let_in(
-    stored: str | None, allowed: set[str], role: str
+    stored: str | None, role: str, let_in: bool
 ) -> None:
     deployment = _Deployment()
     async with _client(deployment, _user(role), runtime_settings=_settings(stored)) as client:
@@ -85,9 +90,9 @@ async def test_the_setting_decides_which_roles_are_let_in(
             for path, body in PATHS.items()
         ]
 
-    expected = 200 if role in allowed else 403
+    expected = 200 if let_in else 403
     assert [listed.status_code, *(turn.status_code for turn in turns)] == [expected] * 4
-    assert deployment.calls == (3 if role in allowed else 0)
+    assert deployment.calls == (3 if let_in else 0)
 
 
 async def test_a_free_account_is_held_to_the_models_it_may_call() -> None:

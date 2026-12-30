@@ -218,13 +218,11 @@ def test_the_catalog_hides_what_the_default_project_does_not_allow(
     assert body["models"] == ["kimi-k2"]
 
 
-def test_the_catalog_refuses_an_inactive_account(client, store) -> None:
+def test_the_catalog_refuses_an_inactive_or_unknown_account(client, store) -> None:
     store.users["user_1"]["status"] = "suspended"
-    assert client.get("/internal/model-catalog?user_id=user_1", headers=AUTH).status_code == 403
-
-
-def test_the_catalog_refuses_an_unknown_user(client: TestClient) -> None:
-    assert client.get("/internal/model-catalog?user_id=ghost", headers=AUTH).status_code == 403
+    for user_id in ("user_1", "ghost"):
+        response = client.get(f"/internal/model-catalog?user_id={user_id}", headers=AUTH)
+        assert response.status_code == 403
 
 
 # ---------------------------------------------------------------------------

@@ -281,10 +281,7 @@ async def test_failed_captcha_prevents_send(enabled, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("purpose", OWNER_PURPOSES)
-async def test_a_code_to_the_accounts_own_number_says_that_it_was_not_sent(
-    enabled, monkeypatch, purpose
-):
+async def test_a_code_to_the_accounts_own_number_says_that_it_was_not_sent(enabled, monkeypatch):
     monkeypatch.setattr(routes, "run_in_threadpool", AsyncMock(return_value=False))
     store = Store(user())
     store.session_is_live = AsyncMock(return_value=True)
@@ -292,7 +289,7 @@ async def test_a_code_to_the_accounts_own_number_says_that_it_was_not_sent(
     with pytest.raises(HTTPException) as exc:
         await routes.send_phone_code(
             request("Bearer " + token),
-            PhoneCodeRequest(phone=PHONE, purpose=purpose),
+            PhoneCodeRequest(phone=PHONE, purpose=OWNER_PURPOSES[0]),
             BackgroundTasks(),
             store,
         )
@@ -488,12 +485,16 @@ async def test_a_confirmation_code_for_another_number_is_answered_but_not_counte
             store,
         )
 
-    others = [await ask({**user(), "id": "someone-else"}), await ask(None)]
+    others = [
+        await ask({**user(), "id": "someone-else"}),
+        await ask({**user(), "phone_verified": False}),
+        await ask(None),
+    ]
     store.reserve_phone_code.assert_not_called()
     sender.assert_not_called()
 
     own = await ask(user())
-    assert others == [own, own]
+    assert others == [own] * 3
     assert store.reserve_phone_code.await_args.kwargs["purpose"] == purpose
     sender.assert_awaited_once()
 

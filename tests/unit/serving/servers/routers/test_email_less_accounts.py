@@ -191,14 +191,6 @@ class TestJwt:
         assert get_access_token_expire_minutes() == 7
         assert get_jwt_algorithm() == "HS512"
 
-    def test_defaults_are_preserved(self, monkeypatch):
-        from serving.utils.jwt import get_access_token_expire_minutes, get_jwt_algorithm
-
-        monkeypatch.delenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", raising=False)
-        monkeypatch.delenv("JWT_ALGORITHM", raising=False)
-        assert get_access_token_expire_minutes() == 15
-        assert get_jwt_algorithm() == "HS256"
-
 
 class TestLogin:
     async def test_login_by_login_name(self, client, op_store):

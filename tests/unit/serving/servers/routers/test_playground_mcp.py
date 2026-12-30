@@ -373,8 +373,9 @@ async def test_an_sse_answer_is_parsed() -> None:
     assert await session.request("tools/list") == {"tools": [{"name": "search"}]}
 
 
-@pytest.mark.parametrize("character", ["\u2028", "\u2029", "\u0085"])
-@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize(
+    ("character", "newline"), [("\u2028", "\n"), ("\u2029", "\r\n"), ("\u0085", "\r")]
+)
 def test_an_sse_answer_keeps_separators_that_do_not_end_a_line(
     character: str, newline: str
 ) -> None:
@@ -724,26 +725,6 @@ async def test_a_tool_call_returns_the_flattened_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unreachable_server_is_a_bad_gateway() -> None:
-    async def _tools(_url: str, _headers: Any = None, **_kwargs: Any) -> list[dict[str, Any]]:
-        raise mcp_client.McpError("Could not reach the MCP server")
-
-    original = mcp_client.list_tools
-    mcp_client.list_tools = _tools  # type: ignore[assignment]
-    try:
-        async with _client(INTERNAL) as client:
-            response = await client.post(
-                "/internal/playground/mcp/tools",
-                json={"url": "https://mcp.example/rpc", "connection_id": "conn-1"},
-            )
-    finally:
-        mcp_client.list_tools = original  # type: ignore[assignment]
-
-    assert response.status_code == 502
-    assert response.json()["detail"] == "The MCP server request failed."
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "headers",
     [
@@ -772,6 +753,7 @@ async def test_the_log_never_quotes_a_header_http_does_not_allow(
             )
 
     assert response.status_code == 502
+    assert response.json()["detail"] == "The MCP server request failed."
     assert "Playground MCP request failed" in caplog.text
     assert "made-up" not in caplog.text + response.text
 

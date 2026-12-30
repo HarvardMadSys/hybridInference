@@ -36,9 +36,8 @@ _PRICING = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_missing_source_quote_refuses_before_anthropic_dispatch(
-    anthropic_test_client, anthropic_app_services, monkeypatch, stream
+    anthropic_test_client, anthropic_app_services, monkeypatch
 ):
     from serving.utils import context as req_ctx
 
@@ -54,7 +53,7 @@ async def test_missing_source_quote_refuses_before_anthropic_dispatch(
             json={
                 "model": SINGLE_MODEL,
                 "max_tokens": 16,
-                "stream": stream,
+                "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )

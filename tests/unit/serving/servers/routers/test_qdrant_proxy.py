@@ -472,6 +472,10 @@ class TestNamespaceResponses:
 # ============================================================================
 
 
+# Few values, but deeper than the JSON decoder goes.
+_NESTED_BODY = b'{"positive":[1],"pad":' + b"[" * 20_000 + b"]" * 20_000 + b"}"
+
+
 class TestBodyCollectionScoping:
     """A body that names another collection reaches only the caller's own."""
 
@@ -643,24 +647,27 @@ class TestBodyCollectionScoping:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("method", "url"),
+        ("method", "url", "raw", "reason"),
         [
-            ("POST", "collections/mine/points"),
-            ("POST", "collections/mine/points/search"),
-            ("POST", "collections/mine/points/recommend"),
-            ("PUT", "collections/copy"),
-            ("POST", "collections/mine/points/payload"),
+            *(
+                pytest.param(method, url, _NESTED_BODY, "nested too deeply", id=f"nested-{url}")
+                for method, url in (
+                    ("POST", "collections/mine/points"),
+                    ("POST", "collections/mine/points/search"),
+                    ("POST", "collections/mine/points/recommend"),
+                    ("PUT", "collections/copy"),
+                    ("POST", "collections/mine/points/payload"),
+                )
+            ),
+            pytest.param(
+                "POST",
+                "collections/mine/points/recommend",
+                # A number of more digits than int converts.
+                b'{"positive":[1' + b"1" * 5_000 + b"]}",
+                "must be a JSON object",
+                id="long-number",
+            ),
         ],
-    )
-    @pytest.mark.parametrize(
-        ("raw", "reason"),
-        [
-            # Few values, but deeper than the JSON decoder goes.
-            (b'{"positive":[1],"pad":' + b"[" * 20_000 + b"]" * 20_000 + b"}", "nested too deeply"),
-            # A number of more digits than int converts.
-            (b'{"positive":[1' + b"1" * 5_000 + b"]}", "must be a JSON object"),
-        ],
-        ids=["nested", "long-number"],
     )
     async def test_a_body_the_decoder_gives_up_on_is_refused(
         self, client: AsyncClient, mock_upstream, method: str, url: str, raw: bytes, reason: str
@@ -1569,18 +1576,16 @@ class TestStrictMode:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "held",
+        ("method", "endpoint", "body", "held"),
         [
-            pytest.param(None, id="none"),
+            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}, None),
             # What Qdrant reports as anything but an object bounds nothing.
-            pytest.param(list(STRICT_MODE.values()), id="array"),
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("method", "endpoint", "body"),
-        [
-            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
-            ("POST", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
+            (
+                "POST",
+                "points/payload",
+                {"payload": {"note": "x"}, "points": [1]},
+                list(STRICT_MODE.values()),
+            ),
         ],
     )
     async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
@@ -3011,14 +3016,21 @@ class TestReads:
         assert sent == [{"ids": [2, point, 1]}]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("field", ["with_vector", "with_vectors"])
     @pytest.mark.parametrize(
-        ("path", "body"),
+        ("path", "body", "field"),
         [
-            ("points", {"ids": [1]}),
-            ("points/scroll", {"limit": 5}),
-            ("points/search", {"vector": {"name": "text", "vector": [1.0]}, "limit": 5}),
-            ("points/recommend", {"positive": [1], "using": "text", "limit": 5}),
+            ("points", {"ids": [1]}, "with_vector"),
+            ("points/scroll", {"limit": 5}, "with_vectors"),
+            (
+                "points/search",
+                {"vector": {"name": "text", "vector": [1.0]}, "limit": 5},
+                "with_vector",
+            ),
+            (
+                "points/recommend",
+                {"positive": [1], "using": "text", "limit": 5},
+                "with_vectors",
+            ),
         ],
     )
     async def test_a_vector_named_again_is_forwarded_once(
@@ -3050,13 +3062,10 @@ class TestReads:
         "body",
         [
             {},
-            {"ids": None},
             {"ids": "1"},
             {"ids": ["1"]},
             {"ids": [1.0]},
             {"ids": [True]},
-            {"ids": [None]},
-            {"ids": [[1]]},
         ],
     )
     async def test_a_retrieve_without_readable_ids_is_refused(

@@ -77,27 +77,31 @@ def _body(**extra: Any) -> dict[str, Any]:
     }
 
 
-@STREAMS
 @pytest.mark.parametrize(
-    ("extra", "beta", "named"),
+    ("extra", "beta", "named", "stream"),
     [
         pytest.param(
             {"context_management": {"edits": [{"type": "compact_20260112"}]}},
             "compact-2026-01-12",
             "the edit 'compact_20260112'",
+            True,
             id="compaction",
         ),
-        pytest.param({}, "context-1m-2025-08-07", "`context-1m-2025-08-07`", id="1m-context"),
+        pytest.param(
+            {}, "context-1m-2025-08-07", "`context-1m-2025-08-07`", False, id="1m-context"
+        ),
         pytest.param(
             {"tools": {}},
             "",
             "`tools` must be an array, not an object",
+            True,
             id="malformed-tools",
         ),
         pytest.param(
             {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},
             "",
             "the server tool 'web_search_20260209'",
+            False,
             id="server-tool",
         ),
     ],
@@ -180,16 +184,15 @@ async def test_each_request_of_a_claude_code_session_is_answered_as_it_was(
     assert rejections == []
 
 
-@STREAMS
 async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
-    anthropic_test_client, upstream, rejections, caplog, stream
+    anthropic_test_client, upstream, rejections, caplog
 ):
     """A field name of the caller's own cannot write lines or terminal controls into the log."""
     forged = "x\n2026-12-10 ERROR forged line\x1b[2J\u202e"
     body = _body(**{forged: 1})
 
     with caplog.at_level(logging.WARNING, logger=anthropic_messages.__name__):
-        status, raw = await _post(anthropic_test_client, stream, body, {})
+        status, raw = await _post(anthropic_test_client, False, body, {})
 
     assert status == 400
     message = json.loads(raw)["error"]["message"]

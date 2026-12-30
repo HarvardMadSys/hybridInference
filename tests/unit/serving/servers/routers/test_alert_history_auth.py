@@ -363,46 +363,10 @@ MONITOR_CODES = {
 }
 
 
-@pytest.mark.parametrize("name,value", sorted(MONITOR_CODES.items()))
-def test_recognized_codes_are_kept(name, value):
-    event = EventIn.model_validate(
-        _event(kind="delivery_result", outcome="unknown", facts={name: value, "http_status": 500})
-    )
-    record = to_record(
-        event,
-        source="status_monitor",
-        source_namespace="ns",
-        deployment_id="dep",
-        credential_id="w",
-    )
-    assert record.facts == {name: value, "http_status": 500}
-    assert not [n for n in record.limitations if n.endswith(name)]
-
-
-def test_outcome_unknown_keeps_what_explains_it():
-    # A control-plane handoff: the intermediary accepted, the channel result is
-    # reported elsewhere. Every fact needed to read "unknown" correctly stays.
-    facts = {
-        "transport": "control_plane_rpc",
-        "delivery_owner": "control-plane",
-        "transition": "firing",
-        "handoff_outcome": "accepted",
-        "control_plane_action": "opened",
-        "lifecycle_state": "opening",
-        "monitor_incident_key": "status-monitor:model:4f2185d2122b562b",
-        "occurrence_count": 1,
-        "state_version": 1,
-        "commit": "unknown",
-    }
-    event = EventIn.model_validate(
-        _event(
-            kind="delivery_result",
-            outcome="unknown",
-            channel="other",
-            error_code="control_plane_handoff_accepted",
-            facts=facts,
-        )
-    )
+def test_recognized_codes_are_kept():
+    # "unknown" is read correctly only beside every fact that explains it.
+    facts = {**MONITOR_CODES, "http_status": 500, "occurrence_count": 1, "state_version": 1}
+    event = EventIn.model_validate(_event(kind="delivery_result", outcome="unknown", facts=facts))
     record = to_record(
         event,
         source="status_monitor",
@@ -411,6 +375,7 @@ def test_outcome_unknown_keeps_what_explains_it():
         credential_id="w",
     )
     assert record.facts == facts
+    assert not [n for n in record.limitations if n.split(":")[-1] in facts]
 
 
 @pytest.mark.parametrize("value", ["Applied OK", "x" * 101, "sk-synthetic0123456789", ""])

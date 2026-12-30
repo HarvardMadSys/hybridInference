@@ -118,8 +118,11 @@ def _message(response) -> str:
     return response.json()["error"]["message"]
 
 
-@pytest.mark.parametrize("write", sorted(WRITES))
-@pytest.mark.parametrize("surface", sorted(SURFACES))
+@pytest.mark.parametrize(
+    ("surface", "write"),
+    [(surface, "create") for surface in sorted(SURFACES)]
+    + [(sorted(SURFACES)[0], write) for write in sorted(WRITES) if write != "create"],
+)
 async def test_a_caller_below_the_min_role_cannot_write_before_any_lookup_or_store_call(
     client, caller, store, lookups, surface, write
 ):

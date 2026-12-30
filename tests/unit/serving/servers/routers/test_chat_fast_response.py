@@ -761,14 +761,19 @@ async def test_custom_content_type_preserved_on_201_and_omitted_on_205_fast_and_
 
 @pytest.mark.parametrize("mode", ["dependency", "override"])
 @pytest.mark.parametrize("status", [201, 204, 205])
-def test_fast_chat_route_native_dependency_and_override_paths_normalize_ct_and_bodyless(
+def test_fast_chat_route_dependency_and_override_real_http_framing(
     monkeypatch,
     mode: str,
     status: int,
 ):
-    """Router Depends and dependency_overrides emit single custom CT on 201 and valid 0B 204/205."""
+    """Real loopback uvicorn/h11 + http.client reads 201/204/205 cleanly without IncompleteRead."""
+    import http.client
+    import socket
+    import threading
+    import time
+
+    import uvicorn
     from fastapi import Depends, FastAPI
-    from fastapi.testclient import TestClient
 
     from serving.servers import auth as auth_mod
     from serving.servers.deps import get_services
@@ -777,7 +782,7 @@ def test_fast_chat_route_native_dependency_and_override_paths_normalize_ct_and_b
     monkeypatch.setattr(auth_mod, "is_user_auth_enabled", lambda: False)
 
     sample_body = {
-        "id": "chatcmpl-native",
+        "id": "chatcmpl-realhttp",
         "object": "chat.completion",
         "created": 1700000000,
         "model": "demo",
@@ -828,100 +833,6 @@ def test_fast_chat_route_native_dependency_and_override_paths_normalize_ct_and_b
     if mode == "override":
         app.dependency_overrides[get_services] = _hook
 
-    with TestClient(app) as client:
-        resp = client.post(
-            "/v1/chat/completions",
-            json={"model": "demo", "messages": [{"role": "user", "content": "hi"}]},
-        )
-
-    assert resp.status_code == status
-    assert len(resp.headers.get_list("set-cookie")) == 2
-    assert resp.headers.get("x-provider") == "prov"
-    if status == 201:
-        assert resp.headers.get_list("content-type") == ["application/vnd.company+json"]
-        assert len(resp.content) > 0
-        assert resp.headers.get_list("content-length") == [str(len(resp.content))]
-        assert resp.json()["id"] == "chatcmpl-native"
-    else:
-        assert resp.content == b""
-        assert resp.headers.get_list("content-type") == []
-        assert resp.headers.get_list("content-length") == []
-
-
-@pytest.mark.parametrize("mode", ["dependency", "override"])
-@pytest.mark.parametrize("status", [201, 204, 205])
-def test_fast_chat_route_dependency_and_override_real_http_framing(
-    monkeypatch,
-    mode: str,
-    status: int,
-):
-    """Real loopback uvicorn/h11 + http.client reads 201/204/205 cleanly without IncompleteRead."""
-    import http.client
-    import socket
-    import threading
-    import time
-
-    import uvicorn
-    from fastapi import Depends, FastAPI
-
-    from serving.servers import auth as auth_mod
-    from serving.servers.deps import get_services
-    from serving.servers.routers import completions as comp_mod
-
-    monkeypatch.setattr(auth_mod, "is_user_auth_enabled", lambda: False)
-
-    sample_body = {
-        "id": "chatcmpl-realhttp",
-        "object": "chat.completion",
-        "created": 1700000000,
-        "model": "demo",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
-    }
-    services = SimpleNamespace(
-        operational_store=None,
-        log_store=None,
-        user_concurrency_limiter=None,
-        router=None,
-        model_concurrency_resolver=None,
-        embedding_adapters={},
-        model_visibility_resolver=None,
-        model_router_registry=None,
-        cost_tracker=None,
-        completions_logger=None,
-        pricing_lookup=None,
-        runtime_settings=None,
-        experiment_runner=None,
-    )
-
-    async def _fake_serve(
-        _body, request, http_response, *, fast_chat_response: bool = False, **_kw
-    ):
-        return await render_chat_http(
-            ChatResponse(body=sample_body, provider_header="prov"),
-            request,
-            http_response,
-            fast_chat_response=fast_chat_response,
-        )
-
-    monkeypatch.setattr(comp_mod, "serve_chat_http", _fake_serve)
-
-    async def _hook(response: Response):
-        if status == 201:
-            response.headers["content-type"] = "application/vnd.company+json"
-        response.set_cookie("k1", "1")
-        response.set_cookie("k2", "2")
-        response.status_code = status
-        return services
-
-    app = FastAPI()
-    app.state.services = services
-    app.include_router(
-        comp_mod.router,
-        dependencies=[Depends(_hook)] if mode == "dependency" else [],
-    )
-    if mode == "override":
-        app.dependency_overrides[get_services] = _hook
-
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
@@ -951,6 +862,7 @@ def test_fast_chat_route_dependency_and_override_real_http_framing(
                 body = resp.read()
                 assert resp.status == status
                 assert len(resp.headers.get_all("set-cookie") or []) == 2
+                assert resp.getheader("x-provider") == "prov"
                 if status == 201:
                     assert resp.headers.get_all("content-type") == ["application/vnd.company+json"]
                     assert len(body) > 0

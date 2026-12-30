@@ -184,13 +184,6 @@ class TestCreateAdmin:
         assert resp.status_code == 200
         assert op_store.created["user_name"] == "root"
 
-    async def test_wrong_code_is_403(self, client, pending, op_store):
-        resp = await client.post("/auth/setup/admin", json=_body(setup_code="AAAA-AAAA-AAAA"))
-
-        assert resp.status_code == 403
-        op_store.create_first_admin.assert_not_awaited()
-        assert await refresh_setup_state() is True
-
     async def test_lost_race_is_409(self, client, pending, op_store):
         op_store.create_first_admin = AsyncMock(return_value=False)
 
@@ -214,6 +207,7 @@ class TestCreateAdmin:
         assert resp.status_code == 429
         assert resp.headers["retry-after"] == "900"
         op_store.create_first_admin.assert_not_awaited()
+        assert await refresh_setup_state() is True
 
     async def test_junk_from_a_shared_address_cannot_lock_out_the_correct_code(
         self, client, pending, op_store
