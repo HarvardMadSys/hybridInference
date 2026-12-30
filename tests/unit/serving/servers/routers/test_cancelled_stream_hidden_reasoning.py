@@ -153,9 +153,11 @@ async def gateway(monkeypatch):
     def record() -> DispatchRecord:
         return DispatchRecord(clock=clock)
 
+    from serving.surfaces.messages import streaming as messages_streaming
+
     # The record each stream keeps, timed by the clock the test moves.
     monkeypatch.setattr(completions_stream, "DispatchRecord", record)
-    monkeypatch.setattr(anthropic_messages, "DispatchRecord", record)
+    monkeypatch.setattr(messages_streaming, "DispatchRecord", record)
     monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
     table = FixedRouter()
     claude = AnthropicAdapter(

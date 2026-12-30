@@ -54,9 +54,9 @@ def quiet_alerts(monkeypatch):
 @pytest.fixture
 def no_log_store(monkeypatch):
     """Swap DB logging for an in-memory capture so tests stay unit-fast."""
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: None)
+    monkeypatch.setattr(messages_settlement, "_schedule_log_store_task", lambda **kwargs: None)
 
 
 @pytest.fixture

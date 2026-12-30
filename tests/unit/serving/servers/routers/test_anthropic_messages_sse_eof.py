@@ -24,6 +24,10 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.servers.routers import anthropic_messages as amod
 from serving.servers.sse import SSEParser
+from serving.surfaces.messages import (
+    settlement as messages_settlement,
+    streaming as messages_streaming,
+)
 
 NATIVE_MODEL = "claude-opus-4.7"
 
@@ -63,9 +67,9 @@ def quiet_alerts(monkeypatch):
 def captured_log(monkeypatch):
     """Capture what would have been persisted, so usage is inspectable."""
     captured: dict = {}
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs)
+    )
     return captured
 
 
@@ -298,7 +302,9 @@ async def test_oversized_accounting_frame_does_not_disrupt_client_stream(
     )
 
     orig_parser = amod._MessagesSSEParser
-    monkeypatch.setattr(amod, "_MessagesSSEParser", lambda: orig_parser(max_frame_chars=128))
+    monkeypatch.setattr(
+        messages_streaming, "_MessagesSSEParser", lambda: orig_parser(max_frame_chars=128)
+    )
 
     oversized_partial = b"event: content_block_delta\ndata: " + b"x" * 256
     trailing_event = _UNTERMINATED_MESSAGE_DELTA + b"\n"
@@ -434,8 +440,8 @@ def relay(anthropic_test_client, monkeypatch, quiet_alerts):
                 raise exc
 
         if silent:
-            monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.01)
-            monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.02)
+            monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.01)
+            monkeypatch.setattr(messages_streaming, "_MAX_STREAM_IDLE", 0.02)
         monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
         out = await _drain(anthropic_test_client)
         await asyncio.sleep(0)
@@ -595,7 +601,7 @@ async def test_a_heartbeat_always_goes_between_two_events(
             await asyncio.sleep(0)
         yield body.removeprefix(whole + begun)
 
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     out = await _drain(anthropic_test_client)
@@ -620,7 +626,7 @@ async def test_a_heartbeat_goes_out_while_one_long_event_arrives(
             yield bytes([byte])
         yield _STOP_REASON + _MESSAGE_STOP
 
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.05)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     out = await _drain(anthropic_test_client)

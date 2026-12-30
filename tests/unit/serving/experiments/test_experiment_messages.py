@@ -14,7 +14,7 @@ import asyncio
 import pytest
 
 from serving.experiments import isolation
-from serving.servers.routers import anthropic_messages
+from serving.surfaces.messages import streaming as messages_streaming
 from tests.fixtures.experiments import (
     CALLER,
     CANDIDATE,
@@ -87,8 +87,8 @@ async def test_a_call_the_small_budget_reroute_could_take_is_declined_as_reroute
 
 
 async def test_a_messages_shadow_whose_target_goes_silent_ends_as_a_stream_timeout(monkeypatch):
-    monkeypatch.setattr(anthropic_messages, "_KEEPALIVE_INTERVAL", 0.01)
-    monkeypatch.setattr(anthropic_messages, "_MAX_FIRST_FRAME_IDLE", 0.05)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.01)
+    monkeypatch.setattr(messages_streaming, "_MAX_FIRST_FRAME_IDLE", 0.05)
     gate = asyncio.Event()
     candidate = Upstream(model_config("candidate"), text="B answer", gate=gate)
     experiment = with_timeout(running_experiment(variant=engine_variant(route_id=CANDIDATE)), 5.0)

@@ -427,8 +427,10 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     import routing.prefill_load as prefill_load
     import routing.routers as routers
     from serving.adapters import openai_compat
-    from serving.servers.routers import anthropic_messages
-    from serving.surfaces.messages import preparation as messages_preparation
+    from serving.surfaces.messages import (
+        preparation as messages_preparation,
+        streaming as messages_streaming,
+    )
 
     app_config._apply(
         {
@@ -453,9 +455,9 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     # A tracker built before the change follows it too.
     assert prefill_load.PrefillLoadTracker().is_elephant(1000)
     assert openai_compat._COMPLETION_TIMEOUT_S == 42.0
-    assert anthropic_messages._MAX_STREAM_IDLE == 100
+    assert messages_streaming._MAX_STREAM_IDLE == 100
     # Never less head room for the first frame than for the stream.
-    assert anthropic_messages._MAX_FIRST_FRAME_IDLE == 100
+    assert messages_streaming._MAX_FIRST_FRAME_IDLE == 100
     assert messages_preparation._SMALL_MAXTOK_THRESHOLD == 0
 
     app_config.reset_state()
@@ -463,7 +465,7 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     assert routers.AFFINITY_ENABLED is True
     assert prefill_load.ELEPHANT_TOKENS == 200_000
     assert openai_compat._COMPLETION_TIMEOUT_S == 600.0
-    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert messages_streaming._MAX_STREAM_IDLE == 240
 
 
 def test_endpoint_health_settings_sync_from_app_config_and_fallback_to_env(
@@ -1258,7 +1260,7 @@ async def test_values_within_the_limits_are_accepted(config_env) -> None:
 async def test_a_stored_value_outside_the_limits_is_reported_and_skipped(config_env) -> None:
     """A row the registry refuses never applies: the environment or default does."""
     import routing.prefill_load  # noqa: F401 — registers its listener
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import streaming as messages_streaming
 
     store = FakeAppConfigStore(
         [
@@ -1275,7 +1277,7 @@ async def test_a_stored_value_outside_the_limits_is_reported_and_skipped(config_
     assert settings.jwt_algorithm == "HS256"
     assert settings.jwt_refresh_token_expire_days == 30
     assert app_config.config_value("STREAM_MAX_IDLE_S") is None
-    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert messages_streaming._MAX_STREAM_IDLE == 240
     assert app_config.config_value("SITE_NAME") == "Still applied"
     entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
     assert entries["JWT_ALGORITHM"]["invalid"] == "must be one of HS256, HS384, HS512"
