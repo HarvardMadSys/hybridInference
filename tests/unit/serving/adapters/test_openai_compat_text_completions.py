@@ -80,7 +80,7 @@ async def _sent(adapter: OpenAICompatAdapter, text: TextCompletion, **params: An
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("kind", "serves"), [("vllm", True), ("sglang", True), ("openai_compat", False), ("zai", False)]
+    ("kind", "serves"), [("vllm", True), ("sglang", True), ("openai_compat", False)]
 )
 def test_only_an_engine_route_serves_text_completions(kind, serves):
     assert _adapter(kind).serves_text_completions is serves

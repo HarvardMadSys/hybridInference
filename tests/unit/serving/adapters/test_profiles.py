@@ -172,12 +172,11 @@ def test_normalize_messages_orphan_tool_calls_with_text_keeps_text() -> None:
     ]
 
 
-@pytest.mark.parametrize("content", [None, ""])
-def test_normalize_messages_orphan_tool_calls_without_content_drops_message(content) -> None:
+def test_normalize_messages_orphan_tool_calls_without_content_drops_message() -> None:
     """A tool_calls-only assistant turn with no answers has nothing left to send."""
     messages = [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": content, "tool_calls": [_tool_call("a")]},
+        {"role": "assistant", "content": "", "tool_calls": [_tool_call("a")]},
         {"role": "assistant", "content": "answering directly"},
     ]
     result = normalize_messages_for_profile(ProviderProfile.MINIMAX, messages)

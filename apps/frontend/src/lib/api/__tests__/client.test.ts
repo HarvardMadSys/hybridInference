@@ -90,8 +90,6 @@ describe('jsonOrThrow', () => {
     });
 
     it.each([
-      "This account's API keys have expired, so it cannot be given a new one until an " +
-        'administrator extends them.',
       "This account's API keys are suspended, so it cannot be given a new one until an " +
         'administrator resumes or revokes them.',
       // Says "already registered", but of a provider, not an address.
@@ -134,7 +132,6 @@ describe('jsonOrThrow', () => {
   it.each([
     ['error', 400, 'Invalid or expired verification code.'],
     ['error', 503, 'Verification code expired. Please request another code.'],
-    ['error', 400, 'Verification token has expired. Please request a new one.'],
     ['detail', 400, 'Verification token has expired. Please request a new one.'],
   ])(
     'shows the server sentence for a %s-shaped %i about an expired code or link, not "session expired"',

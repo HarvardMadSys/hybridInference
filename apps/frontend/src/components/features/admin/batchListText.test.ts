@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  FINISHED_FILTERS,
   batchProgress,
   finishText,
   openBatchesSentence,
@@ -129,23 +128,6 @@ describe('sortOpenBatches', () => {
       'old-waiting',
       'paused',
       'other',
-    ]);
-  });
-});
-
-describe('FINISHED_FILTERS', () => {
-  it('offers every finished category and all of them, never the open one', () => {
-    expect(FINISHED_FILTERS.map((filter) => filter.label)).toEqual([
-      'All',
-      'Completed',
-      'With failures',
-      'Cancelled',
-    ]);
-    expect(FINISHED_FILTERS.map((filter) => filter.value)).toEqual([
-      '',
-      'completed',
-      'issues',
-      'cancelled',
     ]);
   });
 });

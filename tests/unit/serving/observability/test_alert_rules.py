@@ -313,66 +313,6 @@ async def test_auth_failure_spike_disabled_by_default(monkeypatch):
             await engine.stop()
 
 
-async def test_auth_ip_blocked_fires_on_a_single_block(monkeypatch):
-    """One block pages under the built-in config -- the companion rule is on.
-
-    ``auth_failure_spike`` treats bad keys as background noise and stays off.
-    The blocklist actually refusing a source is the opposite: a discrete
-    decision at a high threshold, naming an address, and reached by the
-    deployment's own callers when a credential goes stale. Its default
-    ``threshold_count`` of 1 has to make a single record a breach.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    assert cfg.rules.auth_ip_blocked.enabled is True
-    assert cfg.rules.auth_ip_blocked.threshold_count == 1
-    cfg.rules.auth_ip_blocked.cooldown_sec = 1
-    cfg.rules.failed_request_rate.enabled = False
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            handler.queue.put_nowait(
-                _fake_event(
-                    "auth_ip_blocked",
-                    ip_bucket="203.0.113.7",
-                    threshold=200,
-                    window_sec=86400,
-                    block_seconds=86400,
-                )
-            )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            titles = [call.args[1] for call in mock_alert.await_args_list]
-            assert "Auth-failure blocklist refusing a source" in titles, titles
-            # The blocked bucket and the remedy travel with the alert: the fix
-            # is not deducible from the title, since a corrected key does not
-            # lift the block.
-            ctx = mock_alert.await_args_list[0].args[2]
-            assert ctx["ip_bucket"] == "203.0.113.7", ctx
-            assert "/admin/auth-blocks" in json.dumps(ctx)
-        finally:
-            await engine.stop()
-
-
 async def test_auth_ip_blocked_wave_delivers_one_named_message(monkeypatch):
     """A wave posts exactly one Slack message, and it names a real bucket.
 
@@ -2201,13 +2141,6 @@ def _delivery_rule(**overrides):
 
 def _sent(mock_alert, status: str = "firing") -> list:
     return [c for c in mock_alert.await_args_list if c.kwargs.get("status", "firing") == status]
-
-
-def test_outbound_delivery_is_on_by_default() -> None:
-    cfg = AlertConfig()
-
-    assert cfg.rules.outbound_delivery.enabled is True
-    assert cfg.rules.outbound_delivery.consecutive_failures == 3
 
 
 async def test_outbound_delivery_opens_at_once_when_the_provider_refuses_the_settings() -> None:

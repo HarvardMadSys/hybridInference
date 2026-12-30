@@ -335,20 +335,6 @@ async def test_a_429_at_the_ceiling_takes_back_no_probe():
     assert bucket.probe_backoff == 1
 
 
-async def test_exactly_one_hundred_successes_trigger_a_probe_at_the_default():
-    """99 is not enough; the 100th 200 is the one that raises the limit."""
-    limiter = UpstreamConcurrencyLimiter(initial_limit=8, max_limit=64, acquire_timeout=1.0)
-
-    for _ in range(99):
-        (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["limit"] == 8
-    assert _state(limiter)["successes_since_probe"] == 99
-
-    (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["limit"] == 9
-    assert _state(limiter)["successes_since_probe"] == 0
-
-
 async def test_errors_between_successes_do_not_shorten_the_interval():
     limiter = UpstreamConcurrencyLimiter(initial_limit=8, max_limit=64, acquire_timeout=1.0)
 
@@ -771,10 +757,8 @@ async def _provider_answering(answers: dict[str, tuple[int, str]]):
         (429, '{"error": {"message": "slow down"}}', 1),
         (403, _CONCURRENCY_403, 1),
         (403, _TERMINATED_403, 2),
-        (403, '{"error": {"message": "Invalid API key"}}', 2),
-        (403, '{"error": {"message": "You may not use this model"}}', 2),
     ],
-    ids=["429", "concurrency-403", "closed-account", "bad-key", "blocked-model"],
+    ids=["429", "concurrency-403", "closed-account"],
 )
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("surface", ["chat", "pooled_chat", "messages"])

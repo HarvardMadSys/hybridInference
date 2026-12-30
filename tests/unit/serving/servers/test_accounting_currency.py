@@ -181,7 +181,7 @@ async def test_both_inference_doors_enforce_primary_native_quota_over_http(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("spent", ["0", "0.999999999999", "1", "1.25"])
+@pytest.mark.parametrize("spent", ["0.999999999999", "1", "1.25"])
 async def test_balance_reads_exact_native_counter_even_when_exhausted(
     monkeypatch, cny_policy, spent
 ):

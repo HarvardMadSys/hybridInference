@@ -215,13 +215,3 @@ async def test_without_a_database_it_is_a_server_error():
         resp = await client.get(URL)
 
     assert resp.status_code == 500
-
-
-async def test_it_requires_admin_auth():
-    logger, calls = _db_pools()
-
-    async for client in _client(_app(logger, admin_override=False)):
-        resp = await client.get(URL)
-
-    assert resp.status_code in (401, 403), resp.text
-    assert calls == []

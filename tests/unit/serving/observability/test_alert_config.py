@@ -154,6 +154,8 @@ def test_client_error_burst_on_with_no_alerts_file(tmp_path: Path):
     assert cfg.rules.client_error_burst.window_sec == 600
     assert cfg.rules.client_error_burst.threshold_count == 12
     assert cfg.rules.client_error_burst.cooldown_sec == 3600
+    # One caller's burst pages.
+    assert cfg.rules.client_error_burst.min_distinct_callers == 1
     assert cfg.rules.key_pool_exhaustion_burst.enabled is True
     assert cfg.rules.key_pool_exhaustion_burst.window_sec == 600
     assert cfg.rules.key_pool_exhaustion_burst.threshold_count == 12
@@ -172,45 +174,3 @@ def test_request_log_queue_saturation_on_with_no_alerts_file(tmp_path: Path):
     assert cfg.rules.request_log_queue_saturation.window_sec == 600
     assert cfg.rules.request_log_queue_saturation.threshold_count == 1
     assert cfg.rules.request_log_queue_saturation.cooldown_sec == 1800
-
-
-def test_overlay_alerts_yaml_block_parses_exactly(tmp_path: Path):
-    """The block the overlay's alerts.yaml ships, verbatim.
-
-    ``AlertConfig`` ignores unknown keys silently, so a field renamed here is
-    not a boot failure — it is the overlay's tuning being dropped and the rule
-    running on defaults nobody chose, with nothing to say so.
-    """
-    p = tmp_path / "alerts.yaml"
-    p.write_text(
-        textwrap.dedent(
-            """
-            rules:
-              client_error_burst:
-                enabled: true
-                window_sec: 600
-                threshold_count: 12
-                cooldown_sec: 3600
-              stream_failure_rate:
-                enabled: true
-                window_sec: 600
-                threshold_count: 8
-                cooldown_sec: 3600
-            """
-        )
-    )
-    rules = load_alert_config(p).rules
-    assert rules.client_error_burst.model_dump() == {
-        "enabled": True,
-        "window_sec": 600,
-        "threshold_count": 12,
-        "cooldown_sec": 3600,
-        # Not in the block: one caller's burst pages, as it always has.
-        "min_distinct_callers": 1,
-    }
-    assert rules.stream_failure_rate.model_dump() == {
-        "enabled": True,
-        "window_sec": 600,
-        "threshold_count": 8,
-        "cooldown_sec": 3600,
-    }

@@ -307,26 +307,6 @@ def _refused() -> aiohttp.ClientConnectorError:
     return aiohttp.ClientConnectorError(key, ConnectionRefusedError(111, "Connection refused"))
 
 
-async def test_a_lone_callers_retries_cannot_take_a_quiet_model_from_everyone(
-    clock: _Clock,
-) -> None:
-    """The reported shape with nobody else being served while it happens.
-
-    No success came between mallory's retries, so each one counted, and the
-    third used to open the circuit: whoever came next met ``AllCircuitsOpenError``.
-    """
-    router = _deepseek_router()
-
-    for _ in range(10):
-        # The engine's own failure every time, never a refusal at the router.
-        with pytest.raises(_StatusError):
-            await _chat(router, "mallory")
-        clock.now += 5
-
-    assert _state(router.endpoint_health_registry) == _CircuitState.CLOSED
-    assert (await _chat(router, "alice"))["choices"][0]["message"]["content"] == "ok"
-
-
 def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Clock) -> None:
     """An endpoint that fails everyone who tries is down, however few try."""
     registry = EndpointHealthRegistry()

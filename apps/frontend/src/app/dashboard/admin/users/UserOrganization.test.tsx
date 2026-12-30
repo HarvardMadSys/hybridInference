@@ -14,7 +14,6 @@ vi.mock('@/lib/api/admin', () => ({
   listModelVisibility: vi.fn(async () => ({ models: [] })),
   listAdminOrganizations: vi.fn(),
   listUsers: vi.fn(),
-  updateUser: vi.fn(),
 }));
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 

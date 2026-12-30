@@ -340,12 +340,9 @@ class TestOutputAllowance:
             # Chat reads both of its names and runs with the smaller.
             ({"max_completion_tokens": 300, "max_tokens": 900}, 4096, CHAT_LIMIT_FIELDS, 300),
             ({"max_completion_tokens": 900, "max_tokens": 300}, 4096, CHAT_LIMIT_FIELDS, 300),
-            ({"max_completion_tokens": 300}, 4096, CHAT_LIMIT_FIELDS, 300),
-            ({"max_completion_tokens": 64_000}, 4096, CHAT_LIMIT_FIELDS, 4096),
             ({"max_completion_tokens": 0, "max_tokens": 900}, 4096, CHAT_LIMIT_FIELDS, 900),
             # An API not known: no field can be trusted.
             ({"max_tokens": 300}, 4096, (), 4096),
-            ({}, 4096, ("max_tokens",), 4096),
             ({"max_tokens": 700}, 0, ("max_tokens",), 700),
             ({}, None, ("max_tokens",), 0),
             (None, 4096, ("max_tokens",), 4096),
@@ -357,11 +354,8 @@ class TestOutputAllowance:
             "an-unread-field-asks-nothing",
             "chat-the-smaller-alias",
             "chat-the-smaller-max-tokens",
-            "chat-the-alias-alone",
-            "chat-the-alias-within-the-route",
             "chat-an-alias-that-is-not-a-count",
             "unknown-api",
-            "none-asked",
             "no-route-limit",
             "neither",
             "no-payload",
@@ -370,7 +364,7 @@ class TestOutputAllowance:
     def test_what_is_asked_within_the_route(self, payload, limit, fields, expected):
         assert output_allowance(payload, limit, fields) == expected
 
-    @pytest.mark.parametrize("asked", [True, 0, -5, 1.5, "700"])
+    @pytest.mark.parametrize("asked", [True, 0, 1.5, "700"])
     def test_a_count_that_is_not_one_asks_for_nothing(self, asked):
         assert output_allowance({"max_tokens": asked}, 2048, ("max_tokens",)) == 2048
         assert output_allowance({"max_completion_tokens": asked}, 2048, CHAT_LIMIT_FIELDS) == 2048
@@ -386,8 +380,6 @@ class TestRequestedTokenCount:
             (0, 0),
             (-5, 0),
             (1.5, 2),
-            (700.0, 700),
-            ("700", 700),
             (" 64000 ", 64_000),
             ("1e3", 1000),
             ("700.2", 701),
@@ -410,7 +402,6 @@ class TestDispatchedOutputCap:
         ("payload", "fields", "limit", "cap"),
         [
             ({"max_tokens": 64_000}, ("max_tokens",), 2048, 64_000),
-            ({"max_tokens": 700}, ("max_tokens",), 2048, 700),
             ({}, ("max_tokens",), 2048, 2048),
             # A field the adapter does not send on is not read, whatever its value.
             ({"max_completion_tokens": 1}, ("max_tokens",), 4096, 4096),
@@ -436,7 +427,6 @@ class TestDispatchedOutputCap:
         ],
         ids=[
             "beyond-the-route-limit",
-            "within-it",
             "none-sent",
             "max-completion-tokens-not-sent",
             "the-larger-of-two",

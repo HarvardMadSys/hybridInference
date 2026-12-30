@@ -240,22 +240,6 @@ async def test_capture_truncates_rather_than_declining_an_oversized_cached_body(
 
 
 @pytest.mark.asyncio
-async def test_capture_bounds_a_decoded_expansion_bomb_to_its_wire_size():
-    """A body that would explode when decoded costs only its text length.
-
-    A wire-valid ~1 MiB array of tiny objects decodes into tens of MiB of Python
-    objects, so a byte cap on the wire bounds nothing that matters. Returning
-    text means the retained size *is* the length — no decode, no expansion.
-    """
-    raw = ('{"messages":[' + "{}," * 60_000 + "{}]}").encode()
-    request = _real_request(b"")
-    request._body = raw
-    got = await capture_rejected_prompt(request, max_chars=4096)
-    assert isinstance(got, str)
-    assert len(got) == 4096
-
-
-@pytest.mark.asyncio
 async def test_capture_survives_a_deeply_nested_body():
     """A nesting bomb yields text instead of tripping a recursive sanitizer.
 

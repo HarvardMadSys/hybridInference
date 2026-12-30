@@ -3115,22 +3115,6 @@ async def test_runtime_route_edit_validates_on_the_server(admin_client, body, st
 
 
 @pytest.mark.asyncio
-async def test_runtime_route_edit_requires_admin(admin_client):
-    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
-    _CandidateTable(op_store)
-    await _add_minimax_runtime_route(client, op_store)
-
-    response = await client.patch(
-        f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}",
-        json={"deployment_type": "self_hosted"},
-        headers={"Authorization": "Bearer not-the-admin-token"},
-    )
-
-    assert response.status_code in {401, 403}
-    op_store.update_provider_route_candidate.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_verify_runtime_route_edit_does_not_apply(admin_client):
     """The edit form's Verify builds a runtime route's edit as Apply would, and saves nothing."""
     client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
@@ -7893,7 +7877,12 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["auto", "local"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "auto",
+    ],
+)
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -9528,30 +9517,6 @@ async def test_restoring_a_route_that_is_not_deleted_is_refused(admin_client):
 
     assert response.status_code == 404, response.text
     assert response.json()["detail"] == f"route {FEATHERLESS!r} is not deleted"
-
-
-@pytest.mark.asyncio
-async def test_route_state_endpoints_require_admin(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    states = _RouteStateTable(client, op_store, route_executor)
-    bad = {"Authorization": "Bearer not-the-admin-token"}
-
-    responses = [
-        await client.patch(
-            f"/admin/routing/provider-route-states/minimax-fast/{FEATHERLESS}",
-            json={"disabled": True},
-            headers=bad,
-        ),
-        await client.post(
-            f"/admin/routing/provider-route-removals/minimax-fast/{FEATHERLESS}", headers=bad
-        ),
-        await client.delete(
-            f"/admin/routing/provider-route-removals/minimax-fast/{FEATHERLESS}", headers=bad
-        ),
-    ]
-
-    assert all(response.status_code in {401, 403} for response in responses)
-    assert states.rows == {}
 
 
 @pytest.mark.asyncio

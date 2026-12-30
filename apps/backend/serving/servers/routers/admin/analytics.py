@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import BeforeValidator
@@ -30,6 +31,9 @@ from serving.storage import admin_view_results, daily_activity_rollup
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
 
+if TYPE_CHECKING:
+    from decimal import Decimal
+
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/admin")
@@ -51,7 +55,7 @@ _ANALYTICS_PERIODS: dict[str, tuple[int, int]] = {
 _TOP_USERS_MODEL_LIMIT = 20
 _TOP_USERS_PER_MODEL = 10
 
-# One view runs nine range scans over api_logs, a month of it for "month";
+# One view runs two range scans over api_logs, a month of it for "month";
 # the tab asks again on every visit, from every administrator. Each summary is
 # answered from memory for this long, and concurrent misses share one run. It
 # says when it was computed (generated_at). The key holds the erasure
@@ -61,6 +65,124 @@ _ANALYTICS_TTL_SECONDS = 30.0
 _ANALYTICS_CACHE: SingleFlightCache[AdminAnalyticsResponse] = SingleFlightCache(
     _ANALYTICS_TTL_SECONDS, max_entries=16
 )
+
+
+def _breakdown_sql(column: str, top: int) -> str:
+    """The *top* values of *column* by requests, and the rest summed as ``others``.
+
+    ``others`` is sorted among them by its own count, and absent when nothing
+    is left.
+    """
+    return f"""
+        SELECT CASE WHEN rank <= {top} THEN name ELSE 'others' END AS name,
+               SUM(req_count) AS req_count,
+               SUM(req_count)::float / SUM(SUM(req_count)) OVER () AS fraction
+        FROM (
+            SELECT {column} AS name,
+                   SUM(req_count) AS req_count,
+                   ROW_NUMBER() OVER (ORDER BY SUM(req_count) DESC, {column}) AS rank
+            FROM grouped
+            GROUP BY {column}
+        ) ranked
+        GROUP BY LEAST(rank, {top} + 1), 1
+    """
+
+
+#: A user's display label: the email, else the login name of an account created
+#: without one, else the id of a deleted account.
+_EMAIL_SQL = "COALESCE(u.email, u.login_name, a.user_id)"
+
+# Everything but the sparkline, from one scan of the window (``grouped``), in
+# one row; the lists are JSON, ordered. $1: the window's minutes; $2, $3: the
+# limits above. Equal counts are ordered by name, so that a view does not
+# change between two runs.
+#
+# - Averages: AVG() semantics over the requests that have the value. It is NULL
+#   for non-chat requests (embeddings, raw completions), so the averages cover
+#   chat requests only and are NULL when the period has none.
+# - per_user and accounts hold signed-in requests only.
+# - Tokens = prompt + completion (total_tokens is only populated when the
+#   provider returns it, so SUM(total_tokens) would undercount). The breakdown
+#   splits that into prefill (prompt), the part of prefill served from the
+#   prompt cache (cache_read, a subset of prompt), and output (completion,
+#   reasoning included).
+_SUMMARY_SQL = f"""
+WITH grouped AS MATERIALIZED (
+    SELECT model_id, provider, user_id,
+           COUNT(*) AS req_count,
+           COALESCE(SUM(prompt_tokens), 0) AS prompt_token_count,
+           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_token_count,
+           COALESCE(SUM(completion_tokens), 0) AS completion_token_count,
+           SUM(num_turns) AS turns, COUNT(num_turns) AS with_turns,
+           SUM(num_user_turns) AS user_turns, COUNT(num_user_turns) AS with_user_turns
+    FROM api_logs
+    WHERE timestamp >= NOW() - ($1 * interval '1 minute')
+    GROUP BY model_id, provider, user_id
+),
+per_user AS MATERIALIZED (
+    SELECT model_id, user_id,
+           SUM(req_count) AS req_count,
+           SUM(prompt_token_count + completion_token_count) AS token_count,
+           SUM(prompt_token_count) AS prompt_token_count,
+           SUM(cache_read_token_count) AS cache_read_token_count,
+           SUM(completion_token_count) AS completion_token_count
+    FROM grouped
+    WHERE user_id IS NOT NULL
+    GROUP BY model_id, user_id
+),
+accounts AS MATERIALIZED (
+    SELECT user_id, SUM(req_count) AS req_count FROM per_user GROUP BY user_id
+),
+top_users AS (
+    SELECT a.user_id, {_EMAIL_SQL} AS email, a.req_count,
+           a.req_count::float / SUM(a.req_count) OVER () AS fraction
+    FROM accounts a LEFT JOIN users u ON u.id = a.user_id
+    ORDER BY a.req_count DESC, a.user_id
+    LIMIT 10
+),
+top_models AS (
+    SELECT model_id,
+           SUM(req_count) AS model_req_count,
+           SUM(token_count) AS model_token_count,
+           SUM(prompt_token_count) AS model_prompt_token_count,
+           SUM(cache_read_token_count) AS model_cache_read_token_count,
+           SUM(completion_token_count) AS model_completion_token_count
+    FROM per_user
+    GROUP BY model_id
+    ORDER BY model_req_count DESC, model_id
+    LIMIT $2
+),
+ranked_users AS (
+    SELECT *, ROW_NUMBER() OVER (
+               PARTITION BY model_id ORDER BY req_count DESC, token_count DESC, user_id
+           ) AS rank
+    FROM per_user JOIN top_models USING (model_id)
+),
+model_users AS (
+    SELECT a.*, {_EMAIL_SQL} AS email
+    FROM ranked_users a LEFT JOIN users u ON u.id = a.user_id
+    WHERE a.rank <= $3
+),
+by_model AS ({_breakdown_sql("model_id", 5)}),
+by_provider AS ({_breakdown_sql("provider", 4)})
+SELECT
+    (SELECT COUNT(*) FROM accounts) AS active_users,
+    (SELECT SUM(turns) / NULLIF(SUM(with_turns), 0) FROM grouped) AS avg_turns,
+    (SELECT SUM(user_turns) / NULLIF(SUM(with_user_turns), 0) FROM grouped) AS avg_user_turns,
+    (SELECT COALESCE(json_agg(t ORDER BY req_count DESC, user_id), '[]')
+     FROM top_users t) AS top_users,
+    (SELECT COALESCE(json_agg(m ORDER BY req_count DESC, name), '[]')
+     FROM by_model m) AS by_model,
+    (SELECT COALESCE(json_agg(p ORDER BY req_count DESC, name), '[]')
+     FROM by_provider p) AS by_provider,
+    (SELECT COALESCE(json_agg(u ORDER BY model_req_count DESC, model_id, rank), '[]')
+     FROM model_users u) AS by_model_top_users
+"""
+
+
+def _as_float(value: Decimal | None) -> float | None:
+    """A numeric average as the response has it; None stays None."""
+    return float(value) if value is not None else None
 
 
 @router.get("/analytics/geo")
@@ -163,222 +285,13 @@ async def admin_get_analytics(
 async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
     """Compute the analytics summary for *period* from ``api_logs``."""
     lookback_minutes, bucket_minutes = _ANALYTICS_PERIODS[period]
-    # ``email`` is the user's display label: the email, else the login name
-    # of an account created without one, else the id of a deleted account.
-    login_name = "u.login_name"
-    group_login_name = ", u.login_name"
 
-    # Acquire ONE connection and run all queries sequentially. Acquiring 5
-    # connections via asyncio.gather can starve the pool when two admin
-    # analytics requests arrive concurrently (pool max_size is small).
+    # Acquire ONE connection and run both queries sequentially. A connection
+    # each can starve the pool when two admin analytics requests arrive
+    # concurrently (pool max_size is small).
     async with pool.acquire() as conn:
-        # active_users and the mean conversation depth share the same
-        # time-window scan over api_logs, so they run as a single query.
-        # COUNT(DISTINCT user_id) already ignores NULL user_ids, and AVG()
-        # ignores the NULL num_turns / num_user_turns of non-chat requests
-        # (embeddings, raw completions), so the averages cover chat requests
-        # only and are NULL when the period has none.
-        summary_row = await conn.fetchrow(
-            """
-            SELECT COUNT(DISTINCT user_id) AS active_users,
-                   AVG(num_turns) AS avg_turns,
-                   AVG(num_user_turns) AS avg_user_turns
-            FROM api_logs
-            WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-            """,
-            lookback_minutes,
-        )
-        active_users = int(summary_row["active_users"] or 0)
-        avg_turns = (
-            float(summary_row["avg_turns"]) if summary_row["avg_turns"] is not None else None
-        )
-        avg_user_turns = (
-            float(summary_row["avg_user_turns"])
-            if summary_row["avg_user_turns"] is not None
-            else None
-        )
-
-        top_users_rows = await conn.fetch(
-            f"""
-            WITH totals AS (
-                SELECT COUNT(*) AS grand_total
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-                  AND user_id IS NOT NULL
-            ),
-            ranked AS (
-                SELECT
-                    l.user_id,
-                    COALESCE(u.email, {login_name}, l.user_id) AS email,
-                    COUNT(*) AS req_count
-                FROM api_logs l
-                LEFT JOIN users u ON u.id = l.user_id
-                WHERE l.timestamp >= NOW() - ($1 * interval '1 minute')
-                  AND l.user_id IS NOT NULL
-                GROUP BY l.user_id, u.email{group_login_name}
-                ORDER BY req_count DESC
-                LIMIT 10
-            )
-            SELECT
-                r.user_id,
-                r.email,
-                r.req_count,
-                CASE WHEN t.grand_total > 0
-                     THEN r.req_count::float / t.grand_total
-                     ELSE 0 END AS fraction
-            FROM ranked r, totals t
-            """,
-            lookback_minutes,
-        )
-
-        by_model_rows = await conn.fetch(
-            """
-            WITH totals AS (
-                SELECT COUNT(*) AS grand_total
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-            ),
-            ranked AS (
-                SELECT model_id AS name, COUNT(*) AS req_count
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-                GROUP BY model_id
-                ORDER BY req_count DESC
-                LIMIT 5
-            ),
-            top_total AS (
-                SELECT COALESCE(SUM(req_count), 0) AS top_req_count FROM ranked
-            )
-            SELECT r.name, r.req_count,
-                CASE WHEN t.grand_total > 0 THEN r.req_count::float / t.grand_total ELSE 0 END AS fraction
-            FROM ranked r, totals t
-            UNION ALL
-            SELECT 'others',
-                GREATEST(t.grand_total - tt.top_req_count, 0),
-                CASE WHEN t.grand_total > 0
-                     THEN GREATEST(t.grand_total - tt.top_req_count, 0)::float / t.grand_total
-                     ELSE 0 END
-            FROM totals t, top_total tt
-            WHERE t.grand_total > tt.top_req_count
-            ORDER BY req_count DESC
-            """,
-            lookback_minutes,
-        )
-
-        by_provider_rows = await conn.fetch(
-            """
-            WITH totals AS (
-                SELECT COUNT(*) AS grand_total
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-            ),
-            ranked AS (
-                SELECT provider AS name, COUNT(*) AS req_count
-                FROM api_logs
-                WHERE timestamp >= NOW() - ($1 * interval '1 minute')
-                GROUP BY provider
-                ORDER BY req_count DESC
-                LIMIT 4
-            ),
-            top_total AS (
-                SELECT COALESCE(SUM(req_count), 0) AS top_req_count FROM ranked
-            )
-            SELECT r.name, r.req_count,
-                CASE WHEN t.grand_total > 0 THEN r.req_count::float / t.grand_total ELSE 0 END AS fraction
-            FROM ranked r, totals t
-            UNION ALL
-            SELECT 'others',
-                GREATEST(t.grand_total - tt.top_req_count, 0),
-                CASE WHEN t.grand_total > 0
-                     THEN GREATEST(t.grand_total - tt.top_req_count, 0)::float / t.grand_total
-                     ELSE 0 END
-            FROM totals t, top_total tt
-            WHERE t.grand_total > tt.top_req_count
-            ORDER BY req_count DESC
-            """,
-            lookback_minutes,
-        )
-
-        # Per-model top users: for each of the busiest models, the users driving
-        # the most requests, with their request and token counts. Single scan of
-        # the window (per_user), then aggregated in SQL. Scoped to signed-in
-        # users (user_id IS NOT NULL), mirroring the top_users query above.
-        # Tokens = prompt + completion (total_tokens is only populated when the
-        # provider returns it, so SUM(total_tokens) would undercount). The
-        # breakdown splits that into prefill (prompt), the part of prefill
-        # served from the prompt cache (cache_read, a subset of prompt), and
-        # output (completion, reasoning included).
-        by_model_top_users_rows = await conn.fetch(
-            f"""
-            WITH per_user AS (
-                SELECT
-                    l.model_id,
-                    l.user_id,
-                    COALESCE(u.email, {login_name}, l.user_id) AS email,
-                    COUNT(*) AS req_count,
-                    COALESCE(
-                        SUM(COALESCE(l.prompt_tokens, 0) + COALESCE(l.completion_tokens, 0)),
-                        0
-                    ) AS token_count,
-                    COALESCE(SUM(l.prompt_tokens), 0) AS prompt_token_count,
-                    COALESCE(SUM(l.cache_read_tokens), 0) AS cache_read_token_count,
-                    COALESCE(SUM(l.completion_tokens), 0) AS completion_token_count
-                FROM api_logs l
-                LEFT JOIN users u ON u.id = l.user_id
-                WHERE l.timestamp >= NOW() - ($1 * interval '1 minute')
-                  AND l.user_id IS NOT NULL
-                GROUP BY l.model_id, l.user_id, u.email{group_login_name}
-            ),
-            model_totals AS (
-                -- SUM(bigint) returns numeric (asyncpg Decimal); cast back to int.
-                SELECT
-                    model_id,
-                    SUM(req_count)::bigint AS model_req_count,
-                    SUM(token_count)::bigint AS model_token_count,
-                    SUM(prompt_token_count)::bigint AS model_prompt_token_count,
-                    SUM(cache_read_token_count)::bigint AS model_cache_read_token_count,
-                    SUM(completion_token_count)::bigint AS model_completion_token_count
-                FROM per_user
-                GROUP BY model_id
-            ),
-            top_models AS (
-                SELECT model_id
-                FROM model_totals
-                ORDER BY model_req_count DESC
-                LIMIT $2
-            ),
-            ranked AS (
-                SELECT
-                    p.*,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY p.model_id
-                        ORDER BY p.req_count DESC, p.token_count DESC
-                    ) AS rn
-                FROM per_user p
-                JOIN top_models tm ON tm.model_id = p.model_id
-            )
-            SELECT
-                r.model_id,
-                r.user_id,
-                r.email,
-                r.req_count,
-                r.token_count,
-                r.prompt_token_count,
-                r.cache_read_token_count,
-                r.completion_token_count,
-                mt.model_req_count,
-                mt.model_token_count,
-                mt.model_prompt_token_count,
-                mt.model_cache_read_token_count,
-                mt.model_completion_token_count
-            FROM ranked r
-            JOIN model_totals mt ON mt.model_id = r.model_id
-            WHERE r.rn <= $3
-            ORDER BY mt.model_req_count DESC, r.model_id, r.req_count DESC
-            """,
-            lookback_minutes,
-            _TOP_USERS_MODEL_LIMIT,
-            _TOP_USERS_PER_MODEL,
+        summary = await conn.fetchrow(
+            _SUMMARY_SQL, lookback_minutes, _TOP_USERS_MODEL_LIMIT, _TOP_USERS_PER_MODEL
         )
 
         # Sparkline: align with the date_trunc + generate_series pattern used by
@@ -438,7 +351,7 @@ async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
     # ordered by model_req_count DESC, so dict insertion order preserves the
     # model ranking (model_id is TEXT NOT NULL, so no null-key fallback needed).
     by_model_top_users_map: dict[str, AnalyticsModelUsers] = {}
-    for row in by_model_top_users_rows:
+    for row in json.loads(summary["by_model_top_users"]):
         model = str(row["model_id"])
         entry = by_model_top_users_map.get(model)
         if entry is None:
@@ -466,9 +379,9 @@ async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
 
     return AdminAnalyticsResponse(
         period=period,
-        active_users=active_users,
-        avg_turns=avg_turns,
-        avg_user_turns=avg_user_turns,
+        active_users=int(summary["active_users"]),
+        avg_turns=_as_float(summary["avg_turns"]),
+        avg_user_turns=_as_float(summary["avg_user_turns"]),
         sparkline=[
             SparklineBucket(
                 start_time=row["bucket_start"],
@@ -483,7 +396,7 @@ async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
                 requests=int(row["req_count"]),
                 fraction=float(row["fraction"]),
             )
-            for row in top_users_rows
+            for row in json.loads(summary["top_users"])
         ],
         by_model=[
             AnalyticsBreakdownEntry(
@@ -491,7 +404,7 @@ async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
                 requests=int(row["req_count"]),
                 fraction=float(row["fraction"]),
             )
-            for row in by_model_rows
+            for row in json.loads(summary["by_model"])
         ],
         by_provider=[
             AnalyticsBreakdownEntry(
@@ -499,7 +412,7 @@ async def _load_analytics(pool, period: str) -> AdminAnalyticsResponse:
                 requests=int(row["req_count"]),
                 fraction=float(row["fraction"]),
             )
-            for row in by_provider_rows
+            for row in json.loads(summary["by_provider"])
         ],
         by_model_top_users=list(by_model_top_users_map.values()),
         generated_at=datetime.now(UTC),

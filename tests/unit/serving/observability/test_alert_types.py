@@ -13,8 +13,6 @@ import ast
 import functools
 from pathlib import Path
 
-import pytest
-
 from serving.observability.alert_types import ALERT_TYPES, alert_type_of, get_alert_type
 
 _BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
@@ -153,18 +151,6 @@ def test_type_ids_are_unique_and_match_their_key_patterns() -> None:
         assert ":" not in alert_type.id
         assert alert_type_of(alert_type.key_pattern) == alert_type.id
         assert alert_type.label and alert_type.description and alert_type.group
-
-
-@pytest.mark.parametrize(
-    ("key", "alert_type"),
-    [
-        ("auth_ip_blocked", "auth_ip_blocked"),
-        ("circuit_open:zhipu", "circuit_open"),
-        ("cost_overrun:user-1:2026-09-27", "cost_overrun"),
-    ],
-)
-def test_a_key_belongs_to_the_type_before_its_first_colon(key: str, alert_type: str) -> None:
-    assert alert_type_of(key) == alert_type
 
 
 def test_an_unknown_type_is_not_in_the_catalog() -> None:

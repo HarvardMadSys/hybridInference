@@ -120,7 +120,6 @@ def test_reason_codes(exc, reason):
         ('{"detail": "as detail"}', "as detail"),
         ('{"error": "a string, not an object"}', ""),
         ('["not", "an", "object"]', ""),
-        ("not json", ""),
         ("", ""),
         # Deeper than the JSON parser goes: RecursionError, not a decode error.
         pytest.param("[" * MAX_ERROR_BODY_BYTES, "", id="nested-deeper-than-the-parser"),

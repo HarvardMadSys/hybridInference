@@ -99,22 +99,6 @@ describe('configuration client', () => {
     expect(init.method).toBe('POST');
   });
 
-  it.each([
-    'MY_KEY has no stored value to protect yet: set a value and mark it secret in the same save.',
-  ])('reports a refused flag-only change verbatim: %s', async (message) => {
-    fetchMock.mockResolvedValueOnce(
-      json({ error: { type: 'invalid_request_error', message, code: 400 } }, 400),
-    );
-
-    const error = await patchConfig({ values: {}, secrets: { MY_KEY: true } }).catch(
-      (e: unknown) => e,
-    );
-
-    expect(error).toBeInstanceOf(APIError);
-    expect((error as APIError).statusCode).toBe(400);
-    expect(getErrorMessage(error)).toBe(message);
-  });
-
   it("keeps no secret's value or default, whatever the backend sent", async () => {
     const entry = (overrides: Partial<ConfigEntry>): ConfigEntry => ({
       key: 'SETTING',

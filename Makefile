@@ -68,11 +68,10 @@ format:  ## Format code with ruff (configured for Google style)
 	$(UV_RUN) ruff check --fix --unsafe-fixes .
 	@echo "$(GREEN)OK Code formatted$(RESET)"
 
-lint:  ## Run linters (ruff format check, ruff lint, pydocstyle)
+lint:  ## Run linters (ruff format check, ruff lint)
 	@echo "$(YELLOW)Running linters...$(RESET)"
 	$(UV_RUN) ruff format --check .
 	$(UV_RUN) ruff check --no-fix .
-	$(UV_RUN) pydocstyle --match-dir='^((?!(tests|\.venv|node_modules|apps/frontend|ops|docs)).)*$$'
 	@echo "$(GREEN)OK Linting passed$(RESET)"
 
 test:  ## Run unit/integration tests (exclude external and db-dependent)

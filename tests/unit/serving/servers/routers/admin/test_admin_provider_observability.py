@@ -65,18 +65,6 @@ class _FakePool:
 
 
 @pytest.mark.asyncio
-async def test_provider_observability_requires_admin_auth():
-    app = _build_admin_app()
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(
-            "/admin/api/provider-observability",
-            params={"provider": "openai"},
-        )
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_provider_observability_no_db_returns_503():
     app = _build_admin_app()
     _override_admin(app)

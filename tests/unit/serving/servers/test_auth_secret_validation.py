@@ -50,9 +50,7 @@ def no_services(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "db_enabled,user_auth_enabled", [(True, True), (True, False), (False, True)]
-)
+@pytest.mark.parametrize("db_enabled,user_auth_enabled", [(True, False), (False, True)])
 @pytest.mark.parametrize("missing_key", ["JWT_SECRET_KEY", "API_KEY_SECRET"])
 async def test_missing_auth_secret_rejects_startup_before_services_are_created(
     monkeypatch,

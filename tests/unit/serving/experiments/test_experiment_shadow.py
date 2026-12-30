@@ -114,8 +114,10 @@ def _target(behaviour: str) -> tuple[Upstream, asyncio.Event | None]:
     return Upstream(model_config("candidate"), text="B answer"), None
 
 
-@pytest.mark.parametrize("behaviour", ["answers", "hangs", "fails"])
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+@pytest.mark.parametrize(
+    ("behaviour", "stream"),
+    [("answers", False), ("answers", True), ("hangs", False), ("hangs", True), ("fails", False)],
+)
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
 async def test_the_user_is_answered_and_recorded_as_ever_whatever_the_shadow_does(
     surface, stream, behaviour
@@ -247,11 +249,8 @@ def _said(messages: list[dict]) -> list[tuple[str, str]]:
     return said
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 @pytest.mark.parametrize("surface", sorted(_SURFACES))
-async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(
-    surface, stream
-):
+async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request_does_not(surface):
     path, body = _SURFACES[surface]
     candidate = Upstream(model_config("candidate"), text="B answer")
     experiment = running_experiment(
@@ -264,7 +263,7 @@ async def test_a_prompt_variants_shadow_carries_its_change_and_the_users_request
         user_ctx=CALLER,
     )
     try:
-        response = await gw.post(path, json_body={"model": MODEL, "stream": stream, **body})
+        response = await gw.post(path, json_body={"model": MODEL, "stream": False, **body})
         await gw.logged()
         await gw.shadows_end()
     finally:

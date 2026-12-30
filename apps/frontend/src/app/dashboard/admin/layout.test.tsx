@@ -16,7 +16,6 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/components/providers', () => ({
   useAuth: () => ({ state: { loading: false, isAuthenticated: true, user: { is_admin: true } } }),
 }));
-vi.mock('@/components/features/admin/AdminTabNav', () => ({ AdminTabNav: () => null }));
 afterEach(cleanup);
 
 function LanguageProbe({ portal = false }: { portal?: boolean }) {

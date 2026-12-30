@@ -197,7 +197,11 @@ def test_only_the_full_composite_shape_yields_a_session(user_id: str) -> None:
 
 @pytest.mark.parametrize(
     "body",
-    [None, "not-json-object", {"metadata": "u1"}, {"metadata": None}],
+    [
+        None,
+        "not-json-object",
+        {"metadata": "u1"},
+    ],
 )
 def test_body_without_a_metadata_object_is_skipped(body: Any) -> None:
     assert session_identity(_headers(), body) is None

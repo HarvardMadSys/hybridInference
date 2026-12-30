@@ -156,9 +156,8 @@ def test_request_scope_reset_clears_a_stale_caller_role():
     ("authorization", "x_api_key", "read"),
     [
         ("bearer hyi-a", None, "hyi-a"),
-        # A Bearer header wins over X-API-Key, whatever its case.
+        # A Bearer header wins over X-API-Key.
         ("Bearer hyi-a", "hyi-b", "hyi-a"),
-        ("bearer hyi-a", "hyi-b", "hyi-a"),
         ("Bearer ", "hyi-b", ""),
         ("Basic abc", "hyi-b", "hyi-b"),
         (None, "hyi-b", "hyi-b"),

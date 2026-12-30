@@ -13,11 +13,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from starlette.datastructures import Headers
-from starlette.requests import Request
 
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
-from serving.experiments import edge
 from serving.experiments.context import SHADOW_REQUEST_PREFIX, ExperimentFork
 from serving.experiments.edge import batch_copy
 from serving.servers.concurrency import enforce_user_concurrency
@@ -345,29 +343,3 @@ async def test_a_batch_item_that_raised_or_was_abandoned_is_paired_with_how_it_e
 
 
 # -- the copy's own read ----------------------------------------------------------
-
-
-async def test_the_copy_leaves_a_body_of_too_many_values_undecoded(monkeypatch):
-    """A body nothing decoded first is counted before the copy reads it, and not copied."""
-    decoded = record_decodes(monkeypatch)
-    body = with_too_many_values({"model": MODEL, "messages": []})
-    delivered = False
-
-    async def receive():
-        nonlocal delivered
-        if delivered:
-            return {"type": "http.disconnect"}
-        delivered = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    scope = {
-        "type": "http",
-        "method": "POST",
-        "path": "/v1/chat/completions",
-        "headers": [(b"content-type", b"application/json")],
-        "query_string": b"",
-    }
-    runner = _Runner()
-    assert await edge._take(runner, Request(scope, receive), CALLER, "chat") is None
-    assert runner.captures == []
-    assert decoded == []

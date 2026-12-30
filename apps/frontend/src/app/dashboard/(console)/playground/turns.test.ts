@@ -60,10 +60,6 @@ describe('lastRequestHistory', () => {
       { role: 'assistant', content: '', toolCalls },
     ]);
   });
-
-  it('is empty before anything is sent', () => {
-    expect(lastRequestHistory([])).toEqual([]);
-  });
 });
 
 describe('decodeRate', () => {

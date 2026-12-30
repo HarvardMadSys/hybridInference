@@ -373,8 +373,9 @@ async def test_an_sse_answer_is_parsed() -> None:
     assert await session.request("tools/list") == {"tools": [{"name": "search"}]}
 
 
-@pytest.mark.parametrize("character", ["\u2028", "\u2029", "\u0085"])
-@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize(
+    ("character", "newline"), [("\u2028", "\n"), ("\u2029", "\r\n"), ("\u0085", "\r")]
+)
 def test_an_sse_answer_keeps_separators_that_do_not_end_a_line(
     character: str, newline: str
 ) -> None:
@@ -748,7 +749,6 @@ async def test_an_unreachable_server_is_a_bad_gateway() -> None:
     "headers",
     [
         pytest.param({"Authorization": "Bearer made-up\n"}, id="line-break-at-the-end"),
-        pytest.param({"Authorization": "Bearer\r\nmade-up"}, id="line-break-inside"),
         pytest.param({"Authorization": "Bearer made-up "}, id="space-at-the-end"),
         pytest.param({"X-Key": "made-up\0"}, id="null-character"),
         pytest.param({"Authorization: Bearer made-up": "x"}, id="whole-line-as-the-name"),

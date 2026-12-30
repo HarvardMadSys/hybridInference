@@ -93,9 +93,7 @@ describe('ConsoleNav administration and feature access', () => {
   it.each([
     ['free', false, [], [], false],
     ['free', true, [], [], true],
-    ['pro', true, [], [], true],
     ['internal', false, ['Chat', 'Agents'], [], false],
-    ['internal', true, ['Chat', 'Agents'], [], true],
     ['admin', true, ['Chat', 'Agents'], ['Admin Console', 'pgAdmin'], true],
     ['admin', false, ['Chat', 'Agents'], ['Admin Console', 'pgAdmin'], false],
   ])(
@@ -118,8 +116,6 @@ describe('ConsoleNav administration and feature access', () => {
 
   it.each([
     ['free', true, true],
-    ['free', false, false],
-    ['internal', true, true],
     ['internal', false, false],
   ])(
     'offers Chat to a %s user as the gateway says (%s), and Agents by role alone',

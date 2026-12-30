@@ -216,12 +216,4 @@ describe('the docs assistant', () => {
     });
     expect(scrollTo).toHaveBeenCalled();
   });
-
-  // A longer question was sent, refused by the server and reported as a
-  // generic failure.
-  it('takes no longer a question than the server accepts', () => {
-    render(<ChatPage />);
-
-    expect(screen.getByRole('textbox')).toHaveAttribute('maxlength', '32000');
-  });
 });

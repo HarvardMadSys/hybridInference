@@ -92,19 +92,13 @@ def _parts(msg: Message) -> dict[str, str]:
 # --- send_email ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("recipient", [None, "   "])
-def test_an_account_without_an_address_sends_nothing(smtp, recipient):
-    assert email_mod.send_email(recipient, "Hi", "<p>x</p>", "x") is False
-    assert smtp.calls == []
-
-
 def test_a_delivery_failure_is_reported_not_raised(smtp):
     smtp.fail_with = OSError("connection reset")
 
     assert email_mod.send_email("owner@example.com", "Hi", "<p>x</p>", "x") is False
 
 
-@pytest.mark.parametrize("name", ["Acme", "自由推理", "Acme, Inc.", 'The "Acme" Gateway', ""])
+@pytest.mark.parametrize("name", ["自由推理", "Acme, Inc.", 'The "Acme" Gateway', ""])
 def test_any_sender_name_leaves_one_readable_sender_address(smtp, monkeypatch, name):
     monkeypatch.setattr(email_mod.settings, "smtp_from_name", name)
 

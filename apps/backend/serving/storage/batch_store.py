@@ -2593,10 +2593,19 @@ class BatchStore:
         zero), and settles.
 
         Args:
+            item_id: The item.
+            worker_id: The worker whose claim this is.
             attempt: The item's ``attempt_seq`` at the claim (its fencing token).
             response: The response to store, decoded or encoded already
                 (:func:`encode_response`); either way the column receives the
                 same text.
+            error: The error to store; None completes the item.
+            status_code: The HTTP status the request ended with.
+            prompt_tokens: The attempt's prompt tokens, when reported.
+            completion_tokens: The attempt's completion tokens, when reported.
+            cost_usd: What the attempt cost, when known.
+            request_id: The attempt's ``api_logs`` request id.
+            usage: The upstream's usage object.
             cost_status: ``billed`` (``cost_usd`` was charged), ``not_billed``
                 or ``unknown``. Derived when None: billed with a cost, else
                 unknown for a success and not billed for an error.
@@ -3473,6 +3482,9 @@ class BatchStore:
         is removed in the same transaction, so exactly one set is valid.
 
         Args:
+            batch_id: The batch.
+            worker_id: The worker holding its lease.
+            generation: The ``seal_generation`` the files were made for.
             files: ``{"id", "kind" ("output"|"error"), "filename", "bytes",
                 "sha256", "line_count", "renderer_version"}`` per file.
             event: A webhook event ``{"id", "type", "payload"}`` to enqueue,

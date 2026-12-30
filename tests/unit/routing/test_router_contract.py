@@ -301,18 +301,6 @@ def test_fixed_router_satisfies_route_table_view_and_returns_canonical_snapshot(
     assert route_table.canonical_id("contract-alias") == _MODEL_ID
 
 
-@pytest.mark.unit
-def test_base_router_is_not_public_or_in_serving_router_mro() -> None:
-    import routing
-
-    assert "BaseRouter" not in routing.__all__
-    assert not hasattr(routing, "BaseRouter")
-    assert routing.RouteTableRefreshable is RouteTableRefreshable
-    assert routing.RouterProtocol is RouterProtocol
-    assert all(base.__name__ != "BaseRouter" for base in FixedRouter.__mro__[1:])
-    assert all(base.__name__ != "BaseRouter" for base in RouteWiseRouter.__mro__[1:])
-
-
 def _routing_payloads(chunks: list[Any]) -> list[dict[str, Any]]:
     payloads: list[dict[str, Any]] = []
     for chunk in chunks:

@@ -338,17 +338,24 @@ _GATE_ARGUMENTS = (
 
 
 @pytest.mark.parametrize(
-    ("limit_key", "spent_key"),
+    ("limit_key", "spent_key", "spent"),
     [
-        ("account_quota_usd", "account_spent_usd"),
-        ("account_quota_monthly_usd", "account_spent_month_usd"),
-        ("key_budget_daily_usd", "key_spent_today_usd"),
-        ("key_budget_monthly_usd", "key_spent_month_usd"),
-        ("project_budget_daily_usd", "project_spent_today_usd"),
-        ("project_budget_monthly_usd", "project_spent_month_usd"),
+        ("account_quota_usd", "account_spent_usd", 0.0),
+        ("account_quota_usd", "account_spent_usd", 10.0),
+        *(
+            (*keys, spent)
+            for keys in (
+                ("account_quota_usd", "account_spent_usd"),
+                ("account_quota_monthly_usd", "account_spent_month_usd"),
+                ("key_budget_daily_usd", "key_spent_today_usd"),
+                ("key_budget_monthly_usd", "key_spent_month_usd"),
+                ("project_budget_daily_usd", "project_spent_today_usd"),
+                ("project_budget_monthly_usd", "project_spent_month_usd"),
+            )
+            for spent in (9.99, 9.991)
+        ),
     ],
 )
-@pytest.mark.parametrize("spent", [0.0, 9.99, 9.991, 10.0])
 def test_nothing_is_left_exactly_when_the_gate_refuses(limit_key, spent_key, spent):
     """Every answer reads 0 when, and only when, the request gate would refuse.
 

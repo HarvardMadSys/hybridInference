@@ -15,8 +15,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
-
 from serving.batch.dispatch import dispatch_item
 from serving.batch.scheduler import BatchScheduler
 from tests.fixtures.batch_targets import (
@@ -61,15 +59,14 @@ async def test_an_alias_remapped_after_admission_does_not_move_the_item():
     assert other.calls == []
 
 
-@pytest.mark.parametrize("used", [EMBED, EMBED_ALIAS])
-async def test_a_model_removed_after_admission_fails_unknown_without_upstream(used):
+async def test_a_model_removed_after_admission_fails_unknown_without_upstream():
     app, services, _upstream, embedder = _setup()
-    canonical, _problem = await _admit_embedding(services, model=used)
+    canonical, _problem = await _admit_embedding(services, model=EMBED_ALIAS)
     # The model is gone; an alias of it is still registered.
     del services.embedding_adapters[EMBED]
     del services.router.embedding_routes[EMBED]
 
-    result = await _run(services, app, _pinned({"model": used, "input": "x"}, canonical))
+    result = await _run(services, app, _pinned({"model": EMBED_ALIAS, "input": "x"}, canonical))
 
     assert (result.status_code, result.retryable) == (404, False), result
     assert result.error["code"] == "model_not_found"

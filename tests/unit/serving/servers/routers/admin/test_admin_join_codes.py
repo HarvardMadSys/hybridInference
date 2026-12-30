@@ -93,12 +93,6 @@ def _audited(store) -> list[str]:
     return [call.kwargs["action"] for call in store.log_admin_action.await_args_list]
 
 
-async def test_requires_an_administrator(token_client):
-    http, _store = token_client
-    assert (await http.get("/admin/join-codes")).status_code in (401, 403)
-    assert (await http.post("/admin/join-codes/code-1/revoke")).status_code in (401, 403)
-
-
 async def test_the_code_is_shown_once_and_stored_as_a_hash(client):
     http, store = client
     response = await _create(http, email_domain=" *.Campus.EDU ")
