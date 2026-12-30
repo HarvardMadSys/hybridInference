@@ -121,7 +121,7 @@ def test_sanitize_keeps_empty_choices_chunk_when_usage_present():
 
 @pytest.mark.unit
 def test_sanitize_response_strict_removes_reasoning_content():
-    """Strict mode: non-stream response should not expose reasoning_content."""
+    """Strict mode: non-stream response exposes reasoning under none of its names."""
     response = {
         "id": "resp-1",
         "choices": [
@@ -130,6 +130,8 @@ def test_sanitize_response_strict_removes_reasoning_content():
                     "role": "assistant",
                     "content": "answer",
                     "reasoning_content": "private chain of thought",
+                    "reasoning": "private chain of thought",
+                    "thinking": "more private thought",
                 }
             }
         ],
@@ -137,33 +139,10 @@ def test_sanitize_response_strict_removes_reasoning_content():
     }
     result = sanitize_response(dict(response), SerializerMode.STRICT_OPENAI)
     message = result.response_json["choices"][0]["message"]
-    assert "reasoning_content" not in message
+    assert not {"reasoning_content", "reasoning", "thinking"} & message.keys()
     assert message["content"] == "answer"
     assert "_routing" not in result.response_json
     assert result.routing_info == {"provider": "zai"}
-
-
-@pytest.mark.unit
-def test_sanitize_response_strict_removes_alternate_reasoning_fields():
-    """Strict mode: non-stream response should not expose alternate reasoning fields."""
-    response = {
-        "id": "resp-1",
-        "choices": [
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": "answer",
-                    "reasoning": "private chain of thought",
-                    "thinking": "more private thought",
-                }
-            }
-        ],
-    }
-    result = sanitize_response(dict(response), SerializerMode.STRICT_OPENAI)
-    message = result.response_json["choices"][0]["message"]
-    assert "reasoning" not in message
-    assert "thinking" not in message
-    assert message["content"] == "answer"
 
 
 @pytest.mark.unit
