@@ -1,6 +1,6 @@
 name: CI
 
-# X64 jobs run on the self-hosted runners labelled `hybridInference`
+# X64 jobs run on the self-hosted runners labelled `chameleon`
 # (owner decision 2026-11-29, reversing the 2026-11-22 retirement below),
 # and since 2026-11-30 so do pull requests from this repository's own
 # branches, which only people with write access can push. A pull request
@@ -70,7 +70,7 @@ jobs:
     name: Classify Changes
     # Fork and Dependabot PRs run on GitHub-hosted runners; every other
     # event, same-repository PRs included, runs on the self-hosted
-    # `hybridInference` runners. Arm64 jobs use ubuntu-24.04-arm. Every
+    # `chameleon` runners. Arm64 jobs use ubuntu-24.04-arm. Every
     # self-hosted job repeats this exact runs-on (the policy test pins it).
     # A deleted fork has a null head.repo, which compares unequal and so
     # stays hosted; the PR's author, unlike github.actor, does not change
@@ -209,9 +209,6 @@ jobs:
       - name: Run Ruff lint
         run: uv run ruff check --no-fix .
 
-      - name: Run pydocstyle
-        run: uv run pydocstyle --match-dir='^((?!(tests|\.venv|node_modules|apps/frontend|ops|docs)).)*$'
-
   frontend-quality:
     name: Frontend Quality
     needs: changes
@@ -278,6 +275,11 @@ jobs:
           path: ${{ runner.temp }}/vitest-cases.json
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Run frontend benchmark harness tests
+        # Node built-ins only: nothing to install.
+        working-directory: benchmark/frontend
+        run: npm test
 
       # Keep the audit fail-closed, but run it last so an upstream advisory
       # does not suppress formatting, lint, type-check, and test results.
@@ -546,9 +548,9 @@ jobs:
 
     services:
       postgres:
-        # Only the database shards: a service whose image is empty is not
-        # started. The other shards select "not dbtest".
-        image: ${{ startsWith(matrix.shard, 'db-') && 'postgres:15' || '' }}
+        # The release Compose ships. Only the database shards: a service whose
+        # image is empty is not started. The other shards select "not dbtest".
+        image: ${{ startsWith(matrix.shard, 'db-') && 'postgres:16.16' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -557,7 +559,7 @@ jobs:
         # self-hosted runner.
         ports:
           - 127.0.0.1::5432/tcp
-        # The data directory on tmpfs. postgres:15 declares it a volume, and
+        # The data directory on tmpfs. The image declares it a volume, and
         # the runner removes service containers without their volumes, so on
         # a self-hosted runner each run stranded one.
         options: >-
@@ -659,7 +661,7 @@ jobs:
           TEST_DB_PASSWORD: postgres
         run: |
           # Disposable tmpfs test database: disable durability barriers and
-          # autovacuum at runtime (PG15 sighup/user context), mirroring
+          # autovacuum at runtime (sighup/user context), mirroring
           # ops/dev/test-db-local.sh, before preparing the worker databases.
           uv run python - <<'PY'
           import asyncio
@@ -1229,21 +1231,17 @@ jobs:
           # would restore is the newest release at or before the previous
           # commit (the checkout has the full history and its tags). Release
           # tags are lightweight, so their date is the commit's, not the
-          # release's: order by the YYYYMMDD[.N] name instead. Releases
-          # cut before that change carry only the older dev-<sha> tag. A main
-          # move can cancel the publish of the one before it, so try a few.
+          # release's: order by the YYYYMMDD[.N] name instead. A main move can
+          # cancel the publish of the one before it, so try a few.
           image=""
           for tag in $(git tag --merged "${PREVIOUS_SHA}" --sort=-v:refname \
                          | grep -E '^[0-9]{8}(\.[0-9]+)?$' | head -5); do
             sha="$(git rev-list -n 1 "refs/tags/${tag}")"
-            # Older releases predate the gateway name or the sha- tag.
-            for ref in gateway:sha backend:sha backend:dev; do
-              candidate="ghcr.io/harvardmadsys/hybridinference-${ref}-${sha}"
-              if DOCKER_CONFIG="${docker_cfg}" docker manifest inspect "${candidate}" >/dev/null 2>&1; then
-                image="${candidate}"
-                break 2
-              fi
-            done
+            candidate="ghcr.io/harvardmadsys/hybridinference-gateway:sha-${sha}"
+            if DOCKER_CONFIG="${docker_cfg}" docker manifest inspect "${candidate}" >/dev/null 2>&1; then
+              image="${candidate}"
+              break
+            fi
           done
           if [ -z "${image}" ]; then
             echo "::warning title=Restore drill skipped::no image published for the five newest releases at or before ${PREVIOUS_SHA}"

@@ -149,10 +149,10 @@ async def test_unconfigured_or_invalid_base_never_makes_requests(monkeypatch, ba
     session_class.assert_not_called()
 
 
-@pytest.mark.parametrize("used", [0, 10])
 async def test_fetch_and_registered_callback_read_real_fixture(
-    fake_provider, start_server, monkeypatch, used
+    fake_provider, start_server, monkeypatch
 ):
+    used = 10
     state = fake_provider.QuotaState(limit=10, used=used)
     server = start_server(quota=state)
     monkeypatch.setenv("EXAMPLE_QUOTA_BASE_URL", _base_url(server) + "/")

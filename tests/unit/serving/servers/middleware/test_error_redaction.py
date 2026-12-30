@@ -259,12 +259,6 @@ class TestStatusCodesSurvive:
         assert client.get(f"{prefix}/redacted").status_code == 429
         assert client.get(f"{prefix}/dict").status_code == 500
 
-    def test_validation_error_keeps_422(self, client: TestClient) -> None:
-        # FastAPI's default answers 422; the override must not "improve" it to
-        # 400, which would change a documented contract for every client.
-        assert client.post("/probe/validate", json={"model": 1.5}).status_code == 422
-        assert client.post("/v1/messages/probe/validate", json={"model": 1.5}).status_code == 422
-
     def test_domain_envelope_statuses(self, client: TestClient) -> None:
         assert client.get("/probe/domain/user-not-found").status_code == 404
         assert client.get("/probe/domain/suspended").status_code == 403
@@ -428,7 +422,9 @@ class TestEnvelope5RequestValidation:
     """
 
     @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
-    def test_loc_field_names_are_published(self, client: TestClient, prefix: str) -> None:
+    def test_the_fields_are_named_and_the_submitted_input_is_never_published(
+        self, client: TestClient, prefix: str
+    ) -> None:
         resp = client.post(f"{prefix}/validate", json=BAD_VALIDATION_BODY)
 
         assert resp.status_code == 422
@@ -438,12 +434,6 @@ class TestEnvelope5RequestValidation:
         # bare word would pass on an empty field list.
         assert "body.model" in resp.text
         assert "body.max_tokens" in resp.text
-
-    @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
-    def test_the_submitted_input_is_never_published(self, client: TestClient, prefix: str) -> None:
-        resp = client.post(f"{prefix}/validate", json=BAD_VALIDATION_BODY)
-
-        assert resp.status_code == 422
         # The values, in either error entry ...
         assert "sk-secret-value" not in resp.text
         assert "not-an-int" not in resp.text

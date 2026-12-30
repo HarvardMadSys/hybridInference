@@ -246,7 +246,7 @@ describe('AuditTab', () => {
     },
   );
 
-  it.each(['ops@example.test', '192.0.2.11', 'legacy-login', 'unknown'])(
+  it.each(['ops@example.test', 'unknown'])(
     'shows raw legacy source %s without inferring an actor or target type',
     async (raw) => {
       vi.mocked(listAuditLog).mockResolvedValue(

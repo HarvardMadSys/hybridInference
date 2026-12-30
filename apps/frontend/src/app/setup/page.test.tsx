@@ -15,7 +15,6 @@ const adoptSession = vi.fn();
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: replaceMock, push: vi.fn(), refresh: refreshMock }),
-  usePathname: () => '/setup',
 }));
 
 vi.mock('@/components/providers', () => ({

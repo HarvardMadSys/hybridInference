@@ -181,9 +181,9 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
     assert comp_view is not None
     assert comp_view.model_type == "completion"
 
-    emb_view = snapshot.resolve_embedding("embed-alias")
+    emb_view = snapshot.resolve_model("embed-alias")
     assert emb_view is not None
-    assert emb_view.model_id == "embed-1"
+    assert (emb_view.model_id, emb_view.model_type) == ("embed-1", "embedding")
     assert len(emb_view.embedding_backend_configs) == 2
 
     # Boot-stage permission handling: DB visibility override tightens free->pro on boot bundle
@@ -210,13 +210,10 @@ async def test_explicit_catalog_inputs_boot_seeding_preserves_boot_permissions_a
         "deepseek-v4-pro",
     }
 
-    # Baseline views expose immutable metadata without adapters.
-    baselines = reconciler.catalog_baseline_views()
-    assert set(baselines) == {MODEL_ID, "base-complete", "embed-1"}
-    route_base = reconciler.catalog_route_baseline(MODEL_ID, "local")
-    assert route_base is not None
-    assert route_base.yaml_weight == 0.4
-    assert route_base.config.api_key is None
+    # The boot seeds keep the catalog weights.
+    seeds = reconciler.catalog_seeds
+    assert set(seeds) == {MODEL_ID, "base-complete", "embed-1"}
+    assert {r.route_id: r.yaml_weight for r in seeds[MODEL_ID].routes}["local"] == 0.4
 
 
 @pytest.mark.asyncio
@@ -788,8 +785,8 @@ async def test_apply_cached_routewise_model_settings_applies_to_published_bundle
 
 
 @pytest.mark.asyncio
-async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags() -> None:
-    """Explicitly staged (published=False) and Nimbus-flagged routes keep flags across boot seed."""
+async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_pending_flag() -> None:
+    """Explicitly staged (published=False) and Nimbus-pending routes keep flags across boot seed."""
     services, _db, _store, _ = make_runtime_world()
     router = services.router
 
@@ -809,7 +806,6 @@ async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags(
     nimbus_adapter = make_catalog_endpoint("nim", 9212, model_id="nimbus-flagged")
     router.register_route("nimbus-flagged", [(nimbus_adapter, 1.0)], required_role="free")
     router.routes["nimbus-flagged"].nimbus_local_pending = True
-    router.routes["nimbus-flagged"].nimbus_policy_blocked = True
 
     inputs = capture_catalog_inputs(
         router,
@@ -852,16 +848,12 @@ async def test_boot_seeding_preserves_unpublished_staged_route_and_nimbus_flags(
     assert configured_source_models(router, None) == set()
     assert_same_version_dual_read_consistency(services)
 
-    # Nimbus route flags survive capture and seed verbatim.
+    # The Nimbus pending flag survives capture and seed verbatim.
     nimbus_bundle = rec.live_table.resolve("nimbus-flagged")
     assert nimbus_bundle is not None
     assert nimbus_bundle.route.nimbus_local_pending is True
     assert nimbus_bundle.nimbus_local_pending is True
-    assert nimbus_bundle.route.nimbus_policy_blocked is True
-    assert nimbus_bundle.route_table.eligible_adapters("nimbus-flagged") == []
     assert snap.models["nimbus-flagged"].nimbus_local_pending is True
-    assert snap.models["nimbus-flagged"].nimbus_policy_blocked is True
-    assert snap.models["nimbus-flagged"].eligible_endpoints == ()
     await rec.live_table.await_drain_tasks()
 
 
@@ -970,8 +962,8 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
 
 
 @pytest.mark.asyncio
-async def test_readonly_snapshot_redacts_extra_query_and_copies_catalog_seeds() -> None:
-    """Read-only projections strip extra_query credentials and snapshot catalog_seeds defensively."""
+async def test_readonly_snapshot_redacts_extra_query() -> None:
+    """Read-only projections strip extra_query credentials."""
     services, _db, _store, _rec = make_default_world()
     router = services.router
     ep = make_catalog_endpoint("ep-secret", 9160, model_id="secret-q-model")
@@ -994,25 +986,11 @@ async def test_readonly_snapshot_redacts_extra_query_and_copies_catalog_seeds() 
 
     snap = rec.readonly_snapshot()
     ep_cfg = snap.models["secret-q-model"].endpoints[0].config
-    base_cfg = snap.catalog_baselines["secret-q-model"].routes[0].config
     assert ep_cfg.api_key is None
     assert ep_cfg.extra_headers == {}
     assert ep_cfg.extra_query == {}
-    assert base_cfg.api_key is None
-    assert base_cfg.extra_headers == {}
-    assert base_cfg.extra_query == {}
-    # Mutating the source catalog_seeds mapping after snapshot creation does not affect snapshot.
+    # The adapter's own config is untouched.
     assert ep.config.extra_query == {"key": "query-secret-token", "api-key": "another-secret"}
-
-    class _MutatingSeeds(dict):
-        def items(self):
-            snapshot = list(super().items())
-            self["late-added"] = snapshot[0][1]
-            return snapshot
-
-    mutating = _MutatingSeeds(rec._catalog_seeds)
-    snap2 = rec.live_table.readonly_snapshot(catalog_seeds=mutating)
-    assert "secret-q-model" in snap2.catalog_baselines
     await rec.live_table.await_drain_tasks()
 
 
@@ -1059,9 +1037,7 @@ async def test_restored_but_unresolved_route_does_not_stay_in_removed_routes(
 
     monkeypatch.setattr(runtime_compiler, "_compile_catalog_entries", _drop_ep_b_from_live)
     db.bump(MODEL_ID)
-    b_restored = await rec.reconcile_model(
-        MODEL_ID, op_store=store, strict=False, start_managed=False
-    )
+    b_restored = await rec.reconcile_model(MODEL_ID, op_store=store, start_managed=False)
     assert b_restored is not None
     assert "ep-b" not in {ep.spec.route_id for ep in b_restored.endpoints}
     assert "ep-b" not in b_restored.removed_routes

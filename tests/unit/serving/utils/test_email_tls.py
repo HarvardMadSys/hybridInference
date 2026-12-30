@@ -247,7 +247,8 @@ def test_an_untrusted_certificate_ends_the_connection_before_the_password(
     smtp_settings(server.port)
 
     with caplog.at_level(logging.ERROR, logger=email_mod.__name__):
-        assert _send() is False
+        delivery = _deliver()
+    assert delivery.sent is False
     server.join()
 
     assert not server.handshake_completed
@@ -257,6 +258,9 @@ def test_an_untrusted_certificate_ends_the_connection_before_the_password(
     [record] = [r for r in caplog.records if r.name == email_mod.__name__]
     assert "did not present a certificate this host trusts" in record.getMessage()
     assert "SSL_CERT_FILE" in record.getMessage()
+    assert f"localhost:{server.port}" in delivery.reason
+    assert "did not present a certificate this host trusts" in delivery.reason
+    assert "SSL_CERT_FILE" in delivery.reason
 
 
 def test_a_trusted_certificate_still_delivers(tmp_path, smtp_settings, monkeypatch):
@@ -311,19 +315,6 @@ def test_port_465_speaks_tls_from_the_first_byte(tmp_path, smtp_settings, monkey
 
 def _deliver() -> email_mod.EmailDelivery:
     return email_mod.deliver_email("owner@example.com", "Reset", "<p>link</p>", "link")
-
-
-def test_an_untrusted_certificate_is_reported_with_the_way_out(tmp_path, smtp_settings):
-    server = _SmtpServer(_issue(tmp_path, dns_names=("localhost",), ip="127.0.0.1"))
-    smtp_settings(server.port)
-
-    delivery = _deliver()
-    server.join()
-
-    assert delivery.sent is False
-    assert f"localhost:{server.port}" in delivery.reason
-    assert "did not present a certificate this host trusts" in delivery.reason
-    assert "SSL_CERT_FILE" in delivery.reason
 
 
 def test_a_refused_password_is_reported_without_the_password(tmp_path, smtp_settings, monkeypatch):

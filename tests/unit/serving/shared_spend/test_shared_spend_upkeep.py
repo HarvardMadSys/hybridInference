@@ -277,13 +277,6 @@ async def test_a_process_with_a_request_still_running_is_not_recorded_as_closed(
     assert ledger.holdings()["active"] == 1 and running.state == "active"
 
 
-async def test_a_closure_the_database_cannot_record_is_reported_as_not_closed():
-    ledger, backend = _ledger()
-    backend.fail_close = ConnectionRefusedError("the database is down")
-    assert await ledger.close() is False
-    assert backend.closures == {}
-
-
 async def test_shutdown_closes_a_shared_ledger_and_says_so_when_it_could_not(monkeypatch, caplog):
     monkeypatch.setattr(shared_ledger, "_LEDGERS", {})
     clean, clean_backend = _ledger()

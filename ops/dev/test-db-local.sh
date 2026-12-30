@@ -15,9 +15,9 @@
 # worktree, two agents) take turns rather than truncating each other's tables.
 #
 # Settings (environment):
-#   TEST_DB_LOCAL_CONTAINER  container name   (hybridinference-test-postgres)
-#   TEST_DB_LOCAL_PORT       host port        (54329, bound to 127.0.0.1)
-#   TEST_DB_LOCAL_IMAGE      image            (postgres:15, as CI)
+#   TEST_DB_LOCAL_CONTAINER  container name   (hybridinference-test-postgres-16)
+#   TEST_DB_LOCAL_PORT       host port        (54330, bound to 127.0.0.1)
+#   TEST_DB_LOCAL_IMAGE      image            (postgres:16.16, as CI and Compose)
 #   TEST_DB_WORKERS          xdist workers    (min(nproc, 8))
 #   TEST_DB_LOCAL_NAME       database name    (derived from the checkout path)
 #   TEST_DB_LOCAL_PYTHON     interpreter path (default: UV_RUN followed by python)
@@ -27,9 +27,11 @@
 
 set -euo pipefail
 
-CONTAINER="${TEST_DB_LOCAL_CONTAINER:-hybridinference-test-postgres}"
-PORT="${TEST_DB_LOCAL_PORT:-54329}"
-IMAGE="${TEST_DB_LOCAL_IMAGE:-postgres:15}"
+# The name and port belong to this major version: a checkout of an older branch
+# keeps its own PostgreSQL 15 container (hybridinference-test-postgres, 54329).
+CONTAINER="${TEST_DB_LOCAL_CONTAINER:-hybridinference-test-postgres-16}"
+PORT="${TEST_DB_LOCAL_PORT:-54330}"
+IMAGE="${TEST_DB_LOCAL_IMAGE:-postgres:16.16}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 if [ -n "${TEST_DB_LOCAL_PYTHON:-}" ]; then
   python_cmd=("${TEST_DB_LOCAL_PYTHON}")

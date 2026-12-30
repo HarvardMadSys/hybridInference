@@ -319,10 +319,8 @@ async def resolve_browser_session(op_store: Any, request: Request) -> BrowserSes
 SESSION_CHANGED = "Session has changed. Please login again."
 
 
-async def rotate_cookie(
-    op_store: Any, response: Response, browser: BrowserSession, *, extend: bool = False
-) -> None:
-    """Replace the browser's cookie value, as every refresh does.
+async def rotate_cookie(op_store: Any, response: Response, browser: BrowserSession) -> None:
+    """Replace the browser's cookie value, as every refresh does; its expiry stays.
 
     A sign-in rotates it as it adds the account (:func:`complete_sign_in`).
 
@@ -332,14 +330,10 @@ async def rotate_cookie(
     """
     secret = create_refresh_token()
     secret_hash = hash_refresh_token(secret)
-    expires_at = (
-        datetime.now(UTC) + timedelta(days=get_refresh_token_expire_days()) if extend else None
-    )
     rotated = await op_store.rotate_browser_session(
         browser.id,
         current_secret_hash=browser.secret_hash,
         new_secret_hash=secret_hash,
-        expires_at=expires_at,
     )
     if not rotated:
         raise HTTPException(status_code=401, detail=SESSION_CHANGED)

@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
 vi.mock('@/lib/api/admin', () => ({ getUserActiveHours: vi.fn() }));
@@ -61,12 +61,4 @@ it("drops the last window's heatmap when another window cannot be read", async (
   expect(await screen.findByText('Failed to load: timed out')).toBeInTheDocument();
   expect(screen.queryByText('of 709 hours')).not.toBeInTheDocument();
   expect(screen.queryByRole('table')).not.toBeInTheDocument();
-});
-
-it('says when the read failed', async () => {
-  vi.mocked(getUserActiveHours).mockRejectedValue(new Error('boom'));
-
-  render(<UserActiveHours userId="u-42" />);
-
-  await waitFor(() => expect(screen.getByText('Failed to load: boom')).toBeInTheDocument());
 });

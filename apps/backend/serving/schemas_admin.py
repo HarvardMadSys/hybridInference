@@ -1,6 +1,7 @@
 """Pydantic schemas for admin API endpoints."""
 
 import math
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar, Literal
@@ -1058,7 +1059,10 @@ class AdminPerformanceMetricsResponse(BaseModel):
     refresh_error: str | None = None
 
 
-class AdminTtftScatterPoint(BaseModel):
+# A slotted dataclass, not a model: a scatter holds up to 120,000 of these, and a
+# model is three objects for the garbage collector where this is one.
+@dataclass(slots=True)
+class AdminTtftScatterPoint:
     """Single point on the TTFT-vs-input-length scatter plot."""
 
     prompt_tokens: int

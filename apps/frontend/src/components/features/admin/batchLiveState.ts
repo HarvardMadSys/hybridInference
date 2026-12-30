@@ -468,7 +468,7 @@ export function modelLiveState(
 
 // -- a batch's state --------------------------------------------------------------
 
-export type BatchLiveKind =
+type BatchLiveKind =
   | 'completed'
   | 'completed_with_failures'
   | 'failed'

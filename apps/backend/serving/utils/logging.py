@@ -214,17 +214,18 @@ _STRUCTURED_LOG_KEYS = (
     # was set aside, dropped as a duplicate or left unaccounted the line is the
     # only record of how much: ``increments`` and ``reservations`` are those
     # lists (a settlement batch's, so at most a few hundred short items),
-    # ``amount_usd`` the sum, ``batch_id`` / ``reservation_id`` / ``sqlstate``
+    # ``amount`` (in the ledger's ``currency``) or ``amount_usd`` the sum, ``batch_id`` / ``reservation_id`` / ``sqlstate``
     # what to look them up by, ``entry_count`` and ``unavailable`` how a write
     # ended. ``held`` is what a process still held when it shut down;
     # ``failing_for_seconds``, ``oldest_age_seconds`` and ``instances`` are
     # what a stalled settlement and stranded reservations are reported with.
-    # None of these names is used by any other log line: the per-process
-    # ledger's own fields (``entries``, ``cost_usd``, ...) are not among them
-    # and are written as before.
+    # The per-process ledger's own fields (``entries``, ``cost_usd``, ...) are
+    # not among them.
     "increments",
     "reservations",
     "amount_usd",
+    "amount",
+    "currency",
     "batch_id",
     "reservation_id",
     "sqlstate",
@@ -263,6 +264,68 @@ _STRUCTURED_LOG_KEYS = (
     "remote_ttft_per_token_ms",
     "estimated_prompt_tokens",
     "problems",
+    # Fields that say what their line is about; without them it is an event
+    # name. A key a log call passes and this tuple lacks is dropped silently, so
+    # list a new one here unless it holds personal data or a secret. Left out on
+    # purpose: ``added``, the accounts a tag's rule matched (the message counts
+    # them), and ``remaining_leases``, which the message spells out.
+    #
+    # Refused credentials, requests and settings: which setting or application.
+    "setting",
+    "application",
+    "made",
+    "entry",
+    "action",
+    "grant_id",
+    "client_error_kind",
+    "limit_bytes",
+    "declared_bytes",
+    "received_bytes",
+    # Which routes a request tried or skipped, and why its walk ended.
+    "endpoint_ids",
+    "fault_endpoint_id",
+    "after_endpoint_id",
+    "wait_seconds",
+    "retry_after",
+    "attempt",
+    "context_length",
+    "refused_context_length",
+    "requested_model",
+    "canonical",
+    # What a stream or a hedge race held when it was cut.
+    "held_bytes",
+    "buffer_bytes",
+    "leg",
+    "deadline_sec",
+    "primary_provider",
+    "backup_provider",
+    "primary_buffer_bytes",
+    "backup_buffer_bytes",
+    "idle_seconds",
+    "frames",
+    "processor",
+    "chars",
+    # Engine queues, key pools and the breaker's held-back alerts.
+    "engine",
+    "pending",
+    "hold_sec",
+    "count",
+    "muted",
+    "hook",
+    "target",
+    "gate",
+    "window",
+    "alert_muted_until",
+    # Background work: the webhook event, experiment, collection or bundle.
+    "event_id",
+    "experiment_id",
+    "kind",
+    "collection",
+    "stamp",
+    "lifecycle",
+    "mode",
+    "accounts",
+    "key_quotas_reconciled",
 )
 
 

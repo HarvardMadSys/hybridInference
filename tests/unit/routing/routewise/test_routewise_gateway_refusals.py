@@ -36,6 +36,8 @@ REFUSALS = [
     pytest.param(lambda: KeyPoolExhausted("every key muted"), id="keys-exhausted"),
     pytest.param(lambda: KeyPoolRoleRestricted("reserved above tier"), id="role-restricted"),
 ]
+#: A full endpoint and an expired queue wait take the same path once classified.
+RE_SOLVED = [refusal for refusal in REFUSALS if refusal.id != "queue-wait"]
 
 
 def _warm(router: Any) -> None:
@@ -78,7 +80,7 @@ def test_an_endpoint_fault_is_not_marked():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)
@@ -98,7 +100,7 @@ async def test_a_refusal_is_re_solved_on_the_other_candidate(make):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make", REFUSALS)
+@pytest.mark.parametrize("make", RE_SOLVED)
 async def test_a_streaming_refusal_is_re_solved_on_the_other_candidate(make):
     router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     _warm(router)

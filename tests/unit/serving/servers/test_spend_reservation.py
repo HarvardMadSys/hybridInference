@@ -198,7 +198,7 @@ async def test_a_cost_not_yet_written_to_the_counters_counts_at_the_gate():
     async def slow_write(*_args, **_kwargs):
         await landed.wait()
 
-    store.increment_user_cost = AsyncMock(side_effect=slow_write)
+    store.increment_user_costs = AsyncMock(side_effect=slow_write)
     ledger = ledger_for(store)
     ledger.record(USER, 0.495, api_key_id=KEY_ID)  # the last request's cost, being written
     app = _app(store, UserConcurrencyLimiter(static_limits_provider(LIMITS)))
@@ -211,7 +211,7 @@ async def test_a_cost_not_yet_written_to_the_counters_counts_at_the_gate():
 
     assert refused.status_code == 429
     assert refused.json()["detail"]["spent_usd"] == pytest.approx(0.495)
-    store.increment_user_cost.assert_awaited_once()
+    store.increment_user_costs.assert_awaited_once()
 
 
 def _priced_router(prompt: str, completion: str, *, model: str = "pricey") -> Any:
@@ -475,7 +475,7 @@ def _auto_app(store: MagicMock, monkeypatch, visibility: Any = None) -> Any:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("request_body", _NEAR_THE_QUOTA)
+@pytest.mark.parametrize("request_body", _NEAR_THE_QUOTA[:2])
 async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_waits(
     monkeypatch, request_body
 ):

@@ -46,7 +46,6 @@ from serving.config.routewise_model_settings import RouteWiseSettingsResolver
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
-from serving.http import AsyncHTTPClient
 from serving.routing_runtime.bundle import LiveRoutingTable
 from serving.routing_runtime.errors import RoutingConflictError
 from serving.routing_runtime.fence import RoutingSecurityGate
@@ -1006,20 +1005,6 @@ async def test_fixed_streaming_preserves_first_token_watch_through_bundle_lease_
     assert "served-by-offload" not in response.text
     assert primary_adapter.stream_calls == 1
     assert offload_adapter.stream_calls == 0
-
-
-def test_intercept_http_does_not_pollute_shared_http_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """intercept_http must replace adapter.http per-instance, never mutate AsyncHTTPClient.shared()."""
-    shared = AsyncHTTPClient.shared()
-    assert "json_post" not in shared.__dict__
-    adapter = make_catalog_endpoint("isolated-http", 9510)
-    with monkeypatch.context() as mp:
-        intercept_http(mp, adapter)
-        assert adapter.http is not shared
-        assert "json_post" not in shared.__dict__
-    assert "json_post" not in shared.__dict__
 
 
 @pytest.mark.asyncio

@@ -118,6 +118,22 @@ class AccountKeyDeleteResult(NamedTuple):
     disconnected_application: bool = False
 
 
+class ProviderKeyState(NamedTuple):
+    """One provider's stored keys and tiers, as a routing refresh applies them.
+
+    ``active`` holds the raw values of its active key rows, and ``shared`` those
+    of the rows no route is bound to. The rest is what
+    ``list_disabled_provider_env_key_hashes``, ``list_provider_env_key_min_roles``
+    and ``list_provider_key_min_roles`` return for the provider.
+    """
+
+    active: set[str]
+    shared: set[str]
+    disabled_env_hashes: set[str]
+    env_min_roles: dict[str, str]
+    key_min_roles: dict[str, str]
+
+
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
 
@@ -881,12 +897,17 @@ class OperationalStore(ABC):
     async def update_user_fields(
         self,
         user_id: str,
+        *,
+        from_status: str | None = None,
         **fields: Any,
-    ) -> None:
+    ) -> bool:
         """Update one or more columns on the users table for *user_id*.
 
         Accepted keyword arguments map directly to column names, e.g.
         ``update_user_fields(uid, role="admin", status="active")``.
+
+        With *from_status*, nothing is written unless the account still has
+        that status. Returns whether an account was updated.
         """
 
     @abstractmethod
@@ -916,7 +937,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Suspend *user_id*: status, *fields*, keys and sessions in one transaction.
 
         Sets ``status='suspended'`` together with any other users-table
@@ -925,6 +948,9 @@ class OperationalStore(ABC):
         suspension that committed its status but not the revocations could not
         be retried (suspended -> suspended is not a transition) and would leave
         the old sessions to come back on resume.
+
+        With *from_status*, nothing is written unless the account still has
+        that status, and the answer is then False.
         """
 
     @abstractmethod
@@ -1355,7 +1381,7 @@ class OperationalStore(ABC):
         Raises:
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
-                revokes every key, so none is made after it.
+                revokes every active key, so none is made after it.
             KeyOwnerDeletedError: The account is deleted, likewise (a
                 :class:`KeyOwnerSuspendedError`).
             AccountKeysSuspendedError: One of the account's unrevoked keys is
@@ -1516,7 +1542,7 @@ class OperationalStore(ABC):
         too, in the same transaction: the application's handle then stands for no
         account here, so it gets no further key on this one.
 
-        Keep the last key if it carries stricter limits than a new key would inherit.
+        Keep the last key if it alone holds stricter limits than a new key would inherit.
         """
 
     @abstractmethod
@@ -1944,12 +1970,11 @@ class OperationalStore(ABC):
         *,
         current_secret_hash: str,
         new_secret_hash: str,
-        expires_at: datetime | None = None,
     ) -> bool:
         """Replace the cookie hash if it is still *current_secret_hash*.
 
-        Extends the expiry to *expires_at* when that is later. Returns False
-        when another request rotated it first or the session is revoked.
+        Returns False when another request rotated it first or the session is
+        revoked.
         """
 
     @abstractmethod
@@ -2273,6 +2298,8 @@ class OperationalStore(ABC):
         The link replaces the handle's earlier one and the account's earlier one
         for the application, under the lock :meth:`create_application_account`
         takes, and comes before the account made for the handle, which stays.
+        If the application had the account made for another handle, that handle
+        no longer stands for it: an account has one handle in an application.
         Returns the account the handle stood for before, or ``None``.
         """
 
@@ -2344,6 +2371,8 @@ class OperationalStore(ABC):
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
         """Extend a live grant's expiry, returning the updated row.
 
+        A grant that already lives past *expires_at* keeps its expiry.
+
         Returns ``None`` when the grant is unknown, revoked, or already
         expired — a lapsed grant is not resurrected, because the control plane
         stopping and restarting is exactly the case the TTL exists to bound.
@@ -2408,23 +2437,6 @@ class OperationalStore(ABC):
     # -- cost counters (user_daily_cost table) ---------------------------------
 
     @abstractmethod
-    async def increment_user_cost_amount(
-        self,
-        user_id: str,
-        cost: Decimal | float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Write native accounting money; implementations must persist it atomically.
-
-        :meth:`increment_user_cost` in the ledger currency: the same counters,
-        keys and scopes, written in their native columns.
-        """
-
-    @abstractmethod
     async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
         """Read today's primary native accounting amount."""
 
@@ -2433,21 +2445,8 @@ class OperationalStore(ABC):
         """Read this UTC month's primary native accounting amount."""
 
     @abstractmethod
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Atomically increment the daily cost counter for *user_id*.
-
-        Uses upsert: inserts a new row if none exists for (user_id, day),
-        otherwise adds *cost_usd* to the existing total and *requests* to
-        the request count.
+    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
+        """Add every increment to its counters, in one transaction, exactly once.
 
         The key's counter is written with the account's, both or neither:
         the key's budgets read it, so it is a quota input too.
@@ -2456,21 +2455,6 @@ class OperationalStore(ABC):
         cost > 0), not for auth failures or 4xx errors. Request handlers do
         not call it: they record costs in :mod:`serving.spend_ledger`, which
         writes them.
-
-        Args:
-            project_id: Project attributed at request admission.
-            user_id: The user whose cost to increment.
-            cost_usd: Amount to add (must be >= 0).
-            day: Date string (YYYY-MM-DD). Defaults to UTC today.
-            api_key_id: The key the request was made with, whose own daily
-                counter (``api_key_daily_cost``) is bumped as well; None for a
-                request made without one of the account's keys.
-            requests: How many requests *cost_usd* is the cost of.
-        """
-
-    @abstractmethod
-    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
-        """Add every increment to its counters, in one transaction, exactly once.
 
         Raises :class:`CostWriteOutcomeUnknown` when it cannot tell whether
         that transaction committed.
@@ -3305,6 +3289,17 @@ class OperationalStore(ABC):
     @abstractmethod
     async def list_provider_env_key_min_roles(self, provider: str) -> dict[str, str]:
         """Return ``{key_hash: min_role}`` for reserved env keys of *provider*."""
+
+    @abstractmethod
+    async def list_provider_key_states(
+        self, providers: Sequence[str], *, bound_ids: set[str]
+    ) -> dict[str, ProviderKeyState]:
+        """Return every one of *providers*' key state, read together.
+
+        The same answers as the per-provider reads, in a number of queries that
+        does not grow with the providers. *bound_ids* are the key rows routes are
+        bound to, left out of ``shared``.
+        """
 
     @abstractmethod
     async def list_provider_env_key_reservations(

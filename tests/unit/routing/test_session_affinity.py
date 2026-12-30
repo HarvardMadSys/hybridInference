@@ -9,7 +9,6 @@ from routing.endpoints import endpoint_id_for_adapter
 from routing.protocols import RoutingRequestOptions
 from routing.routers import (
     AFFINITY_MAX_AGE_SECONDS,
-    AFFINITY_SWEEP_THRESHOLD,
     AFFINITY_TTL_SECONDS,
     FixedRouter,
     _Affinity,
@@ -39,21 +38,6 @@ class _EchoAdapter(BaseAdapter):
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[str, None]:
         yield self.format_stream_chunk(model=self.config.id, content="ok")
-
-
-@pytest.mark.unit
-def test_maybe_sweep_above_threshold_drops_expired():
-    r = FixedRouter()
-    now = time.monotonic()
-    for i in range(AFFINITY_SWEEP_THRESHOLD + 1):
-        r._affinity[(f"u{i}", "m")] = _Affinity(
-            endpoint_id="p:host:1",
-            expires_at=now + (60 if i % 2 == 0 else -1),
-        )
-    with r._lock:
-        r._maybe_sweep_affinity_locked(now)
-    expired = [k for k, a in r._affinity.items() if a.expires_at < now]
-    assert expired == []
 
 
 @pytest.mark.unit

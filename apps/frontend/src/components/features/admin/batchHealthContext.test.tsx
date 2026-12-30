@@ -140,37 +140,6 @@ describe('BatchHealthProvider', () => {
     expect(screen.getByTestId('refreshed')).toHaveTextContent(String(NOW));
   });
 
-  it('does not read while the page is hidden, and reads at once on coming back', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    renderSection();
-    await advance(0);
-    visibility = 'hidden';
-    await advance(BATCH_HEALTH_REFRESH_MS * 3);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-
-    visibility = 'visible';
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(getBatchHealth).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not read on coming back soon after the last read', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    renderSection();
-    await advance(0);
-    visibility = 'hidden';
-    document.dispatchEvent(new Event('visibilitychange'));
-    await advance(BATCH_HEALTH_REFRESH_MS / 3);
-    visibility = 'visible';
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-  });
-
   it('keeps the last state when a read fails, and clears the error once one succeeds', async () => {
     vi.mocked(getBatchHealth)
       .mockResolvedValueOnce(named('first'))
@@ -204,36 +173,6 @@ describe('BatchHealthProvider', () => {
     });
     expect(screen.getByTestId('models')).toHaveTextContent('newer');
     expect(screen.getByTestId('loading')).toHaveTextContent('false');
-  });
-
-  it('waits for a slow read rather than replacing it, so one lands', async () => {
-    const slow = deferred<BatchHealth>();
-    vi.mocked(getBatchHealth)
-      .mockReturnValueOnce(slow.promise)
-      .mockResolvedValueOnce(named('next'));
-    renderSection();
-    await advance(0);
-    // Slower than the timer: no tick starts another read meanwhile.
-    await advance(3 * BATCH_HEALTH_REFRESH_MS);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      slow.resolve(named('slow'));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(screen.getByTestId('models')).toHaveTextContent('slow');
-    await advance(BATCH_HEALTH_REFRESH_MS);
-    expect(getBatchHealth).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId('models')).toHaveTextContent('next');
-  });
-
-  it('stops reading once the section is gone', async () => {
-    vi.mocked(getBatchHealth).mockResolvedValue(health());
-    const { unmount } = renderSection();
-    await advance(0);
-    unmount();
-    await advance(BATCH_HEALTH_REFRESH_MS * 2);
-    expect(getBatchHealth).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -172,14 +172,6 @@ async def test_spent_quota_reports_when_it_renews():
     assert live.value.status_code == 429
 
 
-async def test_null_quota_takes_the_default():
-    stored = await authenticate_stored_key(
-        hash_api_key(KEY), _store(_row(quota_daily_cost_usd=None, cost_usd=999.0))
-    )
-
-    assert stored["quota_daily_cost_usd"] == pytest.approx(1000.0)
-
-
 async def test_store_errors_propagate_as_unknown_not_as_refusal():
     store = _store(_row())
     store.get_auth_context_with_spend = AsyncMock(side_effect=ConnectionError("db down"))

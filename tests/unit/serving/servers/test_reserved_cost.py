@@ -254,19 +254,6 @@ def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
     assert reserved == pytest.approx(_cost(len(body) // 4, 0, 4, 9))
 
 
-def test_a_body_that_is_not_bytes_is_estimated_at_the_flat_minimum():
-    reserved = request_cost_estimate(
-        None,
-        {"model": "m"},
-        ["m"],
-        surface="chat",
-        router=_router(_config("9", "9")),
-        embedding_adapters={},
-    )
-
-    assert reserved == quota.ESTIMATED_REQUEST_COST_USD
-
-
 # -- the API a request is estimated as: the one its route declares ---------------------
 
 

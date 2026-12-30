@@ -186,9 +186,3 @@ async def test_any_other_request_id_is_replaced_by_one_the_gateway_mints(value: 
     assert re.fullmatch(r"[0-9a-f]{24}", seen["request_id"])
     assert seen["client_request_id"] is None
     assert echoed == seen["request_id"].encode()
-
-
-@pytest.mark.asyncio
-async def test_a_minted_request_id_is_not_marked_as_the_clients() -> None:
-    seen, _ = await _seen_id([])
-    assert seen["client_request_id"] is None

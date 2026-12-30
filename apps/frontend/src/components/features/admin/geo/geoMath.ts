@@ -27,7 +27,7 @@ export interface GeoMetricModel {
   countryWindowP99: number;
 }
 
-export interface HourOrigin {
+interface HourOrigin {
   country: string;
   continent: string;
   requests: number;

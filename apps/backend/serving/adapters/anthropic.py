@@ -47,11 +47,17 @@ from .claude_format import (
     convert_messages,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
+    stream_error,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
-from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
+from .upstream_limiter import (
+    UpstreamSlot,
+    refusal_status,
+    refusal_text,
+    single_key_upstream_slot,
+)
 
 
 class UnconfirmedStreamStart(bytes):
@@ -219,6 +225,25 @@ def _may_hold_an_error(messages: list[SSEMessage], unfinished: str) -> bool:
     return bool(unfinished) and not any(
         start.startswith(unfinished[: len(start)]) for start in _ANSWER_EVENT_STARTS
     )
+
+
+def _error_status(message: SSEMessage) -> int | None:
+    """Return the status one passthrough event counts as for the slot, or None if no error.
+
+    An error's own (:func:`stream_error`), as the limiter reads it
+    (:func:`refusal_status`).
+    """
+    if not message.data or message.event in _ANSWER_EVENTS:
+        return None
+    for payload in (message.data, *_data_lines(message)):
+        try:
+            event = json.loads(payload)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            status = getattr(stream_error(event.get("error")), "status", 0)
+            return refusal_status(status, refusal_text(event))
+    return None
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
@@ -1064,7 +1089,7 @@ class AnthropicAdapter(BaseAdapter):
 
         # Translate Anthropic response -> OpenAI Chat Completion shape.
         text, tool_calls = parse_response_content(upstream.get("content", []))
-        usage = parse_usage(upstream.get("usage", {}))
+        usage = reply_usage(upstream, messages, payload.get("tools"))
         finish_reason = map_stop_reason(upstream.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -1125,12 +1150,12 @@ class AnthropicAdapter(BaseAdapter):
                 async for message in idle_bounded(
                     _sse_events(resp.content.iter_any()), self.config
                 ):
-                    for payload in _data_lines(message):
-                        if payload == "[DONE]":
+                    for data in _data_lines(message):
+                        if data == "[DONE]":
                             state.mark_done()
                             continue
                         try:
-                            evt = json.loads(payload)
+                            evt = json.loads(data)
                         except json.JSONDecodeError:
                             continue
 
@@ -1142,7 +1167,9 @@ class AnthropicAdapter(BaseAdapter):
 
                 state.ensure_finished(_INCOMPLETE_STREAM_ERROR)
 
-        for chunk in state.final_chunks(self, completion_id=completion_id):
+        for chunk in state.final_chunks(
+            self, completion_id=completion_id, messages=messages, tools=payload.get("tools")
+        ):
             yield chunk
 
     # ------------------------------------------------------------------
@@ -1260,6 +1287,8 @@ class AnthropicAdapter(BaseAdapter):
                         if not reasoning_reported and _opens_reasoning(message):
                             reasoning_reported = True
                             report_hidden_reasoning(output_cap)
+                        if (status := _error_status(message)) is not None:
+                            slot.note_error(status)
 
                 mark_opening = not _declares_event_stream(resp)
                 async for chunk in resp.content.iter_any():

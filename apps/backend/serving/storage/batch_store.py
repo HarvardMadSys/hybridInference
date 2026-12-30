@@ -84,7 +84,6 @@ import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import msgspec
@@ -96,6 +95,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
+    from datetime import datetime
 
 logger = get_logger(__name__)
 
@@ -282,8 +282,6 @@ PHASE_SEALED = "sealed"
 #: A batch in one of these statuses is finished: its status never changes again
 #: (items already running when it expired or failed may still finish).
 TERMINAL_BATCH_STATUSES: frozenset[str] = frozenset({"completed", "failed", "expired", "cancelled"})
-#: Batches in these statuses count toward a user's cap on active batches.
-ACTIVE_BATCH_STATUSES: frozenset[str] = frozenset({"validating", "in_progress", "cancelling"})
 
 #: Item error codes that may pass when the request is sent again. The rest
 #: (``invalid_request``, ``forbidden``, ``model_not_found``, ``batch_failed``,
@@ -328,9 +326,7 @@ _RESULT_BYTES_TRACKED = 4096
 # did not run). The response that did not fit was never stored, so these
 # failures are the only lasting record that the budget was spent.
 RESULT_BUDGET_SPENT_MESSAGE = "The batch's responses reached their storage limit of {budget} bytes"
-_RESULT_BUDGET_SPENT_PATTERN = (
-    RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0].replace("%", r"\%").replace("_", r"\_") + "%"
-)
+_RESULT_BUDGET_SPENT_PATTERN = like_escape(RESULT_BUDGET_SPENT_MESSAGE.split("{", 1)[0]) + "%"
 
 
 class _ResultCount(NamedTuple):
@@ -587,17 +583,6 @@ _CONTENT_YIELD_BYTES = 1024 * 1024
 # Filled by COPY in this order; every other column takes its default, and
 # ``id`` follows the order the rows arrive in.
 _ITEM_COPY_COLUMNS = ("batch_id", "custom_id", "model_id", "request", "line_no")
-_FAILED_ITEM_COPY_COLUMNS = (
-    "batch_id",
-    "custom_id",
-    "model_id",
-    "request",
-    "line_no",
-    "status",
-    "error",
-    "status_code",
-    "completed_at",
-)
 
 # Candidates for one claim: the claimable batches that hold the model, each
 # contributing its claimable items in id order. Users take turns first (the
@@ -784,7 +769,9 @@ _CLOSE_ATTEMPT_SQL = """
 """
 
 # What the open items of a batch in each of these statuses become when it
-# settles: the item status, and the error recorded (None keeps the item's own).
+# settles: the item status, and the error recorded. It replaces the one an item
+# keeps from an attempt before the retry it waited for, which is not why the item
+# ended; a cancelled item has none, and its export line says it was cancelled.
 _ITEM_VERDICTS: dict[str, tuple[str, dict[str, str] | None]] = {
     "cancelling": ("cancelled", None),
     "failed": (
@@ -812,7 +799,7 @@ _EXPIRED_RUNNING_SQL = """
 # longer be claimed from, nothing would ever pick those up again.
 _SETTLE_ITEMS_SQL = """
     UPDATE batch_items
-    SET status = $2, error = COALESCE($3::jsonb, error), completed_at = now(),
+    SET status = $2, error = $3::jsonb, completed_at = now(),
         next_attempt_at = NULL, lease_expires_at = NULL
     WHERE batch_id = $1
       AND (status = 'queued' OR (status = 'running' AND lease_expires_at <= now()))
@@ -1113,9 +1100,7 @@ class BatchStore:
             model_ids: The models the items use. A model an item names but
                 this list lacks is added, so no item can be stranded.
             items: ``{"custom_id", "model_id", "request"}`` per request, in
-                submission order; item ids follow it. An item carrying an
-                ``error`` (``{"code", "message", ...}``) failed admission: it is
-                stored already ``failed`` and never claimed.
+                submission order; item ids follow it.
             metadata: The caller's metadata, or None.
             completion_window_seconds: Time the batch has before its
                 unstarted items expire; None for no window (``expires_at``
@@ -1162,32 +1147,13 @@ class BatchStore:
             if "\x00" in custom_id:
                 raise ValueError("custom_id must not contain a NUL character")
             seen.add(custom_id)
-        models = list(
-            dict.fromkeys(
-                [*model_ids, *(item["model_id"] for item in items if item.get("error") is None)]
-            )
-        )
+        models = list(dict.fromkeys([*model_ids, *(item["model_id"] for item in items)]))
         # Encoded before the pool is acquired: an unstorable request is refused
         # before any connection or lock is taken.
         encoded = await _dump_requests(items)
-        queued_records = [
+        records = [
             (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
             for item, request in zip(items, encoded, strict=True)
-            if item.get("error") is None
-        ]
-        failed_records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                request,
-                item.get("line_no"),
-                "failed",
-                _dump_json(item["error"]),
-                item["error"].get("status"),
-            )
-            for item, request in zip(items, encoded, strict=True)
-            if item.get("error") is not None
         ]
         async with self._pool.acquire() as conn, conn.transaction():
             if key_hash is not None:
@@ -1204,7 +1170,7 @@ class BatchStore:
                 user_id,
                 max_active=max_active,
                 max_queued=max_queued,
-                requested=len(queued_records),
+                requested=len(records),
                 max_per_hour=max_per_hour,
             )
             if input_file_id is not None:
@@ -1227,8 +1193,7 @@ class BatchStore:
                 input_file_id=input_file_id,
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
-                queued_records=queued_records,
-                failed_records=failed_records,
+                records=records,
             )
 
     async def _lock_owner(self, conn: Any, user_id: str) -> None:
@@ -1264,8 +1229,7 @@ class BatchStore:
         input_file_id: str | None,
         retention_seconds: int | None,
         idempotency: dict[str, str] | None,
-        queued_records: list[tuple[Any, ...]],
-        failed_records: list[tuple[Any, ...]],
+        records: list[tuple[Any, ...]],
         console: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a batch, its idempotency record and its items on *conn*.
@@ -1326,20 +1290,12 @@ class BatchStore:
                 idempotency["digest"],
                 batch_id,
             )
-        if queued_records:
+        if records:
             await conn.copy_records_to_table(
-                "batch_items", records=queued_records, columns=_ITEM_COPY_COLUMNS
+                "batch_items", records=records, columns=_ITEM_COPY_COLUMNS
             )
-        if failed_records:
-            await self._insert_failed_items(conn, failed_records)
-            await conn.execute(
-                "UPDATE batch_jobs SET failed_count = failed_count + $2 WHERE id = $1",
-                batch_id,
-                len(failed_records),
-            )
-        if phase == PHASE_RUNNABLE and (failed_records or not queued_records):
-            # Every request may have failed admission: no item will ever
-            # report back, so the batch is final now.
+        elif phase == PHASE_RUNNABLE:
+            # No item will ever report back, so the batch is final now.
             await self._settle(conn, batch_id, status)
             row = await conn.fetchrow(
                 f"SELECT {_BATCH_COLUMNS} FROM batch_jobs WHERE id = $1", batch_id
@@ -1494,8 +1450,7 @@ class BatchStore:
                 input_file_id=input_file_id,
                 retention_seconds=retention_seconds,
                 idempotency=idempotency,
-                queued_records=[],
-                failed_records=[],
+                records=[],
                 console=console,
             )
 
@@ -1708,14 +1663,6 @@ class BatchStore:
         if found is None:
             raise BatchInputUnavailable(file_id)
 
-    async def _insert_failed_items(self, conn: Any, failed_records: list[tuple[Any, ...]]) -> None:
-        """Insert the items that failed admission, encoded by :meth:`create_batch`."""
-        await conn.copy_records_to_table(
-            "batch_items",
-            records=[(*record, datetime.now(UTC)) for record in failed_records],
-            columns=_FAILED_ITEM_COPY_COLUMNS,
-        )
-
     async def _idempotent_replay(
         self, conn: Any, owner_id: str, api_surface: str, key: str, digest: str
     ) -> dict[str, Any] | None:
@@ -1873,7 +1820,6 @@ class BatchStore:
         user_id: str | None,
         limit: int,
         after: str | None = None,
-        before: str | None = None,
         status: str | None = None,
         query: str | None = None,
         category: str | None = None,
@@ -1886,8 +1832,6 @@ class BatchStore:
             after: Id of the last batch of the previous page: return older
                 ones. One that does not exist (any more), or is someone
                 else's, ends the listing.
-            before: Id of the first batch of the next page: return the newer
-                ones just before it (still newest first).
             status: Only batches showing this status (:func:`display_status_sql`,
                 the status the API and the console report), not the stored one.
             category: Only batches in this console category
@@ -1916,27 +1860,20 @@ class BatchStore:
             conditions.append(
                 f"(j.id = ${len(args) - 1} OR j.display_name ILIKE ${len(args)} ESCAPE '\\')"
             )
-        order = "DESC"
-        cursor = after if after is not None else before
-        if cursor is not None:
-            args.append(cursor)
-            comparison = "<" if after is not None else ">"
-            order = "DESC" if after is not None else "ASC"
+        if after is not None:
+            args.append(after)
             conditions.append(
-                f"(j.created_at, j.id) {comparison} (SELECT created_at, id FROM batch_jobs "
+                f"(j.created_at, j.id) < (SELECT created_at, id FROM batch_jobs "
                 f"WHERE id = ${len(args)} AND ($1::text IS NULL OR user_id = $1))"
             )
         columns = ", ".join(f"j.{name.strip()}" for name in _BATCH_COLUMNS.split(","))
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {columns} FROM batch_jobs AS j WHERE {' AND '.join(conditions)} "
-                f"ORDER BY j.created_at {order}, j.id {order} LIMIT $2",
+                f"ORDER BY j.created_at DESC, j.id DESC LIMIT $2",
                 *args,
             )
-        result = [_batch_row(row) for row in rows]
-        if order == "ASC":
-            result.reverse()
-        return result
+        return [_batch_row(row) for row in rows]
 
     async def batch_summary(self) -> list[dict[str, Any]]:
         """Per-user totals across every batch still stored (administrators).
@@ -2656,10 +2593,19 @@ class BatchStore:
         zero), and settles.
 
         Args:
+            item_id: The item.
+            worker_id: The worker whose claim this is.
             attempt: The item's ``attempt_seq`` at the claim (its fencing token).
             response: The response to store, decoded or encoded already
                 (:func:`encode_response`); either way the column receives the
                 same text.
+            error: The error to store; None completes the item.
+            status_code: The HTTP status the request ended with.
+            prompt_tokens: The attempt's prompt tokens, when reported.
+            completion_tokens: The attempt's completion tokens, when reported.
+            cost_usd: What the attempt cost, when known.
+            request_id: The attempt's ``api_logs`` request id.
+            usage: The upstream's usage object.
             cost_status: ``billed`` (``cost_usd`` was charged), ``not_billed``
                 or ``unknown``. Derived when None: billed with a cost, else
                 unknown for a success and not billed for an error.
@@ -3034,12 +2980,14 @@ class BatchStore:
         already running finish normally.
 
         Returns:
-            True when the batch was failed, False when absent or in another
-            status (a cancel in progress wins, and so does sealing).
+            True when the batch was failed, False when absent, being deleted or
+            in another status (a cancel in progress wins, and so does sealing).
         """
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
-                "SELECT status, phase FROM batch_jobs WHERE id = $1 FOR NO KEY UPDATE", batch_id
+                "SELECT status, phase FROM batch_jobs "
+                "WHERE id = $1 AND delete_requested_at IS NULL FOR NO KEY UPDATE",
+                batch_id,
             )
             if row is None or row["status"] not in ("validating", "in_progress"):
                 return False
@@ -3534,6 +3482,9 @@ class BatchStore:
         is removed in the same transaction, so exactly one set is valid.
 
         Args:
+            batch_id: The batch.
+            worker_id: The worker holding its lease.
+            generation: The ``seal_generation`` the files were made for.
             files: ``{"id", "kind" ("output"|"error"), "filename", "bytes",
                 "sha256", "line_count", "renderer_version"}`` per file.
             event: A webhook event ``{"id", "type", "payload"}`` to enqueue,
@@ -3751,11 +3702,6 @@ class BatchStore:
         """End a download's lease (the row's horizon simply lapses)."""
         async with self._pool.acquire() as conn:
             await conn.execute("DELETE FROM batch_read_leases WHERE lease_id = $1", lease_id)
-
-    async def batch_exists(self, batch_id: str) -> bool:
-        """Whether the batch's rows are still stored (deleted-but-read ones included)."""
-        async with self._pool.acquire() as conn:
-            return bool(await conn.fetchval("SELECT TRUE FROM batch_jobs WHERE id = $1", batch_id))
 
     async def batch_intact(self, batch_id: str) -> bool:
         """Whether a download that has read the batch to its end read all of it.
@@ -4179,13 +4125,16 @@ class BatchStore:
 
         Must run inside the caller's transaction, holding the batch row's lock.
         A batch still validating is never touched here: its items are staged,
-        not open, and its validator decides.
+        not open, and its validator decides. Nor is one being deleted: nothing
+        reads it again, and its owner is not told of its end.
 
         Returns:
             The final status the batch moved to, or None when it did not move.
         """
         phase_row = await conn.fetchrow(
-            "SELECT phase, schema_version FROM batch_jobs WHERE id = $1", batch_id
+            "SELECT phase, schema_version FROM batch_jobs "
+            "WHERE id = $1 AND delete_requested_at IS NULL",
+            batch_id,
         )
         if phase_row is None or phase_row["phase"] != PHASE_RUNNABLE:
             return None
@@ -4680,7 +4629,6 @@ def _load_json_envelope(value: list[Any] | tuple[Any, ...]) -> Any:
 
 
 __all__ = [
-    "ACTIVE_BATCH_STATUSES",
     "RETRYABLE_ITEM_ERROR_CODES",
     "SUPPORTED_JOB_KINDS",
     "TERMINAL_BATCH_STATUSES",

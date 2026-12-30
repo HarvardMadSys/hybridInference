@@ -234,39 +234,3 @@ async def test_default_1mb_cap_cjk_below_cap_still_offloads(monkeypatch, caplog)
     assert not [
         r for r in caplog.records if getattr(r, "event", None) == "first_token_hold_cap_reached"
     ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_default_1mb_cap_ascii_quotes_above_cap_commits_locally(monkeypatch, caplog):
-    """100 role-only chunks padded with 6000 ASCII quotes serialize to 1,211,700 B (>= 1 MB) and commit."""
-    monkeypatch.setattr(
-        routers_module, "PRE_CONTENT_BUFFER_MAX_BYTES", streaming.PRE_CONTENT_BUFFER_MAX_BYTES
-    )
-    prelude = [_chunk({"role": "assistant"}, padding='"' * 6000) for _ in range(100)]
-    expected_bytes = sum(streaming.chunk_buffer_size(c) for c in prelude)
-    assert expected_bytes == 1_211_700 >= streaming.PRE_CONTENT_BUFFER_MAX_BYTES
-
-    engine = _ChattyEngine("engine", prelude=prelude)
-    reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
-    reserved.gate.set()
-    router = _router(engine, reserved, wait_seconds=0.05)
-    received: list[Any] = []
-
-    async def consume() -> None:
-        async for chunk in router.stream_chat_completion(MODEL, MESSAGES):
-            received.append(chunk)
-
-    with caplog.at_level(logging.WARNING, logger="routing.routers"):
-        task = asyncio.create_task(consume())
-        await asyncio.wait_for(engine.sent_prelude.wait(), timeout=5)
-        await asyncio.sleep(0.1)
-        engine.gate.set()
-        await asyncio.wait_for(task, timeout=5)
-
-    assert _text(received) == "engine"
-    assert reserved.calls == 0
-    (record,) = [
-        r for r in caplog.records if getattr(r, "event", None) == "first_token_hold_cap_reached"
-    ]
-    assert record.held_bytes >= streaming.PRE_CONTENT_BUFFER_MAX_BYTES

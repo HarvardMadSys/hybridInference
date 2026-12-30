@@ -301,7 +301,7 @@ from .request_body import decode_json_body
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 
-    from serving.routing_runtime.view import PublishedModelView, ReadOnlyRoutingSnapshot
+    from serving.routing_runtime.view import PublishedModelView
     from serving.spend_ledger import SpendCheck
 
 _ModelViewLookup = Callable[[str], "PublishedModelView | None"]
@@ -485,16 +485,14 @@ async def _admit_spend(
     request: Request,
     user: dict[str, Any],
     *,
-    model: str | None = None,
-    router: Any = None,
-    embedding_adapters: dict[str, Any] | None = None,
-    operation: str = "request",
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
-    model_view_lookup: _ModelViewLookup | None = None,
-    existing_reservation: Any | None = None,
-    stored_bytes: int | None = None,
-    candidates: list[str] | None = None,
-    candidates_resolved: bool = False,
+    model: str | None,
+    router: Any,
+    embedding_adapters: dict[str, Any] | None,
+    operation: str,
+    model_view_lookup: _ModelViewLookup | None,
+    existing_reservation: Any | None,
+    stored_bytes: int,
+    candidates: list[str] | None,
 ) -> Reservation | None:
     """Reserve the request's estimated cost against the check its gate made.
 
@@ -504,11 +502,12 @@ async def _admit_spend(
     is what keeps concurrent requests from all fitting into the same remaining
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
-    up to what the caller's limits have left: its prompt with the stored
-    conversation it continues (:func:`_stored_conversation_size`), the output
+    up to what the caller's limits have left: its prompt with the *stored_bytes*
+    of the conversation it continues (:func:`_stored_conversation_size`), the output
     it allows read from the fields its route's API reads
-    (:func:`estimated_as`), and for an auto model at the dearest model its tier
-    may serve the caller (:func:`_auto_candidates`), since which of them serves
+    (:func:`estimated_as`), and for an auto model at the dearest of *candidates*,
+    the models its tier may serve the caller
+    (:func:`_auto_candidates_with_scope`), since which of them serves
     is decided only after admission. ``None`` for a caller with no check (auth
     disabled, or a gate that a test replaced): nothing to reserve against.
 
@@ -524,35 +523,14 @@ async def _admit_spend(
     check = spend_check_of(user)
     if check is None:
         return None
-    view_lookup = (
-        model_view_lookup
-        if (routing_snapshot is not None or model_view_lookup is not None)
-        else _make_model_view_lookup(_request_services(request), router)
-    )
-    resolved_candidates = (
-        candidates
-        if candidates_resolved
-        else await _auto_candidates(
-            request,
-            user,
-            model,
-            router,
-            routing_snapshot=routing_snapshot,
-            model_view_lookup=view_lookup,
-        )
-    )
-    resolved_stored_bytes = (
-        stored_bytes if stored_bytes is not None else await _stored_conversation_size(request, user)
-    )
     estimate = _reserved_cost(
         request,
         model,
         router=router,
         embedding_adapters=embedding_adapters,
-        candidates=resolved_candidates,
-        stored_bytes=resolved_stored_bytes,
-        routing_snapshot=routing_snapshot,
-        model_view_lookup=view_lookup,
+        candidates=candidates,
+        stored_bytes=stored_bytes,
+        model_view_lookup=model_view_lookup,
     )
     try:
         if existing_reservation is not None:
@@ -620,12 +598,20 @@ async def _auto_candidates_with_scope(
     router: Any,
     *,
     embedding_adapters: dict[str, Any] | None = None,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> tuple[
     list[str] | None, tuple[str, ...] | None, tuple[str, ...] | None, tuple[Any, ...] | None
 ]:
     """Return ``(reachable_candidates, tracked_models, declared_models, pre_declared_token)``.
+
+    The candidates are the models an auto model's tier may serve this caller;
+    None for any other model. The route chooses among them only after
+    admission, so the request is reserved at whichever of them may cost the
+    most. They are the tier's models the caller may use
+    (:meth:`~serving.auto_mode.AutoMode.reachable`), whether or not an endpoint
+    of theirs is admitted now, and every model the tier lists when that cannot
+    be read. None while auto mode is off, when the route answers the name as an
+    unknown model. Never raises.
 
     Capturing ``pre_declared_token`` before ``auto_mode.reachable()`` begins ensures any
     candidate publication, retirement, or price update during an async visibility lookup
@@ -634,9 +620,7 @@ async def _auto_candidates_with_scope(
     try:
         services = _request_services(request)
         auto_mode = await auto_mode_for(model, services)
-        if auto_mode is None or (
-            router is None and routing_snapshot is None and model_view_lookup is None
-        ):
+        if auto_mode is None or (router is None and model_view_lookup is None):
             return None, None, None, None
         profile = auto_mode.config.resolve(model)
         declared = [candidate.model_id for candidate in profile.candidates] if profile else []
@@ -654,7 +638,6 @@ async def _auto_candidates_with_scope(
                 user,
                 getattr(services, "model_visibility_resolver", None),
                 app_services=services,
-                routing_snapshot=routing_snapshot,
                 model_view_lookup=model_view_lookup,
             )
         except Exception:
@@ -691,35 +674,6 @@ def _auto_scope_token(
             for candidate_model in tracked_models
         ),
     )
-
-
-async def _auto_candidates(
-    request: Request,
-    user: dict[str, Any],
-    model: str | None,
-    router: Any,
-    *,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
-    model_view_lookup: _ModelViewLookup | None = None,
-) -> list[str] | None:
-    """The models an auto model's tier may serve this caller; None for any other model.
-
-    The route chooses among them only after admission, so the request is
-    reserved at whichever of them may cost the most. They are the tier's
-    models the caller may use (:meth:`~serving.auto_mode.AutoMode.reachable`),
-    whether or not an endpoint of theirs is admitted now, and every model the
-    tier lists when that cannot be read. None while auto mode is off, when
-    the route answers the name as an unknown model. Never raises.
-    """
-    candidates, _tracked, _declared, _pre_token = await _auto_candidates_with_scope(
-        request,
-        user,
-        model,
-        router,
-        routing_snapshot=routing_snapshot,
-        model_view_lookup=model_view_lookup,
-    )
-    return candidates
 
 
 async def _stored_conversation_size(request: Request, user: dict[str, Any]) -> int:
@@ -792,7 +746,6 @@ def _reserved_cost(
     embedding_adapters: dict[str, Any] | None,
     candidates: Iterable[str] | None = None,
     stored_bytes: int = 0,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
@@ -801,7 +754,7 @@ def _reserved_cost(
     from it, read as the API its route serves reads it (:func:`estimated_as`),
     and the *stored_bytes* of the conversation it continues, for the model it
     names -- or, for an auto model, for *candidates*: the models its tier may
-    serve the caller (:func:`_auto_candidates`). The flat minimum when the body
+    serve the caller (:func:`_auto_candidates_with_scope`). The flat minimum when the body
     was not read.
     """
     return request_cost_estimate(
@@ -812,7 +765,6 @@ def _reserved_cost(
         router=router,
         embedding_adapters=embedding_adapters,
         stored_bytes=stored_bytes,
-        routing_snapshot=routing_snapshot,
         model_view_lookup=model_view_lookup,
     )
 
@@ -826,7 +778,6 @@ def request_cost_estimate(
     router: Any,
     embedding_adapters: dict[str, Any] | None,
     stored_bytes: int = 0,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> float:
     """What a request may cost: what its admission reserves while it runs.
@@ -857,9 +808,7 @@ def request_cost_estimate(
     estimate must not cost a request its admission.
     """
     try:
-        if not isinstance(body, bytes) or (
-            router is None and routing_snapshot is None and model_view_lookup is None
-        ):
+        if not isinstance(body, bytes) or (router is None and model_view_lookup is None):
             return quota.estimated_request_cost()
         configs = [
             config
@@ -868,7 +817,6 @@ def request_cost_estimate(
                 model,
                 router=router,
                 embedding_adapters=embedding_adapters,
-                routing_snapshot=routing_snapshot,
                 model_view_lookup=model_view_lookup,
             )
         ]
@@ -905,7 +853,6 @@ def _route_configs(
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> list[Any]:
     """The configs of the routes that may serve *model*: its chat routes', else its embedding's.
@@ -923,15 +870,8 @@ def _route_configs(
     if not isinstance(model, str):
         return []
     names = dict.fromkeys((model, resolve_anthropic_alias(model)))
-    if routing_snapshot is not None or model_view_lookup is not None:
-        resolved_views = [
-            (
-                routing_snapshot.resolve_model(name)
-                if routing_snapshot is not None
-                else model_view_lookup(name)  # type: ignore[misc]
-            )
-            for name in names
-        ]
+    if model_view_lookup is not None:
+        resolved_views = [model_view_lookup(name) for name in names]
         configs = [
             ep.config
             for view in resolved_views
@@ -1098,7 +1038,6 @@ def canonical_model_id(
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> str | None:
     """Return the registry id of the model a request names, or None if unknown.
@@ -1111,15 +1050,11 @@ def canonical_model_id(
     caller makes up comes back None, so arbitrary input never reaches a cache
     keyed by model.
     """
-    if not model or (router is None and routing_snapshot is None and model_view_lookup is None):
+    if not model or (router is None and model_view_lookup is None):
         return None
     resolved = resolve_anthropic_alias(model)
-    if routing_snapshot is not None or model_view_lookup is not None:
-        view = (
-            routing_snapshot.resolve_model(resolved)
-            if routing_snapshot is not None
-            else model_view_lookup(resolved)  # type: ignore[misc]
-        )
+    if model_view_lookup is not None:
+        view = model_view_lookup(resolved)
         if view is None:
             return None
         if view.model_type != "embedding":
@@ -1140,7 +1075,6 @@ async def _request_model(
     *,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None,
     model_view_lookup: _ModelViewLookup | None = None,
 ) -> tuple[str | None, str | None]:
     """Read and canonicalize a POST body's model without breaking admission.
@@ -1154,9 +1088,7 @@ async def _request_model(
     that is not valid JSON is admitted for the route to answer: its decode is
     not repeated there.
     """
-    if (
-        router is None and routing_snapshot is None and model_view_lookup is None
-    ) or request.method != "POST":
+    if (router is None and model_view_lookup is None) or request.method != "POST":
         return None, None
     try:
         body = await decode_json_body(request)
@@ -1173,7 +1105,6 @@ async def _request_model(
             model,
             router=router,
             embedding_adapters=embedding_adapters,
-            routing_snapshot=routing_snapshot,
             model_view_lookup=model_view_lookup,
         )
         return model, canonical
@@ -1495,7 +1426,6 @@ async def admit_interactive_request(
                     existing_reservation=reservation,
                     stored_bytes=stored_bytes,
                     candidates=auto_candidates,
-                    candidates_resolved=True,
                 )
 
             if model is None:

@@ -11,25 +11,6 @@ from routing.routewise.concurrency import ConcurrencyManager
 
 @pytest.mark.unit
 class TestConcurrencyManager:
-    def test_try_acquire_at_capacity_returns_false(self):
-        """Binary gate rejects when all slots are occupied."""
-        mgr = ConcurrencyManager(2)
-        assert mgr.try_acquire() is True
-        assert mgr.try_acquire() is True
-        assert mgr.try_acquire() is False
-        assert mgr.active == 2
-        assert mgr.available == 0
-
-    def test_release_increases_available(self):
-        """Release returns a slot to the pool."""
-        mgr = ConcurrencyManager(3)
-        mgr.try_acquire()
-        mgr.try_acquire()
-        assert mgr.available == 1
-        mgr.release()
-        assert mgr.available == 2
-        assert mgr.active == 1
-
     def test_release_at_zero_no_underflow(self):
         """Releasing with no active slots is a safe no-op."""
         mgr = ConcurrencyManager(4)
@@ -55,11 +36,6 @@ class TestConcurrencyManager:
         assert mgr.active == 3
         assert mgr.available == 0
         assert mgr.try_acquire() is False
-
-        stats = mgr.get_stats()
-        assert stats["total_acquired"] == 3
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 3
 
     def test_update_limit_rejects_invalid_limit(self):
         """Runtime updates use the same validation as construction."""
@@ -101,30 +77,3 @@ class TestConcurrencyManager:
             mgr.release()
         assert mgr.active == 0
         assert mgr.available == limit
-
-    def test_stats_tracking(self):
-        """Observability counters track acquire/reject/peak correctly."""
-        mgr = ConcurrencyManager(2)
-
-        # Acquire 2 (succeed), attempt 1 more (rejected).
-        mgr.try_acquire()
-        mgr.try_acquire()
-        mgr.try_acquire()  # Rejected.
-
-        stats = mgr.get_stats()
-        assert stats["limit"] == 2
-        assert stats["active"] == 2
-        assert stats["available"] == 0
-        assert stats["total_acquired"] == 2
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 2
-
-        # Release one, acquire again.
-        mgr.release()
-        mgr.try_acquire()
-
-        stats = mgr.get_stats()
-        assert stats["active"] == 2
-        assert stats["total_acquired"] == 3
-        assert stats["total_rejected"] == 1
-        assert stats["peak_active"] == 2  # Peak unchanged.

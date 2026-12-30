@@ -30,7 +30,7 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
-from serving.utils.email import deliver_email, render_broadcast_template
+from serving.utils.email import deliver_email, missing_template_vars, render_broadcast_template
 from serving.utils.email_scheduler import (
     RETRY_ACCOUNT_SQL,
     cancel_broadcast_job,
@@ -120,6 +120,21 @@ def _render_or_422(req: BroadcastPreviewRequest) -> dict[str, str]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _render_to_send(req: BroadcastPreviewRequest) -> dict[str, str]:
+    """Render content that is about to be mailed: 422 for what a preview only shows."""
+    rendered = _render_or_422(req)
+    if not rendered["subject"] or not rendered["body_html"]:
+        raise HTTPException(status_code=422, detail="subject and body_html are required")
+    if req.template_key is not None:
+        missing = missing_template_vars(req.template_key, req.template_vars)
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Template {req.template_key!r} needs a value for: {', '.join(missing)}",
+            )
+    return rendered
+
+
 @router.post("/broadcast-email/preview", response_model=BroadcastPreviewResponse)
 async def preview_broadcast(
     req: BroadcastPreviewRequest,
@@ -161,9 +176,7 @@ async def test_broadcast_email(
     if pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    rendered = _render_or_422(req)
-    if not rendered["subject"] or not rendered["body_html"]:
-        raise HTTPException(status_code=422, detail="subject and body_html are required")
+    rendered = _render_to_send(req)
 
     # Resolve the address from the signed-in account rather than the identity
     # string, which is a login name for an admin without an email.
@@ -212,9 +225,7 @@ async def create_broadcast(
     if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    rendered = _render_or_422(req)
-    if not rendered["subject"] or not rendered["body_html"]:
-        raise HTTPException(status_code=422, detail="subject and body_html are required")
+    rendered = _render_to_send(req)
 
     broadcast_id = str(_uuid.uuid4())
     # Serialize before opening the transaction so we hold the DB connection

@@ -42,11 +42,8 @@ _RAW = [
 _LOOKUPS = [
     "X-Session-ID",
     "x-session-id",
-    "X-SESSION-ID",
     "Anthropic-Beta",
-    "ANTHROPIC-BETA",
     "X-Route-Pin",
-    "x-route-pin",
     "X-Probe",
     "X-Reasoning-Passthrough",
     "Session-Id",

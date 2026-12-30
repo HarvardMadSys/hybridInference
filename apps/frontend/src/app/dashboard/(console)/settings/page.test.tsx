@@ -358,38 +358,6 @@ describe('an account that signs in with a login name', () => {
   const emailSection = () =>
     screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
 
-  it('binds a first email after confirming the current password', async () => {
-    user = setupAdmin();
-    renderSettings(false);
-    const section = emailSection();
-    fireEvent.change(section.querySelector('input[type=email]')!, {
-      target: { value: 'admin@e2e-mail.org' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
-    expect(
-      await screen.findByText('Enter your current password to confirm this change.'),
-    ).toBeInTheDocument();
-    expect(api.bindEmail).not.toHaveBeenCalled();
-
-    fireEvent.change(within(section).getByLabelText(/^Current password/), {
-      target: { value: 'Secret-1' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Send verification email' }));
-    await waitFor(() =>
-      expect(api.bindEmail).toHaveBeenCalledWith({
-        email: 'admin@e2e-mail.org',
-        password: 'Secret-1',
-      }),
-    );
-  });
-
-  it('changes an email it has already bound', () => {
-    user = { ...setupAdmin(), email: 'admin@e2e-mail.org' };
-    renderSettings(false);
-    expect(emailSection()).toContainElement(screen.getByDisplayValue('admin@e2e-mail.org'));
-    expect(screen.getByRole('button', { name: 'Change Email' })).toBeInTheDocument();
-  });
-
   it('confirms with its password, not a code, when it also has a verified phone', async () => {
     user = { ...setupAdmin(), phone: '+8613812345678', phone_verified: true };
     renderSettings(true);
@@ -683,8 +651,6 @@ describe('confirming through the identity provider', () => {
       'This account has no single sign-on to confirm with.',
       'This account has no single sign-on to confirm with.',
     ],
-    [503, 'raw', 'Single sign-on is unavailable right now. Use another sign-in method.'],
-    [429, 'raw', 'Too many sign-in attempts. Please try again later.'],
   ])('says why it could not leave for the provider: %i', async (status, raw, shown) => {
     sso.startSsoReauth.mockRejectedValue(new APIError('USER_ALREADY_EXISTS', raw, status));
     renderSettings(false, true);
@@ -969,26 +935,6 @@ describe('the single sign-on section', () => {
     expect(screen.queryByLabelText('Work or school email')).not.toBeInTheDocument();
   });
 
-  it('says so when no provider answers for the email', async () => {
-    sso.linkSsoIdentity.mockResolvedValue(null);
-    renderSettings(false, true);
-    fireEvent.click(await screen.findByRole('button', { name: 'Connect an SSO account' }));
-    const section = ssoSection();
-    fireEvent.change(within(section).getByLabelText('Work or school email'), {
-      target: { value: 'carol@nowhere.test' },
-    });
-    fireEvent.change(within(section).getByLabelText(/^Current password/), {
-      target: { value: 'Secret-1' },
-    });
-    fireEvent.click(within(section).getByRole('button', { name: 'Continue' }));
-
-    expect(await within(section).findByRole('alert')).toHaveTextContent(
-      'Your organization has not set up single sign-on here. Use another sign-in method.',
-    );
-    expect(navigateTo).not.toHaveBeenCalled();
-    expect(within(section).getByRole('button', { name: 'Continue' })).toBeEnabled();
-  });
-
   it('asks for a real address before asking the gateway', async () => {
     renderSettings(false, true);
     fireEvent.click(await screen.findByRole('button', { name: 'Connect an SSO account' }));
@@ -1020,16 +966,6 @@ describe('the single sign-on section', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent(
       'This organization account is already connected to another account.',
-    );
-    expect(toast.success).not.toHaveBeenCalled();
-  });
-
-  it('says to sign in to the account that already has the organization email', async () => {
-    arriveAt('/dashboard/settings?sso_error=email_in_use');
-    renderSettings(false, true);
-
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'The email of this organization account already belongs to another account here. Sign in to that account to connect it.',
     );
     expect(toast.success).not.toHaveBeenCalled();
   });

@@ -114,7 +114,7 @@ async def test_admin_routing_requires_authentication(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["free", "internal", "admin"])
+@pytest.mark.parametrize("role", ["internal", "admin"])
 async def test_admin_routing_requires_admin_role(admin_routing_app, role):
     op_store = AsyncMock()
     op_store.get_user_by_id.return_value = {

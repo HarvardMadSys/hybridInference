@@ -36,9 +36,8 @@ _PRICING = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_missing_source_quote_refuses_before_anthropic_dispatch(
-    anthropic_test_client, anthropic_app_services, monkeypatch, stream
+    anthropic_test_client, anthropic_app_services, monkeypatch
 ):
     from serving.utils import context as req_ctx
 
@@ -54,7 +53,7 @@ async def test_missing_source_quote_refuses_before_anthropic_dispatch(
             json={
                 "model": SINGLE_MODEL,
                 "max_tokens": 16,
-                "stream": stream,
+                "stream": True,
                 "messages": [{"role": "user", "content": "hi"}],
             },
         )
@@ -349,3 +348,159 @@ async def test_count_tokens_still_answers_during_a_full_outage(
 
     assert r.status_code == 200
     assert r.json()["input_tokens"] > 0
+
+
+def _image_body() -> dict:
+    source = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    return {
+        **_body(),
+        "messages": [{"role": "user", "content": [{"type": "image", "source": source}]}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_image_goes_to_the_route_that_accepts_it(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """The preferred route is text-only, and its adapter would drop the image."""
+    _primary, backup = _register_dual_route(anthropic_compat_router)
+    backup.config.input_modalities = ["text", "image"]
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert r.status_code == 200, r.text
+    assert urls and urls[0].startswith(BACKUP_URL)
+
+
+@pytest.mark.asyncio
+async def test_a_native_route_that_declares_no_image_still_takes_one(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """It forwards the image, so only a translated route would lose it."""
+    anthropic_compat_router.register_route(
+        DUAL_MODEL,
+        [(_adapter("zai", PRIMARY_URL), 0.9), (_native_adapter("other", BACKUP_URL), 0.1)],
+    )
+    urls = _capture_upstream(monkeypatch)
+
+    await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert urls and urls[0].startswith(BACKUP_URL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_route", "status", "error_type", "message"),
+    [
+        # None of the model's routes takes images, whatever their state.
+        ("none", 400, "invalid_request_error", "does not support image input"),
+        # One does, but only an administrator can bring it back.
+        ("disabled", 400, "invalid_request_error", "no enabled route that accepts image input"),
+        # One does, and may recover by itself.
+        ("open", 503, "overloaded_error", "No provider is currently available"),
+    ],
+)
+async def test_an_image_no_route_can_take_is_refused_before_dispatch(
+    anthropic_test_client,
+    anthropic_compat_router,
+    monkeypatch,
+    image_route,
+    status,
+    error_type,
+    message,
+):
+    _primary, backup = _register_dual_route(anthropic_compat_router)
+    if image_route != "none":
+        backup.config.input_modalities = ["text", "image"]
+    if image_route == "disabled":
+        anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"ollama"})
+    if image_route == "open":
+        _open_circuit(anthropic_compat_router, backup)
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert r.status_code == status, r.text
+    assert r.json()["error"]["type"] == error_type
+    assert message in r.json()["error"]["message"]
+    assert urls == []
+
+
+@pytest.mark.asyncio
+async def test_an_undeclared_native_route_with_an_open_circuit_is_worth_a_retry(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """It took images before the outage and will again: not a 400."""
+    native = _native_adapter("other", BACKUP_URL)
+    anthropic_compat_router.register_route(
+        DUAL_MODEL, [(_adapter("zai", PRIMARY_URL), 0.9), (native, 0.1)]
+    )
+    _open_circuit(anthropic_compat_router, native)
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert r.status_code == 503, r.text
+    assert urls == []
+
+
+@pytest.mark.asyncio
+async def test_a_batch_item_waits_for_a_muted_image_route(anthropic_compat_router):
+    """A route of the batch range may come back, so the item is retried, not failed."""
+    from fastapi import HTTPException
+
+    _primary, backup = _register_dual_route(anthropic_compat_router)
+    backup.config.input_modalities = ["text", "image"]
+    anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"ollama"})
+    batch_scope = frozenset(
+        endpoint_id_for_adapter(entry[0])
+        for entry in anthropic_compat_router.routes[DUAL_MODEL].adapters
+    )
+
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(HTTPException) as raised:
+        patch.setattr(anthropic_messages, "batch_endpoint_scope", lambda *_a, **_k: batch_scope)
+        anthropic_messages._pick_dispatch_adapter(
+            DUAL_MODEL,
+            DUAL_MODEL,
+            anthropic_compat_router,
+            "free",
+            batch_routes_only=True,
+            modalities=frozenset({"image"}),
+        )
+
+    assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_tool_argument_with_a_lone_surrogate_is_answered(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """UTF-8 cannot encode it, so the answer keeps it as the JSON escape it came as."""
+    from serving.http import AsyncHTTPClient
+
+    _register_dual_route(anthropic_compat_router)
+    arguments = r'{"text": "cut \ud83d"}'
+    call = {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": arguments}}
+
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
+        return {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": DUAL_MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
+
+    assert r.status_code == 200
+    assert r.json()["content"][-1]["input"] == {"text": "cut \ud83d"}

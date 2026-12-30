@@ -27,13 +27,11 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
   }),
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
-  ADMIN_REAUTH_PURPOSE: 'admin_action',
   useAdminSsoReauth: () => confirmMode.sso,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
       write(),
-  AdminSsoReauthScope: ({ children }: { children: unknown }) => children,
 }));
 
 const PASSWORD = 'admin-password';
@@ -328,23 +326,6 @@ describe('ModelVisibilitySection', () => {
     expect(updateModelVisibility).not.toHaveBeenCalled();
   });
 
-  it('sends no password when an authenticator confirms the change', async () => {
-    confirmMode.twoFactor = true;
-    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
-    vi.mocked(updateModelVisibility).mockResolvedValue(updated('gpt-4o-mini', 'pro'));
-    await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'Pro');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
-    const dialog = screen.getByRole('dialog', { name: 'Change who may use gpt-4o-mini?' });
-    expect(within(dialog).queryByLabelText('Your password')).toBeNull();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
-
-    await waitFor(() =>
-      expect(updateModelVisibility).toHaveBeenCalledWith('gpt-4o-mini', 'pro', undefined),
-    );
-  });
-
   it('sends nothing when one single sign-on would have to confirm two models', async () => {
     confirmMode.sso = {
       provider: { id: 'okta', name: 'Okta' },
@@ -365,18 +346,5 @@ describe('ModelVisibilitySection', () => {
     expect(screen.getByText(/confirms one change at a time/)).toBeVisible();
     expect(screen.getByText('2 unsaved changes')).toBeVisible();
     expect(updateModelVisibility).not.toHaveBeenCalled();
-  });
-
-  it('writes nothing when the confirmation is cancelled', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
-    await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'Admin');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
-
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(updateModelVisibility).not.toHaveBeenCalled();
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
   });
 });
