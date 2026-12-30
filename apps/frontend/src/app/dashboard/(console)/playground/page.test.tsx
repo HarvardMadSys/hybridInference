@@ -716,6 +716,23 @@ describe('PlaygroundPage', () => {
     await waitFor(() => expect(screen.getByText(/visible deltas/)).toBeInTheDocument());
   });
 
+  it('scrolls once the drawn text is on the page, not before', async () => {
+    const stream = controlledStream();
+    mockChats(stream.response);
+    render(<PlaygroundPage />);
+    await sendPrompt();
+    const seen: string[] = [];
+    const chat = screen.getByRole('region', { name: 'Conversation' });
+    chat.scrollTo = (() => seen.push(chat.textContent ?? '')) as typeof chat.scrollTo;
+
+    stream.push(contentFrame('newest text'));
+    await screen.findByText('newest text');
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((text) => text.includes('newest text'))).toBe(true);
+    stream.end();
+  });
+
   it('never lets an old Undo overwrite a newer conversation', async () => {
     mockChats(
       sseResponse([contentFrame('first answer'), 'data: [DONE]\n\n']),
