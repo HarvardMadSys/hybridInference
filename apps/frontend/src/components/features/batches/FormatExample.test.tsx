@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { plainHttpClipboard, secureClipboard } from '@/test-utils/clipboard';
 import { FormatExample, SAMPLES, sampleFile } from './FormatExample';
 import { saveText } from './errorReport';
 
@@ -14,7 +15,7 @@ const writeText = vi.fn();
 beforeEach(() => {
   vi.clearAllMocks();
   writeText.mockResolvedValue(undefined);
-  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  secureClipboard(writeText);
 });
 afterEach(cleanup);
 
@@ -63,6 +64,14 @@ describe('FormatExample', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(writeText).toHaveBeenCalledWith(`${shownLines().join('\n')}\n`);
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Example copied'));
+  });
+
+  it('copies on a plain-http console', async () => {
+    const copied = plainHttpClipboard();
+    render(<FormatExample />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy example' }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Example copied'));
+    expect(copied.text).toBe(sampleFile('chat'));
   });
 
   it('says so when the clipboard refuses', async () => {
