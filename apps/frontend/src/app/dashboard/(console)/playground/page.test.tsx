@@ -32,11 +32,18 @@ vi.mock('@/lib/api/client', () => ({
   },
 }));
 
+// Read once each time a comparison draws a reply.
+vi.mock('./turns', async (original) => {
+  const turns = await original<typeof import('./turns')>();
+  return { ...turns, decodeRate: vi.fn(turns.decodeRate) };
+});
+
 import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 
 import { APIError } from '@/lib/utils/errors';
 
 import PlaygroundPage from './page';
+import { decodeRate } from './turns';
 
 const MODELS = {
   ok: true,
@@ -1720,6 +1727,30 @@ describe('PlaygroundPage', () => {
         ),
       ).toBeInTheDocument();
       expect(screen.getByText(/last round \$0\.0050/)).toBeInTheDocument();
+    });
+
+    it('draws only the streaming reply again while one column streams', async () => {
+      const stream = controlledStream();
+      mockModels({
+        a: [reply('first A'), stream.response],
+        b: [reply('first B'), reply('done B')],
+      });
+      await openComparison();
+      await sendPrompt('one');
+      await screen.findByText('first A');
+      await waitFor(() => expect(screen.queryByText('Sending...')).toBeNull());
+      await sendPrompt('two');
+      await screen.findByText('done B');
+      await act(async () => stream.push(contentFrame('partial')));
+      await screen.findByText('partial');
+
+      vi.mocked(decodeRate).mockClear();
+      await act(async () => stream.push(contentFrame(' answer')));
+      await screen.findByText('partial answer');
+
+      const drawn = vi.mocked(decodeRate).mock.calls.map(([message]) => message.content);
+      expect(new Set(drawn)).toEqual(new Set(['partial answer']));
+      await act(async () => stream.end());
     });
 
     it('leaves the other columns alone when one fails, and retries only that one', async () => {
