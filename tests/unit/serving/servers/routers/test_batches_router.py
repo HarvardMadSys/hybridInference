@@ -29,6 +29,11 @@ from serving.batch import admission, config as batch_config_module, targets
 from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
+from serving.servers.concurrency import (
+    INTAKE_USER_CONCURRENCY_LIMIT,
+    UserConcurrencyLimiter,
+    static_limits_provider,
+)
 from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import batches, files
@@ -422,6 +427,38 @@ async def _create(client, key: str = "key-alice", body: dict[str, Any] | None = 
     response = await client.post("/v1/batches", json=body or _body(), headers=_auth(key))
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def test_a_caller_sends_only_a_few_batch_bodies_at_once(client, services, monkeypatch):
+    """The caps count stored batches, so bodies still arriving need a bound of their own."""
+    limiter = UserConcurrencyLimiter(static_limits_provider({"free": 1}))
+    services.user_concurrency_limiter = limiter
+    arrived, finish = [], asyncio.Event()
+    read_body = batches.admission.read_body
+
+    async def _stalled(request, limit):
+        arrived.append(request)
+        await finish.wait()
+        return await read_body(request, limit)
+
+    monkeypatch.setattr(batches.admission, "read_body", _stalled)
+
+    async def create(key: str = "key-alice"):
+        return await client.post("/v1/batches", json=_body(), headers=_auth(key))
+
+    sending = [asyncio.create_task(create()) for _ in range(INTAKE_USER_CONCURRENCY_LIMIT)]
+    while len(arrived) < INTAKE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    refused = await asyncio.wait_for(create(), 5)
+    anothers = asyncio.create_task(create("key-bob"))
+    while len(arrived) == INTAKE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    finish.set()
+
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "1"
+    assert [(await task).status_code for task in (*sending, anothers)] == [200] * 5
+    assert (await create()).status_code == 200  # the slots were given back
 
 
 # --- the surface exists only with a store and BATCH_ENABLED on ----------------

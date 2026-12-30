@@ -1048,6 +1048,27 @@ async def _take_intake_slot(
     )
 
 
+@asynccontextmanager
+async def intake_slot(
+    request: Request, user: dict[str, Any], limiter: UserConcurrencyLimiter | None
+) -> AsyncIterator[None]:
+    """Hold one of the caller's intake slots while its body is read.
+
+    For a route outside inference admission that buffers a body: the budget the
+    inference routes read theirs under (:data:`INTAKE_USER_CONCURRENCY_LIMIT`),
+    taken before anything of the body is read, so a caller has only a few bodies
+    arriving and being decoded at once; past that the request is refused with
+    the concurrency 429, its body unread. Release it before the request takes
+    the caller's slots for work of its own, which must not wait on this one.
+    """
+    key = None if limiter is None else await _take_intake_slot(request, user, limiter)
+    try:
+        yield
+    finally:
+        if limiter is not None and key is not None:
+            limiter.release(key)
+
+
 def canonical_model_id(
     model: str | None,
     *,

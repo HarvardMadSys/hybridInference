@@ -1493,6 +1493,15 @@ msgid "`BATCH_MAX_QUEUED_REQUESTS_PER_USER`"
 msgstr ""
 
 #: ../user/batches.md:23
+msgid ""
+"Create requests per user still sending their body (per gateway process)"
+msgstr "每个用户仍在发送请求体的创建请求数（按网关进程计）"
+
+#: ../user/batches.md:23
+msgid "4, with your other requests doing the same (`429` above)"
+msgstr "4，与你其他仍在发送请求体的请求合计（超过返回 `429`）"
+
+#: ../user/batches.md:23
 msgid "Batches created per user per hour, including finished and cancelled"
 msgstr "每个用户每小时创建的批次数，已结束和已取消的也计入"
 

@@ -482,6 +482,7 @@ Defaults; your operator can change each with the setting shown (see [Running Bat
 | JSON values in a create request body or input file line | 1.5 million, counted as below (`413` above, for a body) | Not configurable |
 | Unfinished batches per user (`validating`, `in_progress`, `finalizing`, `cancelling`) | 10 (`429` above) | `BATCH_MAX_ACTIVE_PER_USER` |
 | Unfinished requests per user, across batches | 100,000 (`429` above) | `BATCH_MAX_QUEUED_REQUESTS_PER_USER` |
+| Create requests per user still sending their body (per gateway process) | 4, with your other requests doing the same (`429` above) | Not configurable |
 | Batches created per user per hour, including finished and cancelled | 60 (`429` above) | `BATCH_MAX_CREATES_PER_HOUR` |
 | One line of an input file | 4 MiB | `BATCH_MAX_LINE_KB` |
 | Input files a user may keep | 512 MiB | `BATCH_FILES_MAX_TOTAL_MB_PER_USER` |
