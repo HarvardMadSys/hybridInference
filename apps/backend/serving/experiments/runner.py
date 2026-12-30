@@ -39,6 +39,7 @@ import contextlib
 import contextvars
 import dataclasses
 import json
+import re
 import secrets
 import time
 from collections import Counter
@@ -1206,8 +1207,78 @@ def _status_of(log_data: Mapping[str, Any]) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
+#: Inline media shorter than this is kept: a marker would save next to nothing.
+_MIN_OMITTED_MEDIA_CHARS = 1024
+#: The start of a base64 data URL, up to its data.
+_BASE64_DATA_URL = re.compile(r"data:[^,\s]{0,256};base64,", re.IGNORECASE)
+#: Possessive (``*+``): a long value that is not base64 at its end must not be tried again and again.
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]*+={0,2}")
+#: How deep a content part is followed for its media (a tool result's image is four deep).
+_MAX_PART_DEPTH = 8
+
+
+def _holds_no_media(part_type: Any) -> bool:
+    """Whether a part of this type is text, or a model's own: kept whole."""
+    return isinstance(part_type, str) and (
+        part_type in ("text", "thinking", "redacted_thinking") or part_type.endswith("tool_use")
+    )
+
+
+def _media_marker(node: dict[str, Any] | list[Any], key: Any, value: str) -> str | None:
+    """What stands for *value*, held by *node* under *key*, or None when it is not inline media.
+
+    Media is a base64 data URL, or bare base64 where a part is defined to hold
+    it: a file's ``file_data``, a base64 source and an audio part's ``data``. It
+    is base64 to its end: a string that goes on in words is text, and is kept.
+    """
+    if len(value) < _MIN_OMITTED_MEDIA_CHARS or key in ("text", "content"):
+        return None
+    url = _BASE64_DATA_URL.match(value)
+    if url is None and not (
+        key == "file_data"
+        or (
+            key == "data"
+            and isinstance(node, dict)
+            and (node.get("type") == "base64" or "format" in node)
+        )
+    ):
+        return None
+    prefix = url.group() if url else ""
+    if not _BASE64.fullmatch(value, len(prefix)):
+        return None
+    return f"{prefix}[omitted: {len(value)} chars]"
+
+
+def _without_inline_media(node: Any, depth: int = 0) -> Any:
+    """*node*, a message's content or a part of it, with a marker for the data of inline media.
+
+    Text stays as it was sent, a plain-text document's and a tool's included,
+    and so do links to media. *node* is not modified; only what changes is copied.
+    """
+    if depth >= _MAX_PART_DEPTH or not isinstance(node, dict | list):
+        return node
+    if isinstance(node, dict) and _holds_no_media(node.get("type")):
+        return node
+    out = node
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node):
+        if isinstance(value, str):
+            # A bare string in the content itself is text.
+            new: Any = (_media_marker(node, key, value) if depth else None) or value
+        else:
+            new = _without_inline_media(value, depth + 1)
+        if new is not value:
+            if out is node:
+                out = node.copy()
+            out[key] = new
+    return out
+
+
 def _prompt_text(messages: list[dict[str, Any]]) -> str | None:
-    """The prompt as ``api_logs`` keeps it (its messages, as JSON), serialized only so far.
+    """The prompt as ``api_logs`` keeps it (its messages, as JSON), without inline media.
+
+    A client sends its images again on every turn, and base64 does not compress
+    in the database: kept here, they would outweigh every sample's text. The
+    request log has them, if it has the request (``primary_request_id``).
 
     Messages past :data:`LOGGED_CONTENT_MAX_CHARS` are left out: the store
     bounds the text there anyway.
@@ -1216,6 +1287,10 @@ def _prompt_text(messages: list[dict[str, Any]]) -> str | None:
     size = 2
     for message in messages:
         try:
+            content = message.get("content")
+            kept = _without_inline_media(content)
+            if kept is not content:
+                message = {**message, "content": kept}
             piece = json.dumps(message, ensure_ascii=False, default=str)
         except Exception:
             continue

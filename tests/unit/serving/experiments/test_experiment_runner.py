@@ -789,3 +789,105 @@ async def test_shadow_launch_failure_releases_target_lease_inflight_and_pair(
         assert len(gw.runner._shadows) == 0
     finally:
         await gw.close()
+
+
+def test_a_kept_prompt_has_a_marker_for_inline_media_and_all_of_its_text():
+    data = "iVBORw0KGgo" * 200
+    url = f"data:image/png;base64,{data}"
+    link = "https://example.com/" + "a" * 2000
+    long_text = "data:text/plain," + "word " * 400
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": long_text},
+                {"type": "image_url", "image_url": {"url": url, "detail": "low"}},
+                {"type": "image_url", "image_url": {"url": link}},
+                {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+                {"type": "file", "file": {"filename": "a.pdf", "file_data": url}},
+                {
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": long_text},
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": data},
+                        },
+                        {"type": "text", "text": long_text},
+                    ],
+                },
+            ],
+        },
+    ]
+    sent = json.dumps(messages)
+
+    text = runner_module._prompt_text(messages)
+
+    assert json.dumps(messages) == sent, "what the shadow sends must not change"
+    kept = json.loads(text)
+    assert kept[0] == messages[0]
+    said, image, linked, audio, file, document, result = kept[1]["content"]
+    marker = f"data:image/png;base64,[omitted: {len(url)} chars]"
+    assert image["image_url"] == {"url": marker, "detail": "low"}
+    assert audio["input_audio"] == {"data": f"[omitted: {len(data)} chars]", "format": "wav"}
+    assert file["file"] == {"filename": "a.pdf", "file_data": marker}
+    assert result["content"][0]["source"]["data"] == f"[omitted: {len(data)} chars]"
+    assert result["content"][0]["source"]["media_type"] == "image/png"
+    parts = messages[1]["content"]
+    assert (said, linked, document) == (parts[0], parts[2], parts[5])
+    assert result["content"][1] == parts[6]["content"][1]
+
+
+def test_text_that_only_looks_like_media_is_kept_whole():
+    stream = 'data: {"id": 1}\n\n' * 200
+    url = "data:image/png;base64," + "A" * 2000
+    content = [
+        url,
+        {"type": "text", "text": url},
+        {"type": "tool_result", "tool_use_id": "t1", "content": stream},
+        {"type": "tool_result", "tool_use_id": "t2", "content": url},
+        {"type": "tool_use", "id": "t3", "name": "write", "input": {"data": stream, "url": url}},
+        {"type": "document", "source": {"type": "content", "content": stream}},
+        {"type": "redacted_thinking", "data": "A" * 2000},
+        {"type": "custom", "data": stream},
+        {"type": "custom", "format": "csv", "data": "a,b\n" * 500},
+        {"type": "file", "file": {"file_data": "plain words " * 200}},
+        {"type": "file", "file": {"file_data": "data:text/plain," + "words " * 400}},
+        {"type": "function_call", "arguments": {"out": url + "\nresult: 42"}},
+        {"type": "tool_result", "tool_use_id": "t4", "content": [url + "\nresult: 42"]},
+        {
+            "type": "code_execution_tool_result",
+            "content": {"type": "code_execution_result", "stdout": url + "\nresult: 42"},
+        },
+    ]
+    messages = [{"role": "user", "content": content}, {"role": "tool", "content": stream}]
+    assert json.loads(runner_module._prompt_text(messages)) == messages
+
+
+def test_the_frames_of_a_video_are_left_out_one_by_one():
+    frame = "data:image/jpeg;base64," + "A" * 2000
+    messages = [{"role": "user", "content": [{"type": "video", "video": [frame, frame]}]}]
+    [message] = json.loads(runner_module._prompt_text(messages))
+    marker = f"data:image/jpeg;base64,[omitted: {len(frame)} chars]"
+    assert message["content"][0]["video"] == [marker, marker]
+
+
+def test_media_no_longer_crowds_later_messages_out_of_a_kept_prompt():
+    url = "data:image/png;base64," + "A" * (runner_module.LOGGED_CONTENT_MAX_CHARS + 1)
+    messages = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]},
+        {"role": "assistant", "content": "A cat."},
+        {"role": "user", "content": "What breed?"},
+    ]
+    assert json.loads(runner_module._prompt_text(messages))[1:] == messages[1:]
+
+
+@pytest.mark.parametrize("content", ["plain", None, [], ["a", {"type": "text", "text": "b"}]])
+def test_a_prompt_without_media_is_kept_as_sent(content):
+    messages = [{"role": "user", "content": content}]
+    assert json.loads(runner_module._prompt_text(messages)) == messages

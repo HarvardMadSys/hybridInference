@@ -1546,6 +1546,18 @@ msgstr ""
 "之后、随实验一起（每小时运行的任务会在一小时后清除残留），或在其引用的账户被永久删除时删除。"
 
 #: ../operator/experiments.md:391
+msgid ""
+"Images, audio, video and files sent inline as base64 are not kept with "
+"the prompt: a marker such as `data:image/png;base64,[omitted: 183204 "
+"chars]` stands for each. If the request was logged, the request log has "
+"them, up to its own size limit and retention, under the sample's "
+"`primary_request_id`."
+msgstr ""
+"以 base64 内联发送的图像、音频、视频和文件不随提示词保存：每一项都由一个标记代替，例如 "
+"`data:image/png;base64,[omitted: 183204 chars]`。如果该请求已记入请求日志，可按样本的 "
+"`primary_request_id` 在其中找到它们，但受请求日志自身的长度上限和保留期限制。"
+
+#: ../operator/experiments.md:391
 msgid "The summary"
 msgstr "汇总"
 
