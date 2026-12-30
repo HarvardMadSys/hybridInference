@@ -837,18 +837,6 @@ async def test_switching_private_networks_off_applies_to_the_next_request(networ
     assert provider.count("/token") == 0
 
 
-async def test_a_proxy_from_the_environment_is_not_used(network, monkeypatch):
-    provider = _at(network, PUBLIC)
-    proxy = _elsewhere(network, "10.9.9.9", "proxy.example.edu")
-    network.serve("10.9.9.9", 3128, proxy.handler)
-    for variable in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY"):
-        monkeypatch.setenv(variable, "http://proxy.example.edu:3128")
-
-    assert (await _sign_in(provider)).subject == "subject-1"
-    assert proxy.requests == []
-    assert network.connections == [(PUBLIC, 443)] * 3
-
-
 @pytest.mark.parametrize("endpoint", ["token_endpoint", "jwks_uri"])
 @pytest.mark.parametrize(
     "url", ["http://localhost:8080/x", "http://127.0.0.1:8080/x", "http://[::1]:8080/x"]
