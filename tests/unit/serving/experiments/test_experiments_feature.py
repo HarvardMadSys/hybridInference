@@ -24,6 +24,9 @@ from fastapi import APIRouter, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from routing.routers import FixedRouter
+from routing.routewise.config import RouteWiseConfig
+from routing.routewise.router import RouteWiseRouter
 from serving.audit import AuditActor
 from serving.config import app_config
 from serving.config.distribution import (
@@ -48,9 +51,18 @@ from serving.experiments import (
     require_feature_enabled,
     runner as runner_module,
     site_config_stale,
+    worker_quiesced_for_rollback,
 )
-from serving.servers import deps
-from serving.servers.routers import anthropic_messages, completions_stream, research, site_config
+from serving.experiments.research_policy import is_research_id
+from serving.schemas_admin import ExperimentWorkerStatus
+from serving.servers import deps, restart
+from serving.servers.routers import (
+    anthropic_messages,
+    completions_stream,
+    experiment_control,
+    research,
+    site_config,
+)
 from serving.servers.routers.admin import experiments as admin_experiments
 from serving.utils import context as req_ctx
 from tests.fixtures import experiments as experiments_fixtures
@@ -1338,6 +1350,9 @@ async def test_safe_multi_replica_rollback_produces_zero_shadow_calls_on_new_and
             assert listing_body["settings"]["enabled"] is False
             assert [exp["active"] for exp in listing_body["experiments"]] == [False]
             assert listing_body["experiments"][0]["inactive_reason"] == "experiments_disabled"
+            assert worker_quiesced_for_rollback(listing_body["worker"]) is True
+            assert worker_quiesced_for_rollback(gw_a.runner.handoff_report()) is True
+            assert worker_quiesced_for_rollback(gw_b.runner.handoff_report()) is True
 
             # New traffic on both new replicas produces 0 additional shadow calls.
             r3 = await client_a.post("/v1/chat/completions", json=_CHAT)
@@ -1398,3 +1413,519 @@ async def test_safe_multi_replica_rollback_produces_zero_shadow_calls_on_new_and
             "cancelled",
             "experiments_off",
         )
+
+
+# -- router fallback switch guards & per-replica rollback status ------------------
+
+
+def _review_store(*experiments):
+    row_data = {
+        "key": EXPERIMENTS_ENABLED_KEY,
+        "value": "True",
+        "value_type": "bool",
+        "updated_at": datetime.now(UTC),
+        "updated_by": "admin-1",
+    }
+    rows = {EXPERIMENTS_ENABLED_KEY: row_data}
+    for experiment in experiments:
+        key = setting_key(experiment.experiment_id)
+        rows[key] = {
+            **row_data,
+            "key": key,
+            "value": encode_experiment(experiment),
+            "value_type": "json",
+        }
+    return _settings_op_store(rows)
+
+
+def _review_admin(gw, store, rt):
+    gw.services.experiment_resolver = gw.runner._resolver
+    gw.services.experiment_store = gw.store
+    app = FastAPI()
+    app.include_router(admin_experiments.router)
+    app.dependency_overrides[deps.verify_admin_access] = lambda: "admin-1"
+    app.dependency_overrides[deps.get_admin_audit_actor] = lambda: AuditActor(
+        type="admin", id="admin-1"
+    )
+    app.dependency_overrides[deps.get_operational_store] = lambda: store
+    app.dependency_overrides[deps.get_services] = lambda: gw.services
+    app.dependency_overrides[get_runtime_settings] = lambda: rt
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("switch", ["unchanged", "site", "runtime"])
+async def test_review_switch_off_before_router_fallback(stream, switch):
+    """Switching off mid-attempt stops FixedRouter fallback before calling the backup endpoint."""
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(True))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    primary_started = asyncio.Event()
+    fail_primary = asyncio.Event()
+    attempts: list[tuple[str, bool]] = []
+
+    class Candidate(Upstream):
+        async def _wait(self, messages, params):
+            attempts.append((self.config.endpoint_id, gw.runner.watching()))
+            if len(attempts) == 1:
+                primary_started.set()
+                await fail_primary.wait()
+                raise ConnectionError("primary failed before first token")
+            await super()._wait(messages, params)
+
+    targets = [Candidate(model_config(name, model="lab"), text="B") for name in ("one", "two")]
+    variant = engine_variant(mode="router", model="lab", route_id=None)
+    exp = running_experiment(variant=variant)
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    gw = await gateway(
+        experiments=(exp,),
+        extra_routes={"lab": [(target, 1.0) for target in targets]},
+        roles={"lab": "admin"},
+        user_ctx=CALLER,
+        settings=rt,
+    )
+    recorded_failures: list[str] = []
+    orig_record_failure = gw.router.endpoint_health_registry.record_failure
+
+    def _spy_record_failure(endpoint_id: str, *args: Any, **kwargs: Any) -> Any:
+        recorded_failures.append(endpoint_id)
+        return orig_record_failure(endpoint_id, *args, **kwargs)
+
+    gw.router.endpoint_health_registry.record_failure = _spy_record_failure  # type: ignore[method-assign]
+
+    recorded_observations: list[Any] = []
+    orig_record_observation = gw.router.record_observation
+
+    def _spy_record_observation(obs: Any) -> None:
+        recorded_observations.append(obs)
+        orig_record_observation(obs)
+
+    gw.router.record_observation = _spy_record_observation  # type: ignore[method-assign]
+
+    try:
+        response = await gw.post(body={"stream": stream})
+        assert response.status_code == 200
+        await asyncio.wait_for(primary_started.wait(), timeout=3)
+        if switch == "site":
+            await config_store.write([row("SITE_CONFIGURATION", _site_doc(None))])
+            await app_config.refresh()
+            assert not feature_enabled()
+        elif switch == "runtime":
+            async with _review_admin(gw, store, rt) as admin:
+                off = await admin.patch("/admin/experiments/settings", json={"enabled": False})
+                assert off.status_code == 200 and not off.json()["enabled"]
+        assert gw.runner.watching() == (switch == "unchanged")
+        fail_primary.set()
+        await gw.shadows_end()
+        assert gw.runner.status()["in_flight"] == 0
+        assert gw.runner.handoff_report()["running"] == 0
+    finally:
+        fail_primary.set()
+        await gw.close()
+
+    [paired] = gw.store.merged().values()
+    print("STREAM", stream, "SWITCH", switch, "ATTEMPTS", attempts, "RESULT", paired.shadow.status)
+    assert len(gw.prod.calls) == 1
+    primary_ep = attempts[0][0]
+    backup_ep = "lab:two" if primary_ep == "lab:one" else "lab:one"
+    if switch == "unchanged":
+        assert len(attempts) == 2 and paired.shadow.status == "ok"
+    else:
+        assert len(attempts) == 1, attempts
+        assert (paired.shadow.status, paired.shadow.error_class) == ("cancelled", "experiments_off")
+        assert backup_ep not in recorded_failures
+        backup_snap = gw.router.endpoint_health_registry.snapshot().get(backup_ep)
+        if backup_snap is not None:
+            assert backup_snap["availability"] == 1.0
+            assert backup_snap["circuit_state"] == "closed"
+            assert backup_snap["last_error_status"] is None
+            assert backup_snap["consecutive_auth_rejections"] == 0
+        lab_observations = [obs for obs in recorded_observations if obs.model_id == "lab"]
+        assert lab_observations == []
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("switch", ["unchanged", "site", "runtime"])
+async def test_routewise_router_fallback_aborts_when_switch_turns_off(stream, switch):
+    """RouteWiseRouter fallback aborts via LeafBackend when experiments turn off mid-attempt."""
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(True))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    primary_started = asyncio.Event()
+    fail_primary = asyncio.Event()
+    attempts: list[tuple[str, bool]] = []
+
+    class Candidate(Upstream):
+        async def _wait(self, messages, params):
+            attempts.append((self.config.endpoint_id, gw.runner.watching()))
+            if len(attempts) == 1:
+                primary_started.set()
+                await fail_primary.wait()
+                raise ConnectionError("routewise primary failed before first token")
+            await super()._wait(messages, params)
+
+    targets = [
+        Candidate(model_config(name, model="lab"), text="B") for name in ("rw-one", "rw-two")
+    ]
+    shared_router = FixedRouter()
+    shared_router.register_route("lab", [(t, 1.0) for t in targets], required_role="admin")
+    rw_router = RouteWiseRouter(
+        shared_router,
+        config=RouteWiseConfig(
+            fallback_mode="policy",
+            routewise_probe_enabled=False,
+            random_seed=0,
+        ),
+    )
+
+    class _Registry:
+        def get_cached_router(self, model_id: str) -> Any:
+            return rw_router if model_id == "lab" else None
+
+        def get_router_name(self, model_id: str) -> str:
+            return "routewise" if model_id == "lab" else "fixed"
+
+    variant = engine_variant(mode="router", model="lab", route_id=None)
+    exp = running_experiment(variant=variant)
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    gw = await gateway(
+        experiments=(exp,),
+        router=shared_router,
+        user_ctx=CALLER,
+        settings=rt,
+    )
+    gw.runner._registry = _Registry()
+
+    recorded_failures: list[str] = []
+    orig_record_failure = rw_router._health_registry.record_failure
+
+    def _spy_record_failure(endpoint_id: str, *args: Any, **kwargs: Any) -> Any:
+        recorded_failures.append(endpoint_id)
+        return orig_record_failure(endpoint_id, *args, **kwargs)
+
+    rw_router._health_registry.record_failure = _spy_record_failure  # type: ignore[method-assign]
+
+    recorded_observations: list[Any] = []
+    orig_record_observation = rw_router.record_observation
+
+    def _spy_record_observation(obs: Any) -> None:
+        recorded_observations.append(obs)
+        orig_record_observation(obs)
+
+    rw_router.record_observation = _spy_record_observation  # type: ignore[method-assign]
+
+    try:
+        response = await gw.post(body={"stream": stream})
+        assert response.status_code == 200
+        await asyncio.wait_for(primary_started.wait(), timeout=3)
+        if switch == "site":
+            await config_store.write([row("SITE_CONFIGURATION", _site_doc(None))])
+            await app_config.refresh()
+            assert not feature_enabled()
+        elif switch == "runtime":
+            async with _review_admin(gw, store, rt) as admin:
+                off = await admin.patch("/admin/experiments/settings", json={"enabled": False})
+                assert off.status_code == 200 and not off.json()["enabled"]
+        assert gw.runner.watching() == (switch == "unchanged")
+        fail_primary.set()
+        await gw.shadows_end()
+        assert gw.runner.status()["in_flight"] == 0
+        assert gw.runner.handoff_report()["running"] == 0
+    finally:
+        fail_primary.set()
+        await gw.close()
+
+    [paired] = gw.store.merged().values()
+    assert len(gw.prod.calls) == 1
+    primary_ep = attempts[0][0]
+    backup_ep = "lab:rw-two" if primary_ep == "lab:rw-one" else "lab:rw-one"
+    if switch == "unchanged":
+        assert len(attempts) == 2 and paired.shadow.status == "ok"
+    else:
+        assert len(attempts) == 1, attempts
+        assert (paired.shadow.status, paired.shadow.error_class) == ("cancelled", "experiments_off")
+        assert backup_ep not in recorded_failures
+        assert recorded_observations == []
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_adapter_key_rotation_retry_aborts_when_switch_turns_off(stream):
+    """Switching off mid-attempt stops adapter-internal key rotation before the second key sends."""
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(True))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    key1_started = asyncio.Event()
+    fail_key1 = asyncio.Event()
+    keys_sent: list[str] = []
+
+    class _KeyRotatingCandidate(Upstream):
+        async def _wait(self, messages, params):
+            for key in ("sk-key-1", "sk-key-2"):
+                req_ctx.validate_upstream_send(self, api_key=key)
+                keys_sent.append(key)
+                if key == "sk-key-1":
+                    key1_started.set()
+                    await fail_key1.wait()
+                    continue
+                await super()._wait(messages, params)
+                return
+
+    candidate = _KeyRotatingCandidate(model_config("candidate"), text="B")
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    gw = await gateway(candidate, experiments=(exp,), user_ctx=CALLER, settings=rt)
+    try:
+        response = await gw.post(body={"stream": stream})
+        assert response.status_code == 200
+        await asyncio.wait_for(key1_started.wait(), timeout=3)
+        await config_store.write([row("SITE_CONFIGURATION", _site_doc(None))])
+        await app_config.refresh()
+        assert not feature_enabled()
+        fail_key1.set()
+        await gw.shadows_end()
+        assert gw.runner.status()["in_flight"] == 0
+    finally:
+        fail_key1.set()
+        await gw.close()
+
+    [paired] = gw.store.merged().values()
+    assert len(gw.prod.calls) == 1
+    assert keys_sent == ["sk-key-1"]
+    assert (paired.shadow.status, paired.shadow.error_class) == ("cancelled", "experiments_off")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_messages_target_key_rotation_retry_aborts_when_switch_turns_off(stream):
+    """_GuardedMessagesAdapter re-checks before_dispatch via send_validator on key rotation."""
+    from serving.experiments.variants import MessagesTarget, Route, ServingPlan
+
+    enabled = True
+    keys_sent: list[str] = []
+
+    class _MessagesKeyAdapter:
+        config = model_config("candidate")
+
+        async def messages(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal enabled
+            for key in ("sk-msg-1", "sk-msg-2"):
+                req_ctx.validate_upstream_send(self, api_key=key)
+                keys_sent.append(key)
+                if key == "sk-msg-1":
+                    enabled = False
+                    continue
+                return {"id": "msg_1", "content": []}
+            return {"id": "msg_1", "content": []}
+
+        async def stream_messages(self, *args: Any, **kwargs: Any):
+            nonlocal enabled
+            for key in ("sk-msg-1", "sk-msg-2"):
+                req_ctx.validate_upstream_send(self, api_key=key)
+                keys_sent.append(key)
+                if key == "sk-msg-1":
+                    enabled = False
+                    continue
+                yield {"type": "message_stop"}
+                return
+
+    def _before_dispatch() -> None:
+        if not enabled:
+            raise asyncio.CancelledError("experiments_off")
+
+    adapter = _MessagesKeyAdapter()
+    route = Route(
+        model_id=MODEL,
+        route_id=CANDIDATE,
+        endpoint_id=CANDIDATE,
+        adapter=adapter,
+        weight=0.0,
+        exclusion=None,
+    )
+    target = MessagesTarget(
+        ServingPlan(MODEL, CANDIDATE, route=route),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=_before_dispatch,
+    )
+    with pytest.raises(asyncio.CancelledError, match="experiments_off"):
+        if stream:
+            async for _ in target.adapter.stream_messages(body={}):
+                pass
+        else:
+            await target.adapter.messages(body={})
+    assert keys_sent == ["sk-msg-1"]
+
+
+async def test_review_rollback_signals_after_missed_refresh(monkeypatch):
+    """Per-worker live signals reject rollback after a missed refresh and pass only once quiesced."""
+    from serving.servers import handoff
+
+    offer_experiments(monkeypatch)
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    candidate = _candidate()
+    gw = await gateway(candidate, experiments=(exp,), settings=rt)
+    try:
+        # Another worker saves 'off'. This process misses its first scheduled refresh.
+        assert await store.compare_and_set_setting(
+            EXPERIMENTS_ENABLED_KEY, "True", "False", "bool", "admin-1"
+        )
+        original = store.list_settings.side_effect
+        store.list_settings.side_effect = ConnectionError("one missed refresh")
+        with pytest.raises(ConnectionError):
+            await rt.refresh()
+        store.list_settings.side_effect = original
+        # Simulate t=12 s, after a normal refresh + watch, before the 60 s stale cutoff.
+        rt._last_refresh_at = time.monotonic() - 12
+        gw.runner.watch_once()
+        async with _review_admin(gw, store, rt) as admin:
+            response = await admin.get("/admin/experiments")
+        assert response.status_code == 200
+        body = response.json()
+        # Stored DB state already says off, and no shadow is currently running.
+        assert body["settings"]["enabled"] is False
+        assert [e["active"] for e in body["experiments"]] == [False]
+        report = handoff.status(gw.services)["experiments"]
+        assert report["running"] == 0
+        # Per-worker live status MUST still report watching=True / enabled=True and fail rollback check.
+        worker = body["worker"]
+        assert worker is not None
+        assert worker["instance"] == restart.INSTANCE_ID
+        assert worker["runner_configured"] is True
+        assert worker["enabled"] is True
+        assert worker["watching"] is True
+        assert worker_quiesced_for_rollback(worker) is False
+        assert report["enabled"] is True
+        assert report["watching"] is True
+        assert worker_quiesced_for_rollback(report) is False
+        print(
+            "ADMIN_ENABLED",
+            body["settings"]["enabled"],
+            "ACTIVE",
+            body["experiments"][0]["active"],
+            "RUNNING",
+            report["running"],
+            "WORKER_WATCHING",
+            worker["watching"],
+            "HANDOFF_WATCHING",
+            report["watching"],
+            "QUIESCED_BEFORE",
+            worker_quiesced_for_rollback(worker),
+            worker_quiesced_for_rollback(report),
+        )
+        assert (await gw.post()).status_code == 200
+        await gw.shadows_end()
+        before = len(candidate.calls)
+        assert before == 1
+
+        # After a successful refresh + watch_once, both per-worker signals confirm quiesced.
+        await rt.refresh()
+        gw.runner.watch_once()
+        assert not gw.runner.watching()
+        async with _review_admin(gw, store, rt) as admin:
+            response_after = await admin.get("/admin/experiments")
+        assert response_after.status_code == 200
+        worker_after = response_after.json()["worker"]
+        report_after = handoff.status(gw.services)["experiments"]
+        assert worker_after["runner_configured"] is True
+        assert worker_after["enabled"] is False
+        assert worker_after["watching"] is False
+        assert worker_after["running"] == 0
+        assert worker_after["unwritten"] == 0
+        assert worker_after["finished"] is True
+        assert worker_quiesced_for_rollback(worker_after) is True
+        assert report_after["enabled"] is False
+        assert report_after["watching"] is False
+        assert report_after["running"] == 0
+        assert report_after["unwritten"] == 0
+        assert report_after["finished"] is True
+        assert worker_quiesced_for_rollback(report_after) is True
+
+        assert (await gw.post()).status_code == 200
+        await gw.shadows_end()
+        print("NEW SHADOWS BEFORE REFRESH", before, "AFTER", len(candidate.calls) - before)
+        assert len(candidate.calls) == before
+    finally:
+        await gw.close()
+
+
+def test_worker_quiesced_for_rollback_fail_closed_cases():
+    """worker_quiesced_for_rollback fails closed for missing, unconfigured, or active workers."""
+    quiesced = {
+        "runner_configured": True,
+        "enabled": False,
+        "watching": False,
+        "running": 0,
+        "unwritten": 0,
+        "finished": True,
+    }
+    assert worker_quiesced_for_rollback(quiesced) is True
+    assert (
+        worker_quiesced_for_rollback(
+            ExperimentWorkerStatus(
+                instance="inst-1",
+                runner_configured=True,
+                site_config_fresh=True,
+                settings_fresh=True,
+                feature_enabled=True,
+                enabled=False,
+                watching=False,
+                running=0,
+                unwritten=0,
+                finished=True,
+            )
+        )
+        is True
+    )
+    # Handoff reports omit runner_configured; they pass only when disabled, not watching, and drained.
+    handoff_quiesced = {k: v for k, v in quiesced.items() if k != "runner_configured"}
+    assert worker_quiesced_for_rollback(handoff_quiesced) is True
+
+    assert worker_quiesced_for_rollback(None) is False
+    assert worker_quiesced_for_rollback({}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "runner_configured": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "enabled": True}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "watching": True}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "running": 1}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "unwritten": 1}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "finished": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "running": False}) is False
+    assert worker_quiesced_for_rollback({**quiesced, "unwritten": False}) is False
+
+
+async def test_list_experiments_hides_worker_diagnostics_on_filtered_research_projection(
+    monkeypatch,
+):
+    """Admin listings include live worker diagnostics; external ``only=`` projections omit them."""
+    offer_experiments(monkeypatch)
+    exp = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    store = _review_store(exp)
+    rt = RuntimeSettings(store)
+    await rt.refresh()
+    gw = await gateway(_candidate(), experiments=(exp,), settings=rt)
+    gw.services.experiment_resolver = gw.runner._resolver
+    gw.services.experiment_store = gw.store
+    try:
+        admin_listing = await experiment_control.list_experiments(gw.services, store)
+        assert admin_listing.worker is not None
+        assert admin_listing.worker.instance == restart.INSTANCE_ID
+        assert admin_listing.worker.runner_configured is True
+        assert admin_listing.worker.watching is True
+
+        research_listing = await experiment_control.list_experiments(
+            gw.services, store, only=is_research_id
+        )
+        assert research_listing.worker is None
+
+        gw.services.experiment_runner = None
+        unconfigured = experiment_control.worker_status(gw.services)
+        assert unconfigured.runner_configured is False
+        assert worker_quiesced_for_rollback(unconfigured) is False
+    finally:
+        await gw.close()

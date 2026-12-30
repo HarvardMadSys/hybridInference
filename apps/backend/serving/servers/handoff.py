@@ -269,7 +269,12 @@ def _batch(services: Any) -> dict[str, Any]:
 def _experiments(services: Any) -> dict[str, Any]:
     runner = getattr(services, "experiment_runner", None)
     if runner is None:
+        from serving.experiments.feature import feature_enabled
+
         return {
+            "feature_enabled": feature_enabled(),
+            "enabled": False,
+            "watching": False,
             "running": 0,
             "pending_pairs": 0,
             "unwritten": 0,

@@ -31,6 +31,7 @@ __all__ = [
     "push_bundle_lease",
     "raw_attempt_state",
     "resolve_attempt_field",
+    "validate_attempt_dispatch",
     "validate_upstream_send",
 ]
 
@@ -39,6 +40,7 @@ __all__ = [
 class AttemptDispatchState:
     """Attempt-scoped dispatch controls pushed by routers for downstream adapters."""
 
+    attempt_validator: Callable[[Any], None] | None = None
     send_validator: Callable[[Any, str | None], None] | None = None
     priority: int | None = None
     queue_deadline: float | None = None
@@ -111,6 +113,16 @@ def push_attempt_state(**updates: Any) -> Iterator[None]:
     finally:
         _attempt_explicit_fields.reset(explicit_token)
         _attempt_state.reset(state_token)
+
+
+def validate_attempt_dispatch(adapter: Any) -> None:
+    """Invoke the active attempt's pre-attempt validator, if one is installed."""
+    state = _attempt_state.get()
+    if state is None:
+        return
+    validator = state.attempt_validator
+    if callable(validator):
+        validator(adapter)
 
 
 def validate_upstream_send(adapter: Any, *, api_key: str | None = None) -> None:

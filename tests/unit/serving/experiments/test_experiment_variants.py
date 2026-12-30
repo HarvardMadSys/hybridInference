@@ -805,7 +805,9 @@ async def test_route_stream_normal_playback_and_early_aclose():
     assert len(upstream.calls) == 1
     assert upstream.closed == 1
     assert dispatch._aborted is False
-    assert guard_checks == 3  # stream_chat_completion entry, _route_stream entry, post-header
+    assert (
+        guard_checks == 5
+    )  # stream_chat_completion entry, _route_stream entry, post-header, leaf open, first pull
 
     # Closing immediately after reading the synthetic routing header never calls upstream.
     early_upstream = _upstream("chat-b:candidate", stream_frames=frames("B"))

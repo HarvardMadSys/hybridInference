@@ -147,6 +147,46 @@ def test_validate_upstream_send_invokes_both_attempt_and_req_ctx_validators() ->
     assert calls == [("attempt", adapter, "k2")]
 
 
+def test_attempt_validator_is_isolated_from_send_validator() -> None:
+    events: list[tuple[str, Any, str | None]] = []
+
+    def attempt_validator(adapter: Any) -> None:
+        events.append(("attempt", adapter, None))
+
+    def send_validator(adapter: Any, key: str | None) -> None:
+        events.append(("send", adapter, key))
+
+    adapter = object()
+    # Outside any push both validators are no-ops.
+    attempt_context.validate_attempt_dispatch(adapter)
+    attempt_context.validate_upstream_send(adapter, api_key="k0")
+    assert events == []
+
+    with attempt_context.push_attempt_state(
+        attempt_validator=attempt_validator,
+        send_validator=send_validator,
+    ):
+        attempt_context.validate_attempt_dispatch(adapter)
+        assert events == [("attempt", adapter, None)]
+
+        attempt_context.validate_upstream_send(adapter, api_key="k1")
+        assert events == [("attempt", adapter, None), ("send", adapter, "k1")]
+
+        # Omitted keys inherit; explicit None overrides without touching the sibling validator.
+        with attempt_context.push_attempt_state(attempt_validator=None):
+            attempt_context.validate_attempt_dispatch(adapter)
+            attempt_context.validate_upstream_send(adapter, api_key="k2")
+        assert events == [
+            ("attempt", adapter, None),
+            ("send", adapter, "k1"),
+            ("send", adapter, "k2"),
+        ]
+
+    # Restored to empty on exit.
+    attempt_context.validate_attempt_dispatch(adapter)
+    assert len(events) == 3
+
+
 def test_dispatch_record_and_engine_admission_read_attempt_context() -> None:
     record = dispatch_watch.DispatchRecord()
     terms = engine_admission.AdmissionTerms(remote_ttft_ms=150.0, session_id="sess-1")

@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from routing.backends import LeafBackend
+from serving.adapters import attempt_context
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.key_pool import KeyPool
 from serving.routing_runtime.fence import RoutingSecurityGate
 from serving.utils import context as req_ctx
 
@@ -27,6 +29,10 @@ pytestmark = pytest.mark.unit
 
 class _Prompt(list):  # type: ignore[type-arg]
     """A message list a weak reference can follow."""
+
+
+class _Sentinel:
+    """A weak-referenceable object to verify closures are not retained."""
 
 
 class _Opens(BaseAdapter):
@@ -134,3 +140,156 @@ async def test_each_send_of_an_attempt_is_checked_with_its_prompt(streaming: boo
         await leaf.chat_completion(prompt, max_tokens=5)
 
     assert gate.sends == [(key, prompt, {"max_tokens": 5}) for key in ("first", "second")]
+
+
+class _KeyPoolStreamAdapter(BaseAdapter):
+    """Emulates a cloud adapter that picks a key from its pool only at send time."""
+
+    def __init__(self, key: str = "sk-live-key") -> None:
+        super().__init__(
+            ModelConfig(
+                id="m",
+                name="m",
+                provider="p",
+                base_url="https://p.example/v1",
+                api_key=key,
+                endpoint_id="m:p",
+            )
+        )
+        self._key_pool = KeyPool([key], provider_label="p")
+        self.sent_keys: list[str] = []
+
+    async def chat_completion(
+        self, messages: list[dict[str, Any]], **params: Any
+    ) -> dict[str, Any]:
+        key = self._key_pool.snapshot_keys()[0]
+        req_ctx.validate_upstream_send(self, api_key=key)
+        self.sent_keys.append(key)
+        return self.format_response(content="ok", model="m")
+
+    async def stream_chat_completion(
+        self, messages: list[dict[str, Any]], **params: Any
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        key = self._key_pool.snapshot_keys()[0]
+        req_ctx.validate_upstream_send(self, api_key=key)
+        self.sent_keys.append(key)
+        yield {"choices": [{"delta": {"content": "ok"}}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_send_validator_stays_strictly_send_time_while_attempt_validator_runs_pre_attempt(
+    streaming: bool,
+) -> None:
+    """Preserves RouteWise probe send validators on key-pool endpoints with ``RoutingSecurityGate``."""
+    gate = RoutingSecurityGate()
+    adapter = _KeyPoolStreamAdapter("sk-probe-key")
+    leaf = LeafBackend(adapter, endpoint_id="m:p", model_id="m", dispatch_gate=gate)
+    seen: list[tuple[str, str | None]] = []
+
+    def _probe_like_send_validator(send_adapter: Any, selected_api_key: str | None = None) -> None:
+        seen.append(("send", selected_api_key))
+        gate.check_attempt(
+            model_id="m",
+            endpoint_id="m:p",
+            adapter=send_adapter,
+            selected_api_key=selected_api_key,
+            at_send_time=True,
+        )
+
+    def _pre_attempt_validator(_adapter: Any) -> None:
+        seen.append(("attempt", None))
+
+    prompt = [{"role": "user", "content": "probe"}]
+    with attempt_context.push_attempt_state(
+        attempt_validator=_pre_attempt_validator,
+        send_validator=_probe_like_send_validator,
+    ):
+        if streaming:
+            chunks = [chunk async for chunk in leaf.stream_chat_completion(prompt, max_tokens=5)]
+            assert len(chunks) == 1
+        else:
+            reply = await leaf.chat_completion(prompt, max_tokens=5)
+            assert reply["choices"][0]["message"]["content"] == "ok"
+
+    assert adapter.sent_keys == ["sk-probe-key"]
+    assert ("send", None) not in seen
+    assert ("send", "sk-probe-key") in seen
+    assert seen[0] == ("attempt", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_outer_send_validator_runs_on_key_rotation_without_dispatch_gate_and_releases_refs(
+    streaming: bool,
+) -> None:
+    """Outer send_validator runs on every key rotation even when ``dispatch_gate is None``."""
+
+    class _RotatesAndKeeps(_Opens):
+        def _open(self) -> None:
+            for key in ("first", "second"):
+                req_ctx.validate_upstream_send(self, api_key=key)
+            self.kept.append(contextvars.copy_context())
+
+    adapter = _RotatesAndKeeps()
+    leaf = LeafBackend(adapter, endpoint_id="m:p", model_id="m", dispatch_gate=None)
+    keys_seen: list[str | None] = []
+
+    async def call() -> tuple[weakref.ref[_Prompt], weakref.ref[_Sentinel]]:
+        prompt = _Prompt([{"role": "user", "content": "hi"}])
+        sentinel = _Sentinel()
+
+        def _outer_send(_a: Any, api_key: str | None = None) -> None:
+            _ = sentinel
+            keys_seen.append(api_key)
+
+        with attempt_context.push_attempt_state(send_validator=_outer_send):
+            if streaming:
+                async for _ in leaf.stream_chat_completion(prompt, max_tokens=5):
+                    pass
+            else:
+                await leaf.chat_completion(prompt, max_tokens=5)
+        return weakref.ref(prompt), weakref.ref(sentinel)
+
+    prompt_ref, sentinel_ref = await call()
+    gc.collect()
+
+    assert keys_seen == ["first", "second"]
+    assert prompt_ref() is None
+    assert sentinel_ref() is None
+    assert len(adapter.kept) == 1
+    with pytest.raises(RuntimeError, match="the attempt has ended"):
+        adapter.kept[0].run(req_ctx.validate_upstream_send, adapter)
+
+
+@pytest.mark.asyncio
+async def test_guarded_stream_releases_prompt_and_validator_when_aborted_before_open() -> None:
+    """Aborting on first pull drops retained prompt and validator references."""
+    adapter = _Opens()
+    leaf = LeafBackend(adapter, endpoint_id="m:p", model_id="m", dispatch_gate=None)
+    abort = False
+
+    async def run() -> tuple[weakref.ref[_Prompt], weakref.ref[_Sentinel]]:
+        prompt = _Prompt([{"role": "user", "content": "hi"}])
+        sentinel = _Sentinel()
+
+        def _attempt_check(_a: Any) -> None:
+            _ = sentinel
+            if abort:
+                raise RuntimeError("aborted_before_open")
+
+        with attempt_context.push_attempt_state(attempt_validator=_attempt_check):
+            stream = leaf.stream_chat_completion(prompt, max_tokens=5)
+        # Iterate outside the context so the captured attempt_validator fires on first pull.
+        nonlocal abort
+        abort = True
+        with pytest.raises(RuntimeError, match="aborted_before_open"):
+            await anext(stream)
+        return weakref.ref(prompt), weakref.ref(sentinel)
+
+    prompt_ref, sentinel_ref = await run()
+    gc.collect()
+
+    assert adapter.kept == []
+    assert prompt_ref() is None
+    assert sentinel_ref() is None

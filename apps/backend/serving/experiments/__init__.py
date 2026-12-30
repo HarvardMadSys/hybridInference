@@ -31,6 +31,7 @@ from serving.experiments.feature import (
     feature_enabled,
     require_feature_enabled,
     site_config_stale,
+    worker_quiesced_for_rollback,
 )
 
 __all__ = [
@@ -38,4 +39,5 @@ __all__ = [
     "feature_enabled",
     "require_feature_enabled",
     "site_config_stale",
+    "worker_quiesced_for_rollback",
 ]

@@ -61,6 +61,9 @@ class _Experiments:
 
     def __init__(self) -> None:
         self.report = {
+            "feature_enabled": False,
+            "enabled": False,
+            "watching": False,
             "running": 0,
             "pending_pairs": 0,
             "unwritten": 0,
@@ -243,6 +246,9 @@ def test_a_process_without_experiments_has_nothing_of_them_left(world):
 
     report = handoff.leftovers(world.services)["experiments"]
     assert report["finished"] is True
+    assert report["enabled"] is False
+    assert report["watching"] is False
+    assert isinstance(report["feature_enabled"], bool)
     assert set(report) == set(_Experiments().report)
     assert handoff.seal(world.services, by="test") == []
 

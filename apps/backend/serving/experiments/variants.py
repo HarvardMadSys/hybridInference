@@ -66,6 +66,7 @@ from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_fo
 from routing.protocols import RoutingRequestOptions
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
+from serving.adapters import attempt_context
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.adapters.upstream_limiter import engine_address, is_local_endpoint, key_fingerprint
@@ -91,7 +92,7 @@ from serving.schemas import required_modalities
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 
     from routing.route_scope import CanonicalEndpointIds
     from serving.config.experiments import EngineTarget, Experiment
@@ -876,6 +877,38 @@ class EngineDispatch:
             self._aborted = True
             raise
 
+    def _validate_attempt(self, _adapter: Any = None) -> None:
+        self._check_before_dispatch()
+
+    def _validate_send(self, _adapter: Any = None, _api_key: str | None = None) -> None:
+        self._check_before_dispatch()
+
+    @contextlib.contextmanager
+    def _guard_attempts(self) -> Iterator[None]:
+        """Install pre-attempt and send-time guards around router and leaf dispatches."""
+        if self._before_dispatch is None:
+            yield
+            return
+        state = attempt_context.get_attempt_state()
+        outer_attempt = state.attempt_validator
+        outer_send = state.send_validator
+
+        def _attempt_validator(adapter: Any) -> None:
+            self._validate_attempt(adapter)
+            if callable(outer_attempt):
+                outer_attempt(adapter)
+
+        def _send_validator(adapter: Any, api_key: str | None = None) -> None:
+            self._validate_send(adapter, api_key)
+            if callable(outer_send):
+                outer_send(adapter, api_key)
+
+        with attempt_context.push_attempt_state(
+            attempt_validator=_attempt_validator,
+            send_validator=_send_validator,
+        ):
+            yield
+
     # -- the router protocol the replay calls -----------------------------------
 
     async def chat_completion(
@@ -888,7 +921,7 @@ class EngineDispatch:
             self._check_before_dispatch()
             self.calls += 1
             try:
-                with req_ctx.push_bundle_lease(self._bundle_lease):
+                with req_ctx.push_bundle_lease(self._bundle_lease), self._guard_attempts():
                     return await target_router.chat_completion(
                         self._plan.target_model, messages, **router_params
                     )
@@ -905,6 +938,7 @@ class EngineDispatch:
             with (
                 req_ctx.push_bundle_lease(self._bundle_lease),
                 req_ctx.push(**dispatch_ctx),
+                self._guard_attempts(),
             ):
                 reply = await self._leaf.chat_completion(messages, **leaf_params)
         except Exception as exc:
@@ -958,10 +992,16 @@ class EngineDispatch:
             yield {"choices": [], "_routing": routing}
             self._check_before_dispatch()
             self.calls += 1
-            raw_stream = self._leaf.stream_chat_completion(messages, **leaf_params)
-            stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
+            with self._guard_attempts():
+                raw_stream = self._leaf.stream_chat_completion(messages, **leaf_params)
+            stream = aiter(wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease))
             try:
-                async for chunk in stream:
+                while True:
+                    with self._guard_attempts():
+                        try:
+                            chunk = await anext(stream)
+                        except StopAsyncIteration:
+                            break
                     yield chunk
             except Exception as exc:
                 self.target_error = exc
@@ -1099,19 +1139,25 @@ class EngineDispatch:
         router_params = self._router_params(params)
         self._check_before_dispatch()
         self.calls += 1
-        with req_ctx.push_bundle_lease(self._bundle_lease):
+        with req_ctx.push_bundle_lease(self._bundle_lease), self._guard_attempts():
             raw_stream = target_router.stream_chat_completion(
                 self._plan.target_model, messages, **router_params
             )
-        stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
-        first = True
+        stream = aiter(wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease))
+        seen_content = False
         try:
-            async for chunk in stream:
+            while True:
+                with self._guard_attempts():
+                    try:
+                        chunk = await anext(stream)
+                    except StopAsyncIteration:
+                        break
                 yield chunk
-                if first:
-                    first = False
+                if not seen_content:
                     if isinstance(chunk, dict) and "_routing" in chunk and not chunk.get("choices"):
                         self._check_before_dispatch()
+                    else:
+                        seen_content = True
         except Exception as exc:
             self.target_error = exc
             raise
@@ -1193,10 +1239,33 @@ class _GuardedMessagesAdapter:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._adapter, name)
 
+    @contextlib.contextmanager
+    def _guard_attempts(self) -> Iterator[None]:
+        state = attempt_context.get_attempt_state()
+        outer_attempt = state.attempt_validator
+        outer_send = state.send_validator
+
+        def _attempt_validator(adapter: Any) -> None:
+            self._before_dispatch()
+            if callable(outer_attempt):
+                outer_attempt(adapter)
+
+        def _send_validator(adapter: Any, api_key: str | None = None) -> None:
+            self._before_dispatch()
+            if callable(outer_send):
+                outer_send(adapter, api_key)
+
+        with attempt_context.push_attempt_state(
+            attempt_validator=_attempt_validator,
+            send_validator=_send_validator,
+        ):
+            yield
+
     async def messages(self, *args: Any, **kwargs: Any) -> Any:
         """Invoke the pre-dispatch guard, then forward the non-streaming Messages call."""
         self._before_dispatch()
-        return await self._adapter.messages(*args, **kwargs)
+        with self._guard_attempts():
+            return await self._adapter.messages(*args, **kwargs)
 
     def stream_messages(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         """Invoke the pre-dispatch guard, then open the streaming Messages call when iterated."""
@@ -1205,9 +1274,15 @@ class _GuardedMessagesAdapter:
 
     async def _stream(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
         self._before_dispatch()
-        stream = self._adapter.stream_messages(*args, **kwargs)
+        with self._guard_attempts():
+            stream = aiter(self._adapter.stream_messages(*args, **kwargs))
         try:
-            async for chunk in stream:
+            while True:
+                with self._guard_attempts():
+                    try:
+                        chunk = await anext(stream)
+                    except StopAsyncIteration:
+                        break
                 yield chunk
         finally:
             await _aclose(stream)

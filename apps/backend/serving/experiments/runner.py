@@ -263,6 +263,10 @@ class ExperimentRunner:
         age = seconds_since_refresh()
         return age is not None and age > STALE_AFTER_SECONDS
 
+    def settings_fresh(self) -> bool:
+        """Whether this worker's runtime settings cache is fresh (not stale)."""
+        return not self._settings_stale()
+
     def _config_stale(self) -> bool:
         """Whether site configuration or runtime settings have gone stale."""
         return site_config_stale() or self._settings_stale()
@@ -1015,11 +1019,15 @@ class ExperimentRunner:
 
         Samples still waiting for their user's arm do not hold a handoff up:
         once no request is in flight none will come, and they are written when
-        the process stops.
+        the process stops. Also exposes this worker's live opt-in, kill-switch
+        and watching state so operators can verify per-replica rollback drain.
         """
         running = len(self._shadows)
         unwritten = self._writer.unwritten
         return {
+            "feature_enabled": feature_enabled(),
+            "enabled": self._enabled(),
+            "watching": self.watching(),
             "running": running,
             "pending_pairs": len(self._pairs),
             "unwritten": unwritten,
@@ -1030,8 +1038,11 @@ class ExperimentRunner:
 
     def status(self) -> dict[str, Any]:
         """This process's experiments as they stand, for diagnostics."""
+        report = self.handoff_report()
         return {
-            "enabled": self._enabled(),
+            "feature_enabled": report["feature_enabled"],
+            "enabled": report["enabled"],
+            "watching": report["watching"],
             "draining": self._draining,
             "in_flight": self._in_flight.total,
             "backing_off": self._backoff.backing_off(),
@@ -1039,7 +1050,11 @@ class ExperimentRunner:
                 None if self._inventory is None else round(time.monotonic() - self._inventory_at, 3)
             ),
             "counts": dict(self.counts),
-            **{f"handoff_{k}": v for k, v in self.handoff_report().items()},
+            **{
+                f"handoff_{k}": v
+                for k, v in report.items()
+                if k not in {"feature_enabled", "enabled", "watching"}
+            },
         }
 
     # -- background loops --------------------------------------------------------------

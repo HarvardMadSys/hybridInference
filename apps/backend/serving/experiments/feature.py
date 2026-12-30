@@ -18,6 +18,9 @@ fails closed (``False``).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from fastapi import HTTPException
 
 from serving.config import app_config
@@ -26,6 +29,7 @@ from serving.config.experiments import STALE_AFTER_SECONDS
 
 #: What a route of experiments answers while the deployment has them off.
 DISABLED_DETAIL = "Experiments are not enabled on this deployment."
+_MISSING = object()
 
 
 def site_config_stale() -> bool:
@@ -66,3 +70,44 @@ def require_feature_enabled() -> None:
     """
     if not feature_enabled():
         raise HTTPException(status_code=404, detail=DISABLED_DETAIL)
+
+
+def worker_quiesced_for_rollback(status_or_report: Mapping[str, Any] | Any) -> bool:
+    """Whether one worker's live status proves it is disabled and drained for rollback.
+
+    Accepts either the ``worker`` object from ``GET /admin/experiments`` or the
+    ``experiments`` block from ``GET /internal/handoff`` (mapping or model).
+    Fails closed (``False``) when status is absent, incomplete, reports an
+    unconfigured runner, is still enabled or watching, or still has running
+    shadows or unwritten result rows.
+    """
+    if status_or_report is None:
+        return False
+    if isinstance(status_or_report, Mapping):
+
+        def _field(name: str) -> Any:
+            return status_or_report.get(name, _MISSING)
+    else:
+
+        def _field(name: str) -> Any:
+            return getattr(status_or_report, name, _MISSING)
+
+    runner_configured = _field("runner_configured")
+    if runner_configured is not _MISSING and runner_configured is not True:
+        return False
+    enabled = _field("enabled")
+    watching = _field("watching")
+    running = _field("running")
+    unwritten = _field("unwritten")
+    finished = _field("finished")
+    return (
+        enabled is False
+        and watching is False
+        and isinstance(running, int)
+        and not isinstance(running, bool)
+        and running == 0
+        and isinstance(unwritten, int)
+        and not isinstance(unwritten, bool)
+        and unwritten == 0
+        and finished is True
+    )

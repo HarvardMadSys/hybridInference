@@ -3167,6 +3167,24 @@ class ExperimentLimits(BaseModel):
     text_storage_available: bool
 
 
+class ExperimentWorkerStatus(BaseModel):
+    """Live experiments runtime state of the single gateway worker that answered."""
+
+    instance: str
+    runner_configured: bool
+    site_config_fresh: bool
+    settings_fresh: bool
+    feature_enabled: bool
+    enabled: bool
+    watching: bool
+    draining: bool = False
+    running: int = 0
+    in_flight: int = 0
+    pending_pairs: int = 0
+    unwritten: int = 0
+    finished: bool = True
+
+
 class ListExperimentsResponse(BaseModel):
     """Every experiment, the global settings, and the experiments that cannot be read."""
 
@@ -3176,6 +3194,7 @@ class ListExperimentsResponse(BaseModel):
     unreadable: list[UnreadableExperiment] = Field(default_factory=list)
     limits: ExperimentLimits
     research_source: str | None = None
+    worker: ExperimentWorkerStatus | None = None
 
 
 class DeleteExperimentResponse(BaseModel):
@@ -3500,6 +3519,7 @@ __all__ = [
     "ExperimentTargetSpec",
     "ExperimentVariantSpec",
     "ExperimentVersionCount",
+    "ExperimentWorkerStatus",
     "HardDeleteUserRequest",
     "HardDeleteUserResponse",
     "ListAPIKeysResponse",
