@@ -17,16 +17,15 @@ digest (`image@sha256:…`) pins the exact container artifact, which may differ
 from the host checkout.
 
 Only releases get images: when `main` moves and CI passes, the gateway and
-console images are published as `sha-<full-sha>` plus short-SHA aliases (older
-ones as `dev-<full-sha>`). Build an unreleased `dev` commit from source. The
-`0.1.0` in `pyproject.toml` and `apps/frontend/package.json` identifies no
-build.
+console images are published as `sha-<full-sha>` plus short-SHA aliases.
+Build an unreleased `dev` commit from source. The `0.1.0` in
+`pyproject.toml` and `apps/frontend/package.json` identifies no build.
 
 The release images are `hybridinference-gateway` and `hybridinference-console`
-under `ghcr.io/harvardmadsys/`. Update any tools that still pull
-`hybridinference-backend` to use `hybridinference-gateway` for new releases.
-For a release that predates the rename, build from its source tag if the
-old image is unavailable.
+under `ghcr.io/harvardmadsys/`. The gateway image was called
+`hybridinference-backend` before release `20261226`, and that package has been
+deleted: update any tools that still pull it, and build an earlier gateway from
+its source tag.
 
 The default Docker container is now `hybridinference-gateway`. Update scripts
 that address the container directly when you recreate it. The Compose service

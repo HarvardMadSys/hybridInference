@@ -5,13 +5,19 @@ doesn't start yet, begin with [Installation](installation.md#running-with-docker
 
 ## What the stack is
 
-`make up` starts three containers from `deploy/docker/docker-compose.yml`:
+`make up` starts these containers from `deploy/docker/docker-compose.yml`:
 
 | Service | Image / build | Published on |
 |---|---|---|
 | `backend` | built from `deploy/docker/Dockerfile.backend` | `${BACKEND_HOST:-127.0.0.1}:${BACKEND_PORT:-8080}` |
 | `frontend` | built from `deploy/docker/Dockerfile.frontend` | `${FRONTEND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3001}` |
 | `postgres` | `postgres:16.16` | `127.0.0.1:${DB_PORT:-5432}` |
+| `nimbus-manager` | `ghcr.io/harvardmadsys/nimbus:v0.4.0` | not published |
+
+`nimbus-manager` runs the Nimbus engines you enable in Admin and starts none by
+itself. `make up` leaves it out with `NIMBUS_MANAGER=0`, with a distribution
+and with pinned images; see
+[Managing Nimbus in Admin](routing.md#managing-nimbus-in-admin).
 
 On their shared `hybridinference` network the backend reaches the database as
 `postgres:5432`. Under Compose, `DB_PORT` sets only the host port and `DB_HOST`
@@ -260,7 +266,7 @@ make restore-check BACKUP=/private/path/gateway.dump
   failure after the switch, interruption included, restores the previous
   images and re-runs acceptance on them.
 - `make rollback` starts the recorded previous images without running their
-  migrations.
+  migrations. Deploying the accepted release again leaves that record alone.
 - The record lives in `.ops/<distribution>/` (`.ops/none/` without a
   distribution, under a `COMPOSE_PROJECT_NAME` subdirectory if the shell sets
   it): `images.env` pins the images, `previous.json` and `current.json`
@@ -735,6 +741,10 @@ spent.
 - To contain a compromised administrator now, suspend the account, which
   revokes its sessions and API keys. Send the suspension alone: a request that
   also lowers the role to `free` is refused whole and suspends nothing.
+- API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay
+  suspended after you suspend and reactivate the account, so it can't make new
+  ones. Send `{"status": "active"}` there to let the same keys work again, or
+  `DELETE /admin/api-keys/{user_id}` to revoke them.
 
 Roles other than `free` stay as you set them.
 
