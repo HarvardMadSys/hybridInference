@@ -14,7 +14,9 @@ import hashlib
 import json
 import math
 import time
+from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -22,6 +24,7 @@ from fastapi import APIRouter, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from serving.audit import AuditActor
 from serving.config import app_config
 from serving.config.distribution import (
     DistributionAccounting,
@@ -31,8 +34,13 @@ from serving.config.distribution import (
     DistributionSite,
     get_distribution_config,
 )
-from serving.config.experiments import EXPERIMENTS_ENABLED_KEY, STALE_AFTER_SECONDS
-from serving.config.runtime_settings import RuntimeSettings
+from serving.config.experiments import (
+    EXPERIMENTS_ENABLED_KEY,
+    STALE_AFTER_SECONDS,
+    encode_experiment,
+    setting_key,
+)
+from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.experiments import (
     DISABLED_DETAIL,
     edge,
@@ -42,8 +50,10 @@ from serving.experiments import (
     site_config_stale,
 )
 from serving.servers import deps
-from serving.servers.routers import anthropic_messages, research, site_config
+from serving.servers.routers import anthropic_messages, completions_stream, research, site_config
 from serving.servers.routers.admin import experiments as admin_experiments
+from serving.utils import context as req_ctx
+from tests.fixtures import experiments as experiments_fixtures
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 from tests.fixtures.experiments import (
     CALLER,
@@ -52,10 +62,13 @@ from tests.fixtures.experiments import (
     MODEL,
     FakeResponseStore,
     FakeSettings,
+    Gateway,
     Upstream,
+    engine_variant,
     gateway,
     model_config,
     offer_experiments,
+    running_experiment,
     until,
 )
 
@@ -570,6 +583,72 @@ async def test_mid_replay_chat_aborts_before_upstream_dispatch(monkeypatch, forc
     assert gw.runner._backoff.remaining(CANDIDATE) == 0
 
 
+async def test_mid_replay_chat_stream_turned_off_after_routing_header_skips_upstream(monkeypatch):
+    """Turning off after ``_route_stream`` emits ``_routing`` aborts before hitting upstream."""
+    offer_experiments(monkeypatch)
+    header_seen = asyncio.Event()
+    proceed = asyncio.Event()
+    leases: list[_TrackedLease] = []
+
+    def track_lease(*_args, **_kwargs):
+        lease = _TrackedLease()
+        leases.append(lease)
+        return True, lease
+
+    original_pump_stream = completions_stream.pump_stream
+
+    async def pausing_pump_stream(source, queue, *, end):
+        if not req_ctx.get().get(req_ctx.SHADOW_RUN):
+            await original_pump_stream(source, queue, end=end)
+            return
+
+        async def _pause_after_routing():
+            it = aiter(source)
+            try:
+                first = await anext(it)
+                assert isinstance(first, dict) and "_routing" in first and not first.get("choices")
+                yield first
+                header_seen.set()
+                await proceed.wait()
+                async for item in it:
+                    yield item
+            finally:
+                close = getattr(it, "aclose", None)
+                if callable(close):
+                    await close()
+
+        await original_pump_stream(_pause_after_routing(), queue, end=end)
+
+    monkeypatch.setattr(runner_module, "acquire_shadow_target_lease", track_lease)
+    monkeypatch.setattr(completions_stream, "pump_stream", pausing_pump_stream)
+
+    candidate = _candidate()
+    gw = await gateway(candidate, user_ctx=CALLER)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=gw.app), base_url="http://test"
+        ) as client:
+            response = await client.post("/v1/chat/completions", json={**_CHAT, "stream": True})
+        assert response.status_code == 200, response.text
+        await asyncio.wait_for(header_seen.wait(), timeout=3)
+        assert candidate.calls == []
+        # Turn off experiments without calling watch_once(): post-header guard must abort.
+        offer_experiments(monkeypatch, False)
+        proceed.set()
+        await gw.shadows_end()
+        assert len(candidate.calls) == 0
+        assert gw.runner.status()["in_flight"] == 0
+        assert gw.runner.handoff_report()["running"] == 0
+        assert len(leases) == 1 and leases[0].released == 1
+        assert gw.runner.counts["shadow:cancelled"] == 1
+    finally:
+        proceed.set()
+        await gw.close()
+    [paired] = gw.store.merged().values()
+    assert (paired.shadow.status, paired.shadow.error_class) == ("cancelled", "experiments_off")
+    assert gw.runner._backoff.remaining(CANDIDATE) == 0
+
+
 async def test_mid_replay_responses_aborts_after_response_store_read(monkeypatch):
     """Disabling experiments while ``execute_responses`` awaits ``response_store`` skips upstream."""
     offer_experiments(monkeypatch)
@@ -1030,3 +1109,292 @@ async def test_legacy_site_config_parser_accepts_default_off_and_rejects_enabled
         with pytest.raises(ValidationError) as exc_info:
             _LegacySiteConfigFeatures.model_validate(features)
         assert any(err["type"] == "extra_forbidden" for err in exc_info.value.errors())
+
+
+# -- cross-version rollback safety ------------------------------------------------
+
+
+class _PreFlagExperimentRunner(runner_module.ExperimentRunner):
+    """Pre-flag ``ExperimentRunner`` (``6ae35063f``): gates solely on ``experiments_enabled``."""
+
+    def _enabled(self) -> bool:
+        get_cached = getattr(self._settings, "get_cached", None)
+        if not callable(get_cached):
+            return False
+        found, value = get_cached(EXPERIMENTS_ENABLED_KEY)
+        return bool(found) and value is True
+
+    def _config_stale(self) -> bool:
+        return False
+
+
+async def _pre_flag_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    candidate: Upstream,
+    *,
+    settings: Any,
+    raw_site_config: str,
+    experiments: tuple[Any, ...] | None = None,
+) -> Gateway:
+    """Build a real ASGI gateway modeling a pre-flag worker (``6ae35063f``)."""
+    _LegacyDistributionConfig.model_validate(json.loads(raw_site_config))
+    with monkeypatch.context() as m:
+        m.setattr(experiments_fixtures, "ExperimentRunner", _PreFlagExperimentRunner)
+        return await gateway(candidate, settings=settings, experiments=experiments)
+
+
+def _settings_op_store(rows: dict[str, dict[str, Any]]) -> MagicMock:
+    """In-memory ``site_settings`` store backing multi-replica ``RuntimeSettings`` and Admin API."""
+    store = MagicMock()
+
+    async def list_settings() -> list[dict[str, Any]]:
+        return [dict(rows[key]) for key in sorted(rows)]
+
+    async def get_setting(key: str) -> dict[str, Any] | None:
+        item = rows.get(key)
+        return dict(item) if item is not None else None
+
+    async def compare_and_set_setting(
+        key: str, expected: str | None, value: str, value_type: str, updated_by: str | None
+    ) -> bool:
+        current = rows.get(key)
+        if (current["value"] if current is not None else None) != expected:
+            return False
+        rows[key] = {
+            "key": key,
+            "value": value,
+            "value_type": value_type,
+            "updated_at": datetime.now(UTC),
+            "updated_by": updated_by,
+        }
+        return True
+
+    store.list_settings = AsyncMock(side_effect=list_settings)
+    store.get_setting = AsyncMock(side_effect=get_setting)
+    store.compare_and_set_setting = AsyncMock(side_effect=compare_and_set_setting)
+    store.list_model_visibility_overrides = AsyncMock(return_value=[])
+    store.log_admin_action = AsyncMock()
+    return store
+
+
+@pytest.mark.parametrize("kill_switch", [True, False])
+async def test_rollback_removing_feature_key_first_blocks_admin_and_exposes_preflag_worker(
+    monkeypatch, kill_switch
+):
+    """Removing ``features.experiments`` first returns 404 on Admin API while pre-flag workers read ``experiments_enabled``."""
+    raw_site_config = json.dumps(
+        {"schema_version": 1, "distribution": {"id": "review"}, "features": {}}
+    )
+    monkeypatch.setenv("SITE_CONFIGURATION", raw_site_config)
+    get_distribution_config.cache_clear()
+    get_distribution_config()
+
+    # On the new version, removing features.experiments first hides /admin/experiments/settings (404),
+    # blocking administrators from turning experiments_enabled off without re-enabling the feature.
+    admin_app = FastAPI()
+    admin_app.include_router(admin_experiments.router)
+    admin_app.dependency_overrides[deps.verify_admin_access] = lambda: "admin"
+    admin_app.dependency_overrides[deps.get_admin_audit_actor] = lambda: None
+    admin_app.dependency_overrides[deps.get_operational_store] = lambda: None
+    admin_app.dependency_overrides[deps.get_services] = lambda: None
+    async with AsyncClient(
+        transport=ASGITransport(app=admin_app), base_url="http://test"
+    ) as admin_client:
+        r_get = await admin_client.get("/admin/experiments/settings")
+        r_patch = await admin_client.patch("/admin/experiments/settings", json={"enabled": False})
+    assert (r_get.status_code, r_get.json()["detail"]) == (404, DISABLED_DETAIL)
+    assert (r_patch.status_code, r_patch.json()["detail"]) == (404, DISABLED_DETAIL)
+
+    # New worker copies nothing with features.experiments removed regardless of kill_switch.
+    new_candidate = _candidate()
+    gw_new = await gateway(
+        new_candidate, settings=FakeSettings(**{EXPERIMENTS_ENABLED_KEY: kill_switch})
+    )
+    try:
+        assert gw_new.runner.watching() is False
+        async with AsyncClient(
+            transport=ASGITransport(app=gw_new.app), base_url="http://test"
+        ) as client:
+            r_new = await client.post("/v1/chat/completions", json=_CHAT)
+        assert r_new.status_code == 200, r_new.text
+        await gw_new.shadows_end()
+    finally:
+        await gw_new.close()
+    assert len(new_candidate.calls) == 0
+
+    # Pre-flag worker validates features: {} cleanly and gates solely on experiments_enabled:
+    # leaving experiments_enabled=True resumes shadowing (1 call); turning it off first produces 0.
+    old_candidate = _candidate()
+    gw_old = await _pre_flag_gateway(
+        monkeypatch,
+        old_candidate,
+        settings=FakeSettings(**{EXPERIMENTS_ENABLED_KEY: kill_switch}),
+        raw_site_config=raw_site_config,
+    )
+    try:
+        assert gw_old.runner.watching() is kill_switch
+        async with AsyncClient(
+            transport=ASGITransport(app=gw_old.app), base_url="http://test"
+        ) as client:
+            r_old = await client.post("/v1/chat/completions", json=_CHAT)
+        assert r_old.status_code == 200, r_old.text
+        if gw_old.runner.watching():
+            await until(lambda: bool(old_candidate.calls))
+        await gw_old.shadows_end()
+    finally:
+        await gw_old.close()
+    assert len(old_candidate.calls) == (1 if kill_switch else 0)
+
+
+async def test_safe_multi_replica_rollback_produces_zero_shadow_calls_on_new_and_preflag_workers(
+    monkeypatch,
+):
+    """Following the 4-step rollback order produces 0 shadow calls on both new and pre-flag replicas."""
+    config_store = FakeAppConfigStore([row("SITE_CONFIGURATION", _site_doc(True))])
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+    assert feature_enabled() is True
+
+    stored_experiment = running_experiment(variant=engine_variant(route_id=CANDIDATE))
+    settings_rows: dict[str, dict[str, Any]] = {
+        EXPERIMENTS_ENABLED_KEY: {
+            "key": EXPERIMENTS_ENABLED_KEY,
+            "value": "True",
+            "value_type": "bool",
+            "updated_at": datetime.now(UTC),
+            "updated_by": "admin-1",
+        },
+        setting_key(EXPERIMENT_ID): {
+            "key": setting_key(EXPERIMENT_ID),
+            "value": encode_experiment(stored_experiment),
+            "value_type": "json",
+            "updated_at": datetime.now(UTC),
+            "updated_by": "admin-1",
+        },
+    }
+    op_store = _settings_op_store(settings_rows)
+    rt_a = RuntimeSettings(op_store)
+    rt_b = RuntimeSettings(op_store)
+    await rt_a.refresh()
+    await rt_b.refresh()
+
+    gate = asyncio.Event()
+    cand_a = _candidate(gate)
+    cand_b = _candidate(gate)
+    gw_a = await gateway(cand_a, experiments=(stored_experiment,), settings=rt_a)
+    gw_b = await gateway(cand_b, experiments=(stored_experiment,), settings=rt_b)
+    gw_a.services.experiment_resolver = gw_a.runner._resolver
+    gw_a.services.experiment_store = gw_a.store
+    gw_old: Gateway | None = None
+
+    admin_app = FastAPI()
+    admin_app.include_router(admin_experiments.router)
+    admin_app.include_router(site_config.router)
+    admin_app.dependency_overrides[deps.verify_admin_access] = lambda: "admin-1"
+    admin_app.dependency_overrides[deps.get_admin_audit_actor] = lambda: AuditActor(
+        type="admin", id="admin-1"
+    )
+    admin_app.dependency_overrides[deps.get_operational_store] = lambda: op_store
+    admin_app.dependency_overrides[deps.get_services] = lambda: gw_a.services
+    admin_app.dependency_overrides[get_runtime_settings] = lambda: rt_a
+
+    try:
+        # Active shadows start in flight on both new-version replicas.
+        async with (
+            AsyncClient(transport=ASGITransport(app=gw_a.app), base_url="http://test") as client_a,
+            AsyncClient(transport=ASGITransport(app=gw_b.app), base_url="http://test") as client_b,
+            AsyncClient(transport=ASGITransport(app=admin_app), base_url="http://test") as admin,
+        ):
+            r1 = await client_a.post("/v1/chat/completions", json=_CHAT)
+            r2 = await client_b.post("/v1/chat/completions", json=_CHAT)
+            assert r1.status_code == 200 and r2.status_code == 200
+            await until(lambda: len(cand_a.calls) == 1 and len(cand_b.calls) == 1)
+            assert gw_a.runner.handoff_report()["running"] == 1
+            assert gw_b.runner.handoff_report()["running"] == 1
+
+            # Step 1: While features.experiments=True, turn experiments_enabled off via Admin API.
+            patch_resp = await admin.patch("/admin/experiments/settings", json={"enabled": False})
+            assert patch_resp.status_code == 200, patch_resp.text
+            assert patch_resp.json()["enabled"] is False
+            assert rt_a.get_cached(EXPERIMENTS_ENABLED_KEY) == (True, False)
+            # Replica B has not refreshed yet.
+            assert rt_b.get_cached(EXPERIMENTS_ENABLED_KEY) == (True, True)
+
+            # Step 2: Refresh RuntimeSettings across replicas, run watch_once(), and drain shadows.
+            await rt_a.refresh()
+            await rt_b.refresh()
+            assert gw_a.runner.watching() is False
+            assert gw_b.runner.watching() is False
+            gw_a.runner.watch_once()
+            gw_b.runner.watch_once()
+            await gw_a.shadows_end()
+            await gw_b.shadows_end()
+            assert gw_a.runner.handoff_report()["running"] == 0
+            assert gw_b.runner.handoff_report()["running"] == 0
+
+            listing = await admin.get("/admin/experiments")
+            assert listing.status_code == 200, listing.text
+            listing_body = listing.json()
+            assert listing_body["settings"]["enabled"] is False
+            assert [exp["active"] for exp in listing_body["experiments"]] == [False]
+            assert listing_body["experiments"][0]["inactive_reason"] == "experiments_disabled"
+
+            # New traffic on both new replicas produces 0 additional shadow calls.
+            r3 = await client_a.post("/v1/chat/completions", json=_CHAT)
+            r4 = await client_b.post("/v1/chat/completions", json=_CHAT)
+            assert r3.status_code == 200 and r4.status_code == 200
+            assert len(cand_a.calls) == 1 and len(cand_b.calls) == 1
+
+            # Step 3: Remove features.experiments completely from SITE_CONFIGURATION and refresh.
+            omitted_doc = _site_doc(None)
+            await config_store.write([row("SITE_CONFIGURATION", omitted_doc)])
+            await app_config.refresh()
+            assert feature_enabled() is False
+            _LegacyDistributionConfig.model_validate(json.loads(omitted_doc))
+
+            sc = await admin.get("/site-config")
+            assert sc.status_code == 200, sc.text
+            assert "experiments" not in sc.json()["features"]
+            _LegacySiteConfigFeatures.model_validate(sc.json()["features"])
+
+            # Admin experiments routes now answer 404, and new traffic still copies nothing.
+            assert (await admin.get("/admin/experiments/settings")).status_code == 404
+            r5 = await client_a.post("/v1/chat/completions", json=_CHAT)
+            r6 = await client_b.post("/v1/chat/completions", json=_CHAT)
+            assert r5.status_code == 200 and r6.status_code == 200
+            assert len(cand_a.calls) == 1 and len(cand_b.calls) == 1
+
+        # Step 4: Roll back a replica to a pre-flag worker against features: {} and
+        # experiments_enabled=False with the stored state="running" experiment still present.
+        rt_old = RuntimeSettings(op_store)
+        await rt_old.refresh()
+        assert rt_old.get_cached(EXPERIMENTS_ENABLED_KEY) == (True, False)
+        cand_old = _candidate()
+        gw_old = await _pre_flag_gateway(
+            monkeypatch,
+            cand_old,
+            settings=rt_old,
+            raw_site_config=omitted_doc,
+            experiments=(stored_experiment,),
+        )
+        assert gw_old.runner.watching() is False
+        async with AsyncClient(
+            transport=ASGITransport(app=gw_old.app), base_url="http://test"
+        ) as client_old:
+            r_old = await client_old.post("/v1/chat/completions", json=_CHAT)
+        assert r_old.status_code == 200, r_old.text
+        await gw_old.shadows_end()
+        assert len(cand_old.calls) == 0
+    finally:
+        gate.set()
+        if gw_old is not None:
+            await gw_old.close()
+        await gw_b.close()
+        await gw_a.close()
+
+    for gw_new in (gw_a, gw_b):
+        [paired] = gw_new.store.merged().values()
+        assert (paired.shadow.status, paired.shadow.error_class) == (
+            "cancelled",
+            "experiments_off",
+        )

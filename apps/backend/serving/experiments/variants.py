@@ -882,14 +882,15 @@ class EngineDispatch:
         self, model_id: str, messages: list[dict[str, Any]], **params: Any
     ) -> Any:
         """Send one non-streaming call to the target."""
-        self._check_before_dispatch()
-        self.calls += 1
         target_router = self._target_router
         if target_router is not None:
+            router_params = self._router_params(params)
+            self._check_before_dispatch()
+            self.calls += 1
             try:
                 with req_ctx.push_bundle_lease(self._bundle_lease):
                     return await target_router.chat_completion(
-                        self._plan.target_model, messages, **self._router_params(params)
+                        self._plan.target_model, messages, **router_params
                     )
             except Exception as exc:
                 self.target_error = exc
@@ -897,10 +898,13 @@ class EngineDispatch:
         assert self._leaf is not None
         leaf_params = self._leaf_params(params)
         routing = self._routing()
+        dispatch_ctx = self._dispatch_context(messages, params, leaf_params)
+        self._check_before_dispatch()
+        self.calls += 1
         try:
             with (
                 req_ctx.push_bundle_lease(self._bundle_lease),
-                req_ctx.push(**self._dispatch_context(messages, params, leaf_params)),
+                req_ctx.push(**dispatch_ctx),
             ):
                 reply = await self._leaf.chat_completion(messages, **leaf_params)
         except Exception as exc:
@@ -942,7 +946,6 @@ class EngineDispatch:
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
         self._check_before_dispatch()
-        self.calls += 1
         assert self._leaf is not None
         leaf_params = self._leaf_params(params)
         routing = self._routing()
@@ -953,6 +956,8 @@ class EngineDispatch:
             # First, as a router's stream does, so the replay's row names the
             # target and its price whatever the stream carries.
             yield {"choices": [], "_routing": routing}
+            self._check_before_dispatch()
+            self.calls += 1
             raw_stream = self._leaf.stream_chat_completion(messages, **leaf_params)
             stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
             try:
@@ -1090,17 +1095,23 @@ class EngineDispatch:
     async def _router_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> AsyncIterator[Any]:
+        target_router = self._target_router
+        router_params = self._router_params(params)
         self._check_before_dispatch()
         self.calls += 1
-        target_router = self._target_router
         with req_ctx.push_bundle_lease(self._bundle_lease):
             raw_stream = target_router.stream_chat_completion(
-                self._plan.target_model, messages, **self._router_params(params)
+                self._plan.target_model, messages, **router_params
             )
         stream = wrap_stream_with_bundle_lease(raw_stream, self._bundle_lease)
+        first = True
         try:
             async for chunk in stream:
                 yield chunk
+                if first:
+                    first = False
+                    if isinstance(chunk, dict) and "_routing" in chunk and not chunk.get("choices"):
+                        self._check_before_dispatch()
         except Exception as exc:
             self.target_error = exc
             raise

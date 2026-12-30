@@ -14,8 +14,9 @@ import pytest
 from routing.endpoint_health import DispatchClaim
 from routing.prefill_load import PrefillLoadTracker
 from routing.protocols import RoutingRequestOptions
-from routing.routers import EXCLUSION_PROVIDER_DISABLED, RoutingObservation
+from routing.routers import EXCLUSION_PROVIDER_DISABLED, FixedRouter, RoutingObservation
 from serving.adapters.engine_admission import admission_context
+from serving.adapters.reasoning_effort import ResolvedReasoning
 from serving.config.experiments import EngineTarget
 from serving.exceptions import UpstreamStreamIdleError
 from serving.experiments.context import namespaced
@@ -38,16 +39,19 @@ from serving.experiments.variants import (
     shared_capacity,
     upstreams,
 )
+from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.utils import context as req_ctx
 from tests.fixtures.experiments import (
     EXPERIMENT_ID,
     FakeRouteTable,
     FakeUpstream,
+    Upstream,
     engine_variant,
     experiment,
     fake_adapter,
     fake_config,
     frames,
+    model_config,
 )
 
 _EMPTY = Inventory(routes={}, serves_users=frozenset(), user_upstreams={})
@@ -746,3 +750,198 @@ async def test_messages_target_before_dispatch_aborts_before_messages_and_stream
         async for _ in stream:
             pass
     assert upstream.calls == []
+
+
+async def test_review_stop_after_routing_header():
+    """Turning off after the routing metadata must prevent a new upstream request."""
+    import asyncio
+
+    upstream = _upstream("chat-b:candidate", stream_frames=frames("B"))
+    stop = False
+
+    def guard() -> None:
+        if stop:
+            raise asyncio.CancelledError("experiments_off")
+
+    dispatch = EngineDispatch(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    stream = dispatch.stream_chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
+    try:
+        header = await anext(stream)
+        assert "_routing" in header
+        assert upstream.calls == []
+        stop = True
+        try:
+            async for _ in stream:
+                pass
+        except asyncio.CancelledError:
+            pass
+    finally:
+        await stream.aclose()
+    assert len(upstream.calls) == 0
+    assert dispatch.calls == 0
+    assert dispatch._aborted is True
+
+
+async def test_route_stream_normal_playback_and_early_aclose():
+    """Normal ``_route_stream`` dispatches once and closes upstream; early ``aclose`` dispatches zero."""
+    upstream = _upstream("chat-b:candidate", stream_frames=frames("B ", "ok"))
+    guard_checks = 0
+
+    def guard() -> None:
+        nonlocal guard_checks
+        guard_checks += 1
+
+    dispatch = EngineDispatch(
+        _route_plan(upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    stream = dispatch.stream_chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
+    chunks = [chunk async for chunk in stream]
+    assert chunks[0] == {"choices": [], "_routing": chunks[0]["_routing"]}
+    assert chunks[0]["_routing"]["endpoint_id"] == "chat-b:candidate"
+    assert chunks[1:] == frames("B ", "ok")
+    assert dispatch.calls == 1
+    assert len(upstream.calls) == 1
+    assert upstream.closed == 1
+    assert dispatch._aborted is False
+    assert guard_checks == 3  # stream_chat_completion entry, _route_stream entry, post-header
+
+    # Closing immediately after reading the synthetic routing header never calls upstream.
+    early_upstream = _upstream("chat-b:candidate", stream_frames=frames("B"))
+    early_dispatch = EngineDispatch(
+        _route_plan(early_upstream), experiment_id=EXPERIMENT_ID, before_dispatch=guard
+    )
+    early_stream = early_dispatch.stream_chat_completion(
+        "chat-a", [{"role": "user", "content": "Hi"}]
+    )
+    header = await anext(early_stream)
+    assert "_routing" in header
+    await early_stream.aclose()
+    assert early_upstream.calls == []
+    assert early_dispatch.calls == 0
+    assert early_upstream.closed == 0
+
+
+async def test_router_stream_stop_after_routing_header_aborts_before_upstream_and_observations():
+    """Stopping a router-mode stream after its routing header aborts before hitting the leaf upstream."""
+    import asyncio
+
+    class _ObservingFixedRouter(FixedRouter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.observations: list[RoutingObservation] = []
+
+        def record_observation(self, observation: RoutingObservation) -> None:
+            self.observations.append(observation)
+
+    leaf_upstream = Upstream(model_config("candidate", model="lab"), text="B answer")
+    target_router = _ObservingFixedRouter()
+    target_router.register_route("lab", [(leaf_upstream, 1.0)], required_role="admin")
+
+    stop = False
+
+    def guard() -> None:
+        if stop:
+            raise asyncio.CancelledError("experiments_off")
+
+    dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=target_router),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=guard,
+    )
+    stream = dispatch.stream_chat_completion("chat-a", [{"role": "user", "content": "Hi"}])
+    try:
+        header = await anext(stream)
+        assert isinstance(header, dict) and "_routing" in header and not header.get("choices")
+        assert leaf_upstream.calls == []
+        stop = True
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in stream:
+                pass
+    finally:
+        await stream.aclose()
+
+    assert leaf_upstream.calls == []
+    assert dispatch._aborted is True
+    dispatch.record_observation(
+        RoutingObservation(
+            model_id="chat-a",
+            endpoint_id="lab:candidate",
+            ttft_ms=1.0,
+            total_latency_ms=2.0,
+            token_count=3,
+            success=True,
+        )
+    )
+    assert target_router.observations == []
+
+    # Normal playback when stop stays False dispatches once and forwards observations.
+    stop = False
+    ok_dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=target_router),
+        experiment_id=EXPERIMENT_ID,
+        before_dispatch=guard,
+    )
+    ok_chunks = [
+        chunk
+        async for chunk in ok_dispatch.stream_chat_completion(
+            "chat-a", [{"role": "user", "content": "Hi"}]
+        )
+    ]
+    assert isinstance(ok_chunks[0], dict) and "_routing" in ok_chunks[0]
+    assert len(leaf_upstream.calls) == 1
+    assert ok_dispatch.calls == 1
+    assert ok_dispatch._aborted is False
+    ok_dispatch.record_observation(
+        RoutingObservation(
+            model_id="chat-a",
+            endpoint_id="lab:candidate",
+            ttft_ms=1.0,
+            total_latency_ms=2.0,
+            token_count=3,
+            success=True,
+        )
+    )
+    assert [obs.model_id for obs in target_router.observations] == ["lab"]
+
+
+async def test_reasoning_refusal_does_not_increment_dispatch_calls():
+    """Refusing reasoning binding before dispatch leaves ``dispatch.calls == 0``."""
+    reasoning = ResolvedReasoning(level="high", bindings={})
+
+    # Route mode: chat_completion and _route_stream.
+    upstream = _upstream("chat-b:candidate")
+    route_dispatch = EngineDispatch(_route_plan(upstream), experiment_id=EXPERIMENT_ID)
+    with pytest.raises(ReasoningRefusal):
+        await route_dispatch.chat_completion(
+            "chat-a", [{"role": "user", "content": "Hi"}], _resolved_reasoning=reasoning
+        )
+    assert route_dispatch.calls == 0
+    assert upstream.calls == []
+    with pytest.raises(ReasoningRefusal):
+        async for _ in route_dispatch.stream_chat_completion(
+            "chat-a", [{"role": "user", "content": "Hi"}], _resolved_reasoning=reasoning
+        ):
+            pass
+    assert route_dispatch.calls == 0
+    assert upstream.calls == []
+
+    # Router mode: chat_completion and _router_stream.
+    target = _TargetRouter()
+    router_dispatch = EngineDispatch(
+        ServingPlan("lab", "router:lab", router=target), experiment_id=EXPERIMENT_ID
+    )
+    with pytest.raises(ReasoningRefusal):
+        await router_dispatch.chat_completion(
+            "chat-a", [{"role": "user", "content": "Hi"}], _resolved_reasoning=reasoning
+        )
+    assert router_dispatch.calls == 0
+    assert target.calls == []
+    with pytest.raises(ReasoningRefusal):
+        async for _ in router_dispatch.stream_chat_completion(
+            "chat-a", [{"role": "user", "content": "Hi"}], _resolved_reasoning=reasoning
+        ):
+            pass
+    assert router_dispatch.calls == 0
+    assert target.calls == []

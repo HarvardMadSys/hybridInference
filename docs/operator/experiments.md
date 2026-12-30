@@ -46,19 +46,44 @@ cancels shadows in flight with `config_stale`. With the feature on,
 ### Rolling upgrades and rollback
 
 Pre-flag gateway and console releases validate `SITE_CONFIGURATION.features`
-and `/site-config`'s `features` strictly (`extra="forbid"`):
+and `/site-config`'s `features` strictly (`extra="forbid"`), and pre-flag
+gateway workers do not check `features.experiments` — they gate shadow traffic
+solely on `experiments_enabled` in `site_settings`.
 
 - **Upgrading**: roll out the updated backend and frontend releases across all
   replicas first before setting `features.experiments: true` in
   `SITE_CONFIGURATION`. Deployments that do not use experiments leave
   `features.experiments` unset (off by default), which stays compatible with
   both pre-flag and updated replicas.
-- **Rolling back**: before rolling back to a pre-flag release, remove
-  `features.experiments` from `SITE_CONFIGURATION` so that neither `true` nor
-  `false` remains (toggling the **Experiments** switch from on back to off in
-  the form omits the key; confirm in the **JSON** view if it was ever written
-  explicitly as `false`) and wait for `SITE_CONFIGURATION` refresh to
-  propagate across replicas (about ten seconds).
+- **Rolling back**: order matters. Turning off or removing
+  `features.experiments` hides **Admin → Experiments** (making every
+  `/admin/experiments/*` route return `404`) while keeping
+  `experiments_enabled` and any running experiments in `site_settings`. If you
+  remove `features.experiments` first while `experiments_enabled` is still
+  `true`, you can no longer turn `experiments_enabled` off through the Admin
+  API without re-enabling `features.experiments`, and any replica rolled back
+  to a pre-flag release will immediately resume copying user requests. Always
+  follow these four steps before rolling back any replica to a pre-flag
+  release:
+
+  1. While `features.experiments: true` is still enabled, turn
+     `experiments_enabled` off (`false`) in **Admin → Experiments** (or via
+     `PATCH /admin/experiments/settings`).
+  2. Wait for `experiments_enabled: false` to propagate across every gateway
+     replica (runtime settings refresh takes up to about ten seconds, plus the
+     one-second watch loop) and verify in-flight shadows have completely
+     drained to zero: `GET /admin/experiments` reports
+     `settings.enabled: false` with no active experiments, and each replica has
+     zero running shadows (`experiments.running == 0` in
+     `GET /internal/handoff`, reported as `handoff_running == 0`).
+  3. Remove `features.experiments` completely from `SITE_CONFIGURATION`
+     (toggling the **Experiments** switch off under **Admin → Settings →
+     General → Site & features** omits the key; confirm in the **JSON** view
+     that neither `true` nor `false` remains).
+  4. Wait for `SITE_CONFIGURATION` refresh (about ten seconds) to propagate
+     across all replicas and confirm `GET /site-config` omits
+     `features.experiments` before rolling back any backend or frontend
+     replica to a pre-flag release.
 
 ## Variants
 
