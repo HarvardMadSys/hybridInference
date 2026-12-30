@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from serving.analytics import site_reports as host
 from serving.servers.deps import verify_admin_access
 from serving.servers.routers.research_auth import require_research_platform
+from tests.fixtures.experiments import offer_experiments
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +47,7 @@ def test_stored_settings_do_not_enable_reports_in_a_neutral_gateway():
             assert client.get(path).status_code == 404
 
 
-def test_the_host_installs_each_router_once_and_keeps_the_two_credentials_separate():
+def test_the_host_installs_each_router_once_and_keeps_the_two_credentials_separate(monkeypatch):
     job = Mock()
     host.register_site_reports(
         host.SiteReports(
@@ -72,6 +73,9 @@ def test_the_host_installs_each_router_once_and_keeps_the_two_credentials_separa
     app.dependency_overrides[require_research_platform] = reject
     with TestClient(app) as client:
         assert client.get("/admin/report").status_code == 403
+        # Research routes stay hidden until the deployment opts into experiments.
+        assert client.get("/internal/research/data").status_code == 404
+        offer_experiments(monkeypatch)
         assert client.get("/internal/research/data").status_code == 403
         app.dependency_overrides[verify_admin_access] = lambda: "admin"
         assert client.get("/admin/report").json() == {"report": "ready"}

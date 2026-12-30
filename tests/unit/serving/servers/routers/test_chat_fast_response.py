@@ -275,6 +275,12 @@ def test_fast_parse_chat_request_matches_pydantic_and_falls_back_safely():
         {"model": "m", "messages": [{"role": "developer", "content": "sys"}]},
         {"model": "m", "messages": [{"role": "invalid", "content": "x"}]},
         {"model": "m", "messages": [{"role": "assistant", "tool_calls": [{"id": "1"}]}]},
+        {
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [{"type": "file", "file": {"file_id": "file-abc"}}]}
+            ],
+        },
         {"model": "m", "messages": [], "tools": [{"type": "function", "function": {"name": "f"}}]},
         {"model": "m", "messages": [], "response_format": {"type": "json_object"}},
         {"model": "m", "messages": [], "thinking": {"type": "enabled"}},

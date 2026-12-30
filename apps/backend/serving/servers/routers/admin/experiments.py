@@ -33,6 +33,9 @@ every save of one keeps the research policy
 The work of each endpoint is in :mod:`serving.servers.routers.experiment_control`,
 which the research API shares; this router adds who acts and how a save that
 widens is confirmed.
+
+Every endpoint answers 404 while the deployment has experiments off
+(``features.experiments``, :func:`serving.experiments.require_feature_enabled`).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
+from serving.experiments.feature import require_feature_enabled
 from serving.experiments.research_policy import is_research_id, research_problems
 from serving.schemas_admin import (
     DeleteExperimentResponse,
@@ -71,7 +75,7 @@ if TYPE_CHECKING:
 
     from serving.config.experiments import Experiment
 
-router = APIRouter(prefix="/admin")
+router = APIRouter(prefix="/admin", dependencies=[Depends(require_feature_enabled)])
 
 _PATH = "/experiments"
 _research_source: str | None = None
