@@ -12,6 +12,7 @@ import asyncio
 import pytest
 import pytest_asyncio
 
+from serving.storage.base import ProviderKeyState
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -142,6 +143,62 @@ async def test_reservations_leave_out_disabled_and_excluded_rows(
     # The admin list still shows the disabled row, so it can be re-enabled.
     statuses = {row.id: row.status for row in await store.list_provider_keys("itest-p")}
     assert statuses[disabled] == "disabled"
+
+
+async def test_the_bulk_read_answers_as_the_reads_of_each_provider(
+    postgres_op_store: PostgresOperationalStore,
+):
+    store = postgres_op_store
+    added: dict[tuple[str, str], str] = {}
+    for provider, label, raw, role in [
+        ("itest-a", "loose", "sk-duplicate", "free"),
+        ("itest-a", "strict", "sk-duplicate", "admin"),
+        ("itest-a", "middle", "sk-duplicate", "pro"),
+        ("itest-a", "bound", "sk-bound", "pro"),
+        ("itest-a", "off", "sk-disabled", "admin"),
+        ("itest-b", "same-value", "sk-duplicate", "free"),
+        ("itest-unasked", "other", "sk-unasked", "free"),
+    ]:
+        added[provider, label] = await store.add_provider_key(
+            provider=provider, api_key=raw, label=label, created_by=None, min_role=role
+        )
+    await store.set_provider_key_status(added["itest-a", "off"], "disabled")
+    for provider in ("itest-a", "itest-unasked"):
+        await store.disable_provider_env_key(
+            provider=provider, key_hash="h1", key_prefix="sk-1...", disabled_by=None
+        )
+        await store.set_provider_env_key_min_role(
+            provider=provider, key_hash="h2", key_prefix="sk-2...", min_role="pro", updated_by=None
+        )
+    # One of two rows with the same value is bound: the other still shares it.
+    bound = {added["itest-a", "bound"], added["itest-a", "strict"]}
+    providers = ["itest-a", "itest-b", "itest-empty"]
+    one_by_one = {
+        provider: ProviderKeyState(
+            active=set(await store.list_provider_keys_full(provider)),
+            shared=set(await store.list_provider_keys_full(provider, exclude_ids=bound)),
+            disabled_env_hashes=await store.list_disabled_provider_env_key_hashes(provider),
+            env_min_roles=await store.list_provider_env_key_min_roles(provider),
+            key_min_roles=await store.list_provider_key_min_roles(provider),
+        )
+        for provider in providers
+    }
+    queries: list[str] = []
+    async with store._pool.acquire() as conn:
+        with conn.query_logger(lambda query: queries.append(query.query)):
+            states = await store.on_connection(conn).list_provider_key_states(
+                providers, bound_ids=bound
+            )
+
+    assert states == one_by_one
+    assert states["itest-a"] == (
+        {"sk-duplicate", "sk-bound"},
+        {"sk-duplicate"},
+        {"h1"},
+        {"h2": "pro"},
+        {"sk-duplicate": "admin", "sk-bound": "pro"},
+    )
+    assert len(queries) == 3
 
 
 async def test_min_role_round_trips_and_refuses_an_unknown_tier(

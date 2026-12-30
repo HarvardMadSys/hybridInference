@@ -421,7 +421,9 @@ class QwenCoderProcessor(BaseProcessor):
             self.in_tool_mode = True
             # Emit any text before the first <tool_call> tag
             idx = self.buffer.index("<tool_call>")
-            pre_text = self.buffer[:idx].strip()
+            # Only the end is trimmed: the text before this fragment is already
+            # out, so leading whitespace is the space between the two.
+            pre_text = self.buffer[:idx].rstrip()
             held = self.buffer[idx:]
             self.buffer = ""
 
