@@ -78,6 +78,14 @@ def test_media_of_the_newest_turn_is_kept() -> None:
             _conversation({"type": "document", "source": {"type": "text", "data": "word " * 1000}}),
             id="plain-text-document",
         ),
+        pytest.param(
+            [
+                {"role": "user", "content": "draw"},
+                {"role": "assistant", "content": [_image()]},
+                {"role": "user", "content": "bluer"},
+            ],
+            id="made-by-the-model",
+        ),
         pytest.param("a prompt", id="string"),
         pytest.param(None, id="none"),
         pytest.param([], id="empty"),
@@ -120,15 +128,32 @@ def test_what_has_no_earlier_copy_is_returned_as_it_is(messages: Any) -> None:
             ("file", "file_data"),
             id="file",
         ),
+        pytest.param(
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": BASE64}},
+            ("file", "file_data"),
+            id="file-bare-base64",
+        ),
+        pytest.param({"type": "video", "video": [PNG]}, ("video", 0), id="video-frames"),
+        pytest.param(
+            {
+                "type": "document",
+                "source": {
+                    "type": "content",
+                    "content": [{"type": "image", "source": {"type": "base64", "data": BASE64}}],
+                },
+            },
+            ("source", "content", 0, "source", "data"),
+            id="document-of-parts",
+        ),
     ],
 )
 def test_every_shape_of_inline_media_is_recognized(
-    part: dict[str, Any], where: tuple[str, ...]
+    part: dict[str, Any], where: tuple[str | int, ...]
 ) -> None:
     stored, omitted = omit_repeated_media(_conversation(part))
     assert omitted == 1
     expected = copy.deepcopy(part)
-    held = expected
+    held: Any = expected
     for key in where[:-1]:
         held = held[key]
     held[where[-1]] = media_marker(held[where[-1]])
@@ -152,6 +177,11 @@ def test_a_marker_tells_different_media_apart() -> None:
     others = {media_marker(PNG + "A"), media_marker("B" + PNG[1:]), media_marker("\ud800" * 2000)}
     assert media_marker(PNG) not in others
     assert len(others) == 3
+    # Alike at both ends, as recordings that start and end in silence are.
+    silence = "A" * 50_000
+    assert media_marker(silence + "b" * 30_000 + silence) != media_marker(
+        silence + "c" * 30_000 + silence
+    )
 
 
 # --- the row -------------------------------------------------------------------
