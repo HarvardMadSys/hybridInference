@@ -6,6 +6,7 @@ import toast from 'react-hot-toast';
 import { Button } from '@/components/ui/Button';
 import { useT } from '@/components/providers/useT';
 import type { ConsoleTarget } from '@/lib/api/batches';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 
 import { saveText } from './errorReport';
@@ -73,10 +74,9 @@ export function FormatExample() {
       : t('batches.create.example.embeddings', 'Embeddings');
 
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(sampleFile(type));
+    if (await copyToClipboard(sampleFile(type))) {
       toast.success(t('batches.create.example.copied', 'Example copied'));
-    } catch {
+    } else {
       toast.error(
         t(
           'batches.create.example.copy_failed',

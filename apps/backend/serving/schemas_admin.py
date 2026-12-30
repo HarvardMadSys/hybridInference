@@ -3116,6 +3116,8 @@ class ExperimentItem(BaseModel):
     variant_problem: str | None = None
     warnings: list[str] = Field(default_factory=list)
     shadow_endpoints: list[str] = Field(default_factory=list)
+    #: The most shadows it can run at once in one process: its own cap, the
+    #: shared-capacity one or the global one, whichever is lowest.
     effective_max_in_flight: int
     applied_here: bool
     isolation_breaches: dict[str, int] = Field(default_factory=dict)

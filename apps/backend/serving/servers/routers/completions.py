@@ -150,6 +150,7 @@ from serving.stream import (
     ReusableTimeout,
     StreamChunk,
     StreamQueue,
+    format_sse_bytes,
     format_sse_frame,
     pump_stream,
 )
@@ -1365,11 +1366,17 @@ class ChatStream:
         """The first item already read, then the rest serialized as SSE; closed when done."""
         return self._frames(serialize=True)
 
+    def frames_bytes(self) -> AsyncIterator[bytes]:
+        """The first item already read, then the rest serialized as UTF-8 SSE bytes."""
+        return self._frames(serialize=True, as_bytes=True)
+
     def chunks(self) -> AsyncIterator[Any]:
         """The first structured item already read, then the rest unserialized; closed when done."""
         return self._frames(serialize=False)
 
-    async def _frames(self, *, serialize: bool = True) -> AsyncIterator[Any]:
+    async def _frames(
+        self, *, serialize: bool = True, as_bytes: bool = False
+    ) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
@@ -1378,17 +1385,18 @@ class ChatStream:
         if callable(bind_task):
             bind_task()
         shape = self.frame_shape
+        formatter = format_sse_bytes if as_bytes else format_sse_frame
         try:
             if self._head is not None:
                 head = shape(self._head) if shape is not None else self._head
                 if head is not None:
-                    yield format_sse_frame(head) if serialize else head
+                    yield formatter(head) if serialize else head
             async for data in self._tail:
                 if shape is not None:
                     data = shape(data)
                     if data is None:
                         continue
-                yield format_sse_frame(data) if serialize else data
+                yield formatter(data) if serialize else data
         finally:
             try:
                 await _close_stream_quietly(self._tail)
@@ -1799,7 +1807,7 @@ async def _render_chat_stream(
     if stream.provider_header:
         response_headers["X-Provider"] = stream.provider_header
     return ClosingStreamingResponse(
-        stream.frames(),
+        stream.frames_bytes(),
         media_type="text/event-stream",
         headers=response_headers,
     )

@@ -444,10 +444,6 @@ class KeyPool:
         now = time.monotonic()
         with self._lock:
             changed = False
-            # Every matching slot, not just the first: the constructor dedupes, but
-            # a slot tombstoned by ``remove_key`` keeps its value, so a re-add can
-            # leave two slots for one credential. Updating one of them would leave
-            # the other enforcing a tier nobody declared.
             for state in self._keys:
                 if state.key != key or state.removed:
                     continue

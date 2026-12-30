@@ -39,3 +39,23 @@ def test_a_long_field_is_cut_in_a_json_line() -> None:
 def test_short_fields_are_written_as_they_are() -> None:
     payload = json.loads(JsonFormatter().format(_record(path="/v1/x", status_code=404)))
     assert (payload["path"], payload["status_code"]) == ("/v1/x", 404)
+
+
+def test_the_field_that_carries_the_point_of_a_line_is_written() -> None:
+    fields = {
+        "setting": "SOME_SECRET",
+        "application": "agents.example.org",
+        "entry": "not-an-address",
+        "limit_bytes": 1024,
+        "endpoint_ids": ["model:a", "model:b"],
+        "event_id": "evt_1",
+    }
+    payload = json.loads(JsonFormatter().format(_record(**fields)))
+    line = PlainFormatter(fmt="%(message)s").format(_record(**fields))
+    assert {key: payload.get(key) for key in fields} == fields
+    assert [key for key in fields if f"{key}=" not in line] == []
+
+
+def test_a_list_of_accounts_and_the_process_ledgers_own_fields_are_left_out() -> None:
+    payload = json.loads(JsonFormatter().format(_record(added={"tag": ["u"]}, entries=[], day="d")))
+    assert not {"added", "entries", "day"} & set(payload)

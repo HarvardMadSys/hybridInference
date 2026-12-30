@@ -385,8 +385,8 @@ class RuntimeSettings:
         self._ttl = ttl
         self._cache: dict[str, tuple[float, Any]] = {}
         # Bumped whenever this process writes or drops a cached value, so a
-        # refresh whose query was already in flight cannot put back the value
-        # an administrator just replaced.
+        # read or refresh whose query was already in flight cannot put back the
+        # value an administrator just replaced.
         self._versions: dict[str, int] = {}
         self._refresh_task: asyncio.Task[None] | None = None
 
@@ -457,8 +457,9 @@ class RuntimeSettings:
         if cached is not None and (now - cached[0]) < self._ttl:
             return cached[1]
 
+        version = self._versions.get(key)
         try:
-            db_val = await self._read_from_db(key)
+            value = await self._read_from_db(key)
         except ValueError:  # The store answered, with a row that does not parse.
             raise
         except Exception:
@@ -469,13 +470,15 @@ class RuntimeSettings:
             retry_in = min(FAILED_READ_RETRY_SECONDS, self._ttl)
             self._cache[key] = (time.monotonic() - self._ttl + retry_in, cached[1])
             return cached[1]
-        if db_val is not None:
-            self._cache[key] = (now, db_val)
-            return db_val
-
-        fallback = self._fallback(key, entry)
-        self._cache[key] = (now, fallback)
-        return fallback
+        if value is None:
+            value = self._fallback(key, entry)
+        if self._versions.get(key) != version:
+            # Written while the query ran; that write is newer. A dropped
+            # value leaves nothing newer to serve, and this one uncached.
+            found, written = self.get_cached(key)
+            return written if found else value
+        self._cache[key] = (now, value)
+        return value
 
     @staticmethod
     def _fallback(key: str, entry: dict[str, Any]) -> Any:
