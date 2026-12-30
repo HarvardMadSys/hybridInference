@@ -358,6 +358,9 @@ async def test_canonical_id_priority_over_alias_collision(
         async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
             return {"id": user_id, "role": "free", "status": "active", "email": "u@test"}
 
+        async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+            return []
+
     app = FastAPI()
     app.state.services = services
     app.include_router(internal_lookups.router)
@@ -1164,6 +1167,9 @@ async def test_retired_canonical_not_resurrected_by_republishing_colliding_alias
     class _FakeStore:
         async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
             return {"id": user_id, "role": "free", "status": "active", "email": "u@test"}
+
+        async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+            return []
 
     app = FastAPI()
     app.state.services = services
@@ -2831,6 +2837,7 @@ async def test_shared_catalog_alias_follows_live_owner_for_reconcile_checkout_an
     amb_app.dependency_overrides[get_router] = lambda: amb_services.router
     amb_app.dependency_overrides[get_operational_store] = lambda: amb_op
     amb_app.dependency_overrides[get_model_visibility_resolver] = lambda: None
+    amb_op.get_quota_context_for_user = lambda _uid: asyncio.sleep(0, result=[])
     amb_op.get_user_by_id = lambda _uid: asyncio.sleep(
         0, result={"id": "u-amb", "role": "free", "status": "active", "is_active": True}
     )

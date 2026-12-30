@@ -104,6 +104,7 @@ import {
   updateUser as apiUpdateUser,
 } from '@/lib/api/admin';
 import type { UpdateUserData, UserDetail } from '@/lib/api/admin';
+import { typeInto } from '@/test-utils/typeInto';
 
 const baseUser: UserRow = {
   id: 'user-1',
@@ -536,8 +537,7 @@ describe('UserTable admin note', () => {
     await screen.findByText('Usage insights');
 
     for (const value of ['200', '300', '400']) {
-      // The quota field is the first number input in the settings row.
-      const quotaInput = screen.getAllByRole('spinbutton')[0];
+      const quotaInput = screen.getByRole('textbox', { name: 'Daily quota (USD)' });
       fireEvent.change(quotaInput, { target: { value } });
       fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
       await waitFor(() => {
@@ -553,9 +553,7 @@ describe('UserTable admin note', () => {
           screen.queryByRole('button', { name: 'Save changes to account settings' }),
         ).toBeNull(),
       );
-      expect(screen.getByRole('spinbutton', { name: 'Daily quota (USD)' })).toHaveValue(
-        Number(value),
-      );
+      expect(screen.getByRole('textbox', { name: 'Daily quota (USD)' })).toHaveValue(value);
     }
     expect(onUpdate).toHaveBeenCalledTimes(3);
 
@@ -1193,6 +1191,14 @@ describe('UserTable column visibility', () => {
     cleanup();
   });
 
+  it('announces the sorted column as descending, the only order the server has', () => {
+    renderTable(baseUser, { filterState: { ...tableProps().filterState, sortBy: 'cost_today' } });
+    expect(screen.getByRole('columnheader', { name: /^Today/ })).toHaveAttribute(
+      'aria-sort',
+      'descending',
+    );
+  });
+
   it('drops hidden metric columns and their empty group header', () => {
     renderTable(baseUser, {
       hiddenColumns: ['avgTurns', 'avgUserTurns', 'askQuestion', 'automation'],
@@ -1236,7 +1242,7 @@ describe('UserTable account settings: in place, written by Save', () => {
 
   it('refuses an emptied daily quota instead of saving it as 0', async () => {
     const onUpdate = await renderAccountSettings();
-    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
+    const quota = screen.getByRole('textbox', { name: 'Daily quota (USD)' });
     fireEvent.change(quota, { target: { value: '' } });
 
     // The change is visible and explained, and Save waits until it is fixed.
@@ -1244,7 +1250,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     expect(quota).toHaveAttribute('aria-invalid', 'true');
     expect(screen.getByText('Fix the daily quota before saving.')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
-    expect(quota).toHaveValue(null);
+    expect(quota).toHaveValue('');
     expect(onUpdate).not.toHaveBeenCalled();
 
     // Fixing it clears the error, and Save sends the real value.
@@ -1259,9 +1265,46 @@ describe('UserTable account settings: in place, written by Save', () => {
     );
   });
 
+  it('shows an unset daily quota as the gateway default, and can save any amount', async () => {
+    vi.mocked(getUserDetail).mockResolvedValue(
+      detailFixture({ quota_daily_usd: null, max_concurrent_requests: null }),
+    );
+    const onUpdate = await renderAccountSettings();
+    const quota = screen.getByLabelText('Daily quota (USD)');
+    expect(quota).toHaveDisplayValue('');
+    expect(quota).toHaveAttribute('placeholder', 'Default');
+
+    fireEvent.change(quota, { target: { value: '100' } });
+    saveAccount();
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
+        quota_daily_cost: 100,
+        currency: 'USD',
+      }),
+    );
+  });
+
+  it.each(['8x', '0', '2.5'])('refuses max concurrent %s instead of clearing it', async (value) => {
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ max_concurrent_requests: 4 }));
+    const onUpdate = await renderAccountSettings();
+    const limit = screen.getByLabelText('Max concurrent');
+    typeInto(limit, value);
+
+    expect(limit).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('button', { name: 'Save changes to account settings' })).toBeDisabled();
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    // Emptied on purpose, it goes back to the role's default.
+    fireEvent.change(limit, { target: { value: '' } });
+    saveAccount();
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', { max_concurrent_requests: null }),
+    );
+  });
+
   it('refuses a negative daily quota', async () => {
     const onUpdate = await renderAccountSettings();
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (USD)' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Daily quota (USD)' }), {
       target: { value: '-5' },
     });
     expect(screen.getByText('Enter a daily quota of 0 or more.')).toBeVisible();
@@ -1275,9 +1318,9 @@ describe('UserTable account settings: in place, written by Save', () => {
     // No Edit step, and no save bar until something changes.
     expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
     expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Free');
-    expect(screen.getByRole('spinbutton', { name: 'Daily quota (USD)' })).toHaveValue(100);
-    const maxConcurrent = screen.getByRole('spinbutton', { name: 'Max concurrent' });
-    expect(maxConcurrent).toHaveValue(null);
+    expect(screen.getByRole('textbox', { name: 'Daily quota (USD)' })).toHaveValue('100');
+    const maxConcurrent = screen.getByRole('textbox', { name: 'Max concurrent' });
+    expect(maxConcurrent).toHaveValue('');
     expect(maxConcurrent).toHaveAttribute('placeholder', 'Role default');
     expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
 
@@ -1293,7 +1336,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     );
     const onUpdate = await renderAccountSettings();
     chooseOption('Role', 'Pro');
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Max concurrent' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Max concurrent' }), {
       target: { value: '4' },
     });
     expect(screen.getByText('2 unsaved changes')).toBeVisible();
@@ -1308,7 +1351,7 @@ describe('UserTable account settings: in place, written by Save', () => {
     expect(onUpdate).toHaveBeenCalledTimes(1);
     expect(onUpdate).toHaveBeenCalledWith('user-1', { role: 'pro', max_concurrent_requests: 4 });
     expect(screen.getByRole('combobox', { name: 'Role' })).toHaveTextContent('Pro');
-    expect(screen.getByRole('spinbutton', { name: 'Max concurrent' })).toHaveValue(4);
+    expect(screen.getByRole('textbox', { name: 'Max concurrent' })).toHaveValue('4');
   });
 
   it('keeps the open user while its save runs, and opens another one only after', async () => {
@@ -1424,12 +1467,12 @@ describe('UserTable account settings in a CNY runtime', () => {
     const onUpdate = vi.fn(async () => undefined);
     renderCnyTable(onUpdate);
     await expand();
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Daily quota (CNY)' }), {
       target: { value: '900' },
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to account settings' }));
-    expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(700);
+    expect(screen.getByRole('textbox', { name: 'Daily quota (CNY)' })).toHaveValue('700');
     expect(onUpdate).not.toHaveBeenCalled();
   });
 
@@ -1437,7 +1480,7 @@ describe('UserTable account settings in a CNY runtime', () => {
     const onUpdate = vi.fn(async () => undefined);
     renderCnyTable(onUpdate);
     await expand();
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Daily quota (CNY)' }), {
       target: { value: '850' },
     });
     vi.mocked(getUserDetail).mockRejectedValueOnce(new Error('offline'));
@@ -1450,7 +1493,7 @@ describe('UserTable account settings in a CNY runtime', () => {
       }),
     );
     await waitFor(() =>
-      expect(screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' })).toHaveValue(850),
+      expect(screen.getByRole('textbox', { name: 'Daily quota (CNY)' })).toHaveValue('850'),
     );
   });
 
@@ -1463,9 +1506,9 @@ describe('UserTable account settings in a CNY runtime', () => {
     renderCnyTable(onUpdate);
     await expand();
 
-    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (CNY)' });
+    const quota = screen.getByRole('textbox', { name: 'Daily quota (CNY)' });
     // An unset CNY quota is empty, not the gateway's 100 USD default.
-    expect(quota).toHaveValue(null);
+    expect(quota).toHaveValue('');
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
 
     // Typing and emptying it again is still no change: nothing is sent.
@@ -1889,13 +1932,13 @@ describe('UserTable reverted drafts', () => {
       .mockResolvedValueOnce(detailFixture({ quota_daily_usd: 250, admin_note: 'saved note' }));
     renderTable();
     await expand();
-    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
+    const quota = screen.getByRole('textbox', { name: 'Daily quota (USD)' });
     fireEvent.change(quota, { target: { value: '200' } });
     fireEvent.change(quota, { target: { value: '100' } });
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
     fireEvent.change(screen.getByLabelText('Admin note'), { target: { value: 'saved note' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to admin note' }));
-    await waitFor(() => expect(quota).toHaveValue(250));
+    await waitFor(() => expect(quota).toHaveValue('250'));
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
   });
 });
@@ -1949,9 +1992,9 @@ describe('UserTable independent account drafts', () => {
     const onUpdate = vi.fn(async () => undefined);
     renderTable(baseUser, { onUpdate });
     await expand();
-    const quota = screen.getByRole('spinbutton', { name: 'Daily quota (USD)' });
+    const quota = screen.getByRole('textbox', { name: 'Daily quota (USD)' });
     fireEvent.change(quota, { target: { value: '200' } });
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'Max concurrent' }), {
+    fireEvent.change(screen.getByRole('textbox', { name: 'Max concurrent' }), {
       target: { value: '4' },
     });
     fireEvent.change(quota, { target: { value: '100' } });

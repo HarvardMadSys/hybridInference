@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving import agent_access
+from serving.model_access import is_model_outside_project_scope
 from serving.servers.deps import (
     get_model_visibility_resolver,
     get_operational_store,
@@ -41,9 +42,13 @@ class FakeStore:
                 "email": "a@b.test",
             }
         }
+        self.quota_rows: list[dict[str, Any]] = []
 
     async def get_user_by_id(self, user_id: str):
         return self.users.get(user_id)
+
+    async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+        return self.quota_rows
 
 
 @pytest.fixture
@@ -193,6 +198,23 @@ def test_the_catalog_hides_a_model_the_owner_disabled(client, store, monkeypatch
     body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
 
     assert seen["user_ctx"]["disabled_models"] == ["glm-5.1"]
+    assert body["models"] == ["kimi-k2"]
+
+
+def test_the_catalog_hides_what_the_default_project_does_not_allow(
+    client, store, monkeypatch
+) -> None:
+    """A grant's calls are held to that allowlist, so the picker must not offer more."""
+
+    async def _visible(_router, **kwargs):
+        ctx = kwargs["user_ctx"]
+        return [m for m in ["glm-5.1", "kimi-k2"] if not is_model_outside_project_scope(m, ctx)]
+
+    monkeypatch.setattr(internal_lookups, "agent_visible_models", _visible)
+    store.quota_rows = [{"project_allowed_models": ["kimi-k2"]}]
+
+    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
+
     assert body["models"] == ["kimi-k2"]
 
 

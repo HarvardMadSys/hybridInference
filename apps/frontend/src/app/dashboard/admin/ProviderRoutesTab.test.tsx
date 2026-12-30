@@ -189,6 +189,7 @@ import './NimbusDecisionsPanel';
 import './RoutewiseDecisionsPanel';
 import toast from 'react-hot-toast';
 import { APIError } from '@/lib/utils/errors';
+import { typeInto } from '@/test-utils/typeInto';
 
 // A deployment whose Featherless plan is concurrency-based and whose OpenRouter
 // account is used on demand or with a concurrency cap (PROVIDER_ROUTE_TYPES).
@@ -774,6 +775,11 @@ describe('ProviderRoutesTab', () => {
       expect(saveNimbusModel).not.toHaveBeenCalled();
       fireEvent.change(fixed, { target: { value: '0' } });
       fireEvent.change(perToken, { target: { value: '0.04' } });
+      // A typo is refused, not taken as blank (no limit).
+      typeInto(screen.getByLabelText('Cloud max input tokens'), '8k');
+      fireEvent.click(save);
+      expect(await screen.findByText(/must be a positive integer or blank/)).toBeVisible();
+      expect(saveNimbusModel).not.toHaveBeenCalled();
       fireEvent.change(screen.getByLabelText('Cloud max input tokens'), {
         target: { value: '8192' },
       });
@@ -1677,6 +1683,30 @@ describe('ProviderRoutesTab', () => {
     expect(listModelProviderRoutes).not.toHaveBeenCalled();
   });
 
+  it('edits a weight at full precision, so it can be set to its rounded value', async () => {
+    const thirds = { ...route, strategy: 'fixed', effective_weight: 0.33333 };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: providerOptions,
+      openrouter_provider_options: openRouterProviderOptions,
+      routes: [thirds],
+    });
+    vi.mocked(listRouteWeights).mockResolvedValue([]);
+    vi.mocked(setRouteWeight).mockRejectedValue(new Error('stop'));
+    render(<ProviderRoutesTab />);
+
+    const input = await screen.findByLabelText('Runtime weight for minimax-fast:featherless-api');
+    expect(input).toHaveDisplayValue('0.33333');
+    fireEvent.change(input, { target: { value: '0.333' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to minimax-fast weights' }));
+    await waitFor(() =>
+      expect(setRouteWeight).toHaveBeenCalledWith(
+        'minimax-fast',
+        'minimax-fast:featherless-api',
+        0.333,
+      ),
+    );
+  });
+
   it('holds a weight Reset while that weight has an unsaved change', async () => {
     const fixedRoute = { ...route, strategy: 'fixed' };
     vi.mocked(listProviderRoutes).mockResolvedValue({
@@ -2353,11 +2383,16 @@ describe('ProviderRoutesTab', () => {
       routes: [overrideRoute],
     });
     vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-    vi.mocked(deleteProviderRoute).mockResolvedValue(route);
+    vi.mocked(deleteProviderRoute).mockResolvedValue({
+      ...route,
+      endpoint_id: 'minimax-fast:config-api',
+    });
 
     render(<ProviderRoutesTab />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Reset config' }));
+    vi.mocked(listRouteWeights).mockClear();
+    vi.mocked(listOffloadRoutes).mockClear();
     confirmAction('Reset');
 
     await waitFor(() => {
@@ -2369,6 +2404,9 @@ describe('ProviderRoutesTab', () => {
     await waitFor(() => {
       expect(screen.getAllByText('Configured default featherless key').length).toBeGreaterThan(0);
     });
+    // Weights and offload routes are kept by endpoint, which the reset changed.
+    expect(listRouteWeights).toHaveBeenCalledTimes(1);
+    expect(listOffloadRoutes).toHaveBeenCalledTimes(1);
     expect(screen.queryByText('Edit provider route')).not.toBeInTheDocument();
   });
 
@@ -2430,7 +2468,7 @@ describe('ProviderRoutesTab', () => {
     });
     chooseValue(routingSelect, 'provider:parasail');
     fireEvent.change(screen.getByLabelText('Concurrency limit'), {
-      target: { value: '2' },
+      target: { value: '2e1' },
     });
 
     await waitFor(() => {
@@ -2439,7 +2477,8 @@ describe('ProviderRoutesTab', () => {
 
     chooseValue(screen.getByLabelText('API key'), 'key-1');
     expect(createProviderRouteCandidate).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    // Submitted directly: happy-dom's own check refuses the exponent a browser takes.
+    fireEvent.submit(screen.getByRole('button', { name: 'Add' }).closest('form')!);
 
     await waitFor(() => {
       expect(createProviderRouteCandidate).toHaveBeenCalledWith('minimax-fast', {
@@ -2452,7 +2491,7 @@ describe('ProviderRoutesTab', () => {
         api_key_id: 'key-1',
         provider_model_id: 'minimax/minimax-m2.5',
         quota_limit: null,
-        concurrency_limit: 2,
+        concurrency_limit: 20,
         weight: 1,
         capabilities: ROUTE_CAPABILITIES,
       });
@@ -3154,10 +3193,10 @@ describe('ProviderRoutesTab', () => {
     // current provider stays selectable so an edit can keep it.
     expect(offered).toEqual(['chutes', 'featherless']);
     // Its own local quota is editable without changing provider.
-    fireEvent.change(within(dialog).getByLabelText('Local daily quota'), {
-      target: { value: '250' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: /Save changes to/ }));
+    const quota = within(dialog).getByLabelText('Local daily quota');
+    fireEvent.change(quota, { target: { value: '25e1' } });
+    // Submitted directly: happy-dom's own check refuses the exponent a browser takes.
+    fireEvent.submit(quota.closest('form')!);
 
     await waitFor(() => {
       expect(updateProviderRouteCandidate).toHaveBeenCalledWith(

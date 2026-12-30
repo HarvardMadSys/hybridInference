@@ -141,6 +141,15 @@ SELECT hit FROM fence
 """
 
 
+def _storable(response_id: str) -> bool:
+    """Whether PostgreSQL text can hold *response_id*: no null byte, no lone surrogate.
+
+    The id is the client's. One that cannot be stored names no response, and as
+    a statement's argument it raises.
+    """
+    return replace_refused_text(response_id) == response_id
+
+
 class ResponseStore:
     """Postgres-backed store for Responses API objects."""
 
@@ -228,6 +237,8 @@ class ResponseStore:
         the statement, and the conversation stored beside the object -- which
         can be as large as a request body -- is neither read nor decoded.
         """
+        if not _storable(response_id):
+            return None
         async with self._connection() as conn:
             value = await conn.fetchval(
                 "SELECT response FROM openai_responses WHERE id = $1 AND user_id = $2",
@@ -245,6 +256,8 @@ class ResponseStore:
         (``octet_length``), so a caller can refuse an oversized one before it
         decodes anything. The owner is matched in the statement.
         """
+        if not _storable(response_id):
+            return None
         async with self._connection() as conn:
             row = await conn.fetchrow(
                 "SELECT messages, octet_length(messages::text) AS messages_bytes "
@@ -262,6 +275,8 @@ class ResponseStore:
         What admission counts of a ``previous_response_id`` follow-up before it
         runs. The owner is matched in the statement.
         """
+        if not _storable(response_id):
+            return None
         async with self._connection() as conn:
             size = await conn.fetchval(
                 "SELECT octet_length(messages::text) FROM openai_responses "
@@ -273,6 +288,8 @@ class ResponseStore:
 
     async def delete(self, response_id: str, *, user_id: str) -> bool:
         """Delete *user_id*'s stored response; True when a row was removed."""
+        if not _storable(response_id):
+            return False
         async with self._connection() as conn:
             result = await conn.execute(
                 "DELETE FROM openai_responses WHERE id = $1 AND user_id = $2",

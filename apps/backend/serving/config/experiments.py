@@ -939,8 +939,7 @@ class ExperimentRecord:
 class ExperimentResolver:
     """Hold every experiment for synchronous reads on the request path.
 
-    Local writes and reloads are fenced by one generation counter, as
-    :class:`~serving.config.offload_routes.OffloadRouteResolver` does: a reload
+    Local writes and reloads are fenced by one generation counter: a reload
     publishes its result only if no admin write and no newer reload happened
     while its query was in flight, so a slow read can never bring back an experiment
     that was just stopped. A fenced reload is dropped; the next one picks up
