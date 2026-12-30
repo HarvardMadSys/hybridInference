@@ -952,11 +952,11 @@ async def _authenticate_by_api_key(
             # issues its own query, so a flood turns one expiry into a herd
             # against the shared pool — the same cost this whole path is trying
             # not to reintroduce.
-            # No ``user`` yet — the caller is identified only below, and only
-            # when this says the row would be kept. Passing None means a
-            # probe-marked request is treated as loggable here; the definitive
-            # probe-trust decision happens in log_rejection with the resolved
-            # caller, so the marker still cannot suppress a scanner's row.
+            # The caller is identified only below, and only when this says the
+            # row would be kept, so a probe-marked request is treated as
+            # loggable here; the definitive probe-trust decision happens in
+            # log_rejection with the resolved caller, so the marker still
+            # cannot suppress a scanner's row.
             enabled = await bounded_enrichment(
                 rejection_logging_enabled(request, status_code=429), default=False
             )
