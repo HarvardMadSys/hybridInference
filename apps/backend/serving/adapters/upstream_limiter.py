@@ -578,10 +578,8 @@ class _Bucket:
         self.probing = False
         self.successes_since_probe = 0
         self.last_change = time.monotonic()
-        # A bucket already at the floor logs nothing, unless it is a probe being
-        # taken back: that one is a state change an operator should see even
-        # though the number did not move.
-        if old != self.limit or reverted_probe:
+        # A bucket already at the floor logs nothing.
+        if old != self.limit:
             self._log_limit_change(old, "429_reverted_probe" if reverted_probe else "429")
 
     def _count_success(self) -> None:
@@ -598,8 +596,9 @@ class _Bucket:
         self.last_change = now
         old = self.limit
         self.limit = min(self.max_limit, self.limit + 1)
-        self.probing = True
-        if old != self.limit:
+        # At the maximum nothing was probed, so a later 429 has no probe to undo.
+        self.probing = self.limit != old
+        if self.probing:
             self._log_limit_change(old, "probe")
 
     def _log_limit_change(self, old_limit: int, reason: str) -> None:

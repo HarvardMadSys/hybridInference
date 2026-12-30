@@ -323,6 +323,19 @@ async def test_429_right_after_a_probe_reverts_it():
     assert _state(limiter)["successes_since_probe"] == 0
 
 
+async def test_a_429_at_the_maximum_takes_back_no_probe():
+    """At ``max_limit`` a due probe raises nothing, so the 429 after it has nothing to revert."""
+    limiter = _limiter(initial_limit=4, max_limit=4, probe_success_interval=2)
+
+    for _ in range(2):
+        (await _acquire(limiter)).release(status_code=200)
+    assert _state(limiter)["probing"] is False
+
+    (await _acquire(limiter)).release(status_code=429)
+    [bucket] = limiter._buckets.values()
+    assert (bucket.limit, bucket.probe_backoff) == (3, 1)
+
+
 async def test_exactly_one_hundred_successes_trigger_a_probe_at_the_default():
     """99 is not enough; the 100th 200 is the one that raises the limit."""
     limiter = UpstreamConcurrencyLimiter(initial_limit=8, max_limit=64, acquire_timeout=1.0)
