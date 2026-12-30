@@ -85,6 +85,7 @@ from serving.surfaces.messages import (
     routewise_gate as _routewise_gate_mod,
 )
 from serving.surfaces.messages.preparation import (
+    _enabled_adapters_for,
     _pick_adapter_for_role,
     _prompt_tokens,
 )
@@ -220,16 +221,6 @@ def _routewise_router(services: Any, canonical: str) -> RouteWiseRouter | None:
     except Exception:  # pragma: no cover
         return None
     return router if isinstance(router, RouteWiseRouter) else None
-
-
-def _enabled_adapters_for(
-    router_exec: Any, canonical: str, route: Any, *, batch: bool = False
-) -> list[Any]:
-    """Return enabled adapters (runtime weight > 0), ignoring circuit state."""
-    get_eff = getattr(router_exec, "_get_effective_adapters", None)
-    if callable(get_eff):
-        return [adapter for adapter, weight in get_eff(canonical, route, batch=batch) if weight > 0]
-    return [adapter for adapter, weight in route.adapters if weight > 0]
 
 
 def _merge_usage_sink(

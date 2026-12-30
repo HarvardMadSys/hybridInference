@@ -13,6 +13,7 @@ from routing.prefill_load import estimate_prefill_tokens
 from routing.route_scope import CanonicalEndpointIds
 from routing.routers import UnsupportedInputModalityError, adapter_supports_modalities
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.adapters.anthropic_translator import UntranslatableRequest, has_unreadable_document
 from serving.auto_mode import hide_served_model, served_model_names
 from serving.config.app_config import config_value, on_change
 from serving.config.batch_routes import (
@@ -26,6 +27,7 @@ from serving.config.batch_routes import (
 from serving.exceptions import safe_detail_text
 from serving.model_access import model_access_denial, route_canonical_model_id
 from serving.pricing import require_source_pricing
+from serving.protocols.anthropic.token_count import _unreadable_document_message
 from serving.protocols.reasoning import (
     InvalidReasoning,
     ReasoningIntent,
@@ -150,6 +152,16 @@ async def _reroute_enabled() -> bool:
         return default
 
 
+def _enabled_adapters_for(
+    router_exec: Any, canonical: str, route: Any, *, batch: bool = False
+) -> list[Any]:
+    """Return enabled adapters (runtime weight > 0), ignoring circuit state."""
+    get_eff = getattr(router_exec, "_get_effective_adapters", None)
+    if callable(get_eff):
+        return [adapter for adapter, weight in get_eff(canonical, route, batch=batch) if weight > 0]
+    return [adapter for adapter, weight in route.adapters if weight > 0]
+
+
 def _pick_adapter_for_role(adapters: Any, user_role: str) -> Any:
     """Return the first of ``adapters`` that holds a key *user_role* may spend."""
     for entry in adapters:
@@ -172,6 +184,8 @@ def _pick_dispatch_adapter(
     lab_routes: bool = False,
     endpoint_scope: frozenset[str] | None = None,
     modalities: frozenset[str] = frozenset(),
+    fixed: bool = True,
+    native_document: bool = False,
 ) -> Any:
     """Return the route adapter this request may actually be dispatched to."""
     lab_routes = lab_routes and batch_routes_only
@@ -208,19 +222,40 @@ def _pick_dispatch_adapter(
                 )
             raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     if modalities:
-        capable_media = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
-        # A native route forwards the body with its media, so one that does not
-        # declare them still serves the request when no other route can.
-        eligible = capable_media or [e for e in eligible if e[0].native_format != "openai"]
-        if not eligible:
+        declared, native_fallback = [], []
+        for entry in eligible:
+            adapter = entry[0]
+            # Reject an incompatible target before a small-call rebind commits.
+            # A route that translates images still cannot translate a PDF.
+            if native_document and adapter.native_format == "openai":
+                continue
+            if adapter_supports_modalities(adapter, modalities):
+                declared.append(entry)
+            elif adapter.native_format != "openai":
+                native_fallback.append(entry)
+        # Keep native fallbacks through the tier check on fixed models: none
+        # of the declaring routes may have a key the caller can use.
+        eligible = declared + native_fallback if fixed else declared or native_fallback
+        if not eligible and native_document:
+            enabled = _enabled_adapters_for(router_exec, canonical, router_exec.routes[canonical])
+            if not any(a.native_format != "openai" for a in enabled):
+                message = _unreadable_document_message(model_id)
+                raise HTTPException(400, message) from UntranslatableRequest(message)
+            # The native route is enabled but unavailable: the usual 503 below.
+        elif not eligible:
             problem = _modality_problem(
-                model_id, canonical, router_exec, modalities, batch=batch_routes_only
+                model_id, canonical, router_exec, modalities, batch=batch_routes_only, fixed=fixed
             )
             if problem is not None:
                 raise HTTPException(400, problem) from UnsupportedInputModalityError(
                     problem, model_id=canonical, modalities=modalities
                 )
     if not eligible:
+        # Every provider for this model is admin-disabled, has an open circuit,
+        # or is already being probed. Same disposition the chat path gives
+        # AllCircuitsOpenError: 503, which this surface renders as
+        # overloaded_error so the client backs off instead of treating it as a
+        # permanent failure.
         raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     adapter, _weight = _pick_adapter_for_role(eligible, user_role)
     return adapter
@@ -233,14 +268,25 @@ def _modality_problem(
     modalities: frozenset[str],
     *,
     batch: bool,
+    fixed: bool = True,
 ) -> str | None:
     """Why no route of the model can take the media, or None when one may again by itself."""
+    route = router_exec.routes[canonical]
     supported: set[str] = set()
-    for adapter, _weight in router_exec.routes[canonical].adapters:
+    for adapter, _weight in route.adapters:
         if not batch and is_lab_route(adapter):
             continue
         if adapter.native_format != "openai":
-            return None
+            # A native route accepts undeclared media, but only one with a
+            # positive effective weight can recover without an admin change.
+            if batch or not fixed:
+                return None
+            if any(
+                a.native_format != "openai" or adapter_supports_modalities(a, modalities)
+                for a in _enabled_adapters_for(router_exec, canonical, route)
+            ):
+                return None
+            return unsupported_modality_message(model_id, modalities)
         supported.update(adapter.config.input_modalities or ["text"])
     unsupported = sorted(modalities - supported)
     if unsupported:
@@ -266,6 +312,8 @@ async def _resolve(
     execution: BoundRequestExecution | None = None,
     reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
     modalities: frozenset[str] = frozenset(),
+    media_body: dict[str, Any] | None = None,
+    model_router_registry: Any | None = None,
 ) -> tuple[str, Any, Any]:
     """Return ``(canonical_model_id, route, adapter)`` after access and route checks."""
     canonical = resolve_anthropic_alias(model_id)
@@ -301,6 +349,14 @@ async def _resolve(
             raise unavailable()
     else:
         user_role = (user_ctx or {}).get("role", "free")
+        # Every strategy has a FixedRouter route table. Consult the leased
+        # model's own strategy, or the registry on an unbundled router.
+        fixed = bool(modalities) and not batch_routes_only
+        if fixed and execution is not None and execution.bundle is not None:
+            fixed = execution.bundle.strategy == "fixed"
+        elif fixed and model_router_registry is not None:
+            fixed = model_router_registry.get_router_name(canonical) == "fixed"
+        native_document = fixed and media_body is not None and has_unreadable_document(media_body)
         adapter = _pick_dispatch_adapter(
             model_id,
             canonical,
@@ -312,6 +368,8 @@ async def _resolve(
             lab_routes=lab_routes,
             endpoint_scope=endpoint_scope,
             modalities=modalities,
+            fixed=fixed,
+            native_document=native_document,
         )
     require_source_pricing(adapter.config)
     return canonical, route, adapter
@@ -471,6 +529,7 @@ class _RerouteRebindOp:
     intent: ReasoningIntent
     reasoning: _MessageReasoning | None
     target_reasoning: _MessageReasoning
+    model_router_registry: Any | None
 
     def size_prompt(self, adapter: Any) -> int:
         return _prompt_tokens(self.body, adapter)
@@ -488,6 +547,8 @@ class _RerouteRebindOp:
             execution=cand_exec,
             reasoning_scope_for=self.reasoning_scope_for,
             modalities=message_modalities(self.body),
+            media_body=self.body,
+            model_router_registry=self.model_router_registry,
         )
 
     def commit_target(
@@ -513,6 +574,7 @@ async def _maybe_reroute_small_reasoning_call(
     *,
     pin_model: bool = False,
     execution: BoundRequestExecution | None = None,
+    model_router_registry: Any | None = None,
     reasoning: _MessageReasoning | None = None,
     intent: ReasoningIntent = ReasoningIntent(),
 ) -> tuple[str, Any, Any]:
@@ -540,6 +602,7 @@ async def _maybe_reroute_small_reasoning_call(
             intent=intent,
             reasoning=reasoning,
             target_reasoning=_MessageReasoning(),
+            model_router_registry=model_router_registry,
         )
         rebound, resolved = await execution.try_rebind(
             reroute_target,
@@ -565,6 +628,8 @@ async def _maybe_reroute_small_reasoning_call(
             model_visibility_resolver,
             size_prompt=functools.partial(_prompt_tokens, body),
             modalities=message_modalities(body),
+            media_body=body,
+            model_router_registry=model_router_registry,
         )
     except HTTPException:
         return canonical, route, adapter
@@ -620,6 +685,7 @@ async def prepare_messages_request(
     model_visibility_resolver = services.visibility
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
+    model_router_registry = getattr(services.app_services, "model_router_registry", None)
 
     reasoning = _MessageReasoning()
     resolved_alias = resolve_anthropic_alias(model_id)
@@ -629,7 +695,7 @@ async def prepare_messages_request(
         if bound_bundle is not None
         else batch_lab_routes(
             effective_router_exec,
-            getattr(services.app_services, "model_router_registry", None),
+            model_router_registry,
             resolved_alias,
         )
     )
@@ -659,6 +725,8 @@ async def prepare_messages_request(
             effective_required_role=execution.effective_required_role,
             execution=execution,
             modalities=message_modalities(body),
+            media_body=body,
+            model_router_registry=model_router_registry,
         )
     except ReasoningRefusal as exc:
         return error_factory(exc.status, exc.messages_detail)
@@ -676,6 +744,8 @@ async def prepare_messages_request(
                 if isinstance(exc.__cause__, NotAChatModel)
                 else "unsupported_modality"
                 if isinstance(exc.__cause__, UnsupportedInputModalityError)
+                else "invalid_request"
+                if isinstance(exc.__cause__, UntranslatableRequest)
                 else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),
@@ -716,6 +786,7 @@ async def prepare_messages_request(
             request_id,
             pin_model=constraints.pin_model or services.dispatch is not None,
             execution=execution,
+            model_router_registry=model_router_registry,
             reasoning=reasoning,
             intent=intent,
         )
