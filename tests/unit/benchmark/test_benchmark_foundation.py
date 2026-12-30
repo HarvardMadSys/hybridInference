@@ -1851,6 +1851,8 @@ def test_streaming_unified_report_records_disconnect_check_states(
     cmp_res = compare_runs(pass_dir, fail_dir)
     assert cmp_res["compatible"] is True
     assert [p["key"] for p in cmp_res["pairs"]] == ["C=2"]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("scenario", ["streaming", "throughput", "mixed"])
 def test_cli_exit_code_follows_the_bundle_verdict(
