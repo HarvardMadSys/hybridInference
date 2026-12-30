@@ -36,7 +36,7 @@ import {
   AdminSection,
   AdminSpinner,
 } from './AdminPrimitives';
-import { BroadcastFailures } from './BroadcastFailures';
+import { BroadcastFailures, SCHEDULE_PASSED } from './BroadcastFailures';
 import {
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
@@ -137,6 +137,7 @@ export function BroadcastsTab() {
   // Broadcast email state
   const [broadcasts, setBroadcasts] = useState<BroadcastListItem[]>([]);
   const [broadcastLoading, setBroadcastLoading] = useState(false);
+  const [broadcastsError, setBroadcastsError] = useState<string | null>(null);
   const [broadcastDetail, setBroadcastDetail] = useState<BroadcastDetailResponse | null>(null);
   const [broadcastDetailLoading, setBroadcastDetailLoading] = useState(false);
   const [bcTemplateKey, setBcTemplateKey] = useState<string>('custom');
@@ -209,6 +210,8 @@ export function BroadcastsTab() {
   // "Schedule for later" without a valid time would be sent immediately.
   const scheduledAtMs = bcScheduleMode === 'later' ? new Date(bcScheduledAt).getTime() : null;
   const isScheduleMissing = scheduledAtMs !== null && Number.isNaN(scheduledAtMs);
+  // So would one that has passed, as the gateway sends an overdue broadcast at once.
+  const isSchedulePast = scheduledAtMs !== null && scheduledAtMs <= Date.now();
 
   const previewRequest: BroadcastPreviewRequest = {
     template_key: bcTemplateKey === 'custom' ? null : bcTemplateKey,
@@ -238,8 +241,9 @@ export function BroadcastsTab() {
     try {
       const res = await listBroadcasts(50, 0);
       setBroadcasts(res.broadcasts);
-    } catch {
-      // non-fatal
+      setBroadcastsError(null);
+    } catch (err) {
+      setBroadcastsError(getErrorMessage(err));
     } finally {
       setBroadcastLoading(false);
     }
@@ -314,6 +318,11 @@ export function BroadcastsTab() {
    */
   async function reviewSend() {
     if (busy || isSpendInvalid || isScheduleMissing) return;
+    // Checked again: the time may have passed since it was entered.
+    if (scheduledAtMs !== null && scheduledAtMs <= Date.now()) {
+      toast.error(SCHEDULE_PASSED);
+      return;
+    }
     const request = previewRequest;
     const sentKey = previewKey;
     const scheduledAt = scheduledAtMs === null ? null : new Date(scheduledAtMs).toISOString();
@@ -348,6 +357,8 @@ export function BroadcastsTab() {
         </>
       ),
       run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAtMs !== null && scheduledAtMs <= Date.now()) throw new Error(SCHEDULE_PASSED);
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
         // Sent, so no draft is left to keep, or to send twice. What was typed
@@ -382,6 +393,10 @@ export function BroadcastsTab() {
 
   /** Retry the failed deliveries, confirmed with how many and what can go wrong. */
   function confirmRetry(detail: BroadcastDetailResponse, scheduledAt: string | null) {
+    if (scheduledAt !== null && Date.parse(scheduledAt) <= Date.now()) {
+      toast.error(SCHEDULE_PASSED);
+      return;
+    }
     const { broadcast, retryable_count: count } = detail;
     const deliveries = plural(count, 'failed delivery', 'failed deliveries');
     confirmation.request({
@@ -410,6 +425,10 @@ export function BroadcastsTab() {
         </>
       ),
       run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAt !== null && Date.parse(scheduledAt) <= Date.now()) {
+          throw new Error(SCHEDULE_PASSED);
+        }
         await retryFailedBroadcast(broadcast.id, scheduledAt);
         toast.success(scheduledAt ? 'Retry scheduled' : 'Retry queued');
         await Promise.all([loadBroadcasts(), reloadDetail(broadcast.id)]);
@@ -834,11 +853,11 @@ export function BroadcastsTab() {
                   <label htmlFor={fieldId('min-spend')} className={FORM_LABEL}>
                     Minimum spend today ({money.currency})
                   </label>
+                  {/* Text, not a number field: that one reads a typo as empty, which is everyone. */}
                   <input
                     id={fieldId('min-spend')}
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    type="text"
+                    inputMode="decimal"
                     className={isSpendInvalid ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
                     placeholder="e.g. 5"
                     value={bcMinSpendToday}
@@ -891,15 +910,17 @@ export function BroadcastsTab() {
                         type="datetime-local"
                         aria-label="Scheduled send time"
                         aria-describedby={
-                          isScheduleMissing ? fieldId('schedule-missing') : undefined
+                          isScheduleMissing || isSchedulePast ? fieldId('schedule-hint') : undefined
                         }
                         className={`${CONTROL} mt-2`}
                         value={bcScheduledAt}
                         onChange={(e) => setBcScheduledAt(e.target.value)}
                       />
-                      {isScheduleMissing && (
-                        <p id={fieldId('schedule-missing')} className={FIELD_HINT}>
-                          Choose a date and time to schedule the broadcast.
+                      {(isScheduleMissing || isSchedulePast) && (
+                        <p id={fieldId('schedule-hint')} className={FIELD_HINT}>
+                          {isScheduleMissing
+                            ? 'Choose a date and time to schedule the broadcast.'
+                            : SCHEDULE_PASSED}
                         </p>
                       )}
                     </>
@@ -939,7 +960,13 @@ export function BroadcastsTab() {
                 <button
                   type="button"
                   onClick={() => void reviewSend()}
-                  disabled={busy || bcPreviewLoading || isSpendInvalid || isScheduleMissing}
+                  disabled={
+                    busy ||
+                    bcPreviewLoading ||
+                    isSpendInvalid ||
+                    isScheduleMissing ||
+                    isSchedulePast
+                  }
                   className={`${BUTTON_PRIMARY} sm:ml-auto`}
                 >
                   {bcScheduleMode === 'later' ? 'Schedule' : 'Send now'}
@@ -966,11 +993,33 @@ export function BroadcastsTab() {
         )}
 
         {/* History */}
+        {broadcastsError !== null && (
+          <div className="mb-3">
+            <AdminNotice
+              role="alert"
+              action={
+                <button
+                  type="button"
+                  onClick={() => void loadBroadcasts()}
+                  disabled={broadcastLoading}
+                  className={NOTICE_ACTION}
+                >
+                  Retry
+                </button>
+              }
+            >
+              Failed to load the send history: {broadcastsError}
+            </AdminNotice>
+          </div>
+        )}
         <div className={PANEL}>
           {broadcastLoading && broadcasts.length === 0 ? (
             <AdminLoading size="sm" />
           ) : broadcasts.length === 0 ? (
-            <AdminEmptyState variant="plain" title="No broadcasts yet." />
+            <AdminEmptyState
+              variant="plain"
+              title={broadcastsError === null ? 'No broadcasts yet.' : 'Send history unavailable.'}
+            />
           ) : (
             <div className="relative overflow-x-auto rounded-lg">
               <table className="w-full min-w-[46rem] table-fixed text-[13px]">

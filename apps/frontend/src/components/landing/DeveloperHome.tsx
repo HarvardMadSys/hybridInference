@@ -10,6 +10,7 @@ import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { config } from '@/config/env';
 import { fetchWithAuth } from '@/lib/api/client';
 import { useT, type Translate } from '@/components/providers/useT';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 import { sortModelsById } from '@/lib/utils/modelOrder';
 
@@ -259,14 +260,10 @@ export function DeveloperHome({
   });
 
   async function handleCopy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(curlExample);
-      setCopied(true);
-      window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // The command remains selectable when the Clipboard API is unavailable.
-    }
+    if (!(await copyToClipboard(curlExample))) return; // The command is still selectable.
+    setCopied(true);
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
   }
 
   return (

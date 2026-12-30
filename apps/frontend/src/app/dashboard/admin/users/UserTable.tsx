@@ -246,8 +246,8 @@ export function UserTable(props: UserTableProps) {
       : '';
 
   const sortIndicator = (col: FilterState['sortBy']) => (filterState.sortBy === col ? ' ↓' : '');
-  const ariaSortFor = (col: FilterState['sortBy']): 'ascending' | 'none' =>
-    filterState.sortBy === col ? 'ascending' : 'none';
+  const ariaSortFor = (col: FilterState['sortBy']): 'descending' | 'none' =>
+    filterState.sortBy === col ? 'descending' : 'none';
 
   // A sortable column header. The server sorts descending only, so the
   // indicator is a single arrow on the active column.
