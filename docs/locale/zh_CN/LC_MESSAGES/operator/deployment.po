@@ -1897,6 +1897,16 @@ msgstr ""
 "的请求会被整体拒绝，账号也不会被停用。"
 
 #: ../operator/deployment.md:723
+msgid ""
+"API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay "
+"suspended after you suspend and reactivate the account, so it can't make "
+"new ones. Send `{\"status\": \"active\"}` there to let the same keys work "
+"again, or `DELETE /admin/api-keys/{user_id}` to revoke them."
+msgstr ""
+"你用 `PATCH /admin/api-keys/{user_id}` 停用的 API key，在你停用并重新启用账号之后仍然是停用状态，账号也就不能新建 key。向该接口发送 "
+"`{\"status\": \"active\"}` 可让这些 key 重新生效，或用 `DELETE /admin/api-keys/{user_id}` 作废它们。"
+
+#: ../operator/deployment.md:723
 msgid "Roles other than `free` stay as you set them."
 msgstr "`free` 以外的角色保持你设定的样子。"
 

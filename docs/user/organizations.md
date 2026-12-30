@@ -95,7 +95,7 @@ You can only take away what the operator allows, never add.
 Removing a member suspends the account, as **Admin → Users** does: no more
 sign-in, including SSO, sessions end and API keys are revoked. Usage history
 stays. Restoring reactivates the account, but the member has to create new
-keys.
+keys, which waits while the operator has the account's keys suspended.
 
 You can restore only members your organization removed, and never a platform
 administrator. If the operator
