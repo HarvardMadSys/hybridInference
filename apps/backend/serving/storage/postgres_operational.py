@@ -4645,12 +4645,12 @@ class PostgresOperationalStore(
         return _decode_grant(row) if row else None
 
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
-        """Extend a live grant's expiry, returning the updated row."""
+        """Extend a live grant's expiry, never shortening it, and return the row."""
         async with self._pool.acquire() as conn:
             # Liveness is in the WHERE clause, not a prior read: a grant that
             # is revoked or lapsed between check and write must not be renewed.
             row = await conn.fetchrow(
-                "UPDATE agent_grants SET expires_at = $2 "
+                "UPDATE agent_grants SET expires_at = GREATEST(expires_at, $2) "
                 "WHERE grant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() "
                 "RETURNING grant_id, user_id, external_job_id, external_attempt_id, "
                 "          allowed_models, created_at, expires_at, revoked_at",

@@ -2354,6 +2354,8 @@ class OperationalStore(ABC):
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
         """Extend a live grant's expiry, returning the updated row.
 
+        A grant that already lives past *expires_at* keeps its expiry.
+
         Returns ``None`` when the grant is unknown, revoked, or already
         expired — a lapsed grant is not resurrected, because the control plane
         stopping and restarting is exactly the case the TTL exists to bound.
