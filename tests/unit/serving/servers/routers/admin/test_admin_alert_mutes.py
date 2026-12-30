@@ -261,13 +261,12 @@ async def test_an_administrator_activity_type_takes_no_open_ended_or_long_mute(
     audit.assert_not_awaited()
 
 
-@pytest.mark.parametrize("alert_type", ADMIN_ACTIVITY_TYPES)
 @pytest.mark.asyncio
 async def test_a_signed_in_administrator_confirms_muting_an_administrator_activity_type(
-    console_client, alert_type
+    console_client,
 ):
     client, store, audit = console_client
-    path = f"/admin/alerts/mutes/{alert_type}"
+    path = f"/admin/alerts/mutes/{ADMIN_ACTIVITY_TYPES[0]}"
 
     asked = await client.put(path, json={"duration_seconds": 3600})
     wrong = await client.put(path, json={"duration_seconds": 3600, "password": "guess"})

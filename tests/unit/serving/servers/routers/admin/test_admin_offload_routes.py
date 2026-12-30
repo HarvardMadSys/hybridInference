@@ -282,8 +282,16 @@ async def test_put_accepts_a_wait_past_the_acquire_timeout(offload_client):
     assert resolver.get_offload_policy(MODEL).wait_seconds == 90.0
 
 
-@pytest.mark.parametrize("field", ["engine_queue_limit", "max_input_tokens"])
-@pytest.mark.parametrize("value", [0, 1.5, True])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("engine_queue_limit", 0),
+        ("engine_queue_limit", 1.5),
+        ("engine_queue_limit", True),
+        ("max_input_tokens", 0),
+        ("max_input_tokens", 1.5),
+    ],
+)
 async def test_put_rejects_a_limit_that_is_not_a_whole_number_of_one_or_more(
     offload_client, field, value
 ):

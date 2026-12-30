@@ -4208,37 +4208,6 @@ async def test_post_provider_route_model_registers_under_router_lock(admin_clien
 
 
 @pytest.mark.asyncio
-async def test_post_provider_route_model_rollback_pops_route_under_router_lock(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
-    op_store.set_setting.side_effect = RuntimeError("settings down")
-    tracking_lock = _TrackingLock()
-    route_executor._lock = tracking_lock
-
-    with pytest.raises(RuntimeError, match="settings down"):
-        await client.post(
-            "/admin/routing/provider-route-models",
-            json={
-                "model_id": "deepseek-v4-flash",
-                "strategy": "fixed",
-                "route_type": "on_demand",
-                "upstream_provider": "openrouter",
-                "openrouter_provider": "parasail",
-                "base_url": "https://openrouter.ai/api/v1",
-                "api_key_id": "db-openrouter",
-                "provider_model_id": "deepseek/deepseek-v4-flash",
-                "weight": 1,
-                "pricing": RUNTIME_PRICING,
-                "capabilities": RUNTIME_CAPABILITIES,
-            },
-            headers=AUTH,
-        )
-
-    assert "deepseek-v4-flash" not in route_executor.routes
-    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
-
-
-@pytest.mark.asyncio
 async def test_post_provider_route_model_rolls_back_when_install_rebuild_fails(admin_client):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")

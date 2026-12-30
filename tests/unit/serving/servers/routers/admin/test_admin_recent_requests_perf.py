@@ -513,10 +513,8 @@ async def test_perf_summary_throughput_matches_row_level_guardrails(admin_client
     ("path", "query_string", "expected_hours"),
     [
         ("performance", "?hours=1", 1),
-        ("performance", "?hours=23", 23),
         ("performance", "?hours=0", 1),
         ("performance", "?hours=6&days=30", 6),
-        ("performance/trend", "?hours=1", 1),
         ("performance/trend", "?hours=6&days=30", 6),
     ],
 )

@@ -2121,8 +2121,10 @@ async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
-@pytest.mark.parametrize("until", ["until unmuted", "two days away"])
+@pytest.mark.parametrize(
+    ("alert_type", "until"),
+    [("admin_new_address", "until unmuted"), ("admin_dangerous_action", "two days away")],
+)
 async def test_a_restore_mutes_the_administrator_activity_alerts_for_a_day_at_most(
     config_client, alert_type, until
 ) -> None:

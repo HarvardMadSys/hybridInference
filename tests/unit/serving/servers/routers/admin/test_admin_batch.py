@@ -631,15 +631,6 @@ async def test_reading_an_unknown_batchs_prompts_is_a_404(admin_client):
     client.audit.assert_not_awaited()
 
 
-async def test_reading_prompts_needs_an_administrator(admin_client):
-    client, _ = admin_client
-    _store_prompts(client, True)
-
-    response = await client.get("/admin/batch/jobs/batch_1/requests")
-
-    assert response.status_code == 401
-
-
 async def test_cancelling_an_unknown_batch_is_a_404_and_not_audited(admin_client):
     client, _ = admin_client
 
@@ -984,8 +975,15 @@ async def test_request_states_refuse_a_query_out_of_range(admin_client, query):
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("path", ["/admin/batch/health", "/admin/batch/jobs/batch_1/items"])
-async def test_health_and_request_states_need_an_administrator(admin_client, path):
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/admin/batch/health",
+        "/admin/batch/jobs/batch_1/items",
+        "/admin/batch/jobs/batch_1/requests",
+    ],
+)
+async def test_health_request_states_and_prompts_need_an_administrator(admin_client, path):
     client, store = admin_client
 
     response = await client.get(path)
