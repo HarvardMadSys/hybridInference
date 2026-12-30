@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter
 from serving.routing_runtime.view import resolve_active_live_routing_table
+from serving.storage.utils import like_escape
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -91,11 +92,6 @@ def _serialize_for_audit(data: dict[str, Any]) -> dict[str, Any]:
     return {key: _to_json_safe(value) for key, value in data.items()}
 
 
-def _escape_ilike_substring_term(term: str) -> str:
-    """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-
-
 # The accounts a typed search names, by any identifier the console shows (the first-run
 # administrator has a login name and no email).
 _NAMED_ACCOUNTS_SQL = "SELECT id FROM users WHERE " + " OR ".join(
@@ -117,7 +113,7 @@ async def accounts_named(pool: asyncpg.Pool, typed: str | None) -> tuple[str, ..
     if not typed:
         return None
     async with pool.acquire() as conn:
-        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, _escape_ilike_substring_term(typed))
+        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, like_escape(typed))
     return tuple(sorted({*(row["id"] for row in rows), typed}))
 
 
