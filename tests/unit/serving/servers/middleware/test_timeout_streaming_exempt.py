@@ -12,7 +12,7 @@ import anyio
 
 from apps.backend.serving.servers.middleware.timeout import TimeoutMiddleware
 from apps.backend.serving.servers.streaming_state import (
-    STREAMING_RESPONSE_MARKER_HEADER,
+    STREAMING_RESPONSE_SCOPE_STATE_KEY,
 )
 
 
@@ -52,18 +52,16 @@ async def test_sse_stream_obeys_stream_timeout() -> None:
     assert not any(m.get("body") == b"data: too-late\n\n" for m in sent)
 
 
-async def test_internal_stream_marker_extends_json_stream_and_is_stripped() -> None:
+async def test_scope_state_stream_marker_extends_json_stream() -> None:
     """Forced non-stream-client streaming returns JSON but still uses stream timeout."""
 
     async def force_streaming_app(scope, receive, send) -> None:
+        scope["state"][STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
         await send(
             {
                 "type": "http.response.start",
                 "status": 200,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (STREAMING_RESPONSE_MARKER_HEADER, b"1"),
-                ],
+                "headers": [(b"content-type", b"application/json")],
             }
         )
         await anyio.sleep(0.1)
@@ -80,6 +78,6 @@ async def test_internal_stream_marker_extends_json_stream_and_is_stripped() -> N
     starts = [m for m in sent if m["type"] == "http.response.start"]
     assert len(starts) == 1
     assert starts[0]["status"] == 200
-    assert (STREAMING_RESPONSE_MARKER_HEADER, b"1") not in starts[0]["headers"]
+    assert starts[0]["headers"] == [(b"content-type", b"application/json")]
     bodies = [m for m in sent if m["type"] == "http.response.body"]
     assert any(m.get("body") == b"{}" for m in bodies)
