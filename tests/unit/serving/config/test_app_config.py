@@ -428,6 +428,7 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     import routing.routers as routers
     from serving.adapters import openai_compat
     from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import preparation as messages_preparation
 
     app_config._apply(
         {
@@ -455,7 +456,7 @@ def test_listeners_recompute_module_constants(config_env, monkeypatch) -> None:
     assert anthropic_messages._MAX_STREAM_IDLE == 100
     # Never less head room for the first frame than for the stream.
     assert anthropic_messages._MAX_FIRST_FRAME_IDLE == 100
-    assert anthropic_messages._SMALL_MAXTOK_THRESHOLD == 0
+    assert messages_preparation._SMALL_MAXTOK_THRESHOLD == 0
 
     app_config.reset_state()
 

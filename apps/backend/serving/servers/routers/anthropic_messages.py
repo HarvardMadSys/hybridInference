@@ -18,7 +18,6 @@ import asyncio
 import contextlib
 import json
 import re
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -54,7 +53,6 @@ from serving import spend_ledger
 from serving.accounting import get_accounting_policy
 from serving.adapters import dispatch_watch
 from serving.adapters.anthropic import UnconfirmedStreamStart, unbilled_work_refusal
-from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
     INPUT_SEED_SINK_KEY,
@@ -96,7 +94,6 @@ from serving.auto_mode import (
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
-from serving.config.batch_routes import batch_endpoint_scope  # noqa: F401
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -113,13 +110,14 @@ from serving.http import UpstreamPayloadTooLarge
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
+from serving.protocols.anthropic import token_count as _anthropic_token_count
 from serving.protocols.anthropic.token_count import (
     _ESTIMATE_CHAR_CAP,  # noqa: F401
-    COUNT_TOKENS_MAX_CHARS,
+    COUNT_TOKENS_MAX_CHARS,  # noqa: F401
     _bounded_text_tokens,
-    _count_request_tokens as _protocol_count_request_tokens,
+    _count_request_tokens,  # noqa: F401
     _estimate_request_input_tokens,
-    _shape_error,
+    _shape_error,  # noqa: F401
     _text_block_problem,  # noqa: F401
     _unreadable_document_message,
 )
@@ -176,10 +174,6 @@ from serving.surfaces.messages.models import (
     snapshot_locked_body,
 )
 from serving.surfaces.messages.preparation import (
-    _FORWARDED_HEADERS,  # noqa: F401
-    _REASONING_PARAMS,  # noqa: F401
-    _REROUTE_SETTING_KEY,  # noqa: F401
-    _TOOL_SAFETY_SIGNATURES,  # noqa: F401
     _extract_forwarded_headers,  # noqa: F401
     _is_reasoning_model,  # noqa: F401
     _is_tool_safety_check,
@@ -194,7 +188,7 @@ from serving.surfaces.messages.preparation import (
     _resolve,
     _small_reasoning_call,  # noqa: F401
     may_reroute_small_call,  # noqa: F401
-    prefill_inputs,
+    prefill_inputs,  # noqa: F401
     prepare_messages_request,
 )
 from serving.surfaces.messages.routewise_gate import (
@@ -246,10 +240,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-_SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
-_SMALL_MAXTOK_THRESHOLD = _messages_preparation._SMALL_MAXTOK_THRESHOLD
-_SMALL_MAXTOK_FLOOR = _messages_preparation._SMALL_MAXTOK_FLOOR
 
 # Streaming keepalive. Anthropic clients (e.g. Claude Code) drop a streaming
 # request after ~30s of silence, but slow upstream backends can take longer to
@@ -3031,7 +3021,7 @@ async def _execute_messages_entry(
         return _messages_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
@@ -3099,7 +3089,7 @@ async def _execute_messages_entry(
 
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prompt_messages, prompt_tools = prefill_inputs(body)
+        prompt_messages, prompt_tools = _messages_preparation.prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
@@ -3151,7 +3141,7 @@ async def _execute_messages_entry(
             model_id,
             router_exec=router_exec,
             app_services=services.app_services,
-            alias_normalizer=resolve_anthropic_alias,
+            alias_normalizer=_messages_preparation.resolve_anthropic_alias,
         )
 
     async with execution:
@@ -3203,7 +3193,6 @@ async def _execute_messages_bound(
     log_store = services.log_store
     op_store = services.op_store
     completions_logger = services.completions_logger
-    this_module = sys.modules[__name__]
 
     prepared_outcome = await prepare_messages_request(
         execution,
@@ -3221,7 +3210,6 @@ async def _execute_messages_bound(
         error_factory=_messages_error,
         log_rejection_fn=_log_rejection,
         copy_body=_copy_of,
-        host_module=this_module,
     )
     if not isinstance(prepared_outcome, tuple):
         return prepared_outcome
@@ -3276,7 +3264,7 @@ async def _execute_messages_bound(
         # An experiment's shadow: its target's admission process is told what
         # its experiment says (MessagesDispatch), and a decline is the shadow's
         # answer, with no second pass to the user's cloud routes.
-        plan_messages, plan_tools = prefill_inputs(body)
+        plan_messages, plan_tools = _messages_preparation.prefill_inputs(body)
         shadow_oai_fmt, shadow_native_fmt = _effective_structured_formats(body)
         is_openai_shadow = getattr(adapter, "native_format", "openai") == "openai"
         shadow_fmt = shadow_oai_fmt if is_openai_shadow else shadow_native_fmt
@@ -3342,7 +3330,7 @@ async def _execute_messages_bound(
                 cap_decision.refusal.error_code,
             )
         gated_scope = cap_decision.endpoint_scope
-        plan_messages, plan_tools = prefill_inputs(locked_body)
+        plan_messages, plan_tools = _messages_preparation.prefill_inputs(locked_body)
         openai_output_fmt, native_output_fmt = _effective_structured_formats(locked_body)
         base_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
         openai_plan_tokens = (
@@ -3872,8 +3860,8 @@ async def _execute_messages_bound(
         if dispatcher is not None and getattr(adapter, "native_format", "openai") == "openai"
         else body
     )
-    prefill_messages, prefill_tools = prefill_inputs(prefill_source)
-    prefill_tokens = _prompt_tokens(prefill_source, adapter, host_module=this_module)
+    prefill_messages, prefill_tools = _messages_preparation.prefill_inputs(prefill_source)
+    prefill_tokens = _prompt_tokens(prefill_source, adapter)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
     # reach the upstream only on a route that runs priority scheduling; anywhere
@@ -5189,7 +5177,7 @@ async def anthropic_count_tokens(
         return _anthropic_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _anthropic_error(400, shape_error)
 
@@ -5218,7 +5206,7 @@ async def anthropic_count_tokens(
                 model_id,
                 router_exec=router_exec,
                 app_services=app_services,
-                alias_normalizer=resolve_anthropic_alias,
+                alias_normalizer=_messages_preparation.resolve_anthropic_alias,
             ) as count_execution:
                 _canonical, route, _adapter = await _resolve(
                     model_id,
@@ -5228,7 +5216,6 @@ async def anthropic_count_tokens(
                     for_dispatch=False,
                     effective_required_role=count_execution.effective_required_role,
                     execution=count_execution,
-                    host_module=sys.modules[__name__],
                 )
                 # /v1/messages refuses this body on every route of the model, so no
                 # count of it would be right. A native route reads the document.
@@ -5242,21 +5229,12 @@ async def anthropic_count_tokens(
         return _anthropic_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
 
     try:
-        input_tokens = await run_tokenization(_count_request_tokens, body)
+        input_tokens = await run_tokenization(_anthropic_token_count._count_request_tokens, body)
     except Exception:
         logger.exception("count_tokens estimation failed")
         return _anthropic_error(500, "Failed to count tokens")
 
     return JSONResponse(content={"input_tokens": int(input_tokens)})
-
-
-def _count_request_tokens(body: dict[str, Any]) -> int:
-    """Delegate ``count_tokens`` estimation while honouring router-level monkeypatches."""
-    return _protocol_count_request_tokens(
-        body,
-        estimate_bounded=estimate_prompt_tokens_bounded,
-        max_chars=COUNT_TOKENS_MAX_CHARS,
-    )
 
 
 def _ledger_value(user_ctx: dict[str, Any], name: str) -> Any:
