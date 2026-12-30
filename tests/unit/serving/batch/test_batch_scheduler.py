@@ -35,6 +35,8 @@ from serving.storage.batch_store import (
     PAUSE_ORGANIZATION_SUSPENDED,
     encode_response,
 )
+from tests.fixtures.published_model_bundles import build_test_model_bundle, make_test_route_adapter
+from tests.fixtures.routing_runtime import make_default_world
 
 OWNER = "owner-1"
 OK = DispatchResult(
@@ -409,13 +411,23 @@ async def worker(settings, auth, dispatch, limiter):
     """Build schedulers on a store; every one built is stopped afterwards."""
     built: list[BatchScheduler] = []
 
-    def build(store, *, caps=None, timings=SLOW, load=None, router=None, file_store=None):
+    def build(
+        store,
+        *,
+        caps=None,
+        timings=SLOW,
+        load=None,
+        router=None,
+        live_table=None,
+        file_store=None,
+    ):
         services = types.SimpleNamespace(
             router=router,
             operational_store=object(),
             user_concurrency_limiter=limiter,
             model_concurrency_resolver=None,
             embedding_adapters=None,
+            live_routing_table=live_table,
         )
         scheduler = BatchScheduler(
             app=object(),
@@ -1256,6 +1268,36 @@ async def test_a_text_item_with_no_route_that_serves_one_waits_with_its_paused_m
     assert error["code"] == BATCH_ROUTE_UNAVAILABLE
     assert "does not support /v1/completions" in error["message"]
     assert len(dispatch.calls) == 1
+
+
+@pytest.mark.parametrize(("model_type", "chat"), [("completion", False), ("chat", True)])
+async def test_a_refused_text_item_is_sent_to_chat_only_by_a_published_model_that_chats(
+    worker, dispatch, model_type, chat
+):
+    """A started gateway keeps its routes in the live table; ``router.routes`` is empty."""
+    from serving.config.batch_routes import BatchRouteResolver
+    from serving.protocols.text_completions import text_completion_refusal
+
+    runtime, _db, _op_store, _reconciler = make_default_world()
+    adapter = make_test_route_adapter("m1", "r1", 8123, model_type=model_type)
+    runtime.live_routing_table.publish(
+        build_test_model_bundle(runtime, "m1", [(adapter, 1.0)], model_type=model_type),
+        services=runtime,
+    )
+    runtime.router.routes.clear()
+    runtime.router.batch_route_resolver = BatchRouteResolver(store=None)
+    runtime.router.batch_route_resolver.set_choice("m1", "r1", True)
+    store = FakeStore()
+    store.add(1, target="completions")
+    scheduler = worker(
+        store, caps={"m1": 1}, router=runtime.router, live_table=runtime.live_routing_table
+    )
+
+    scheduler.start()
+    await until(lambda: store.status(1) == "failed")
+
+    assert store.items[1]["error"]["message"] == text_completion_refusal("m1", chat=chat)
+    assert dispatch.calls == []
 
 
 async def test_an_item_whose_lab_routes_go_off_after_its_claim_waits_unspent(worker, dispatch):
