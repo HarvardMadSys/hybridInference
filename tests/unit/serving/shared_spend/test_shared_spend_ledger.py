@@ -746,3 +746,54 @@ async def test_a_handoff_sees_a_refused_plain_increment_as_unconfirmed():
     report = ledger.handoff_report()
     assert report["unconfirmed_increments"] == 1
     assert (report["finished"], report["confirmed"]) == (True, False)
+
+
+def _abandoned(name: str, xid: int) -> shared_ledger._Abandoned:
+    return shared_ledger._Abandoned(name, USER, None, None, [xid])
+
+
+async def test_an_admission_abandoned_while_statuses_are_read_waits_for_its_own(monkeypatch):
+    """It was not asked about, so the answer says nothing of its transaction.
+
+    Released on that answer while its transaction was still running, the
+    release would find no row, and the row inserted after it would stay held.
+    """
+    ledger, backend = _ledger()
+    asked: list[list[int]] = []
+    reading, answer = asyncio.Event(), asyncio.Event()
+
+    async def transaction_status(xids):
+        asked.append(list(xids))
+        reading.set()
+        await answer.wait()
+        # 2 is still running; the database no longer knows 1.
+        return {2: "in progress"}
+
+    monkeypatch.setattr(backend, "transaction_status", transaction_status)
+    ledger._abandoned = [_abandoned("forgotten", 1), _abandoned("running", 2)]
+    resolving = asyncio.create_task(ledger._resolve_abandoned())
+    await asyncio.wait_for(reading.wait(), 5)
+    ledger._abandoned.append(_abandoned("late", 3))
+    answer.set()
+    await resolving
+
+    assert list(ledger._queued) == ["forgotten"]
+    assert ledger._queued["forgotten"].kind == "release"
+    assert [entry.reservation_id for entry in ledger._abandoned] == ["running", "late"]
+    await ledger._resolve_abandoned()
+    assert asked == [[1, 2], [2, 3]]
+
+
+async def test_no_abandoned_admission_is_lost_when_their_statuses_cannot_be_read(monkeypatch):
+    ledger, backend = _ledger()
+
+    async def transaction_status(_xids):
+        ledger._abandoned.append(_abandoned("late", 2))
+        raise ConnectionRefusedError("database gone")
+
+    monkeypatch.setattr(backend, "transaction_status", transaction_status)
+    ledger._abandoned = [_abandoned("first", 1)]
+    await ledger._resolve_abandoned()
+
+    assert ledger._queued == {}
+    assert [entry.reservation_id for entry in ledger._abandoned] == ["first", "late"]
