@@ -13,6 +13,7 @@ import math
 import re
 import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -161,6 +162,12 @@ class _ServerError(Exception):
     """An upstream's 500."""
 
     status = 500
+
+
+class _Refusal(Exception):
+    """An upstream's 400."""
+
+    status = 400
 
 
 def _declined(decision: str = "declined_at_cutoff") -> EngineDeclined:
@@ -466,6 +473,25 @@ async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monk
         assert (gpu_a.calls, gpu_b.calls) == (3, 0)
     finally:
         await router.stop()
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_a_failing_engine_loses_the_callers_pin(mode, monkeypatch):
+    monkeypatch.setattr("routing.routers.AFFINITY_ENABLED", True)
+    process = _Process(answer_with=_ServerError("engine down"))
+    router = await _nimbus(process, _Cloud())
+    options = RoutingRequestOptions(affinity_key="caller")
+
+    if mode == "stream":
+        routing = _routing(await _stream(router, routing_options=options))
+    else:
+        routing = (await router.chat_completion(MODEL, MESSAGES, routing_options=options))[
+            "_routing"
+        ]
+
+    assert process.calls == 1
+    assert routing["endpoint_id"] == CLOUD_ID
+    assert ("caller", MODEL) not in router._fixed._affinity
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -836,6 +862,49 @@ async def test_failed_attempts_are_listed_in_the_order_they_ran(mode):
     ]
 
 
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+@pytest.mark.parametrize("surfaced", ["local", "cloud"])
+@pytest.mark.parametrize("cloud_router", ["fixed", "routewise"])
+async def test_a_failed_request_lists_every_attempt_in_the_order_they_ran(
+    mode, surfaced, cloud_router
+):
+    cloud_ids = [f"{MODEL}:cloud-1", f"{MODEL}:cloud-2"]
+    # A refusal of the request itself is surfaced over an earlier server error.
+    last = _ServerError("cloud down") if surfaced == "local" else _Refusal("bad request")
+    errors = iter([_ServerError("cloud down"), last])
+    clouds = [_Cloud(endpoint_id=endpoint) for endpoint in cloud_ids]
+    ran = [PROCESS_ID]
+
+    def fail(endpoint):
+        ran.append(endpoint)
+        raise next(errors)
+
+    for cloud in clouds:
+        cloud._asked = partial(fail, cloud.config.endpoint_id)
+    router = await _nimbus(
+        _Process(answer_with=_ServerError("engine down")),
+        *clouds,
+        routewise={} if cloud_router == "routewise" else None,
+    )
+    try:
+        with pytest.raises(_ServerError if surfaced == "local" else _Refusal) as caught:
+            if mode == "stream":
+                await _stream(router)
+            else:
+                await router.chat_completion(MODEL, MESSAGES)
+    finally:
+        await router.stop()
+
+    routing = caught.value._routing
+    assert routing["endpoint_id"] == (PROCESS_ID if surfaced == "local" else ran[-1])
+    assert len(ran) == 3
+    assert [(a["endpoint_id"], a["backend"]) for a in routing["failed_attempts"]] == [
+        (ran[0], "local"),
+        (ran[1], "cloud"),
+        (ran[2], "cloud"),
+    ]
+
+
 async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     process, cloud = _Process(answer_with=_ServerError("engine down")), _Cloud()
     router = await _nimbus(process, cloud)
@@ -1160,8 +1229,9 @@ async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refre
     assert (process.calls, resource.calls, cloud.calls) == (1, 0, 1)
 
 
-@pytest.mark.parametrize("metadata_only", [False, True])
-@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+@pytest.mark.parametrize(
+    ("provider_type", "metadata_only"), [("quota", False), ("concurrency", True)]
+)
 def test_route_problems_rejects_resource_provider_type_on_admission_route(
     provider_type, metadata_only
 ):

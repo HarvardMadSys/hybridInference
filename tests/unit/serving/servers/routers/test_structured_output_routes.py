@@ -355,6 +355,27 @@ async def _post_messages(client, **extra):
     )
 
 
+async def test_messages_top_level_response_format_does_not_enable_paid_retries(
+    monkeypatch, anthropic_test_client, anthropic_compat_router
+):
+    adapter = anthropic_compat_router.routes["glm-4.7"].adapters[0][0]
+    adapter.config.supports_structured_output = True
+    send = AsyncMock(
+        return_value={
+            "choices": [
+                {"message": {"role": "assistant", "content": "plain"}, "finish_reason": "stop"}
+            ]
+        }
+    )
+    monkeypatch.setattr(adapter, "_post_with_pool", send)
+    response = await _post_messages(
+        anthropic_test_client, output_config={}, response_format={"type": "json_object"}
+    )
+    assert response.status_code == 200, response.text
+    send.assert_awaited_once()
+    assert send.await_args.args[1]["response_format"] == {"type": "json_object"}
+
+
 @pytest.mark.parametrize("forwards", [True, False])
 @pytest.mark.parametrize("stream", [True, False])
 async def test_messages_schema_reaches_the_wire_or_prompt(
@@ -401,10 +422,26 @@ async def test_messages_schema_reaches_the_wire_or_prompt(
     else:
         assert "response_format" not in payload
         assert json.loads(prompt.splitlines()[-1]) == _MESSAGES_SCHEMA
+    # Neither mocked provider reports usage. Estimate the schema once in
+    # whichever form was actually sent.
+    from serving.adapters.base import estimate_request_prompt_tokens
+
+    expected = estimate_request_prompt_tokens(payload["messages"])
+    if forwards:
+        from serving.utils.tokens import estimate_prompt_tokens_bounded
+
+        expected = estimate_prompt_tokens_bounded(
+            payload["messages"],
+            extra_texts=(json.dumps(payload["response_format"], ensure_ascii=False),),
+        )
     if stream:
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        final = next(e["usage"] for e in events if e["type"] == "message_delta")
+        assert final["input_tokens"] == expected
         assert "plain text" in response.text
         assert "message_stop" in response.text
     else:
+        assert response.json()["usage"]["input_tokens"] == expected
         assert json.loads(response.json()["content"][0]["text"]) == json.loads(answer)
 
 
@@ -702,7 +739,12 @@ async def test_routed_messages_reask_preserves_options_and_final_route(
     response = await dispatcher.messages(_messages(), request_id="test", usage_sink=sink)
     assert req_ctx.get_bundle_lease() is original_lease
     first, retry = router.chat_completion.await_args_list
-    assert first.kwargs == retry.kwargs
+    from routing.backends_leaf import LEAF_EXECUTOR_PARAM
+
+    first_options = dict(first.kwargs)
+    retry_options = dict(retry.kwargs)
+    assert first_options.pop(LEAF_EXECUTOR_PARAM) is not retry_options.pop(LEAF_EXECUTOR_PARAM)
+    assert first_options == retry_options
     assert retry.kwargs["routing_options"].endpoint_scope == {"one", "two"}
     assert retry.kwargs["response_format"]["json_schema"]["schema"] == _MESSAGES_SCHEMA
     assert response["content"][0]["text"] == '{"answer":42}'

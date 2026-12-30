@@ -12,11 +12,12 @@ import codecs
 import json as jsonlib
 import logging
 import re
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
+import msgspec
 
 # aiohttp's marker for "use the session default timeout". An explicit
 # timeout=None is NOT equivalent: aiohttp treats it as "no timeout at all".
@@ -30,7 +31,7 @@ from serving.exceptions import (
     is_upstream_timeout_body,
 )
 from serving.servers.middleware.request_log import loggable_url
-from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
+from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEParser
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import refuse_metadata_socket
@@ -277,6 +278,9 @@ def stream_timeout(timeout: aiohttp.ClientTimeout | None = None) -> aiohttp.Clie
     return connect_bounded(timeout)
 
 
+_BOUNDED_TIMEOUT_CACHE: tuple[aiohttp.ClientTimeout, aiohttp.ClientTimeout] | None = None
+
+
 def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
     """Return *timeout* with a bounded ``connect`` / ``sock_connect`` where it has none.
 
@@ -285,7 +289,13 @@ def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
     connection, so a black-holed host held a request for as long as the kernel
     retried its SYN, about 127 s per key, before it could fail over.
     """
-    return aiohttp.ClientTimeout(
+    global _BOUNDED_TIMEOUT_CACHE
+    if timeout.connect is not None and timeout.sock_connect is not None:
+        return timeout
+    cached = _BOUNDED_TIMEOUT_CACHE
+    if cached is not None and cached[0] is timeout:
+        return cached[1]
+    bounded = aiohttp.ClientTimeout(
         total=timeout.total,
         connect=STREAM_CONNECT_TIMEOUT_S if timeout.connect is None else timeout.connect,
         sock_read=timeout.sock_read,
@@ -294,6 +304,8 @@ def connect_bounded(timeout: aiohttp.ClientTimeout) -> aiohttp.ClientTimeout:
         ),
         ceil_threshold=timeout.ceil_threshold,
     )
+    _BOUNDED_TIMEOUT_CACHE = (timeout, bounded)
+    return bounded
 
 
 async def read_body(resp: Any, limit: int | None = None) -> bytes:
@@ -314,9 +326,31 @@ async def read_body(resp: Any, limit: int | None = None) -> bytes:
         raise UpstreamPayloadTooLarge(
             f"upstream response body of {declared} bytes exceeds the {limit}-byte limit"
         )
-    chunks: list[bytes] = []
+    content = resp.content
+    read_fn = getattr(content, "read", None)
+    at_eof_fn = getattr(content, "at_eof", None)
+    if read_fn is not None and at_eof_fn is not None:
+        first = await read_fn(_READ_CHUNK_BYTES)
+        size = len(first)
+        if size > limit:
+            raise UpstreamPayloadTooLarge(f"upstream response body exceeds the {limit}-byte limit")
+        if not first or at_eof_fn():
+            return first
+        chunks: list[bytes] = [first]
+        while True:
+            chunk = await read_fn(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > limit:
+                raise UpstreamPayloadTooLarge(
+                    f"upstream response body exceeds the {limit}-byte limit"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    chunks = []
     size = 0
-    async for chunk in resp.content.iter_chunked(_READ_CHUNK_BYTES):
+    async for chunk in content.iter_chunked(_READ_CHUNK_BYTES):
         size += len(chunk)
         if size > limit:
             raise UpstreamPayloadTooLarge(f"upstream response body exceeds the {limit}-byte limit")
@@ -399,8 +433,10 @@ def _may_be_an_error(answer: Any) -> bool:
 async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None) -> Any:
     """Decode a body read with :func:`read_body` as ``resp.json()`` would have.
 
-    The same content-type check (an ``aiohttp.ContentTypeError`` for anything
-    but JSON), ``None`` for an empty body, and the declared charset. A large
+    The same content-type check, ``None`` for an empty body, and the declared
+    charset. Anything but JSON is an ``aiohttp.ContentTypeError``, with status
+    502 rather than the 2xx it arrived with: whoever reads an error's status
+    must see an upstream fault, as for a refused redirect. A large
     body is decoded with :func:`loads_yielding`, so the event loop keeps
     running while it is.
 
@@ -413,15 +449,36 @@ async def _json_from_body(resp: Any, body: bytes, headers: dict[str, str] | None
         raise aiohttp.ContentTypeError(
             resp.request_info,
             resp.history,
-            status=resp.status,
-            message=f"Attempt to decode JSON with unexpected mimetype: {content_type}",
+            status=502,
+            message=(
+                f"upstream answered HTTP {resp.status} with unexpected mimetype: {content_type}"
+            ),
             headers=resp.headers,
         )
     stripped = body.strip()
     if not stripped:
         return None
-    text = stripped.decode(_response_charset(resp))
-    answer = await _loads(text)
+    charset = _response_charset(resp)
+    charset_norm = charset.lower().replace("_", "-")
+    if len(stripped) < YIELDING_DECODE_MIN_CHARS and (
+        charset_norm in ("utf-8", "utf8")
+        or (charset_norm in ("ascii", "us-ascii") and stripped.isascii())
+    ):
+        try:
+            answer = msgspec.json.decode(stripped)
+        except msgspec.DecodeError:
+            text = stripped.decode(charset)
+            answer = await _loads(text)
+        else:
+            if _may_be_an_error(answer):
+                text = stripped.decode(charset)
+                masked = mask_sent_keys(text, headers)
+                if masked != text:
+                    answer = await _loads(masked)
+            return answer
+    else:
+        text = stripped.decode(charset)
+        answer = await _loads(text)
     if _may_be_an_error(answer):
         masked = mask_sent_keys(text, headers)
         if masked != text:
@@ -587,7 +644,7 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
     ``Authorization`` on a redirect to another origin) -- wherever the upstream
     pointed, an address on the gateway's own network included, which nothing
     validated. So no session an adapter reaches the network through follows
-    one (:func:`_refusing_redirects`): the shared session and an admin's probe
+    one (:func:`_wrap_no_redirect_session`): the shared session and an admin's probe
     (:func:`probe_session`) raise this instead.
 
     A ``ClientResponseError`` with status 502: a redirect is no answer the
@@ -608,27 +665,38 @@ class UpstreamRedirectRefused(aiohttp.ClientResponseError):
         self.redirect_status = redirect_status
 
 
-async def _refuse_redirect(
-    _session: aiohttp.ClientSession, _ctx: Any, params: aiohttp.TraceRequestRedirectParams
-) -> None:
-    # Raised before the redirect is followed; aiohttp closes the response, so
-    # its connection is not returned to the pool half read.
-    raise UpstreamRedirectRefused(
-        request_info=params.response.request_info,
-        redirect_status=params.response.status,
-    )
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
-def _refusing_redirects() -> aiohttp.TraceConfig:
-    """Return a trace that raises :class:`UpstreamRedirectRefused` instead of following a redirect.
+def _wrap_no_redirect_session(session: aiohttp.ClientSession) -> aiohttp.ClientSession:
+    """Refuse upstream redirects on *session* without per-request ``TraceConfig`` overhead.
 
-    A session-wide refusal, so it holds for every request made through the
-    session, including those an adapter sends through the session itself
-    rather than through :class:`AsyncHTTPClient`.
+    Raises :class:`UpstreamRedirectRefused` before a redirect is followed, for
+    every request sent through *session* (including adapters calling
+    ``session.post`` directly), while keeping a plain ``ClientSession`` instance
+    and avoiding per-request ``Trace`` / ``aiosignal`` dispatch across all 8
+    aiohttp lifecycle signals.
     """
-    trace = aiohttp.TraceConfig()
-    trace.on_request_redirect.append(_refuse_redirect)
-    return trace
+    orig_request = session._request
+
+    async def _request_no_redirects(
+        method: str, str_or_url: Any, **kwargs: Any
+    ) -> aiohttp.ClientResponse:
+        allow_redirects = kwargs.get("allow_redirects", True)
+        kwargs["allow_redirects"] = False
+        resp = await orig_request(method, str_or_url, **kwargs)
+        if allow_redirects and resp.status in _REDIRECT_STATUSES:
+            req_info = resp.request_info
+            status = resp.status
+            resp.close()
+            raise UpstreamRedirectRefused(
+                request_info=req_info,
+                redirect_status=status,
+            )
+        return resp
+
+    session._request = _request_no_redirects  # type: ignore[method-assign]
+    return session
 
 
 #: The session of the upstream probe the current task is running, if any.
@@ -651,11 +719,12 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     bridge runs in one as well (:mod:`serving.admin.usage_insights_engine`), so
     that none rides a pooled connection.
     """
-    session = aiohttp.ClientSession(
-        timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
-        connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
-        json_serialize_bytes=_dump_json,
-        trace_configs=[_refusing_redirects()],
+    session = _wrap_no_redirect_session(
+        aiohttp.ClientSession(
+            timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
+            connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
+            json_serialize_bytes=_dump_json,
+        )
     )
     token = _PROBE_SESSION.set(session)
     try:
@@ -709,13 +778,12 @@ class AsyncHTTPClient:
                 limit_per_host=0,
                 socket_factory=refuse_metadata_socket,
             )
-            self._session = aiohttp.ClientSession(
-                timeout=timeout,
-                connector=connector,
-                json_serialize_bytes=_dump_json,
-                # Nor is a redirect followed: it would carry the request and
-                # its key to wherever the upstream pointed.
-                trace_configs=[_refusing_redirects()],
+            self._session = _wrap_no_redirect_session(
+                aiohttp.ClientSession(
+                    timeout=timeout,
+                    connector=connector,
+                    json_serialize_bytes=_dump_json,
+                )
             )
         return self._session
 
@@ -826,6 +894,8 @@ class AsyncHTTPClient:
             single_attempt: Disable connection retries for a single-use engine grant.
             mode: Streaming mode - "sse" for Server-Sent Events, "ndjson" for
                   newline-delimited JSON, or "auto" to detect from Content-Type.
+            before_attempt: Called before each connection attempt, the retry
+                included; an error it raises stops the request.
 
         Yields:
             Lines from the response (SSE format or raw lines).
@@ -964,78 +1034,72 @@ class AsyncHTTPClient:
             parser = SSEParser(max_frame_chars=MAX_FRAME_CHARS)
             chunk_count = 0
             message_count = 0
+            byte_chunks = (
+                resp.content.iter_any()
+                if isinstance(resp.content, aiohttp.StreamReader)
+                else resp.content.iter_chunked(4096)
+            )
 
-            async def _frames() -> AsyncIterator[SSEMessage]:
-                """Yield parsed frames, including the one the body end held back.
-
-                The flush sits *after* the read loop, so it runs only on a clean
-                end of body: an aborted read (ClientPayloadError, a reset) raises
-                out of ``iter_chunked`` and never reaches it, which keeps a real
-                truncation a truncation rather than capping it with a frame that
-                was never fully received.
-                """
-                nonlocal chunk_count
-                async for raw in resp.content.iter_chunked(4096):
-                    chunk_count += 1
-                    shown = key_mask.feed(raw) if debugging else b""
+            # Flush sits strictly after the read loop so it runs only on a clean
+            # end of body: an aborted read (ClientPayloadError, a reset) raises
+            # out of the iterator and never reaches it, keeping a real truncation
+            # a truncation rather than capping it with a half-received frame, and
+            # an early return on ``[DONE]`` or consumer close closes ``byte_chunks``
+            # without flushing.
+            async for raw in byte_chunks:
+                chunk_count += 1
+                if debugging:
+                    shown = key_mask.feed(raw)
                     if chunk_count <= 5 or chunk_count % 10 == 0:
                         logger.debug(f"Chunk {chunk_count}: received {len(raw)} bytes")
-                        # Show first few bytes to debug encoding issues
                         preview = shown[:200].decode("utf-8", errors="replace")
                         logger.debug(f"Chunk {chunk_count} preview: {preview}")
 
-                    try:
-                        messages = parser.feed(raw)
-                    except SSEFrameTooLarge as exc:
-                        raise UpstreamPayloadTooLarge(str(exc)) from exc
-                    if messages and chunk_count <= 5:
-                        logger.debug(
-                            f"Chunk {chunk_count} parser produced {len(messages)} messages"
-                        )
+                try:
+                    messages = parser.feed(raw)
+                except SSEFrameTooLarge as exc:
+                    raise UpstreamPayloadTooLarge(str(exc)) from exc
+                if debugging and messages and chunk_count <= 5:
+                    logger.debug(f"Chunk {chunk_count} parser produced {len(messages)} messages")
 
-                    for msg in messages:
-                        yield msg
-
-                # Not every upstream terminates its last frame with the blank
-                # line SSE asks for -- some close the body right after
-                # ``data: [DONE]`` or the final ``finish_reason`` chunk. Emitting
-                # it here is what keeps that terminal signal: without the flush
-                # the frame dies in the parser's buffer, and the adapter reports
-                # a complete generation as an incomplete stream (which then
-                # counts against the endpoint's availability). The NDJSON branch
-                # below has always flushed its tail for the same reason.
-                for msg in parser.flush():
-                    logger.debug("Emitting SSE frame held back at end of body")
-                    yield msg
-
-            # ``aclosing`` so the inner generator is finalized the moment this
-            # one is -- on the [DONE] return, and on the client disconnect that
-            # closes this generator mid-stream. Without it the read loop would
-            # sit unfinalized until the event loop's async-generator hooks got
-            # to it, holding the response body open past the point the caller
-            # gave up on it.
-            async with aclosing(_frames()) as frames:
-                async for msg in frames:
+                for msg in messages:
                     if not msg.data:
-                        logger.debug("Empty message data, skipping")
+                        if debugging:
+                            logger.debug("Empty message data, skipping")
                         continue
 
                     message_count += 1
-                    shown = mask_sent_keys(msg.data, headers) if debugging else ""
-                    if message_count <= 10 or message_count % 10 == 0:
-                        logger.debug(f"Message {message_count} SSE data: {shown[:200]}")
+                    if debugging and (message_count <= 10 or message_count % 10 == 0):
+                        shown_msg = mask_sent_keys(msg.data, headers)
+                        logger.debug(f"Message {message_count} SSE data: {shown_msg[:200]}")
 
-                    # Preserve legacy adapter expectations (no trailing newlines)
                     if msg.data.strip() == "[DONE]":
-                        logger.debug(
-                            f"Received [DONE], total chunks: {chunk_count}, total messages: {message_count}"
-                        )
+                        if debugging:
+                            logger.debug(
+                                f"Received [DONE], total chunks: {chunk_count}, total messages: {message_count}"
+                            )
                         yield "data: [DONE]"
                         return
 
-                    if message_count <= 5:
-                        logger.debug(f"Yielding message {message_count}: data: {shown[:200]}")
+                    if debugging and message_count <= 5:
+                        shown_msg = mask_sent_keys(msg.data, headers)
+                        logger.debug(f"Yielding message {message_count}: data: {shown_msg[:200]}")
                     yield f"data: {msg.data}"
+
+            # Not every upstream terminates its last frame with the blank line
+            # SSE asks for -- some close the body right after ``data: [DONE]``
+            # or the final ``finish_reason`` chunk. Emitting it here preserves
+            # that terminal signal on clean EOF.
+            for msg in parser.flush():
+                if debugging:
+                    logger.debug("Emitting SSE frame held back at end of body")
+                if not msg.data:
+                    continue
+                message_count += 1
+                if msg.data.strip() == "[DONE]":
+                    yield "data: [DONE]"
+                    return
+                yield f"data: {msg.data}"
 
             logger.info(f"Stream complete: chunks={chunk_count}, messages={message_count}")
         else:

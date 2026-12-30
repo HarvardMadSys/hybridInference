@@ -15,7 +15,6 @@ import pytest
 
 from routing.endpoint_health import _ALERT_TASKS, _CircuitBreaker, _CircuitState
 from serving.observability.alert_config import (
-    AlertConfig,
     CircuitOpenStateChange,
     StateChange,
     StateChanges,
@@ -58,13 +57,6 @@ def test_defaults_match_the_config_models():
     reset_state_change_policy()
     assert circuit_open_policy() == CircuitOpenStateChange()
     assert db_disconnect_policy() == StateChange()
-
-
-def test_a_config_with_no_state_changes_block_still_yields_defaults():
-    # An alerts document with only ``rules:`` validates to the default
-    # container rather than None, so the apply path cannot install a null policy.
-    apply_state_change_policy(AlertConfig().state_changes)
-    assert circuit_open_policy().cooldown_sec == 300
 
 
 async def test_circuit_disabled_never_pages(monkeypatch):

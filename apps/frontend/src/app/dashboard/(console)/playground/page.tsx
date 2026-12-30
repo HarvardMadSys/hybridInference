@@ -11,17 +11,17 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
   type ChangeEvent,
-  type RefObject,
 } from 'react';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { useAuth } from '@/components/providers';
-import { hasRole } from '@/components/providers/AuthProvider';
+import { hasRole, mayUsePlayground } from '@/components/providers/AuthProvider';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { adapterLabel } from '@/lib/utils/adapterLabel';
 import { Markdown } from '@/components/ui/Markdown';
 import { Select } from '@/components/ui/Select';
 import { config } from '@/config/env';
 import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 import { copyToClipboard } from '@/lib/utils/clipboard';
 import { drawInterval } from '@/lib/utils/drawInterval';
 import { sortModelsById } from '@/lib/utils/modelOrder';
@@ -54,6 +54,7 @@ import {
 import {
   resolveToolCall,
   selectedTools as pickTools,
+  serverFor,
   type McpServer,
   type McpTool,
   type ServerSelection,
@@ -234,7 +235,6 @@ function applyToolDeltas(current: ToolCall[] | undefined, deltas: ToolCallDelta[
       arguments: existing?.arguments ?? '',
       ...(existing?.mcpName ? { mcpName: existing.mcpName } : {}),
       ...(existing?.serverUrl ? { serverUrl: existing.serverUrl } : {}),
-      ...(existing?.serverHeaders ? { serverHeaders: existing.serverHeaders } : {}),
       ...(existing?.status ? { status: existing.status } : {}),
       ...(existing?.complete !== undefined ? { complete: existing.complete } : {}),
       ...(existing?.result !== undefined ? { result: existing.result } : {}),
@@ -287,59 +287,13 @@ function panelQueryMatches(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia(PANEL_QUERY).matches;
 }
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-/**
- * While `open`, Escape closes the panel and Tab stays inside it, so the
- * keyboard cannot reach the conversation its backdrop covers.
- */
-function useOverlayKeys(
-  open: boolean,
-  panelRef: RefObject<HTMLElement | null>,
-  onClose: () => void,
-): void {
-  const closeRef = useRef(onClose);
-  useEffect(() => {
-    closeRef.current = onClose;
-  });
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        // A picker inside the panel consumes its own Escape.
-        if (!event.defaultPrevented) closeRef.current();
-        return;
-      }
-      const panel = panelRef.current;
-      if (event.key !== 'Tab' || !panel) return;
-      const items = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      if (items.length === 0) return;
-      const first = items[0];
-      const last = items[items.length - 1];
-      const current = document.activeElement;
-      if (!panel.contains(current)) {
-        event.preventDefault();
-        first.focus();
-      } else if (event.shiftKey && current === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && current === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, panelRef]);
-}
-
 // Hover-revealed controls must still show for keyboard focus and on touch screens.
 const REVEAL_ON_HOVER =
   'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100';
 
 export default function PlaygroundPage() {
   const { state } = useAuth();
+  const allowed = mayUsePlayground(state.user);
   const branding = useBranding();
   const [models, setModels] = useState<PlaygroundModel[]>([]);
   const [modelsLoading, setModelsLoading] = useState(true);
@@ -384,6 +338,7 @@ export default function PlaygroundPage() {
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const settingsCloseRef = useRef<HTMLButtonElement>(null);
   const codeButtonRef = useRef<HTMLButtonElement>(null);
+  const codeRef = useRef<HTMLDivElement>(null);
   const codeCloseRef = useRef<HTMLButtonElement>(null);
   const chatRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -392,14 +347,6 @@ export default function PlaygroundPage() {
   const counterRef = useRef(2);
   const followRef = useRef(true);
   const lastScrollTopRef = useRef(0);
-  // Which session is on screen right now, as a ref so an animation-frame
-  // callback reads the current answer rather than the one captured when the
-  // stream began: the user can switch sessions mid-stream.
-  const visibleSessionRef = useRef<string>(activeSessionId);
-
-  useEffect(() => {
-    visibleSessionRef.current = activeSessionId;
-  }, [activeSessionId]);
 
   const setConfigShown = useCallback(
     (shown: boolean) => {
@@ -414,35 +361,33 @@ export default function PlaygroundPage() {
     setConfigChoice(null);
     setColumnConfigOpen(false);
   }, [widePanel]);
-  const closeHistory = useCallback(() => {
-    setHistoryOpen(false);
-    historyButtonRef.current?.focus();
-  }, []);
+  const closeHistory = useCallback(() => setHistoryOpen(false), []);
+  const closeCode = useCallback(() => setCodeOpen(false), []);
 
-  useEffect(() => {
-    if (configDrawerOpen) settingsCloseRef.current?.focus();
-  }, [configDrawerOpen]);
-  useOverlayKeys(configDrawerOpen, settingsRef, () => {
-    closeConfigDrawer();
-    settingsButtonRef.current?.focus();
+  // Each keeps the keyboard inside while it covers the page, and hands focus
+  // back to its button. The drawer covers it only on a narrow window.
+  useDialogFocusTrap({
+    containerRef: settingsRef,
+    open: configDrawerOpen,
+    getInitialFocus: () => settingsCloseRef.current,
+    getRestoreFocus: () => settingsButtonRef.current,
+    staysOnScreen: panelQueryMatches,
+    onEscape: closeConfigDrawer,
   });
-
-  useEffect(() => {
-    if (historyOpen) historySearchRef.current?.focus();
-  }, [historyOpen]);
-  useOverlayKeys(historyOpen, historyRef, closeHistory);
-
-  useEffect(() => {
-    if (!codeOpen) return;
-    codeCloseRef.current?.focus();
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      setCodeOpen(false);
-      codeButtonRef.current?.focus();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [codeOpen]);
+  useDialogFocusTrap({
+    containerRef: historyRef,
+    open: historyOpen,
+    getInitialFocus: () => historySearchRef.current,
+    getRestoreFocus: () => historyButtonRef.current,
+    onEscape: closeHistory,
+  });
+  useDialogFocusTrap({
+    containerRef: codeRef,
+    open: codeOpen,
+    getInitialFocus: () => codeCloseRef.current,
+    getRestoreFocus: () => codeButtonRef.current,
+    onEscape: closeCode,
+  });
 
   // Navigating away must not leave generations running until the network or
   // idle timeout ends them: every live abort controller fires on unmount. The
@@ -572,7 +517,8 @@ export default function PlaygroundPage() {
       const call = connection?.messages.find((message) => message.id === messageId)?.toolCalls?.[
         callIndex
       ];
-      if (!call?.serverUrl || !call.complete) return;
+      const server = call && serverFor(call, connection?.servers ?? []);
+      if (!server || !call.complete) return;
       const update = (next: Partial<ToolCall>) => {
         patchSession(sessionId, (s) => ({
           ...s,
@@ -595,8 +541,8 @@ export default function PlaygroundPage() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            url: call.serverUrl,
-            headers: call.serverHeaders ?? {},
+            url: server.url,
+            headers: server.headers,
             connection_id: connection?.connectionId ?? '',
             name: call.mcpName ?? call.name,
             arguments: args,
@@ -639,9 +585,9 @@ export default function PlaygroundPage() {
   }, []);
 
   useEffect(() => {
-    if (!hasRole(state.user?.role, 'internal')) return;
+    if (!allowed) return;
     loadModels();
-  }, [state.user?.role, loadModels]);
+  }, [allowed, loadModels]);
 
   // The countdown waits for *its* session's stream to finish: Undo is
   // disabled until then. Scoped to the Undo's own session, so a stream in
@@ -680,7 +626,7 @@ export default function PlaygroundPage() {
     routing: RoutingInfo | null;
     toolCalls: ToolCallDelta[];
     raf: number | null;
-    /** Characters of the reply so far, and when it was last drawn. */
+    /** Characters of the reply and its reasoning so far, and when it was last drawn. */
     length: number;
     drawnAt: number;
   }
@@ -727,19 +673,17 @@ export default function PlaygroundPage() {
         turn.raf = null;
         turn.drawnAt = now;
         flushDelta(sessionId, turn);
-        // Only the session the reader is looking at follows the stream: a
-        // background turn still lands its deltas in its own session, but it
-        // must not yank the visible one's scroll position. The ref, not the
-        // value captured when the stream began, because the user can switch
-        // sessions mid-generation.
-        if (visibleSessionRef.current === sessionId) {
-          scrollDown('auto');
-        }
       };
       turn.raf = requestAnimationFrame(draw);
     },
-    [flushDelta, scrollDown],
+    [flushDelta],
   );
+
+  // Follow the stream once the new text is laid out. Only the visible session's
+  // messages count: a background turn must not move this one's scroll position.
+  useLayoutEffect(() => {
+    if (activeStreaming) scrollDown('auto');
+  }, [msgs, activeStreaming, scrollDown]);
 
   useEffect(() => {
     scrollDown('auto', true);
@@ -968,6 +912,7 @@ export default function PlaygroundPage() {
         firstToken: 0,
         contentStart: 0,
         tokens: 0,
+        reasoningTokens: undefined as number | undefined,
         promptTokens: undefined as number | undefined,
         cost: undefined as Message['cost'],
         finishReason: undefined as string | undefined,
@@ -1086,6 +1031,7 @@ export default function PlaygroundPage() {
               const event = parseStreamEvent(api, JSON.parse(payload));
               if (!event) continue;
               if (event.tokens) timing.tokens = event.tokens;
+              if (event.reasoningTokens) timing.reasoningTokens = event.reasoningTokens;
               if (event.promptTokens) timing.promptTokens = event.promptTokens;
               if (event.cost) timing.cost = event.cost;
               if (event.error) failure = { status: 'error', error: event.error };
@@ -1109,6 +1055,7 @@ export default function PlaygroundPage() {
               }
               if (event.reasoning) {
                 turn.reasoning += event.reasoning;
+                turn.length += event.reasoning.length;
                 scheduleFlush(turnSessionId, turn);
               }
               if (event.toolCalls?.length) {
@@ -1168,6 +1115,7 @@ export default function PlaygroundPage() {
             durationMs: Math.round(end - start),
             ttftMs: firstToken ? Math.round(firstToken - start) : undefined,
             completionTokens: tokens,
+            reasoningTokens: timing.reasoningTokens,
             promptTokens: timing.promptTokens,
             cost: timing.cost,
             waiting: false,
@@ -1290,12 +1238,12 @@ export default function PlaygroundPage() {
     );
   }
 
-  if (!hasRole(state.user?.role, 'internal')) {
+  if (!allowed) {
     return (
       <ProtectedRoute>
         <div className="flex h-full flex-col items-center justify-center gap-4 text-gray-900">
           <h1 className="text-2xl font-semibold">Access Required</h1>
-          <p className="text-sm text-gray-500">Chat is only available to internal users.</p>
+          <p className="text-sm text-gray-500">Your account does not have access to Chat.</p>
           <Link
             href="/dashboard"
             className="inline-flex h-9 items-center rounded-md bg-white px-3.5 text-sm font-medium text-gray-700 shadow-sm ring-1 ring-inset ring-gray-300 transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
@@ -1565,10 +1513,7 @@ export default function PlaygroundPage() {
                 <button
                   ref={settingsCloseRef}
                   type="button"
-                  onClick={() => {
-                    closeConfigDrawer();
-                    settingsButtonRef.current?.focus();
-                  }}
+                  onClick={closeConfigDrawer}
                   aria-label="Close configuration"
                   className={iconButton}
                 >
@@ -1681,7 +1626,8 @@ export default function PlaygroundPage() {
                 )}
               </section>
 
-              {!comparing && (
+              {/* The gateway calls MCP servers for internal users only. */}
+              {!comparing && hasRole(state.user?.role, 'internal') && (
                 <section className={railBlock}>
                   <span className={railLabel}>Tools (MCP)</span>
                   {sessionServers.map((server) => (
@@ -2089,7 +2035,7 @@ export default function PlaygroundPage() {
                                               <span className="text-[11px] text-red-600">
                                                 Failed
                                               </span>
-                                              {call.complete && call.serverUrl && (
+                                              {call.complete && serverFor(call, sessionServers) && (
                                                 <button
                                                   type="button"
                                                   onClick={() =>
@@ -2106,7 +2052,7 @@ export default function PlaygroundPage() {
                                             <span className="text-[11px] text-gray-500">
                                               Running...
                                             </span>
-                                          ) : call.complete && call.serverUrl ? (
+                                          ) : call.complete && serverFor(call, sessionServers) ? (
                                             <button
                                               type="button"
                                               onClick={() => void runToolCall(msg.id, callIndex)}
@@ -2115,7 +2061,7 @@ export default function PlaygroundPage() {
                                             >
                                               Run
                                             </button>
-                                          ) : call.serverUrl ? (
+                                          ) : serverFor(call, sessionServers) ? (
                                             <span className="text-[11px] text-gray-500">
                                               Incomplete
                                             </span>
@@ -2544,12 +2490,11 @@ export default function PlaygroundPage() {
             className="fixed inset-0 !m-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[10vh]"
             role="presentation"
             onMouseDown={(event) => {
-              if (event.target !== event.currentTarget) return;
-              setCodeOpen(false);
-              codeButtonRef.current?.focus();
+              if (event.target === event.currentTarget) closeCode();
             }}
           >
             <div
+              ref={codeRef}
               role="dialog"
               aria-modal="true"
               aria-label="API request code"
@@ -2567,10 +2512,7 @@ export default function PlaygroundPage() {
                 <button
                   ref={codeCloseRef}
                   type="button"
-                  onClick={() => {
-                    setCodeOpen(false);
-                    codeButtonRef.current?.focus();
-                  }}
+                  onClick={closeCode}
                   aria-label="Close code view"
                   className="inline-flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
                 >

@@ -16,7 +16,6 @@ from serving.servers.deps import (
     AppServices,
     get_current_user,
     get_db_pool,
-    get_model_visibility_resolver,
     require_role,
 )
 
@@ -32,16 +31,6 @@ class TestDependencyFunctions:
         services = AppServices(router=FixedRouter(), db_pools=db)
         assert await get_db_pool(services) is db.pool
         assert await get_db_pool(AppServices(router=FixedRouter())) is None
-
-    async def test_get_model_visibility_resolver(self, app_services):
-        """Test get_model_visibility_resolver extracts resolver from services."""
-
-        def mock_get_services():
-            return app_services
-
-        result = await get_model_visibility_resolver(mock_get_services())
-
-        assert result is app_services.model_visibility_resolver
 
 
 class TestRequireRoleDependency:
@@ -126,3 +115,48 @@ async def test_a_console_token_is_read_whatever_the_case_of_its_scheme(monkeypat
     token = create_access_token(user_id="u1", email="u1@example.com")
 
     assert (await get_current_user("bearer " + token, op_store))["user_id"] == "u1"
+
+
+async def test_get_runtime_settings_is_async_and_reads_app_state():
+    import inspect
+    from types import SimpleNamespace
+
+    from serving.config.runtime_settings import get_runtime_settings
+
+    assert inspect.iscoroutinefunction(get_runtime_settings)
+    rt = object()
+    req = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(services=SimpleNamespace(runtime_settings=rt)))
+    )
+    assert await get_runtime_settings(req) is rt
+
+
+async def test_verification_pending_still_checks_phone_only_unverified(monkeypatch):
+    from serving.servers import auth as auth_mod
+
+    called = False
+
+    def _fail_rt():
+        nonlocal called
+        called = True
+        raise AssertionError(
+            "RuntimeSettings should not be queried for verified email or phone-only"
+        )
+
+    monkeypatch.setattr("serving.config.runtime_settings.get_runtime_settings_instance", _fail_rt)
+    assert (
+        await auth_mod._verification_pending({"email": "a@b.com", "email_verified": True}) is False
+    )
+    assert (
+        await auth_mod._verification_pending(
+            {"email": None, "phone": "+15551234567", "phone_verified": False}
+        )
+        is True
+    )
+    assert (
+        await auth_mod._verification_pending(
+            {"email": None, "phone": "+15551234567", "phone_verified": True}
+        )
+        is False
+    )
+    assert called is False

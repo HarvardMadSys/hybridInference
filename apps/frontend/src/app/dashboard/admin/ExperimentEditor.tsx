@@ -612,6 +612,7 @@ export function ExperimentEditor({
   initial,
   startRunning,
   limits,
+  globalMaxInFlight,
   routes,
   routesError,
   visibility,
@@ -625,6 +626,8 @@ export function ExperimentEditor({
   /** Open with the experiment set to run (Start on an expired experiment). */
   startRunning: boolean;
   limits: ExperimentLimits;
+  /** Shadows one process runs at once over every experiment, which caps this one too. */
+  globalMaxInFlight: number;
   routes: ProviderRoute[];
   routesError: string | null;
   visibility: AdminModelVisibilityItem[];
@@ -703,6 +706,11 @@ export function ExperimentEditor({
     storedExpiresAt: base?.expires_at ?? null,
   });
   const shown: Problems = submitted ? problems : {};
+  // The cap the draft asks for, when it is above what all experiments may run together.
+  const ownMaxInFlight = draft.allowSharedCapacity
+    ? Math.min(payload.caps.max_in_flight, limits.shared_capacity_max_in_flight)
+    : payload.caps.max_in_flight;
+  const aboveGlobalCap = problems.maxInFlight === undefined && ownMaxInFlight > globalMaxInFlight;
   const sameModel = draft.targetModel === draft.sourceModel && draft.targetModel !== '';
   const targetRole = requiredRole.get(draft.targetModel);
   const targetReserved = reservedFor.get(draft.targetModel) ?? [];
@@ -1404,8 +1412,8 @@ export function ExperimentEditor({
                 problem={shown.maxInFlight}
                 hint={
                   draft.allowSharedCapacity
-                    ? `Per process; at most ${limits.shared_capacity_max_in_flight} with shared capacity.`
-                    : 'Per process.'
+                    ? `Per process; at most ${limits.shared_capacity_max_in_flight} with shared capacity, and ${globalMaxInFlight} over all experiments.`
+                    : `Per process; at most ${globalMaxInFlight} over all experiments.`
                 }
               >
                 <input
@@ -1463,6 +1471,13 @@ export function ExperimentEditor({
                 />
               </Field>
             </div>
+            {aboveGlobalCap ? (
+              <AdminNotice tone="warning">
+                All experiments together run at most {globalMaxInFlight} shadows at once per
+                process, so this one never reaches {ownMaxInFlight}. To allow more, raise
+                &ldquo;Shadows at once, per process&rdquo; under All experiments.
+              </AdminNotice>
+            ) : null}
           </Fieldset>
 
           <Fieldset legend="Running">
@@ -1513,7 +1528,7 @@ export function ExperimentEditor({
                 Keep the prompt and both answers
                 <span className="block text-[11px] text-gray-500">
                   {limits.text_storage_available
-                    ? 'Kept with the results until the retention deletes them, and removed with an account.'
+                    ? 'Not for declined samples. Kept with the results until the retention deletes them, and removed with an account.'
                     : 'This deployment does not store full content, so only lengths and hashes are kept.'}
                 </span>
               </span>

@@ -62,7 +62,7 @@ stored value.
 
 ## Model and routing documents in the database
 
-When you upgrade from a release that read YAML files:
+When you upgrade from a release that read YAML files (`20261107.1` was the last):
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves
@@ -235,6 +235,11 @@ catalog-owned providers, and providers with environment keys such as
 One added under such a name before the rule keeps loading with a startup
 warning; re-add it under another name, move its routes and delete it.
 
+Deleting a built-in provider removes its routes from the model catalog, along
+with any model left without a catalog route and that model's stored settings. The
+delete is refused with 409 while such a model has a route on another provider or
+a Nimbus engine.
+
 ##### Renaming a provider and changing its Base URL
 
 - A built-in provider (declared by the catalog or gateway, or used only by
@@ -300,6 +305,24 @@ address, email, sign-up, API access and alerts. The other tabs:
 
 Tabs with nothing to set are hidden, and tuning settings sit under **Advanced
 settings**. Search finds a setting by its label or variable.
+
+#### Opening the Playground
+
+`playground_min_role` (**Admin → Settings → Sign-in & security**) is the lowest
+role that may use the Playground, **Chat** in the console: `internal` by
+default. Set it to `free` for every active account, or to `pro`. It applies in
+every process within about ten seconds, and a console page already open offers
+**Chat** once it's reloaded.
+
+An account it lets in calls the models its role may already call, within its own
+quota and concurrency limit, and needs no API key. It can't pin a route, isn't
+told which endpoint answered, and has no MCP tools: the gateway calls MCP servers
+from its own address, for internal users only. To stop one account, suspend it
+or set its daily quota to 0; revoking its API keys doesn't close the Playground.
+
+A Playground request's `api_logs` row has `"playground": true` in its metadata
+and no API key. `log_rejected_requests` doesn't cover the Playground: a request
+refused for its quota or concurrency limit leaves no row.
 
 ## Settings stored in the database
 
@@ -444,6 +467,15 @@ broadcast stays `sending` and nothing resumes it: cancel it under **Send
 History**. Recipients still marked `pending` were not reached, except that up to
 50 of them, the batch being sent, may have got the mail. A new broadcast goes to
 everyone its roles and statuses select; it can't be limited to those pending.
+
+Open a broadcast under **Send History** to see why deliveries failed. Once it
+has ended, **Retry failed** sends it again to the failed recipients only, now or
+at a chosen time. It never mails those marked `sent` or `pending`, and leaves out
+addresses the provider reported as undeliverable and accounts deleted or
+suspended since. A delivery that timed out counts as failed but may have arrived,
+so a retry can send a second copy. Nothing is retried automatically. If the
+gateway is killed during a retry, the recipients it had not recorded stay
+`pending`, and can't be retried.
 
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,

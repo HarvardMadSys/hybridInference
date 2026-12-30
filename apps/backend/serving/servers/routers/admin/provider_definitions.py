@@ -8,7 +8,7 @@ import re
 import time
 import unicodedata
 from collections import defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
@@ -66,6 +66,7 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.provider_routes import (
+    _config_model_setting_keys,
     _live_chat_routes,
     _refuse_query_or_fragment,
     _serves_without_keys,
@@ -80,6 +81,9 @@ from serving.utils.upstream_errors import (
     error_message,
     one_line,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 logger = get_logger(__name__)
 
@@ -223,12 +227,65 @@ def _removed_model_ids_for_provider(document: dict[str, Any], provider_slug: str
     return dropped
 
 
-async def _remove_provider_from_catalog_with_models(
-    provider_slug: str, *, updated_by: str | None
-) -> tuple[int, int, list[str]]:
-    """Drop one provider's routes from the stored model catalog and report removed model IDs."""
+async def _refuse_dropping_models_with_other_routes(
+    op_store: Any, provider_slug: str, model_ids: Collection[str]
+) -> None:
+    """Refuse to drop models that Admin routes still serve without *provider_slug*.
+
+    The catalog does not list those routes, nor the provider an edit moved one of
+    its own to, so a model whose last catalog route goes would leave it and stop
+    serving on them too.
+
+    Raises:
+        HTTPException: 409 naming the models that keep a stored route on another
+            provider, or a Nimbus engine.
+    """
+    engines = await nimbus_routes.load(op_store)
+
+    def is_own(provider: str) -> bool:
+        return provider == provider_slug or (
+            provider_slug == "openrouter" and _credential_owner(provider) == provider_slug
+        )
+
+    async def served_elsewhere(model_id: str) -> bool:
+        removed = {
+            row["route_id"]
+            for row in await op_store.list_provider_route_states_for_model(model_id)
+            if row["removed"]
+        }
+        edits = await op_store.list_provider_route_configs_for_model(model_id)
+        return any(
+            not is_own(str(row["provider"]))
+            for row in (
+                *await op_store.list_provider_route_candidates_for_model(model_id),
+                *(row for row in edits if row["route_id"] not in removed),
+            )
+        )
+
+    kept = [
+        model_id
+        for model_id in model_ids
+        if model_id in engines or await served_elsewhere(model_id)
+    ]
+    if kept:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Deleting this provider would remove {', '.join(sorted(kept))} from the model "
+                "catalog, which other routes still serve. Delete those routes in Routing, or "
+                "give the models another catalog route, first."
+            ),
+        )
+
+
+def _catalog_without_provider(provider_slug: str) -> tuple[dict[str, Any], int, int, list[str]]:
+    """The stored catalog without one provider's routes, and the model IDs that drops.
+
+    Raises:
+        HTTPException: 409 when the catalog cannot be read or would not be valid.
+    """
     from serving.config import app_config
-    from serving.config.documents import DocumentError, check, encode, parse
+    from serving.config.documents import DocumentError, check, parse
 
     raw = app_config.configured_value("MODEL_CATALOG") or ""
     try:
@@ -244,6 +301,22 @@ async def _remove_provider_from_catalog_with_models(
             status_code=409,
             detail=f"The model catalog cannot be updated: {exc}",
         ) from None
+    return updated, removed_routes, removed_models, dropped_ids
+
+
+async def _remove_provider_from_catalog_with_models(
+    provider_slug: str, *, op_store: Any, updated_by: str | None
+) -> tuple[int, int, list[str]]:
+    """Drop one provider's routes from the stored model catalog and report removed model IDs.
+
+    What Admin stored for a dropped model (its routes, overrides and settings)
+    is deleted in the same transaction, as when the model itself is removed: a
+    leftover row would refuse a new model of that id.
+    """
+    from serving.config import app_config, revisions
+    from serving.config.documents import encode
+
+    updated, removed_routes, removed_models, dropped_ids = _catalog_without_provider(provider_slug)
     if not removed_routes and not removed_models:
         return 0, 0, []
     if app_config.attached_store() is None:
@@ -251,11 +324,26 @@ async def _remove_provider_from_catalog_with_models(
             status_code=503,
             detail="Configuration storage is unavailable: the database is not connected.",
         )
+
+    async def delete_dropped_model_state(tx: Any) -> None:
+        if not dropped_ids:
+            return
+        async with tx.connection() as conn:
+            # Holds off every route write until commit.
+            await revisions.lock_version(conn, "routing")
+            bound = op_store.on_connection(conn)
+            await _refuse_dropping_models_with_other_routes(bound, provider_slug, dropped_ids)
+            for model_id in dropped_ids:
+                await bound.delete_runtime_model_state(
+                    model_id, _config_model_setting_keys(model_id)
+                )
+
     try:
         await app_config.update(
             {"MODEL_CATALOG": encode(updated)},
             updated_by=updated_by,
             expected_version=app_config.source_version(),
+            before_commit=delete_dropped_model_state,
         )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
@@ -1375,9 +1463,12 @@ async def update_provider_definition(
 async def _delete_provider_keys(op_store, provider: str) -> int:
     """Delete the provider's keys; 409 while a Nimbus engine is bound to one."""
     try:
-        return await op_store.delete_provider_keys_for_provider(provider)
+        deleted = await op_store.delete_provider_keys_for_provider(provider)
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # A routing refresh that read the keys before must not publish them after.
+    dynamic_keys.count_admin_key_change(provider)
+    return deleted
 
 
 @router.delete(
@@ -1396,10 +1487,12 @@ async def delete_provider_definition(
 
     A custom provider must be unused, as before. A built-in (config-managed)
     provider is removed from the stored model catalog instead: its routes are
-    dropped, models left without a route are dropped with them, its stored
-    keys and any name given to it here are deleted, and it is disabled so live
-    routing stops using it at once. The catalog edit is what makes the removal
-    survive a restart.
+    dropped, models left without a route are dropped with them and with what
+    Admin stored for them, its stored keys and any name given to it here are
+    deleted, and it is disabled so live routing stops using it at once. The
+    catalog edit is what makes the removal survive a restart. It is refused
+    with 409 while a model that would be dropped has a route on another
+    provider (:func:`_refuse_dropping_models_with_other_routes`).
 
     Removing a built-in provider rewrites ``MODEL_CATALOG``, which the
     Settings tab changes only once the administrator confirms, so it is
@@ -1458,6 +1551,10 @@ async def delete_provider_definition(
             status_code=409,
             detail="Unbind the provider's API keys from their Nimbus engines first",
         )
+    # Checked again in the transaction that edits the catalog.
+    await _refuse_dropping_models_with_other_routes(
+        op_store, provider_slug, _catalog_without_provider(provider_slug)[3]
+    )
     # Confirmed before anything is written.
     await _confirm_recording_refusal(
         request,
@@ -1479,7 +1576,7 @@ async def delete_provider_definition(
         removed_models,
         removed_model_ids,
     ) = await _remove_provider_from_catalog_with_models(
-        provider_slug, updated_by=actor.id or "admin_token"
+        provider_slug, op_store=op_store, updated_by=actor.id or "admin_token"
     )
     await op_store.set_provider_disabled(provider_slug, actor.id)
     reconciler = services.routing_reconciler

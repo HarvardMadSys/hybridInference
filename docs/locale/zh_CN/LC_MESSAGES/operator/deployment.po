@@ -38,8 +38,8 @@ msgid "What the stack is"
 msgstr "服务栈的组成"
 
 #: ../operator/deployment.md:8
-msgid "`make up` starts three containers from `deploy/docker/docker-compose.yml`:"
-msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动三个容器："
+msgid "`make up` starts these containers from `deploy/docker/docker-compose.yml`:"
+msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动以下容器："
 
 #: ../operator/deployment.md:10
 msgid "Service"
@@ -86,6 +86,22 @@ msgstr ""
 #: ../operator/deployment.md:14
 msgid "`postgres:16.16`"
 msgstr ""
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager`"
+msgstr "`nimbus-manager`"
+
+#: ../operator/deployment.md:14
+msgid "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+msgstr "`ghcr.io/harvardmadsys/nimbus:v0.4.0`"
+
+#: ../operator/deployment.md:14
+msgid "not published"
+msgstr "不发布"
+
+#: ../operator/deployment.md:14
+msgid "`nimbus-manager` runs the Nimbus engines you enable in Admin and starts none by itself. `make up` leaves it out with `NIMBUS_MANAGER=0`, with a distribution and with pinned images; see [Managing Nimbus in Admin](routing.md#managing-nimbus-in-admin)."
+msgstr "`nimbus-manager` 运行你在管理后台启用的 Nimbus 引擎，自身不会启动任何引擎。设置 `NIMBUS_MANAGER=0`、使用发行版或固定镜像时，`make up` 不启动它，见[在管理后台管理 Nimbus](routing.md#managing-nimbus-in-admin)。"
 
 #: ../operator/deployment.md:14
 #, python-brace-format
@@ -699,19 +715,21 @@ msgstr "为需要认证的推理检查设置 `GATEWAY_API_KEY`。如果发行版
 
 #: ../operator/deployment.md:254
 msgid ""
-"`make deploy` records what's running, pulls the pinned images, migrates "
-"with the new gateway image, switches over and runs the acceptance smoke. "
-"Any failure after the switch, interruption included, restores the "
-"previous images and re-runs acceptance on them."
+"`make deploy` pulls the pinned images, migrates with the new gateway image, "
+"switches over and runs the acceptance smoke. If the switch or smoke fails, "
+"it restores the last accepted pair and checks it again. While images are "
+"pinned, `current.json` identifies that pair even if an interrupted deploy "
+"left one or both services on new images. The first deploy and a deploy "
+"after returning to source builds use the running pair."
 msgstr ""
-"`make deploy` "
-"会记录正在运行的内容，拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
+"`make deploy` 拉取固定的镜像，用新的网关镜像执行迁移，然后切换并运行验收冒烟测试。"
+"如果切换或验收失败，就恢复上一次通过验收的前后端镜像并重新验收。固定镜像期间，即使部署中断，"
+"导致一个或两个服务已切到新镜像，也以 `current.json` 记录的已验收镜像为准。"
+"首次部署或切回源码构建后再部署时，以正在运行的镜像为恢复目标。"
 
 #: ../operator/deployment.md:258
-msgid ""
-"`make rollback` starts the recorded previous images without running their"
-" migrations."
-msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。"
+msgid "`make rollback` starts the recorded previous images without running their migrations. Deploying the accepted release again leaves that record alone."
+msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。重新部署已验收的版本不会改动这份记录。"
 
 #: ../operator/deployment.md:260
 msgid ""
@@ -1516,11 +1534,11 @@ msgid ""
 "Settings: any change that [needs "
 "confirming](configuration.md#confirming-a-security-relevant-change), such"
 " as to a secret, the model catalog, a provider's address, sign-in or "
-"sign-up policy, client-address trust or alert routing; and changes to the"
-" signup allowlist."
+"sign-up policy, client-address trust or alert routing; changes to the "
+"signup allowlist; and making a [join code](join-codes.md)."
 msgstr ""
 "设置项：任何[需要确认](configuration.md#confirming-a-security-relevant-"
-"change)的修改，例如机密设置项、模型目录、provider 地址、登录或注册策略、客户端地址信任或告警去向；以及对注册允许列表的修改。"
+"change)的修改，例如机密设置项、模型目录、provider 地址、登录或注册策略、客户端地址信任或告警去向；对注册允许列表的修改；以及创建[加入码](join-codes.md)。"
 
 #: ../operator/deployment.md:547
 msgid ""
@@ -1881,6 +1899,16 @@ msgid ""
 msgstr ""
 "要立即控制已被攻破的管理员，请停用该账号，这会撤销它的会话和 API key。单独发送停用请求：同时把角色降为 `free` "
 "的请求会被整体拒绝，账号也不会被停用。"
+
+#: ../operator/deployment.md:723
+msgid ""
+"API keys you had suspended with `PATCH /admin/api-keys/{user_id}` stay "
+"suspended after you suspend and reactivate the account, so it can't make "
+"new ones. Send `{\"status\": \"active\"}` there to let the same keys work "
+"again, or `DELETE /admin/api-keys/{user_id}` to revoke them."
+msgstr ""
+"你用 `PATCH /admin/api-keys/{user_id}` 停用的 API key，在你停用并重新启用账号之后仍然是停用状态，账号也就不能新建 key。向该接口发送 "
+"`{\"status\": \"active\"}` 可让这些 key 重新生效，或用 `DELETE /admin/api-keys/{user_id}` 作废它们。"
 
 #: ../operator/deployment.md:723
 msgid "Roles other than `free` stay as you set them."

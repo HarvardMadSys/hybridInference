@@ -53,6 +53,8 @@ from serving.servers.middleware.error import _build_error_response
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = get_logger(__name__)
@@ -65,8 +67,9 @@ DEFAULT_MAX_BODY_MB = 32
 MAXIMUM_MAX_BODY_MB = 256
 _MIB = 1024 * 1024
 
-#: Routes that stream an upload into storage and enforce their own, larger
-#: limit (``BATCH_MAX_BODY_MB``, plus multipart framing) as the bytes arrive.
+#: Routes that enforce their own, larger limit (``BATCH_MAX_BODY_MB``, plus
+#: multipart framing) as the bytes arrive. The file uploads stream into storage;
+#: ``/v1/batches`` buffers its body, under one of the caller's create slots.
 #: Capping them here too would make that setting unable to raise their limit.
 EXEMPT_PATHS: frozenset[str] = frozenset({"/v1/files", "/v1/batches", "/user/batch-files"})
 
@@ -124,6 +127,14 @@ _ANTHROPIC_PATH_PREFIXES = ("/v1/messages", "/anthropic/")
 _ERROR_TYPE = "request_too_large"
 
 
+_UNSET_RAW = object()
+_max_body_cache: tuple[object, int] = (_UNSET_RAW, DEFAULT_MAX_BODY_MB * _MIB)
+
+
+async def _noop_send() -> None:
+    return None
+
+
 def configured_max_body_bytes() -> int:
     """Return the body limit in bytes from ``REQUEST_MAX_BODY_MB``.
 
@@ -131,14 +142,21 @@ def configured_max_body_bytes() -> int:
     typo must not lift the limit, and the setting has no "unlimited" value. A
     value past :data:`MAXIMUM_MAX_BODY_MB` is held to it.
     """
+    global _max_body_cache
     raw = config_value(MAX_BODY_SETTING)
+    if raw == _max_body_cache[0]:
+        return _max_body_cache[1]
     if raw is None or not raw.strip():
-        return DEFAULT_MAX_BODY_MB * _MIB
-    try:
-        megabytes = min(int(raw.strip()), MAXIMUM_MAX_BODY_MB)
-    except ValueError:
-        return DEFAULT_MAX_BODY_MB * _MIB
-    return (megabytes if megabytes > 0 else DEFAULT_MAX_BODY_MB) * _MIB
+        parsed = DEFAULT_MAX_BODY_MB * _MIB
+    else:
+        try:
+            megabytes = min(int(raw.strip()), MAXIMUM_MAX_BODY_MB)
+        except ValueError:
+            parsed = DEFAULT_MAX_BODY_MB * _MIB
+        else:
+            parsed = (megabytes if megabytes > 0 else DEFAULT_MAX_BODY_MB) * _MIB
+    _max_body_cache = (raw, parsed)
+    return parsed
 
 
 def control_limit(path: str) -> int | None:
@@ -296,13 +314,13 @@ class RequestBodyLimitMiddleware:
             # application sees the client go away and stops reading.
             return {"type": "http.disconnect"}
 
-        async def guarded_send(message: Message) -> None:
+        def guarded_send(message: Message) -> Awaitable[None]:
             nonlocal response_started
             if answered:
-                return
+                return _noop_send()
             if message["type"] == "http.response.start":
                 response_started = True
-            await send(message)
+            return send(message)
 
         try:
             await self.app(scope, limited_receive, guarded_send)

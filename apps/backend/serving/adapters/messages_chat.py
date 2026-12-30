@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 
-async def complete_messages_from_chat(
+async def finish_messages_from_chat(
+    reply: Any,
     send: Callable[..., Awaitable[Any]],
     messages: list[dict[str, Any]],
     params: dict[str, Any],
@@ -30,7 +31,6 @@ async def complete_messages_from_chat(
     Keep only the returned reply's usage on the wire. Like chat, bill every
     generation at the final route's price, including discarded replies.
     """
-    reply = await send(messages, **params)
     wanted = requested_format(params)
     if wanted is None:
         return messages_from_chat(reply, body, usage_sink)

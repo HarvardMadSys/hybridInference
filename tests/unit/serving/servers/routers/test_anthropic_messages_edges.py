@@ -25,6 +25,7 @@ from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from serving.surfaces.messages import settlement as messages_settlement
 from serving.utils.tokens import estimate_text_tokens
 from tests.fixtures.anthropic_upstream import record_upstream
 from tests.fixtures.request_bodies import (
@@ -326,9 +327,10 @@ def test_batched_lf_events_parse_in_linear_time():
     batch = one_event * count
 
     parser = amod._MessagesSSEParser()
-    start = time.perf_counter()
+    # CPU time of this thread: the wall clock also counts the other tests' turns.
+    start = time.thread_time()
     events = parser.feed(batch)
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start
 
     assert len(events) == count
     assert elapsed < 1.0, f"parsing {count} batched LF events took {elapsed:.3f}s"
@@ -767,7 +769,9 @@ async def test_a_streaming_refusal_ends_in_a_rate_limit_error_event(
         yield b""  # an async generator, like the real one
 
     monkeypatch.setattr(AnthropicAdapter, "stream_messages", refused)
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+    )
 
     body = {
         "model": NATIVE_MODEL,

@@ -37,14 +37,22 @@ logger = get_logger(__name__)
 #: worker reaches the others.
 REFRESH_INTERVAL_SECONDS = 10.0
 
-#: An entry marked ``"security_relevant": True`` decides who may sign in or
-#: register, whether inference needs a key, what is logged of a request, or how
-#: much each account may spend and run at once. A stolen console session or
-#: ``ADMIN_TOKEN`` must not change one on its own: ``PATCH /admin/settings``
-#: asks the signed-in administrator to confirm it first
+#: How long the last value read stands in after a read of the store fails,
+#: before the store is asked again.
+FAILED_READ_RETRY_SECONDS = 5.0
+
+#: An entry marked ``"security_relevant": True`` decides who may sign in,
+#: register or use the Playground, whether inference needs a key, what is logged
+#: of a request, or how much each account may spend and run at once. A stolen
+#: console session or ``ADMIN_TOKEN`` must not change one on its own:
+#: ``PATCH /admin/settings`` asks the signed-in administrator to confirm it first
 #: (:func:`serving.servers.routers.admin.reauthentication.confirm_administrator`).
 #: The rest -- analytics sections, routing behaviour -- change as they always
 #: have.
+#:
+#: An entry marked ``"fail_closed": True`` lets someone in, or is copied onto API
+#: keys: once its cached value has expired, a read the store does not answer
+#: raises. Any other setting then keeps its last value.
 RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "analytics_token_usage_enabled": {
         "type": "bool",
@@ -71,6 +79,20 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
         "security_relevant": True,
         "default": True,
         "description": "Require user API keys for inference requests (does not disable account login)",
+    },
+    # Read through ``get_choice``. The Playground's MCP proxy does not read it:
+    # that stays with the internal role (servers/routers/playground_mcp.py).
+    "playground_min_role": {
+        "type": "str",
+        "security_relevant": True,
+        "fail_closed": True,
+        "default": "internal",
+        "choices": ("free", "pro", "internal"),
+        "description": (
+            "Lowest role that may use the Playground (Chat in the console). With free, "
+            "every active account may: with the models it may already call, within its "
+            "own quota and concurrency limit. MCP tools stay with internal users."
+        ),
     },
     "signup_enabled": {
         "type": "bool",
@@ -192,6 +214,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_free": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -201,6 +224,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_pro": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 100.00,
         "min": 0.0,
         "description": (
@@ -210,6 +234,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_internal": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -219,6 +244,7 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "user_daily_quota_admin": {
         "type": "float",
         "security_relevant": True,
+        "fail_closed": True,
         "default": 1000.00,
         "min": 0.0,
         "description": (
@@ -322,6 +348,9 @@ def check_setting(key: str, value: Any) -> None:
     # ``"True"``, which then fails to read back as a number.
     if not isinstance(value, allowed) or (isinstance(value, bool) and allowed is not bool):
         raise ValueError(f"Setting '{key}' expects {words} value")
+    choices = entry.get("choices")
+    if choices is not None and value not in choices:
+        raise ValueError(f"Setting '{key}' expects one of: {', '.join(choices)}")
     if entry["type"] not in ("int", "float"):
         return
     try:
@@ -356,10 +385,13 @@ class RuntimeSettings:
         self._ttl = ttl
         self._cache: dict[str, tuple[float, Any]] = {}
         # Bumped whenever this process writes or drops a cached value, so a
-        # refresh whose query was already in flight cannot put back the value
-        # an administrator just replaced.
+        # read or refresh whose query was already in flight cannot put back the
+        # value an administrator just replaced.
         self._versions: dict[str, int] = {}
         self._refresh_task: asyncio.Task[None] | None = None
+        #: ``time.monotonic()`` of the last successful :meth:`refresh` (or
+        #: :meth:`start_refresh` before the first loop tick).
+        self._last_refresh_at: float | None = None
 
     def _coerce(self, raw: str | None, value_type: str) -> Any:
         if raw is None:
@@ -382,8 +414,11 @@ class RuntimeSettings:
 
     async def stored_value(self, key: str) -> Any:
         """What *key* holds now, uncached: its row (as text if unreadable), else the fallback."""
+        return self._row_value(key, await self._store.get_setting(key))
+
+    def _row_value(self, key: str, row: dict[str, Any] | None) -> Any:
+        """What *row* holds for *key*: its text if unreadable, the fallback without one."""
         entry = RUNTIME_SETTINGS_REGISTRY[key]
-        row = await self._store.get_setting(key)
         if row is None or row.get("value") is None:
             return self._fallback(key, entry)
         try:
@@ -406,6 +441,15 @@ class RuntimeSettings:
         val = await self._get(key)
         return float(val) if val is not None else 0.0
 
+    async def get_choice(self, key: str) -> str:
+        """Return the setting value, or its default when the stored one is no choice of it."""
+        entry = RUNTIME_SETTINGS_REGISTRY[key]
+        try:
+            val = await self._get(key)
+        except ValueError:  # A row stored under another type, which only a hand edit makes.
+            return entry["default"]
+        return val if val in entry["choices"] else entry["default"]
+
     async def _get(self, key: str) -> Any:
         entry = RUNTIME_SETTINGS_REGISTRY.get(key)
         if entry is None:
@@ -416,14 +460,28 @@ class RuntimeSettings:
         if cached is not None and (now - cached[0]) < self._ttl:
             return cached[1]
 
-        db_val = await self._read_from_db(key)
-        if db_val is not None:
-            self._cache[key] = (now, db_val)
-            return db_val
-
-        fallback = self._fallback(key, entry)
-        self._cache[key] = (now, fallback)
-        return fallback
+        version = self._versions.get(key)
+        try:
+            value = await self._read_from_db(key)
+        except ValueError:  # The store answered, with a row that does not parse.
+            raise
+        except Exception:
+            # Looked up again: the value may have been replaced or dropped meanwhile.
+            cached = self._cache.get(key)
+            if cached is None or entry.get("fail_closed"):
+                raise
+            retry_in = min(FAILED_READ_RETRY_SECONDS, self._ttl)
+            self._cache[key] = (time.monotonic() - self._ttl + retry_in, cached[1])
+            return cached[1]
+        if value is None:
+            value = self._fallback(key, entry)
+        if self._versions.get(key) != version:
+            # Written while the query ran; that write is newer. A dropped
+            # value leaves nothing newer to serve, and this one uncached.
+            found, written = self.get_cached(key)
+            return written if found else value
+        self._cache[key] = (now, value)
+        return value
 
     @staticmethod
     def _fallback(key: str, entry: dict[str, Any]) -> Any:
@@ -433,12 +491,19 @@ class RuntimeSettings:
         attr_val = getattr(get_settings(), key, _SENTINEL)
         return attr_val if attr_val is not _SENTINEL else entry["default"]
 
+    def seconds_since_refresh(self) -> float | None:
+        """Seconds since the last successful :meth:`refresh`, or ``None`` if refresh has not run."""
+        if self._last_refresh_at is None:
+            return None
+        return time.monotonic() - self._last_refresh_at
+
     async def refresh(self) -> None:
         """Reload every registered setting with one query.
 
         A row that does not parse keeps the setting's previous cached value, and
         is logged rather than raised so it cannot stall the other settings.
         """
+        read_started = time.monotonic()
         versions = dict(self._versions)
         rows = await self._store.list_settings()
         by_key = {row.get("key"): row for row in rows}
@@ -458,6 +523,7 @@ class RuntimeSettings:
                 )
                 continue
             self._cache[key] = (now, value)
+        self._last_refresh_at = read_started
 
     async def _refresh_loop(self, interval_seconds: float) -> None:
         while True:
@@ -471,6 +537,8 @@ class RuntimeSettings:
         """Reload every setting every *interval_seconds* until :meth:`stop_refresh`."""
         if self._refresh_task is not None and not self._refresh_task.done():
             return
+        if self._last_refresh_at is None:
+            self._last_refresh_at = time.monotonic()
         self._refresh_task = asyncio.create_task(self._refresh_loop(interval_seconds))
 
     async def stop_refresh(self) -> None:
@@ -517,17 +585,19 @@ class RuntimeSettings:
 
     async def list_all(self) -> list[dict[str, Any]]:
         """Return metadata for every registered setting."""
+        rows = {row.get("key"): row for row in await self._store.list_settings()}
         results: list[dict[str, Any]] = []
         for key, entry in RUNTIME_SETTINGS_REGISTRY.items():
             results.append(
                 {
                     "key": key,
-                    "value": await self.stored_value(key),
+                    "value": self._row_value(key, rows.get(key)),
                     "value_type": entry["type"],
                     "default_value": entry["default"],
                     "description": entry["description"],
                     "min": entry.get("min"),
                     "max": entry.get("max"),
+                    "choices": entry.get("choices"),
                     "security_relevant": bool(entry.get("security_relevant")),
                 }
             )
@@ -636,7 +706,7 @@ def get_runtime_settings_instance() -> RuntimeSettings:
     return _runtime_settings
 
 
-def get_runtime_settings(request: Request) -> RuntimeSettings | None:
+async def get_runtime_settings(request: Request) -> RuntimeSettings | None:
     """Return the RuntimeSettings from app state (FastAPI dependency).
 
     May be ``None`` early in startup before bootstrap initializes services.

@@ -93,6 +93,11 @@ export interface AuthUser {
    * excepted, until it agrees or signs out.
    */
   research_consent_required?: boolean;
+  /**
+   * Whether the gateway lets this account use the Playground (its
+   * `playground_min_role` setting). Read it through `mayUsePlayground`.
+   */
+  playground_access?: boolean | null;
   /** When the account was created (ISO 8601), as `/user/me` says. */
   created_at?: string;
 }
@@ -105,8 +110,14 @@ export interface AuthState {
 
 interface AuthContextValue {
   state: AuthState;
-  /** `identifier` is an email address or a login name; see `LoginRequest`. */
-  login: (identifier: string, password: string) => Promise<void>;
+  /**
+   * `identifier` is an email address or a login name; see `LoginRequest`.
+   *
+   * `keepPage` is for a page that signs in partway through its own work and
+   * holds nothing of the account it takes over from: while the browser is still
+   * on it, it keeps its state through the change of account.
+   */
+  login: (identifier: string, password: string, options?: { keepPage?: boolean }) => Promise<void>;
   /**
    * Take over a session the backend issued outside `login()`: first-run setup
    * answers with the same body and refresh cookie as a login, so the new
@@ -159,6 +170,14 @@ const ROLE_RANK: Record<string, number> = {
 export function hasRole(userRole: string | undefined, required: string): boolean {
   if (!(required in ROLE_RANK)) return false;
   return (ROLE_RANK[userRole ?? 'free'] ?? 0) >= ROLE_RANK[required];
+}
+
+/**
+ * Whether to offer the Playground to `user`: what the gateway says, or the
+ * internal role for a gateway that does not say (an older one).
+ */
+export function mayUsePlayground(user: AuthUser | null | undefined): boolean {
+  return user?.playground_access ?? hasRole(user?.role, 'internal');
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -219,50 +238,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   userIdRef.current = state.user?.id ?? null;
   accountsRef.current = accounts;
 
-  const refreshUser = useCallback(async () => {
-    const revision = accountRevision.current;
-    try {
-      const me = await getMe();
-      // An earlier profile request must not reactivate an account that left
-      // while it was in flight (including an other-tab account-change notice).
-      if (revision !== accountRevision.current) return false;
-      activateAccountToasts(me.id);
-      setState({
-        isAuthenticated: true,
-        loading: false,
-        user: {
-          id: me.id,
-          email: me.email ?? null,
-          email_verified: me.email_verified,
-          login_name: me.login_name ?? null,
-          phone: me.phone,
-          phone_verified: me.phone_verified,
-          has_password: me.has_password,
-          user_name: me.user_name,
-          avatar_url: me.avatar_url ?? null,
-          role: me.role || 'free',
-          is_admin: me.is_admin,
-          locale: me.locale ?? null,
-          sso_reauth_provider: me.sso_reauth_provider ?? null,
-          organization: me.organization,
-          sso_only: me.sso_only,
-          research_consent_required: me.research_consent_required,
-          created_at: me.created_at,
-        },
-      });
-      return true;
-    } catch (error) {
-      if (revision !== accountRevision.current) return false;
-      // A failure that says nothing about the session -- the gateway down or
-      // busy, a 429 -- keeps the account this tab shows, while its token still
-      // names that account (a switch has already installed the next one's).
-      const shown = userIdRef.current;
-      if (shown && shown === tokenAccount() && !isSessionGone(error)) return false;
-      invalidateAccountToasts();
-      setState({ isAuthenticated: false, loading: false, user: null });
-      return false;
-    }
-  }, [activateAccountToasts, invalidateAccountToasts]);
+  // `keptPath` is the page that asked `login()` to keep it, if one did.
+  const readUser = useCallback(
+    async (keptPath: string | null) => {
+      const revision = accountRevision.current;
+      const settlePage = (id: string | null) => {
+        if (keptPath === null || keptPath !== window.location.pathname) return;
+        setPageOwner((owner) => ({ ...owner, id }));
+      };
+      try {
+        const me = await getMe();
+        // An earlier profile request must not reactivate an account that left
+        // while it was in flight (including an other-tab account-change notice).
+        if (revision !== accountRevision.current) return false;
+        activateAccountToasts(me.id);
+        settlePage(me.id);
+        setState({
+          isAuthenticated: true,
+          loading: false,
+          user: {
+            id: me.id,
+            email: me.email ?? null,
+            email_verified: me.email_verified,
+            login_name: me.login_name ?? null,
+            phone: me.phone,
+            phone_verified: me.phone_verified,
+            has_password: me.has_password,
+            user_name: me.user_name,
+            avatar_url: me.avatar_url ?? null,
+            role: me.role || 'free',
+            is_admin: me.is_admin,
+            locale: me.locale ?? null,
+            sso_reauth_provider: me.sso_reauth_provider ?? null,
+            organization: me.organization,
+            sso_only: me.sso_only,
+            research_consent_required: me.research_consent_required,
+            playground_access: me.playground_access,
+            created_at: me.created_at,
+          },
+        });
+        return true;
+      } catch (error) {
+        if (revision !== accountRevision.current) return false;
+        // A failure that says nothing about the session -- the gateway down or
+        // busy, a 429 -- keeps the account this tab shows, while its token still
+        // names that account (a switch has already installed the next one's).
+        const shown = userIdRef.current;
+        if (shown && shown === tokenAccount() && !isSessionGone(error)) return false;
+        invalidateAccountToasts();
+        settlePage(null);
+        setState({ isAuthenticated: false, loading: false, user: null });
+        return false;
+      }
+    },
+    [activateAccountToasts, invalidateAccountToasts],
+  );
+  const refreshUser = useCallback(() => readUser(null), [readUser]);
 
   // The listing as it was read, for a caller that decides on it at once; null
   // when it could not be read.
@@ -371,23 +402,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // one of theirs — and ends on a browser that had none, where it can only
   // belong to someone who left.
   const startSession = useCallback(
-    async (userId: string, hadAccounts: boolean) => {
+    async (userId: string, hadAccounts: boolean, keptPath: string | null = null) => {
       forgetPreviousAccount();
       if (!hadAccounts) await endAgentSession(agentsUrl);
-      await refreshUser();
+      await readUser(keptPath);
       await refreshAccounts();
       announceAccounts({ type: 'active', userId });
     },
-    [agentsUrl, forgetPreviousAccount, refreshAccounts, refreshUser],
+    [agentsUrl, forgetPreviousAccount, readUser, refreshAccounts],
   );
 
   const signedInHere = () => accountsRef.current.some((account) => account.signed_in);
 
   const login = useCallback(
-    async (identifier: string, password: string) => {
+    async (identifier: string, password: string, options?: { keepPage?: boolean }) => {
       const hadAccounts = signedInHere();
+      const keptPath = options?.keepPage ? window.location.pathname : null;
       const result = await loginApi({ email: identifier, password });
-      await startSession(result.user.id, hadAccounts);
+      await startSession(result.user.id, hadAccounts, keptPath);
     },
     [startSession],
   );

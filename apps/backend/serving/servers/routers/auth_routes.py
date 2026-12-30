@@ -33,7 +33,12 @@ from serving.auth.browser_sessions import (
     session_cookie_repeated,
     session_live,
 )
-from serving.auth.mail_links import hash_link_token, new_link_token
+from serving.auth.join_codes import (
+    check_join_code_submission,
+    hash_join_code,
+    join_code_takes_email,
+)
+from serving.auth.mail_links import hash_link_token, hash_opening_token, new_link_token
 from serving.auth.request_origin import require_console_origin
 from serving.auth.signup_policy import (
     allowlist_is_empty,
@@ -45,6 +50,7 @@ from serving.config.settings import is_admin_email
 from serving.exceptions import (
     WRONG_CREDENTIALS_DETAIL,
     AccountSuspendedError,
+    JoinCodeUnavailableError,
     SelfDeleteRefused,
     SsoSignInRequiredError,
 )
@@ -62,6 +68,8 @@ from serving.schemas_auth import (
     LoginRequest,
     LoginResponse,
     LogoutResponse,
+    OpenAccountRequest,
+    OpenAccountResponse,
     PasswordResetResponse,
     RefreshResponse,
     ResendVerificationRequest,
@@ -109,8 +117,13 @@ from serving.utils.login_rate_limit import (
     refusal_worth_recording,
 )
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
-from serving.utils.request_ip import get_client_ip_info
-from serving.utils.signup_rate_limit import check_and_record_signup
+from serving.utils.request_ip import ClientIpInfo, get_client_ip, get_client_ip_info
+from serving.utils.signup_rate_limit import (
+    check_and_record_join_code_signup,
+    check_and_record_signup,
+    join_code_guesses_exhausted,
+    record_join_code_guess,
+)
 from serving.utils.turnstile import verify_turnstile_token
 
 # Every request here that changes anything must come from the console, the
@@ -127,6 +140,12 @@ _VERIFICATION_LINK_LIFETIME = timedelta(hours=24)
 
 #: The answer to a sign-up with an address that is taken, or listed in ``ADMIN_EMAILS``.
 _SIGNUP_CONFLICT = "Registration failed. Please try again."
+
+#: The answer to a sign-up with a join code no account can be made with, whatever the reason.
+_JOIN_CODE_REFUSED = (
+    "This join code does not work: it may be mistyped, expired or used up. Check it with "
+    "whoever gave it to you, or sign up without one."
+)
 
 #: The unique constraint on ``users.email``, created by the migrations.
 _USERS_EMAIL_KEY = "users_email_key"
@@ -266,6 +285,34 @@ async def start_user_session(
     return await login_response(op_store, user_row, access_token=access_token, role=user_role)
 
 
+async def _live_join_code(
+    op_store: Any, client: ClientIpInfo, raw: str | None
+) -> dict[str, Any] | None:
+    """The live join code a sign-up gave, or None when it gave none.
+
+    Only a code no row has counts as a guess. A class whose code ran out is
+    often behind one address, and must not be kept from the next code.
+
+    Raises:
+        HTTPException: 400 for a code no account can be made with now, 429
+            once the client has sent too many unknown ones.
+    """
+    if raw is None or not raw.strip():
+        return None
+    if await join_code_guesses_exhausted(client):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many wrong join codes. Please try again later.",
+            headers={"Retry-After": "3600"},
+        )
+    join_code = await op_store.get_join_code(hash_join_code(raw)) if op_store else None
+    if join_code is None:
+        await record_join_code_guess(client)
+    if join_code is None or join_code["status"] != "live":
+        raise HTTPException(status_code=400, detail=_JOIN_CODE_REFUSED)
+    return join_code
+
+
 @router.post("/signup", response_model=SignupResponse, status_code=201)
 async def signup(
     request: Request,
@@ -286,8 +333,15 @@ async def signup(
     is made another way (``docs/operator/deployment.md``), never with a
     password whoever reached this endpoint first chose.
 
+    A join code (``serving.auth.join_codes``) makes the account active whatever
+    its domain and gives it the code's user tag. It changes nothing else: the
+    address is still verified as the deployment asks, disposable domains are
+    still refused, and the role is the one every sign-up gets. A code that does
+    not work refuses the sign-up rather than sending it to approval.
+
     Per-IP signup rate limits are configurable via
-    settings.signup_rate_limit_per_hour and signup_rate_limit_per_day.
+    settings.signup_rate_limit_per_hour and signup_rate_limit_per_day; a
+    sign-up with a join code counts against the code instead.
 
     Refused with 503 until first-run setup has created the administrator:
     the first account must not go to whoever reaches this endpoint first.
@@ -301,10 +355,17 @@ async def signup(
             detail="Public signup is currently disabled. Please contact administrator.",
         )
 
+    check_join_code_submission(body.join_code)
     # Count only admitted attempts; refusals do not grow or extend a bucket.
     client_ip_info = get_client_ip_info(request)
     client_ip = client_ip_info.client_ip if client_ip_info.resolved else "unknown"
-    allowed, reason = await check_and_record_signup(client_ip_info)
+    join_code = await _live_join_code(op_store, client_ip_info, body.join_code)
+    if join_code is not None:
+        allowed, reason = await check_and_record_join_code_signup(
+            client_ip_info, join_code["id"], join_code["max_uses"]
+        )
+    else:
+        allowed, reason = await check_and_record_signup(client_ip_info)
     if not allowed:
         if reason == "unresolved":
             raise HTTPException(
@@ -346,6 +407,12 @@ async def signup(
     if is_email_domain_blocked(body.email):
         raise HTTPException(status_code=400, detail="This email domain is not allowed")
 
+    if join_code is not None and not join_code_takes_email(join_code["email_domain"], body.email):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This join code only takes addresses at {join_code['email_domain']}.",
+        )
+
     # Validate password strength
     is_valid, error_msg = password_utils.validate_password_strength(body.password)
     if not is_valid:
@@ -370,9 +437,14 @@ async def signup(
     # allowlist (replaces the legacy SIGNUP_REQUIRE_APPROVAL env var).
     # Empty allowlist = all signups auto-approve. Otherwise, only emails
     # whose domain is on the allowlist (exact or wildcard suffix) auto-
-    # approve; everyone else lands in pending_approval.
+    # approve; everyone else lands in pending_approval. An administrator
+    # approved whoever holds a join code when they made it.
     require_verification = await email_verification_required()
-    if await allowlist_is_empty(op_store) or await is_domain_allowed(body.email, op_store):
+    if (
+        join_code is not None
+        or await allowlist_is_empty(op_store)
+        or await is_domain_allowed(body.email, op_store)
+    ):
         initial_status = "active"
     else:
         initial_status = "pending_approval"
@@ -398,7 +470,11 @@ async def signup(
             status=initial_status,
             signup_reason=(body.use_case or "").strip() or None,
             signup_consent=signup_consent,
+            **({"join_code_id": join_code["id"]} if join_code is not None else {}),
         )
+    except JoinCodeUnavailableError as exc:
+        # Revoked, expired or used up by another sign-up after the lookup above.
+        raise HTTPException(status_code=400, detail=_JOIN_CODE_REFUSED) from exc
     except asyncpg.UniqueViolationError as exc:
         # Another sign-up took the address after the lookup above.
         if exc.constraint_name == _USERS_EMAIL_KEY:
@@ -441,6 +517,11 @@ async def signup(
             "requires_approval": require_approval,
             "use_case": body.use_case or None,
             "signup_consent": signup_consent,
+            **(
+                {"join_code": join_code["id"], "tag": join_code["tag"]}
+                if join_code is not None
+                else {}
+            ),
         },
     )
 
@@ -1434,36 +1515,37 @@ _RESET_REFUSALS = {
 }
 
 
+_OPENING_REFUSED = (
+    "This link has expired or was already used. Open your account from the application again."
+)
+
+
+class ResetLinkRefused(HTTPException):
+    """A link that sets no password: unknown, used, expired, or not for its account."""
+
+
 def _reset_refused(reason: str) -> HTTPException:
     """The 400 answering a reset link refused for *reason* (a ``ResetRedemption`` outcome)."""
-    return HTTPException(status_code=400, detail=_RESET_REFUSALS[reason])
+    return ResetLinkRefused(status_code=400, detail=_RESET_REFUSALS[reason])
 
 
-@router.post("/reset-password", response_model=PasswordResetResponse)
-async def reset_password(
-    body: ResetPasswordRequest,
-    op_store=Depends(get_operational_store),
-) -> PasswordResetResponse:
-    """Reset password using token from email.
+async def _redeem_link(
+    op_store: Any, token_hash: str, new_password: str, *, unopened: bool = False
+) -> str:
+    """Spend the link stored under *token_hash* on *new_password*; the account's id.
 
-    Validates the reset token and updates the user's password. The link is
-    checked twice: first on its own, so a dead link costs no password hash,
-    then again where it is spent (:meth:`redeem_reset_token`), in the
-    transaction that sets the password, retires every link the account holds
-    and ends its sessions. Only that second check decides: of two requests
-    with one link, or with two links of one account, one resets the password
-    and the other is refused.
+    The link is checked twice: first on its own, so a dead link costs no
+    password hash, then again where it is spent (:meth:`redeem_reset_token`),
+    in the transaction that sets the password, retires every link the account
+    holds and ends its sessions. Only that second check decides: of two
+    requests with one link, or with two links of one account, one sets the
+    password and the other is refused.
     """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
     # Validate password strength
-    is_valid, error_msg = password_utils.validate_password_strength(body.new_password)
+    is_valid, error_msg = password_utils.validate_password_strength(new_password)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    # Links are stored by the hash of their token (serving.auth.mail_links).
-    token_hash = hash_link_token(body.token)
     token_row = await op_store.get_reset_token(token_hash)
 
     if not token_row:
@@ -1475,20 +1557,75 @@ async def reset_password(
     if token_row["expires_at"] < datetime.now(UTC):
         raise _reset_refused("expired")
 
-    password_hash_str = await password_utils.hash_password_async(body.new_password)
-    redemption = await op_store.redeem_reset_token(token_hash, password_hash=password_hash_str)
+    password_hash_str = await password_utils.hash_password_async(new_password)
+    redemption = await op_store.redeem_reset_token(
+        token_hash, password_hash=password_hash_str, unopened=unopened
+    )
     if redemption.outcome == "sso_only":
         # The link is good; the account became a member of an organization
         # after it was sent, and has no password any more.
         raise HTTPException(status_code=403, detail=organizations.SSO_ONLY_DETAIL)
     if redemption.outcome != "reset":
         raise _reset_refused(redemption.outcome)
+    return str(redemption.user_id)
 
-    logger.info(f"Password reset completed for user: {redemption.user_id}")
+
+@router.post("/reset-password", response_model=PasswordResetResponse)
+async def reset_password(
+    body: ResetPasswordRequest,
+    op_store=Depends(get_operational_store),
+) -> PasswordResetResponse:
+    """Reset password using token from email.
+
+    Validates the reset token and updates the user's password
+    (:func:`_redeem_link`).
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    # Links are stored by the hash of their token (serving.auth.mail_links).
+    user_id = await _redeem_link(op_store, hash_link_token(body.token), body.new_password)
+
+    logger.info(f"Password reset completed for user: {user_id}")
 
     return PasswordResetResponse(
         message="Password has been reset successfully. Please login with your new password."
     )
+
+
+@router.post("/open-account", response_model=OpenAccountResponse)
+async def open_account(
+    request: Request,
+    body: OpenAccountRequest,
+    op_store=Depends(get_operational_store),
+) -> OpenAccountResponse:
+    """Give an account an application made its first password.
+
+    The link comes from ``POST /v1/auth/application-accounts/open``. The page
+    then signs in with the answered name and asks to bind the user's email, as
+    any account without one does. Refused once the account has a way in of its
+    user's own, whatever link the application still holds.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+    if not body.accepted_tos:
+        raise HTTPException(
+            status_code=400, detail="You must agree to the Terms of Service to open this account"
+        )
+    link_hash = hash_opening_token(body.token)
+    try:
+        user_id = await _redeem_link(op_store, link_hash, body.password, unopened=True)
+    except ResetLinkRefused as exc:
+        raise HTTPException(status_code=400, detail=_OPENING_REFUSED) from exc
+    account = await op_store.get_user_by_id(user_id)
+    await log_admin_action(
+        op_store,
+        action="open_application_account",
+        details={"accepted_tos": True},
+        actor=AuditActor.user(user_id, get_client_ip(request)),
+        target=AuditTarget.user(user_id),
+    )
+    return OpenAccountResponse(login_name=account["login_name"])
 
 
 @router.post("/resend-verification", response_model=ResendVerificationResponse)

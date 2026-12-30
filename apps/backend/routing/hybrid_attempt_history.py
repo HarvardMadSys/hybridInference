@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
 from routing.telemetry import attempt_error, is_uncharged_failure
+from serving.exceptions import lost_answer
 
 if TYPE_CHECKING:
     from routing.decisions import RoutingTarget
@@ -36,10 +37,39 @@ __all__ = [
     "attach_attempt_history",
     "attempt_history_chunk",
     "attempt_record",
+    "attempt_records",
+    "failed_endpoint",
     "merge_attempt_history",
     "tag_backend",
     "tag_preference",
 ]
+
+
+def failed_endpoint(backend_name: str, endpoint_id: str | None, exc: BaseException) -> str:
+    """Return the endpoint ``exc`` came from, or the plan's when it names none."""
+    routing = getattr(exc, "_routing", None)
+    observed = routing.get("endpoint_id") if isinstance(routing, dict) else None
+    return str(observed or endpoint_id or backend_name)
+
+
+def attempt_records(
+    backend_name: str,
+    endpoint_id: str | None,
+    exc: BaseException,
+) -> list[dict[str, Any]]:
+    """Return a record of every upstream attempt behind one failed dispatch, in order.
+
+    A pool that walked several of its routes raises one error, whose ``_routing``
+    block lists them all. A dispatch that lists none is its own one attempt.
+    """
+    routing = getattr(exc, "_routing", None)
+    walked = routing.get("failed_attempts") if isinstance(routing, dict) else None
+    records = [
+        {**record, "backend": backend_name}
+        for record in (walked if isinstance(walked, list) else [])
+        if isinstance(record, dict)
+    ]
+    return records or [attempt_record(backend_name, endpoint_id, exc)]
 
 
 def attempt_record(
@@ -66,9 +96,8 @@ def attempt_record(
     """
     error_routing = getattr(exc, "_routing", None)
     routing = error_routing if isinstance(error_routing, dict) else {}
-    resolved = routing.get("endpoint_id") or endpoint_id or backend_name
     record: dict[str, Any] = {
-        "endpoint_id": str(resolved),
+        "endpoint_id": failed_endpoint(backend_name, endpoint_id, exc),
         "error_type": exc.__class__.__name__,
         "error": attempt_error(exc),
     }
@@ -80,6 +109,8 @@ def attempt_record(
         record["status_code"] = status
     if is_uncharged_failure(exc):
         record["uncharged"] = True
+    if lost_answer(exc):
+        record["earlier_answer_lost"] = True
     record["backend"] = backend_name
     return record
 
@@ -127,26 +158,16 @@ def attempt_history_chunk(
 def attach_attempt_history(exc: BaseException, attempts: list[dict[str, Any]]) -> None:
     """Record every attempt on the error the caller is told about.
 
-    The error may already carry the attempt its own router made, so the records
-    are merged by endpoint: the router saw one candidate, this layer saw them all,
-    and the caller should see each endpoint exactly once.
+    ``attempts`` is the whole request in the order it ran, including what the
+    error's own router listed, so it replaces that list. The order is read: the
+    first entry is the failure that started the fallback, and a last entry
+    naming the error's own endpoint is the terminal attempt, counted once.
     """
     if not attempts:
         return
     routing = getattr(exc, "_routing", None)
-    if not isinstance(routing, dict):
-        return
-    existing = routing.get("failed_attempts")
-    if not isinstance(existing, list):
+    if isinstance(routing, dict):
         routing["failed_attempts"] = list(attempts)
-        return
-    known = {record.get("endpoint_id") for record in existing if isinstance(record, dict)}
-    for record in attempts:
-        endpoint_id = record.get("endpoint_id")
-        if endpoint_id in known:
-            continue
-        existing.append(record)
-        known.add(endpoint_id)
 
 
 def tag_backend(response: dict[str, Any], backend_name: str) -> None:

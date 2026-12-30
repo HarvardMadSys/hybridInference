@@ -1,4 +1,4 @@
-// The admin-only model playground, on the gateway.
+// The console's model playground, on the gateway, which decides who may use it.
 // Forwarded by a route handler, not a rewrite, because these responses
 // stream: see src/lib/server/gatewayProxy.ts.
 import { gatewayRoute } from '@/lib/server/gatewayProxy';

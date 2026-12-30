@@ -79,6 +79,7 @@ from serving.protocols.request_limits import (
 )
 from serving.protocols.responses_translator import (
     echo_problem,
+    file_reference_problem_for_part,
     merge_leading_system_messages,
     responses_input_to_messages,
     responses_request_to_chat_params,
@@ -94,7 +95,6 @@ from serving.protocols.text_completions import (
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for
 from serving.routing_runtime.view import (
     PublishedModelView,
-    ReadOnlyRoutingSnapshot,
     resolve_active_live_routing_table,
     resolve_readonly_model_view,
 )
@@ -274,8 +274,6 @@ class AdmissionContext:
     batch_routes: Any = None
     #: Active ``LiveRoutingTable`` when serving from published bundles.
     live_table: Any = None
-    #: Optional immutable routing snapshot for read-only batch admission.
-    routing_snapshot: ReadOnlyRoutingSnapshot | None = None
     _models: dict[tuple[str, str], str] = field(default_factory=dict)
     _views: dict[str, PublishedModelView | None] = field(default_factory=dict)
 
@@ -513,7 +511,7 @@ class AdapterRequirement:
 
     Handed to the Messages execution in its ``MessagesConstraints``, which
     narrows a route's candidates through it; see
-    ``serving.servers.routers.anthropic_messages._pick_dispatch_adapter``.
+    ``serving.surfaces.messages.preparation._pick_dispatch_adapter``.
     """
 
     body: dict[str, Any]
@@ -524,16 +522,10 @@ class AdapterRequirement:
 
 
 def _ctx_has_view_source(ctx: AdmissionContext) -> bool:
-    return (
-        getattr(ctx, "routing_snapshot", None) is not None
-        or getattr(ctx, "live_table", None) is not None
-    )
+    return getattr(ctx, "live_table", None) is not None
 
 
 def _ctx_resolve_view(ctx: AdmissionContext, name: str) -> PublishedModelView | None:
-    snapshot = getattr(ctx, "routing_snapshot", None)
-    if snapshot is not None:
-        return snapshot.resolve_model(name)
     live_table = getattr(ctx, "live_table", None)
     if live_table is None:
         return None
@@ -1058,6 +1050,8 @@ def _responses_input_problem(value: Any) -> str | None:
                         f"input.{index}.content.{part_index}: images must be given by image_url "
                         "(file references are not supported in batches)"
                     )
+                if problem := file_reference_problem_for_part(part, index, "content", part_index):
+                    return problem
         elif kind in (None, "message") and content is not None and not isinstance(content, str):
             return f"input.{index}.content: must be a string or an array"
         if kind == "function_call_output" and not isinstance(item.get("output"), str):

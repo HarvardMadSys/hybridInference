@@ -65,6 +65,10 @@ class EmailDelivery:
     #: that bounced. ``None`` when sent, and from a transport that does not say;
     #: :func:`report_delivery` reads that as ``"transport"``.
     failure: DeliveryFailure | None = None
+    #: Whether the provider reported the address itself as undeliverable, so
+    #: sending to it again is pointless. Narrower than a ``"recipient"``
+    #: failure, which includes refusals that may pass, such as a full mailbox.
+    address_invalid: bool = False
 
 
 #: The structured log event every email and SMS send reports. The

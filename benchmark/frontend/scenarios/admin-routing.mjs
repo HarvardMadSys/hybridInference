@@ -1,5 +1,34 @@
 import assert from 'node:assert/strict';
+import { attachCdpSession } from '../common/cdp-metrics.mjs';
 import { routing } from '../fixtures/admin-routing.mjs';
+
+export function assertSaveCoverageRefresh(
+  requests,
+  { model = routing.model, strictSingleModelRefresh = false } = {},
+) {
+  const allPath = '/admin/routing/provider-routes';
+  const singlePath = `${allPath}/${encodeURIComponent(model)}`;
+  const saveGets = requests.filter((r) => r.phase === 'save' && r.method === 'GET');
+  if (strictSingleModelRefresh) {
+    const fullCatalog = saveGets.filter((r) => r.path === allPath);
+    assert.equal(
+      fullCatalog.length,
+      0,
+      `Weight save regressed to full-catalog refresh (${allPath})`,
+    );
+    const singleModel = saveGets.filter((r) => r.path === singlePath);
+    assert.equal(
+      singleModel.length,
+      1,
+      `Expected exactly 1 single-model coverage refresh (${singlePath}), saw ${singleModel.length}`,
+    );
+    return;
+  }
+  assert.ok(
+    saveGets.some((r) => r.path === allPath || r.path === singlePath),
+    'Weight save did not refresh reasoning coverage',
+  );
+}
 
 // Record both ends on the page clock. Playwright's actionability checks, polling
 // and round trips must not enter the timings. These measure DOM readiness, not paint.
@@ -69,16 +98,25 @@ function readTiming({ name, coveragePaths }) {
   if (refresh) return { duration: Math.max(dom.duration, refresh.responseEnd - dom.startTime) };
 }
 
-export async function runAdminRouting({ browser, origin, gateway }) {
+export async function runAdminRouting({
+  browser,
+  origin,
+  gateway,
+  cpuThrottle = 1,
+  netProfile = 'loopback',
+  strictSingleModelRefresh = false,
+}) {
   gateway.reset();
   const context = await browser.newContext({
     locale: 'en-US',
     viewport: { width: 1440, height: 900 },
   });
   let stage = 'setup';
+  let cdpSession;
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
+    cdpSession = await attachCdpSession(page, { cpuThrottle, netProfile });
     await page.addInitScript(observeRouting, routing);
     const { model, siblingEndpoint, targetEndpoint } = routing;
     const requests = [];
@@ -150,12 +188,7 @@ export async function runAdminRouting({ browser, origin, gateway }) {
     // A successful weight write can still be followed by a failed coverage
     // read. Validate the response and the changed UI outside the measurement.
     stage = 'coverage check';
-    assert.ok(
-      requests.some(
-        (r) => r.phase === 'save' && r.method === 'GET' && coveragePaths.includes(r.path),
-      ),
-      'Weight save did not refresh reasoning coverage',
-    );
+    assertSaveCoverageRefresh(requests, { model, strictSingleModelRefresh });
     assert.equal(await page.getByText(/Could not refresh reasoning coverage/).count(), 0);
     await edit.click();
     await high.getByText('1 local · Single route', { exact: true }).waitFor();
@@ -172,6 +205,7 @@ export async function runAdminRouting({ browser, origin, gateway }) {
       { cause: error },
     );
   } finally {
+    await cdpSession?.detach();
     await context.close();
   }
 }

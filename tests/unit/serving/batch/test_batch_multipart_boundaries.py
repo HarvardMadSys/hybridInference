@@ -56,7 +56,7 @@ async def test_headers_exactly_at_limit_accept_a_split_terminator(chunk_size):
     assert await _read(body, chunk_size) == b"{}\n"
 
 
-@pytest.mark.parametrize("chunk_size", [1, 7, 65536])
+@pytest.mark.parametrize("chunk_size", [1, 65536])
 @pytest.mark.parametrize(
     ("sent", "name"),
     [

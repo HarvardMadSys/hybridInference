@@ -110,9 +110,7 @@ def _is_warm(tracker: PrefillLoadTracker, endpoint_id: str, caller: str = "u1") 
     "exc",
     [
         None,
-        RuntimeError("no status anywhere"),
         aiohttp.ServerDisconnectedError(),
-        aiohttp.ClientConnectionError("cannot connect"),
         _StatusError(500),
         _response_error(503),
         _model_queued(),

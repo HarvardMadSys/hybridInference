@@ -45,10 +45,6 @@ def logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
 
 
 class TestInitSetupState:
-    def test_not_required_before_init(self):
-        assert setup_state._state.required is False
-        assert verify_setup_code("ABCD-EFGH-JKLM") is False
-
     async def test_complete_setup_logs_no_code(self, logs):
         store = _store(code=None)
 

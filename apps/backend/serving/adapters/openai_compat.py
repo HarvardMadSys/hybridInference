@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from contextlib import aclosing, nullcontext
@@ -15,8 +16,9 @@ import aiohttp
 
 from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
-from serving.exceptions import UpstreamStreamIdleError
+from serving.exceptions import UpstreamStreamIdleError, mark_lost_answer
 from serving.http import MAX_RESPONSE_BODY_BYTES, mask_sent_keys, stream_post_validated, tries
+from serving.protocols.json_codec import JSON_DECODE_ERRORS, loads_json
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.protocols.text_completions import (
@@ -44,7 +46,6 @@ from serving.utils.messages import (
 from serving.utils.tokens import (
     default_output_limit,
     dispatched_output_cap,
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,
 )
 
@@ -52,6 +53,7 @@ from . import attempt_context
 from .base import (
     BaseAdapter,
     UsageInfo,
+    estimate_request_prompt_tokens,
     key_pool_provider_label as _key_pool_provider_label,
 )
 from .dispatch_watch import (
@@ -95,6 +97,7 @@ from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
+    get_upstream_limiter,
     outcome_status,
     refusal_status,
     refusal_text,
@@ -102,7 +105,7 @@ from .upstream_limiter import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping
 
     from llm_nimbus.server.leases import ClientLease
 
@@ -296,6 +299,7 @@ def asks_for_reasoning(payload: Mapping[str, Any], *, by_default: bool = False) 
 # unaffected (they set their own timeout).
 _DEFAULT_COMPLETION_TIMEOUT_S = 600.0
 _COMPLETION_TIMEOUT_S = _DEFAULT_COMPLETION_TIMEOUT_S
+_COMPLETION_TIMEOUT = aiohttp.ClientTimeout(total=_DEFAULT_COMPLETION_TIMEOUT_S)
 
 
 def _load_completion_timeout() -> None:
@@ -661,15 +665,20 @@ def unpack_first_choice(
         The first choice and its message object.
 
     Raises:
+        UpstreamStreamError: The body carries an error instead of a choice; with
+            the status it names, as a stream's error frame is raised.
         ValueError: The body carries no usable choice.
     """
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         upstream_error = response.get("error")
-        detail = f": {upstream_error}" if upstream_error else ""
-        raise ValueError(
-            f"{provider} returned a 200 with no choices{detail} (keys: {sorted(response)})"
-        )
+        if upstream_error:
+            raise UpstreamStreamError(
+                f"{provider} returned a 200 with no choices: {upstream_error}",
+                _stream_error_status(upstream_error),
+                refusal_text(upstream_error),
+            )
+        raise ValueError(f"{provider} returned a 200 with no choices (keys: {sorted(response)})")
     choice = choices[0]
     if not isinstance(choice, dict):
         raise ValueError(f"{provider} returned a non-object choice: {type(choice).__name__}")
@@ -718,6 +727,21 @@ def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _tool_call_texts(calls: Any) -> Iterator[str]:
+    """Yield the generated names and inputs of a message's or delta's tool calls."""
+    if not isinstance(calls, list):
+        return
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        for kind, field in (("function", "arguments"), ("custom", "input")):
+            tool = call.get(kind)
+            if isinstance(tool, dict):
+                for part in (tool.get("name"), tool.get(field)):
+                    if isinstance(part, str):
+                        yield part
+
+
 @dataclass(frozen=True, slots=True)
 class _OwnedKeyLease:
     """Pairs a leased key entry, and its key, with the ``KeyPool`` instance that issued it."""
@@ -725,6 +749,17 @@ class _OwnedKeyLease:
     pool: KeyPool
     lease: Any
     api_key: str
+
+
+@dataclass
+class _SlotWait:
+    """How long one request may still queue for a slot, whichever keys it queues on.
+
+    Only queueing counts, not the time an attempt spends upstream. None until
+    the first wait, which starts from the acquire timeout.
+    """
+
+    remaining: float | None = None
 
 
 class OpenAICompatAdapter(BaseAdapter):
@@ -841,6 +876,12 @@ class OpenAICompatAdapter(BaseAdapter):
         if not sent:
             error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
         return error
+
+    @property
+    def key_pool_empty(self) -> bool:
+        """Whether the configured pool has lost its last key, regardless of tier or cooldown."""
+        pool = self._key_pool
+        return pool is not None and pool.size() == 0
 
     def has_capacity_for_role(self, role: str | None) -> bool:
         """Whether this adapter can serve *role* right now.
@@ -1223,6 +1264,22 @@ class OpenAICompatAdapter(BaseAdapter):
             deployment_type=self.config.deployment_type,
         )
 
+    async def _wait_for_pooled_slot(self, api_key: str, wait: _SlotWait) -> UpstreamSlot:
+        """Take a slot for one of a request's pooled keys, waiting *wait*'s remainder at most.
+
+        Raises:
+            UpstreamSaturated: no slot was free by then. A key tried after that
+                gets a slot only if one is free at once.
+        """
+        if wait.remaining is None:
+            wait.remaining = get_upstream_limiter().acquire_timeout
+        started = time.monotonic()
+        try:
+            with req_ctx.push(**{req_ctx.UPSTREAM_SLOT_WAIT_LEFT: wait.remaining}):
+                return await self._acquire_upstream_slot(api_key)
+        finally:
+            wait.remaining -= time.monotonic() - started
+
     def _try_upstream_slot(self, api_key: str | None) -> UpstreamSlot | None:
         """Take an outbound slot for *api_key* if one is free now; None otherwise."""
         return try_acquire_upstream_slot(
@@ -1292,7 +1349,7 @@ class OpenAICompatAdapter(BaseAdapter):
         request (see ``upstream_limiter``). In the pooled branch a saturated key
         rotates like any other key-specific failure — a sibling key may have
         room — and only a request that finds every usable key saturated fails
-        with ``UpstreamSaturated``.
+        with ``UpstreamSaturated``, after one acquire timeout's queueing for all of them.
 
         ``max_body_bytes``, when given, bounds the response body read (see
         ``AsyncHTTPClient.json_post``); otherwise the client's default applies.
@@ -1300,10 +1357,14 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         # Passed only when set: the chat path's call is unchanged.
         limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
+        slot_wait = _SlotWait()
         for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
-                headers = {**self._build_headers(), **(request_headers or {})}
+                base_headers = self._build_headers()
+                headers = (
+                    base_headers if not request_headers else {**base_headers, **request_headers}
+                )
                 try:
                     slot = await self._acquire_upstream_slot(self.config.api_key)
                 except UpstreamSaturated as exc:
@@ -1318,7 +1379,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         url=url,
                         json=payload,
                         headers=headers,
-                        timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                        timeout=_COMPLETION_TIMEOUT
+                        if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                        else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
                         **limit,
                     )
                 except (TimeoutError, aiohttp.ClientError) as e:
@@ -1390,7 +1453,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 try:
                     if slot is None:
                         try:
-                            slot = await self._acquire_upstream_slot(api_key)
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
@@ -1413,10 +1476,10 @@ class OpenAICompatAdapter(BaseAdapter):
                         lease_released = True
                         continue
 
-                    headers = {
-                        **self._build_headers(api_key_override=api_key),
-                        **(request_headers or {}),
-                    }
+                    base_headers = self._build_headers(api_key_override=api_key)
+                    headers = (
+                        base_headers if not request_headers else {**base_headers, **request_headers}
+                    )
                     try:
                         req_ctx.validate_upstream_send(self, api_key=api_key)
                     except BaseException as policy_exc:
@@ -1445,7 +1508,9 @@ class OpenAICompatAdapter(BaseAdapter):
                             url=url,
                             json=payload,
                             headers=headers,
-                            timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
+                            timeout=_COMPLETION_TIMEOUT
+                            if _COMPLETION_TIMEOUT_S == _DEFAULT_COMPLETION_TIMEOUT_S
+                            else aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
                             **limit,
                         )
                     except (TimeoutError, aiohttp.ClientError) as e:
@@ -1455,6 +1520,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         outcome = lease_pool.release(lease, status_code=status, tried=tried)
                         lease_released = True
                         if outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1467,6 +1533,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     else:
@@ -1570,6 +1637,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 ),
             )
 
+        slot_wait = _SlotWait()
         for _pool_epoch, refused in tries(4):
             lease_pool = self._key_pool
             if lease_pool is None:
@@ -1661,7 +1729,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 try:
                     if slot is None:
                         try:
-                            slot = await self._acquire_upstream_slot(api_key)
+                            slot = await self._wait_for_pooled_slot(api_key, slot_wait)
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
@@ -1733,6 +1801,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         )
                         lease_released = True
                         if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
+                            mark_lost_answer(e, refused)
                             raise
                         logger.warning(
                             "key_pool_cooldown",
@@ -1746,6 +1815,7 @@ class OpenAICompatAdapter(BaseAdapter):
                                 "outcome": outcome.name.lower(),
                             },
                         )
+                        mark_lost_answer(e, refused)
                         refused.append(e)
                         continue
                     except (TimeoutError, aiohttp.ClientError):
@@ -1960,7 +2030,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         text = params.get(TEXT_COMPLETION_PARAM)
         if text is not None:
-            return await self._text_completion(text, params)
+            return await self._text_completion(text, messages, params)
 
         # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
@@ -1998,19 +2068,20 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Make request
         url = self._build_url()
-        logger.debug(
-            f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
-        )
-        _log_payload = get_settings().log_full_payload
-        try:
-            from serving.config.runtime_settings import get_runtime_settings_instance
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"[OpenAICompat] POST {loggable_url(url)} model={payload.get('model', '<omitted>')}"
+            )
+            _log_payload = get_settings().log_full_payload
+            try:
+                from serving.config.runtime_settings import get_runtime_settings_instance
 
-            rs = get_runtime_settings_instance()
-            _log_payload = await rs.get_bool("log_full_payload")
-        except (RuntimeError, KeyError):
-            pass
-        if _log_payload:
-            logger.debug(f"[OpenAICompat] Payload: {payload}")
+                rs = get_runtime_settings_instance()
+                _log_payload = await rs.get_bool("log_full_payload")
+            except (RuntimeError, KeyError):
+                pass
+            if _log_payload:
+                logger.debug(f"[OpenAICompat] Payload: {payload}")
 
         # Passed only when an adapter has some: the other kinds' call is unchanged.
         extra = self._request_headers(messages)
@@ -2023,6 +2094,11 @@ class OpenAICompatAdapter(BaseAdapter):
             if isinstance(record, DispatchRecord) and params.get("response_format"):
                 record.on_cancelled_prompt(payload)
             raise
+
+        # Before the processor, which may drop text the upstream generated.
+        self._estimate_missing_usage(
+            response, payload["messages"], payload.get("tools"), payload.get("response_format")
+        )
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -2112,7 +2188,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 self._stream_prepared(
                     url,
                     payload,
-                    cleaned_messages,
+                    payload["messages"],
                     reasoning_asked,
                     grant,
                     stream_timeout,
@@ -2192,7 +2268,7 @@ class OpenAICompatAdapter(BaseAdapter):
         return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
     async def _text_completion(
-        self, text: TextCompletion, params: dict[str, Any]
+        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> dict[str, Any]:
         """Serve a text completion, answered in the chat shape the execution reads.
 
@@ -2201,6 +2277,7 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         payload = self._text_completion_payload(text, params, stream=False)
         response = await self._post_with_pool(self._build_completions_url(), payload)
+        self._estimate_missing_usage(response, self._prepare_messages(messages))
         return self._parse_completion_response(response)
 
     async def _stream_text_completion(
@@ -2299,7 +2376,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if not choices:
                 return None
 
-            delta = choices[0].get("delta", {})
+            delta = choices[0].get("delta") or {}
 
             # Capture finish_reason FIRST (before any early returns)
             fr = choices[0].get("finish_reason")
@@ -2343,20 +2420,8 @@ class OpenAICompatAdapter(BaseAdapter):
             if has_reasoning or has_tool_calls:
                 if has_tool_calls:
                     saw_tool_calls = True
-                    # Accumulate tool-call text so the fallback usage estimate
-                    # can count tool tokens when the provider omits a usage
-                    # chunk. Skip malformed entries (non-dict entry or
-                    # `function` value) rather than crashing the stream.
-                    for entry in delta.get("tool_calls") or []:
-                        fn = entry.get("function") if isinstance(entry, dict) else None
-                        if not isinstance(fn, dict):
-                            continue
-                        name = fn.get("name") or ""
-                        args = fn.get("arguments") or ""
-                        if isinstance(name, str):
-                            tool_text.append(name)
-                        if isinstance(args, str):
-                            tool_text.append(args)
+                    for part in _tool_call_texts(delta["tool_calls"]):
+                        tool_text.append(part)
                 return self._format_passthrough_chunk(processed_chunk)
 
             if choices[0].get("logprobs") is not None:
@@ -2455,7 +2520,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         break
 
                     try:
-                        data = json.loads(data_str)
+                        data = loads_json(data_str)
                         if text_completion:
                             data = chat_chunk_from_engine(data)
 
@@ -2555,7 +2620,7 @@ class OpenAICompatAdapter(BaseAdapter):
                             if formatted:
                                 yield formatted
 
-                    except (json.JSONDecodeError, RecursionError):
+                    except JSON_DECODE_ERRORS:
                         data_str = without_key(data_str)
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
@@ -2687,6 +2752,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 total_content=content_text.text,
                 prompt_tokens_override=prompt_tokens_override,
                 tool_text=tool_text.text,
+                tools=payload.get("tools"),
+                response_format=payload.get("response_format"),
             )
         final_chunk = self._build_final_chunk(
             usage=final_usage,
@@ -2840,6 +2907,35 @@ class OpenAICompatAdapter(BaseAdapter):
         """Parse usage information from response using the adapter's profile."""
         return self._usage_normalizer(usage_data or {})
 
+    def _estimate_missing_usage(
+        self,
+        response: dict[str, Any],
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        response_format: Any = None,
+    ) -> None:
+        """Give a reply without ``usage`` the estimate a stream without it gets.
+
+        Billed as it was, a finished answer would count no tokens at all.
+        """
+        choices = response.get("choices")
+        if response.get("usage") or not isinstance(choices, list) or not choices:
+            return
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {"content": choice.get("text")}
+        content = message.get("content")
+        response["usage"] = self._build_fallback_usage(
+            messages=messages,
+            total_content=(content if isinstance(content, str) else "")
+            + (extract_reasoning_text(message) or ""),
+            prompt_tokens_override=None,
+            tool_text="".join(_tool_call_texts(message.get("tool_calls"))),
+            tools=tools,
+            response_format=response_format,
+        )
+
     def _build_fallback_usage(
         self,
         *,
@@ -2847,16 +2943,18 @@ class OpenAICompatAdapter(BaseAdapter):
         total_content: str,
         prompt_tokens_override: int | None,
         tool_text: str = "",
+        tools: Any = None,
+        response_format: Any = None,
     ) -> dict[str, int]:
         # Bounded: this runs on the event loop at the end of the stream, and the
         # prompt is the caller's size. Exact up to the inline bound, sampled past it.
         prompt_tokens = (
             int(prompt_tokens_override)
             if prompt_tokens_override is not None and prompt_tokens_override > 0
-            else int(estimate_prompt_tokens_bounded(messages))
+            else estimate_request_prompt_tokens(messages, tools, response_format)
         )
         # The tool-text estimate intentionally skews low: it counts only the
-        # function name + arguments text, not the per-call function-calling
+        # tool name + input text, not the per-call function-calling
         # scaffolding overhead (~4-11 tokens per call depending on the model).
         completion_tokens = int(estimate_text_tokens(total_content)) + int(
             estimate_text_tokens(tool_text)

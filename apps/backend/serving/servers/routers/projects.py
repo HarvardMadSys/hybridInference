@@ -59,17 +59,26 @@ def _is_duplicate_name(exc: Exception) -> bool:
 
 async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectResponse:
     """A project row as the console API shows it, with its spend."""
-    today, month = await op_store.get_project_spend(row["id"])
+    return _format_project(row, await _project_spend(op_store, row["id"]))
+
+
+async def _project_spend(op_store: Any, project_id: str) -> dict[str, Any]:
+    """The response's spend fields, including exact native counters when present."""
+    today, month = await op_store.get_project_spend(project_id)
+    spend: dict[str, Any] = {"spent_today_usd": today, "spent_month_usd": month}
+    if get_accounting_policy().native:
+        today_amount, month_amount = await op_store.get_project_spend_amount(project_id)
+        spend.update(spent_today=today_amount, spent_month=month_amount)
+    return spend
+
+
+def _format_project(row: dict[str, Any], spend: dict[str, Any]) -> ProjectResponse:
     native: dict[str, Any] = {}
     if get_accounting_policy().native:
-        # The native ledger budgets and spend, exact; a budget whose native
-        # column predates it shows its USD value at the fixed policy rate.
-        today_amount, month_amount = await op_store.get_project_spend_amount(row["id"])
+        # A budget predating the native column uses USD at the fixed policy rate.
         native = {
             "budget_daily": native_limit(row, "budget_daily_amount", "budget_daily_usd"),
             "budget_monthly": native_limit(row, "budget_monthly_amount", "budget_monthly_usd"),
-            "spent_today": today_amount,
-            "spent_month": month_amount,
         }
     return ProjectResponse(
         id=row["id"],
@@ -80,9 +89,8 @@ async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectRespons
         budget_monthly_usd=row.get("budget_monthly_usd"),
         allowed_models=row.get("allowed_models"),
         max_concurrent_requests=row.get("max_concurrent_requests"),
-        spent_today_usd=today,
-        spent_month_usd=month,
         created_at=row["created_at"],
+        **spend,
         **native,
     )
 
@@ -249,7 +257,8 @@ async def create_project(
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(current_user["user_id"]),
     )
-    return await project_response(op_store, row)
+    # A fresh project has no spend at creation: use ProjectResponse's zero defaults.
+    return _format_project(row, {})
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)
@@ -330,6 +339,9 @@ async def update_project(
         )
     if "allowed_models" in changes:
         changes["allowed_models"] = allowed_models
+    # A project edit does not change spend. Read it before committing so a busy
+    # request pool cannot turn a successful update into a retryable error.
+    spend = await _project_spend(op_store, project_id)
     try:
         row = await op_store.update_project(current_user["user_id"], project_id, changes)
     except Exception as exc:
@@ -347,7 +359,7 @@ async def update_project(
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(current_user["user_id"]),
     )
-    return await project_response(op_store, row)
+    return _format_project(row, spend)
 
 
 @router.post("/{project_id}/archive")

@@ -9,11 +9,11 @@ vi.mock('@/components/features/auth/ProtectedRoute', () => ({
   ProtectedRoute: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
+const INTERNAL_USER = { role: 'internal', playground_access: true };
+let user = INTERNAL_USER;
 vi.mock('@/components/providers', () => ({
-  useAuth: () => ({ state: { loading: false, user: { role: 'internal' } } }),
+  useAuth: () => ({ state: { loading: false, user } }),
 }));
-
-vi.mock('@/components/providers/AuthProvider', () => ({ hasRole: () => true }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ appName: 'FreeInference', exampleApiKeyEnvVar: 'FREEINFERENCE_API_KEY' }),
@@ -32,11 +32,18 @@ vi.mock('@/lib/api/client', () => ({
   },
 }));
 
+// Read once each time a comparison draws a reply.
+vi.mock('./turns', async (original) => {
+  const turns = await original<typeof import('./turns')>();
+  return { ...turns, decodeRate: vi.fn(turns.decodeRate) };
+});
+
 import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 
 import { APIError } from '@/lib/utils/errors';
 
 import PlaygroundPage from './page';
+import { decodeRate } from './turns';
 
 const MODELS = {
   ok: true,
@@ -186,7 +193,29 @@ describe('PlaygroundPage', () => {
     Element.prototype.scrollIntoView = vi.fn();
   });
 
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    user = INTERNAL_USER;
+  });
+
+  it('serves an ordinary account the gateway lets in, without the MCP tools', async () => {
+    user = { role: 'free', playground_access: true };
+    mockStream([contentFrame('hello back'), 'data: [DONE]\n\n']);
+    render(<PlaygroundPage />);
+
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    expect(screen.getByLabelText('Temperature')).toBeInTheDocument();
+    expect(screen.queryByText('Tools (MCP)')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ Add MCP server' })).not.toBeInTheDocument();
+  });
+
+  it('turns away an account the gateway does not let in, and loads nothing', () => {
+    user = { role: 'free', playground_access: false };
+    render(<PlaygroundPage />);
+
+    expect(screen.getByRole('heading', { name: 'Access Required' })).toBeInTheDocument();
+    expect(fetchWithAuth).not.toHaveBeenCalled();
+  });
 
   it('preserves a pinned provider when reselecting the current model', async () => {
     fetchWithAuth.mockResolvedValue({
@@ -694,6 +723,62 @@ describe('PlaygroundPage', () => {
     await waitFor(() => expect(screen.getByText(/visible deltas/)).toBeInTheDocument());
   });
 
+  it('scrolls once the drawn text is on the page, not before', async () => {
+    const stream = controlledStream();
+    mockChats(stream.response);
+    render(<PlaygroundPage />);
+    await sendPrompt();
+    const seen: string[] = [];
+    const chat = screen.getByRole('region', { name: 'Conversation' });
+    chat.scrollTo = (() => seen.push(chat.textContent ?? '')) as typeof chat.scrollTo;
+
+    stream.push(contentFrame('newest text'));
+    await screen.findByText('newest text');
+
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((text) => text.includes('newest text'))).toBe(true);
+    stream.end();
+  });
+
+  it('draws a long reasoning phase less often than once a frame', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+      frames.push(callback),
+    );
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+    try {
+      const stream = controlledStream();
+      mockChats(stream.response);
+      render(<PlaygroundPage />);
+      await sendPrompt();
+      const conversation = screen.getByRole('region', { name: 'Conversation' });
+      const think = (text: string) =>
+        act(async () =>
+          stream.push(frame({ choices: [{ index: 0, delta: { reasoning_content: text } }] })),
+        );
+      const nextFrame = (at: number) => {
+        clock.mockReturnValue(at);
+        act(() => frames.splice(0).forEach((callback) => callback(at)));
+      };
+
+      await think('x'.repeat(5000));
+      nextFrame(10_100);
+      fireEvent.click(screen.getByRole('button', { name: /^Thinking/ }));
+      expect(conversation).toHaveTextContent('xxx');
+
+      // 5,000 characters are drawn every 100 ms.
+      await think('later thought');
+      nextFrame(10_116);
+      expect(conversation).not.toHaveTextContent('later thought');
+      nextFrame(10_300);
+      expect(conversation).toHaveTextContent('later thought');
+      await act(async () => stream.end());
+    } finally {
+      clock.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('never lets an old Undo overwrite a newer conversation', async () => {
     mockChats(
       sseResponse([contentFrame('first answer'), 'data: [DONE]\n\n']),
@@ -925,6 +1010,43 @@ describe('PlaygroundPage', () => {
     expect(close).toHaveFocus();
   });
 
+  it('leaves focus in the message box when a new chat closes a drawer', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    for (const name of ['History', 'Configuration']) {
+      fireEvent.click(screen.getByRole('button', { name }));
+      const newChat = screen.getByRole('button', { name: 'New chat' });
+      newChat.focus();
+      fireEvent.click(newChat);
+      expect(screen.getByRole('button', { name })).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByLabelText('Message')).toHaveFocus();
+    }
+  });
+
+  it('closes only the connect dialog, not the drawer under it, on Escape', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    const configuration = screen.getByRole('button', { name: 'Configuration' });
+    fireEvent.click(configuration);
+    const add = screen.getByRole('button', { name: '+ Add MCP server' });
+    add.focus();
+    fireEvent.click(add);
+
+    // A list open inside the dialog takes the first Escape for itself.
+    const authentication = screen.getByRole('combobox', { name: 'Authentication' });
+    openOptions(authentication);
+    fireEvent.keyDown(authentication, { key: 'Escape' });
+    expect(authentication).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByLabelText('MCP server URL'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(configuration).toHaveAttribute('aria-expanded', 'true');
+    expect(add).toHaveFocus();
+  });
+
   it('says on the History button that another session is still generating', async () => {
     const first = controlledStream();
     mockChats(first.response);
@@ -943,6 +1065,22 @@ describe('PlaygroundPage', () => {
 
   describe('in a wide window', () => {
     afterEach(() => vi.unstubAllGlobals());
+
+    it('keeps focus in a field when widening turns the drawer into the panel', async () => {
+      const { setWide } = stubWindowWidth(false);
+      mockStream([]);
+      render(<PlaygroundPage />);
+      await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+      fireEvent.click(screen.getByRole('button', { name: 'Configuration' }));
+      const panel = screen.getByRole('complementary', { name: 'Configuration' });
+      const field = panel.querySelector('textarea')!;
+      field.focus();
+
+      setWide(true);
+
+      expect(screen.queryByRole('button', { name: 'Close configuration' })).toBeNull();
+      expect(field).toHaveFocus();
+    });
 
     it('shows Configuration beside the conversation until it is collapsed', async () => {
       stubWindowWidth(true);
@@ -1157,6 +1295,60 @@ describe('PlaygroundPage', () => {
       );
       expect(JSON.parse(call?.[2].body).arguments).toEqual({ city: 'Paris' });
     });
+  });
+
+  it('runs a tool call with the server as the session has it now', async () => {
+    stubWindowWidth(true);
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) => {
+      if (path === '/internal/playground/models') return MODELS;
+      if (path === '/internal/playground/mcp/tools') {
+        const tools = [{ name: 'search', description: 'Docs', inputSchema: { type: 'object' } }];
+        return { ok: true, json: async () => ({ tools }) };
+      }
+      if (path === '/internal/playground/mcp/call') return errorResponse('Unauthorized', 401);
+      return sseResponse([
+        frame({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, id: 'c1', function: { name: 'search', arguments: '{}' } }],
+              },
+            },
+          ],
+        }),
+      ]);
+    });
+    const connect = async (token: string) => {
+      fireEvent.click(screen.getByRole('button', { name: '+ Add MCP server' }));
+      fireEvent.change(screen.getByLabelText('MCP server URL'), {
+        target: { value: 'https://mcp.example/mcp' },
+      });
+      chooseOption('Authentication', 'Access token / API key');
+      fireEvent.change(screen.getByLabelText('access token'), { target: { value: token } });
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    };
+    const sentTokens = () =>
+      fetchWithAuth.mock.calls
+        .filter(([, path]) => path === '/internal/playground/mcp/call')
+        .map(([, , init]) => JSON.parse(init.body).headers.Authorization);
+
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    await connect('expired');
+    fireEvent.click(screen.getByRole('checkbox', { name: /search/ }));
+    await sendPrompt('look it up');
+    fireEvent.click(await screen.findByRole('button', { name: 'Run' }));
+    await screen.findByText('Unauthorized');
+
+    await connect('fresh');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(sentTokens()).toEqual(['Bearer expired', 'Bearer fresh']));
+    await screen.findByText('Unauthorized');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Remove .*mcp\.example/ }));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('connects an MCP server from the dialog with a Bearer token and a description', async () => {
@@ -1642,6 +1834,30 @@ describe('PlaygroundPage', () => {
         ),
       ).toBeInTheDocument();
       expect(screen.getByText(/last round \$0\.0050/)).toBeInTheDocument();
+    });
+
+    it('draws only the streaming reply again while one column streams', async () => {
+      const stream = controlledStream();
+      mockModels({
+        a: [reply('first A'), stream.response],
+        b: [reply('first B'), reply('done B')],
+      });
+      await openComparison();
+      await sendPrompt('one');
+      await screen.findByText('first A');
+      await waitFor(() => expect(screen.queryByText('Sending...')).toBeNull());
+      await sendPrompt('two');
+      await screen.findByText('done B');
+      await act(async () => stream.push(contentFrame('partial')));
+      await screen.findByText('partial');
+
+      vi.mocked(decodeRate).mockClear();
+      await act(async () => stream.push(contentFrame(' answer')));
+      await screen.findByText('partial answer');
+
+      const drawn = vi.mocked(decodeRate).mock.calls.map(([message]) => message.content);
+      expect(new Set(drawn)).toEqual(new Set(['partial answer']));
+      await act(async () => stream.end());
     });
 
     it('leaves the other columns alone when one fails, and retries only that one', async () => {

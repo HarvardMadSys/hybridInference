@@ -948,6 +948,19 @@ def instruction_text(wanted: RequestedFormat) -> str:
     )
 
 
+def has_instruction(messages: list[dict[str, Any]], wanted: RequestedFormat) -> bool:
+    """Whether the last user turn holds the instruction :func:`with_instruction` adds."""
+    text = instruction_text(wanted)
+    for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
+        content = message.get("content")
+        parts = content if isinstance(content, list) else [content]
+        texts = (part.get("text") if isinstance(part, dict) else part for part in parts)
+        return any(isinstance(part, str) and text in part for part in texts)
+    return False
+
+
 def with_instruction(
     messages: list[dict[str, Any]], wanted: RequestedFormat
 ) -> list[dict[str, Any]]:
@@ -955,8 +968,12 @@ def with_instruction(
 
     The instruction goes into the user turn rather than a system message
     because some chat templates refuse a system role or a second system
-    message. The caller's list is not modified.
+    message. The caller's list is not modified, and is returned as it is when
+    it holds the instruction already: a retry of :func:`conform_reply` that
+    reaches an adapter which describes the format itself.
     """
+    if has_instruction(messages, wanted):
+        return messages
     text = instruction_text(wanted)
     updated = copy.deepcopy(messages)
     for message in reversed(updated):

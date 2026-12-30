@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic.networks import validate_email
 
 from serving.accounting_api import MoneyInput, MoneyResponse
@@ -199,6 +200,9 @@ class PhoneSignupRequest(PhoneVerifyRequest):
     use_case: str | None = Field(default=None, max_length=2000)
     accepted_tos: bool
     research_consent: bool = False
+    # Phone sign-up never redeems codes. Keep this otherwise ignored input only
+    # to refuse it where codes are disabled, without advertising it to clients.
+    join_code: SkipJsonSchema[str | None] = Field(default=None, exclude=True, repr=False)
 
 
 class PhoneSignupResponse(BaseModel):
@@ -276,6 +280,8 @@ class SignupRequest(BaseModel):
     accepted_tos: bool
     research_consent: bool = False
     turnstile_token: str | None = None
+    #: A code an administrator made for a group: the account needs no approval.
+    join_code: str | None = Field(default=None, max_length=64)
 
 
 class SignupResponse(BaseModel):
@@ -429,6 +435,10 @@ class UserInfo(BaseModel):
     #: excepted) until the account accepts (``POST /user/research-consent``)
     #: or signs out. Always false while the deployment does not ask.
     research_consent_required: bool = False
+    #: Whether the account's role may use the Playground
+    #: (``playground_min_role``): the console offers Chat by it. None in a
+    #: sign-in's answer, after which the console reads ``/user/me``.
+    playground_access: bool | None = None
 
 
 class ResearchConsentResponse(BaseModel):
@@ -963,6 +973,20 @@ class ForgotPasswordRequest(BaseModel):
     """Forgot password request."""
 
     email: EmailStr
+
+
+class OpenAccountRequest(BaseModel):
+    """What the user of an account an application made for them gives it first."""
+
+    token: str
+    password: str
+    accepted_tos: bool = False
+
+
+class OpenAccountResponse(BaseModel):
+    """The name the account signs in with until its email is confirmed."""
+
+    login_name: str
 
 
 class ResetPasswordRequest(BaseModel):

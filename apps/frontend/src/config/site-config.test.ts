@@ -114,6 +114,29 @@ describe('resolveRuntimeSiteConfig', () => {
     ).toThrow();
   });
 
+  it('defaults to join codes for older gateways and reads the opt-out outside features', () => {
+    expect(buildTimeSiteConfig.joinCodesEnabled).toBe(true);
+    const legacy = resolveRuntimeSiteConfig(runtimeDocument);
+    expect(legacy.joinCodesEnabled).toBe(true);
+    for (const enabled of [true, false]) {
+      const config = resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: enabled });
+      expect(config.joinCodesEnabled).toBe(enabled);
+      expect(config.features).toEqual(legacy.features);
+    }
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, join_codes_enabled: false },
+      }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
+  it.each(['false', 0, null])('refuses a non-boolean join-code flag: %j', (value) => {
+    expect(() =>
+      resolveRuntimeSiteConfig({ ...runtimeDocument, join_codes_enabled: value }),
+    ).toThrow(SiteConfigLoadError);
+  });
+
   it('offers single sign-on only when the gateway publishes the block', () => {
     // A gateway with no provider enabled sends no key at all.
     expect(resolveRuntimeSiteConfig(runtimeDocument).sso).toEqual({ enabled: false });
@@ -235,6 +258,50 @@ describe('resolveRuntimeSiteConfig', () => {
     expect(withFeature(false)).toBe(false);
     expect(withFeature(null)).toBe(false);
     expect(resolveRuntimeSiteConfig(runtimeDocument).features.researchConsent).toBe(false);
+  });
+
+  it('keeps experiments available with an older gateway and respects the current gateway policy', () => {
+    vi.stubEnv('HI_EXPERIMENTS_DEFAULT_ON', '1');
+    try {
+      expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(true);
+      for (const default_on of [false, true]) {
+        const site = resolveRuntimeSiteConfig({
+          ...runtimeDocument,
+          experiments_policy: { default_on, enabled: false },
+        });
+        expect(site.features.experiments).toBe(false);
+        expect(site.experimentsDefaultOn).toBe(default_on);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        experiments_policy: { default_on: true, enabled: true },
+      }).features.experiments,
+    ).toBe(true);
+  });
+
+  it('reads experiments as opt-in: only an explicit true turns them on', () => {
+    const withFeature = (experiments: unknown) =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, experiments },
+      }).features.experiments;
+    expect(withFeature(true)).toBe(true);
+    expect(withFeature(false)).toBe(false);
+    expect(withFeature(null)).toBe(false);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).features.experiments).toBe(false);
+    expect(buildTimeSiteConfig.features.experiments).toBe(false);
+    expect(() => withFeature('true')).toThrow(SiteConfigLoadError);
+    // Strict /site-config features parsing keeps rejecting unknown sibling flags.
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        features: { ...runtimeDocument.features, unknown_feature: true },
+      }),
+    ).toThrow(SiteConfigLoadError);
   });
 
   it('preserves build-time branding exactly when v1 branding is null', () => {

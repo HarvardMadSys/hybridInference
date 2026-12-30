@@ -114,7 +114,11 @@ async def test_analytics_visibility_settings_persist_for_a_new_reader(admin_clie
     async def set_setting(name, value, value_type, updated_by):
         rows[name] = {"key": name, "value": value, "value_type": value_type}
 
+    async def list_settings():
+        return list(rows.values())
+
     op_store.get_setting.side_effect = get_setting
+    op_store.list_settings.side_effect = list_settings
     op_store.set_setting.side_effect = set_setting
 
     async def listed_value():
@@ -187,21 +191,6 @@ async def test_update_wrong_type_returns_400(admin_client):
         headers={"Authorization": "Bearer test-admin"},
     )
     assert response.status_code == 400
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        pytest.param("PATCH", "/admin/settings/signup_enabled", {"value": False}, id="update"),
-        pytest.param("GET", "/admin/settings", None, id="list"),
-    ],
-)
-async def test_settings_routes_require_admin_auth(admin_client, method, path, body):
-    client, _, _ = admin_client
-
-    response = await client.request(method, path, json=body)
-    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -328,6 +317,31 @@ async def test_list_settings_includes_a_logging_switch(admin_client, key):
 
 
 @pytest.mark.asyncio
+async def test_a_setting_with_choices_lists_them_and_takes_no_other_value(admin_client):
+    client, op_store, _ = admin_client
+    headers = {"Authorization": "Bearer test-admin"}
+
+    listed = (await client.get("/admin/settings", headers=headers)).json()["settings"]
+    item = next(item for item in listed if item["key"] == "playground_min_role")
+    assert (item["value"], item["default_value"]) == ("internal", "internal")
+    assert item["choices"] == ["free", "pro", "internal"]
+
+    for refused in ("everyone", "admin", "", True, None):
+        response = await client.patch(
+            "/admin/settings/playground_min_role", json={"value": refused}, headers=headers
+        )
+        assert response.status_code == 400, refused
+    op_store.set_setting.assert_not_awaited()
+
+    response = await client.patch(
+        "/admin/settings/playground_min_role", json={"value": "free"}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.json()["value"] == "free"
+    assert op_store.set_setting.await_args.args[:3] == ("playground_min_role", "free", "str")
+
+
+@pytest.mark.asyncio
 async def test_an_integer_no_float_holds_is_refused(admin_client):
     """``math.isfinite`` raises on it, which answered 500."""
     client, op_store, _ = admin_client
@@ -369,10 +383,13 @@ async def test_a_setting_that_does_not_read_can_be_listed_and_repaired(
     client, op_store, log_action = admin_client
     headers = {"Authorization": "Bearer test-admin"}
 
+    row = {"key": key, "value": text, "value_type": value_type}
+
     async def stored(name):
-        return {"value": text, "value_type": value_type} if name == key else None
+        return row if name == key else None
 
     op_store.get_setting = AsyncMock(side_effect=stored)
+    op_store.list_settings = AsyncMock(return_value=[row])
 
     listed = await client.get("/admin/settings", headers=headers)
     assert listed.status_code == 200

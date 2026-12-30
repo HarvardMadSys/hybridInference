@@ -31,8 +31,7 @@ export function normalizePhoneWithCountry(raw: string, countryCode = '+1'): stri
  * through the same slot resolver the pages use: the second argument is the
  * neutral English default, which is what a distribution that has not filled
  * the slot renders. Every call therefore spells its English fallback out in
- * full, and `createAuthSchemas(translator(undefined))` — the module-level
- * exports below — resolves every one of them.
+ * full.
  */
 export function createAuthSchemas(t: Translate) {
   const emailSchema = z
@@ -84,6 +83,12 @@ export function createAuthSchemas(t: Translate) {
       .string()
       .trim()
       .max(500, t('auth.validation.discovery_max', 'Response cannot exceed 500 characters'))
+      .optional()
+      .or(z.literal('')),
+    joinCode: z
+      .string()
+      .trim()
+      .max(64, t('auth.validation.join_code_max', 'That is too long to be a join code'))
       .optional()
       .or(z.literal('')),
   });
@@ -140,8 +145,6 @@ export function createAuthSchemas(t: Translate) {
       );
   }
 
-  const signupSchema = createSignupSchema();
-
   // "Email or login name". The field keeps the name `email` because that is the
   // request's field; a value with an `@` is held to the email rules, anything
   // else to the login-name rule.
@@ -184,7 +187,6 @@ export function createAuthSchemas(t: Translate) {
   return {
     emailSchema,
     passwordSchema,
-    signupSchema,
     loginSchema,
     profileUpdateSchema,
     emailBindSchema,
@@ -209,27 +211,14 @@ export function buildCombinedUseCase(
     .join('\n\n');
 }
 
-/**
- * The console's instances: English, byte for byte what every call site passes.
- *
- * A distribution's module gets its own schema instances through
- * `createAuthSchemas` with its own resolver, which is why the factory exists —
- * the *messages* are interface copy, the rules are not, and only the messages
- * are translatable.
- */
-const consoleSchemas = createAuthSchemas(translate);
+type AuthSchemas = ReturnType<typeof createAuthSchemas>;
 
-export const passwordSchema = consoleSchemas.passwordSchema;
-export const signupSchema = consoleSchemas.signupSchema;
-export const loginSchema = consoleSchemas.loginSchema;
-export const profileUpdateSchema = consoleSchemas.profileUpdateSchema;
-export const createSignupSchema = consoleSchemas.createSignupSchema;
+/** The password rules in English, for first-run setup, whose page is not translated. */
+export const passwordSchema = createAuthSchemas(translate).passwordSchema;
 
 // Type exports
-export type SignupFormData = z.infer<typeof signupSchema>;
-export type LoginFormData = z.infer<typeof loginSchema>;
-export type ProfileUpdateData = z.infer<typeof profileUpdateSchema>;
-export type EmailBindFormData = z.infer<typeof consoleSchemas.emailBindSchema>;
-export type PhoneSignupFormData = z.infer<
-  ReturnType<typeof consoleSchemas.createPhoneSignupSchema>
->;
+export type SignupFormData = z.infer<ReturnType<AuthSchemas['createSignupSchema']>>;
+export type LoginFormData = z.infer<AuthSchemas['loginSchema']>;
+export type ProfileUpdateData = z.infer<AuthSchemas['profileUpdateSchema']>;
+export type EmailBindFormData = z.infer<AuthSchemas['emailBindSchema']>;
+export type PhoneSignupFormData = z.infer<ReturnType<AuthSchemas['createPhoneSignupSchema']>>;

@@ -288,6 +288,21 @@ def _running_images(compose: list[str]) -> dict[str, str]:
     return images
 
 
+def _recorded_images(path: Path, label: str) -> dict[str, str]:
+    """Read a complete pair of pinned image digests or local image IDs."""
+    images = json.loads(path.read_text())
+    if (
+        not isinstance(images, dict)
+        or set(images) != {"backend", "frontend"}
+        or not all(
+            isinstance(value, str) and (_IMAGE_ID.fullmatch(value) or _DIGEST.fullmatch(value))
+            for value in images.values()
+        )
+    ):
+        raise ValueError(f"Recorded {label} artifacts are invalid")
+    return images
+
+
 def _artifact_command(compose: list[str]) -> list[str]:
     # Options precede the Compose subcommand; its relative paths share the base
     # file's directory, as in every other lifecycle command.
@@ -433,7 +448,7 @@ def _restore_previous(
     failure: BaseException,
     migrated_with: dict[str, str],
 ) -> NoReturn:
-    """Start the images that ran before the deploy again, accept them, and report why.
+    """Restore the previous release, check its acceptance, and report why.
 
     *migrated_with* are the deploy's images, whose backend ran the migrations.
     """
@@ -459,11 +474,17 @@ def deploy(args: argparse.Namespace) -> None:
     images = {"backend": args.backend_image, "frontend": args.frontend_image}
     if not all(_DIGEST.fullmatch(image) for image in images.values()):
         raise ValueError("Specify backend and frontend images as image@sha256:<64 hex digits>")
-    previous = _running_images(args.compose)
-    if set(previous) != {"backend", "frontend"}:
+    running = _running_images(args.compose)
+    if set(running) != {"backend", "frontend"}:
         raise ValueError(
             "Start the stack before upgrading; both running artifacts must be recorded"
         )
+    # An interrupted switch can leave either or both services on an unaccepted
+    # image. Removing images.env deliberately returns to source builds, so an
+    # old record then says nothing about the release being replaced.
+    current = args.state / "current.json"
+    managed = (args.state / "images.env").is_file() and current.exists()
+    previous = _recorded_images(current, "current") if managed else running
     env = _image_environment(images)
     compose = _artifact_command(args.compose)
     command([*compose, "pull", "backend", "frontend"], env=env)
@@ -475,12 +496,14 @@ def deploy(args: argparse.Namespace) -> None:
     try:
         _switch(args.compose, images)
         _wait(args)
+        deployed = _running_images(args.compose)
     except BaseException as failure:  # Ctrl-C and a short read too: never leave it half-switched
         _restore_previous(args, previous, failure, images)
-    # Only an accepted release becomes the one later commands start, and the
-    # one before it what a rollback returns to; a failed attempt changes neither.
-    _write_json(args.state / "previous.json", previous)
-    _write_json(args.state / "current.json", images)
+    # Deploy records digests; a rollback can record local IDs. Re-accepting
+    # the same release in either form must not consume its rollback target.
+    if previous not in (images, deployed):
+        _write_json(args.state / "previous.json", previous)
+    _write_json(current, images)
     _pin(args.state, images)
     print("Deployment accepted")
 
@@ -493,11 +516,7 @@ def rollback(args: argparse.Namespace) -> None:
             f"No release to return to is recorded in {args.state}; a deploy records one once "
             "it is accepted"
         )
-    previous = json.loads(record.read_text())
-    if set(previous) != {"backend", "frontend"} or not all(
-        _IMAGE_ID.fullmatch(value) or _DIGEST.fullmatch(value) for value in previous.values()
-    ):
-        raise ValueError("Recorded rollback artifacts are invalid")
+    previous = _recorded_images(record, "rollback")
     # The running backend reads the floor. After a failed deploy restored the
     # previous images, it is not the image that ran the migrations; its
     # `python -m migrations status` prints the floor all the same, also of a

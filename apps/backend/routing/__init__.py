@@ -16,6 +16,16 @@ from .dispatch import (
     check_dispatch,
     dispatch_for_attempt,
 )
+from .feedback import (
+    FailedAttemptOutcome,
+    ObservationSink,
+    RoutingExecutionOutcome,
+    build_routing_observations,
+    extract_failed_attempt_outcomes,
+    merge_strategy_metadata,
+    outcome_from_routing_metadata,
+    record_routing_feedback,
+)
 from .health import HealthMonitor
 from .hybrid import BackendSelection, HybridRouter
 from .manager import RoutingManager
@@ -34,12 +44,14 @@ __all__ = [
     "EffectiveRoute",
     "EndpointBinding",
     "ExecuteEndpoint",
+    "FailedAttemptOutcome",
     "FixedRatioStrategy",
     "FixedRouter",
     "HealthMonitor",
     "HybridRouter",
     "LeafBackend",
     "LocalBackend",
+    "ObservationSink",
     "RouteScopeView",
     "RouteTableRefreshable",
     "RouteTableView",
@@ -47,11 +59,17 @@ __all__ = [
     "RouterProtocol",
     "RoutingBackend",
     "RoutingConfig",
+    "RoutingExecutionOutcome",
     "RoutingManager",
     "RoutingObservation",
     "RoutingRequestOptions",
     "TreeBackend",
+    "build_routing_observations",
     "check_dispatch",
     "dispatch_for_attempt",
+    "extract_failed_attempt_outcomes",
     "load_routing_config",
+    "merge_strategy_metadata",
+    "outcome_from_routing_metadata",
+    "record_routing_feedback",
 ]

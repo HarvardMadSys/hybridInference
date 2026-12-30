@@ -282,6 +282,7 @@ def row_outcome(log_data: Mapping[str, Any]) -> tuple[ArmOutcome, Answer]:
         served_model_id=served if isinstance(served, str) else None,
         latency_ms=_int(log_data.get("latency_ms")),
         ttft_ms=_int(log_data.get("ttft_ms")),
+        ttft_from_entry_ms=_int(metadata.get("ttft_from_entry_ms")),
         cost_usd=would_be_cost(usage, pricing if isinstance(pricing, dict) else None),
         finish_reason=_finish_reason(response),
         error=None if error is None else str(error),

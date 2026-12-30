@@ -45,6 +45,8 @@ interface User {
    * it, so the console asks before its pages.
    */
   research_consent_required: boolean;
+  /** Whether the account's role may use the Playground; absent from an older gateway. */
+  playground_access?: boolean | null;
 }
 
 interface ApiKeyResponse {

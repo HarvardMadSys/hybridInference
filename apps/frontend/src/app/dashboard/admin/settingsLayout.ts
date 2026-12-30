@@ -238,7 +238,7 @@ export const ADVANCED_SETTINGS: Readonly<Record<string, readonly string[]>> = {
     'MODEL_QUEUE_STATUS_API_KEY',
   ],
   // The switches stay at the top: RouteWise as the default router, outbound
-  // concurrency control, caller affinity and prefill steering.
+  // concurrency control and its fair queue, caller affinity and prefill steering.
   routing: [
     // Outbound concurrency per remote account.
     'UPSTREAM_CONCURRENCY_INITIAL_LIMIT',
@@ -703,7 +703,7 @@ export const RUNTIME_GROUPS: Readonly<
   auth: {
     title: 'API Access',
     description:
-      'Whether inference requests need a user’s API key. Signing in to the console is not affected. Changes take effect immediately.',
+      'Whether inference requests need a user’s API key, and who may use the Playground without one. Signing in to the console is not affected. Changes take effect immediately.',
   },
   concurrency: {
     title: 'Per-User Concurrency',
@@ -744,7 +744,7 @@ const REQUEST_HANDLING_SETTINGS: ReadonlySet<string> = new Set([
 export function runtimeGroupOf(key: string): RuntimeGroupKey {
   if (key.startsWith('analytics_')) return 'analytics';
   if (key.startsWith('log_')) return 'logging';
-  if (key === 'user_auth_enabled') return 'auth';
+  if (key === 'user_auth_enabled' || key === 'playground_min_role') return 'auth';
   if (key.startsWith('signup_')) return 'signup';
   if (key.startsWith('user_concurrency_')) return 'concurrency';
   if (key.startsWith('user_daily_quota_')) return 'quotas';

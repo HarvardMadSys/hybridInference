@@ -14,12 +14,14 @@ import {
   BroadcastListItem,
   type BroadcastPreviewRequest,
   type BroadcastPreviewResponse,
+  type BroadcastRecipientStatus,
   type Role,
   cancelBroadcast,
   createBroadcast,
   getBroadcastDetail,
   listBroadcasts,
   previewBroadcast,
+  retryFailedBroadcast,
   sendTestBroadcastEmail,
 } from '@/lib/api/admin';
 import { gatewayValidationFields } from '@/lib/api/detail';
@@ -34,6 +36,7 @@ import {
   AdminSection,
   AdminSpinner,
 } from './AdminPrimitives';
+import { BroadcastFailures, SCHEDULE_PASSED } from './BroadcastFailures';
 import {
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
@@ -57,6 +60,24 @@ import {
 const RECIPIENTS_FIRST_PAGE = 100;
 /** How many more each "Load more" asks for: the most the endpoint returns. */
 const RECIPIENTS_MORE = 500;
+
+/** The statuses of a send that has not started, and of one that is running. */
+const WAITING: ReadonlySet<string> = new Set(['scheduled', 'retry_scheduled']);
+const RUNNING: ReadonlySet<string> = new Set(['sending', 'retrying']);
+
+/** The recipients an open broadcast can show, as its filter names them. */
+const RECIPIENT_FILTERS: readonly { status: BroadcastRecipientStatus | null; label: string }[] = [
+  { status: null, label: 'All' },
+  { status: 'sent', label: 'Sent' },
+  { status: 'failed', label: 'Failed' },
+  { status: 'pending', label: 'Pending' },
+];
+
+function recipientsWith(bc: BroadcastListItem, status: BroadcastRecipientStatus | null): number {
+  return status === null
+    ? bc.sent_count + bc.failed_count + bc.pending_count || bc.recipient_count
+    : (bc[`${status}_count`] ?? 0);
+}
 
 /** Every account role, lowest first. A new broadcast targets all of them. */
 const BROADCAST_ROLES: readonly Role[] = ['free', 'pro', 'internal', 'admin'];
@@ -91,14 +112,20 @@ const AUDIENCE_FIELDS = Object.keys(AUDIENCE_ERRORS) as AudienceField[];
 /** A recipient preview, with the request it was computed for. */
 type CountedPreview = BroadcastPreviewResponse & { key: string };
 
+/** The recipients on screen: a broadcast, and the status they are filtered by. */
+interface RecipientsView {
+  id: string;
+  status: BroadcastRecipientStatus | null;
+}
+
 /** The `key` of a test send, which names it while it runs. */
 const TEST_SEND = 'test send';
 
 /**
  * Email broadcasts. Preview and count is a direct read, and Send test to me sends
- * at once, to the signed-in administrator only. Send now / Schedule and
- * cancelling a scheduled broadcast each open a confirmation first, and only its
- * Confirm sends or cancels anything.
+ * at once, to the signed-in administrator only. Send now / Schedule, retrying
+ * failed deliveries and cancelling a scheduled broadcast each open a
+ * confirmation first, and only its Confirm sends or cancels anything.
  */
 export function BroadcastsTab() {
   const money = useMoney();
@@ -110,6 +137,7 @@ export function BroadcastsTab() {
   // Broadcast email state
   const [broadcasts, setBroadcasts] = useState<BroadcastListItem[]>([]);
   const [broadcastLoading, setBroadcastLoading] = useState(false);
+  const [broadcastsError, setBroadcastsError] = useState<string | null>(null);
   const [broadcastDetail, setBroadcastDetail] = useState<BroadcastDetailResponse | null>(null);
   const [broadcastDetailLoading, setBroadcastDetailLoading] = useState(false);
   const [bcTemplateKey, setBcTemplateKey] = useState<string>('custom');
@@ -182,6 +210,8 @@ export function BroadcastsTab() {
   // "Schedule for later" without a valid time would be sent immediately.
   const scheduledAtMs = bcScheduleMode === 'later' ? new Date(bcScheduledAt).getTime() : null;
   const isScheduleMissing = scheduledAtMs !== null && Number.isNaN(scheduledAtMs);
+  // So would one that has passed, as the gateway sends an overdue broadcast at once.
+  const isSchedulePast = scheduledAtMs !== null && scheduledAtMs <= Date.now();
 
   const previewRequest: BroadcastPreviewRequest = {
     template_key: bcTemplateKey === 'custom' ? null : bcTemplateKey,
@@ -211,8 +241,9 @@ export function BroadcastsTab() {
     try {
       const res = await listBroadcasts(50, 0);
       setBroadcasts(res.broadcasts);
-    } catch {
-      // non-fatal
+      setBroadcastsError(null);
+    } catch (err) {
+      setBroadcastsError(getErrorMessage(err));
     } finally {
       setBroadcastLoading(false);
     }
@@ -287,6 +318,11 @@ export function BroadcastsTab() {
    */
   async function reviewSend() {
     if (busy || isSpendInvalid || isScheduleMissing) return;
+    // Checked again: the time may have passed since it was entered.
+    if (scheduledAtMs !== null && scheduledAtMs <= Date.now()) {
+      toast.error(SCHEDULE_PASSED);
+      return;
+    }
     const request = previewRequest;
     const sentKey = previewKey;
     const scheduledAt = scheduledAtMs === null ? null : new Date(scheduledAtMs).toISOString();
@@ -321,6 +357,8 @@ export function BroadcastsTab() {
         </>
       ),
       run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAtMs !== null && scheduledAtMs <= Date.now()) throw new Error(SCHEDULE_PASSED);
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
         // Sent, so no draft is left to keep, or to send twice. What was typed
@@ -353,8 +391,77 @@ export function BroadcastsTab() {
     if (failure) showFailure(failure);
   }
 
+  /** Retry the failed deliveries, confirmed with how many and what can go wrong. */
+  function confirmRetry(detail: BroadcastDetailResponse, scheduledAt: string | null) {
+    if (scheduledAt !== null && Date.parse(scheduledAt) <= Date.now()) {
+      toast.error(SCHEDULE_PASSED);
+      return;
+    }
+    const { broadcast, retryable_count: count } = detail;
+    const deliveries = plural(count, 'failed delivery', 'failed deliveries');
+    confirmation.request({
+      title: scheduledAt ? `Schedule a retry of ${deliveries}?` : `Retry ${deliveries} now?`,
+      confirmLabel: scheduledAt ? 'Schedule retry' : `Retry ${plural(count, 'recipient')}`,
+      busyLabel: scheduledAt ? 'Scheduling…' : 'Retrying…',
+      body: (
+        <>
+          <ChangeList
+            changes={[
+              { label: 'Subject', after: broadcast.subject },
+              {
+                label: 'Recipients',
+                after: `${count.toLocaleString('en-US')} it failed to reach, nobody else`,
+              },
+              {
+                label: 'Delivery',
+                after: scheduledAt ? new Date(scheduledAt).toLocaleString('en-US') : 'Immediately',
+              },
+            ]}
+          />
+          <p>
+            A delivery that timed out may have arrived all the same, so some of them can get this
+            email twice. An account deleted or suspended before it is sent is skipped.
+          </p>
+        </>
+      ),
+      run: async () => {
+        // Once more: the confirmation may have stayed open past the time.
+        if (scheduledAt !== null && Date.parse(scheduledAt) <= Date.now()) {
+          throw new Error(SCHEDULE_PASSED);
+        }
+        await retryFailedBroadcast(broadcast.id, scheduledAt);
+        toast.success(scheduledAt ? 'Retry scheduled' : 'Retry queued');
+        await Promise.all([loadBroadcasts(), reloadDetail(broadcast.id)]);
+      },
+    });
+  }
+
   function confirmCancel(bc: BroadcastListItem) {
-    const sending = bc.status === 'sending';
+    const sending = RUNNING.has(bc.status);
+    if (bc.status === 'retrying' || bc.status === 'retry_scheduled') {
+      confirmation.request({
+        title: sending
+          ? `Stop retrying the broadcast “${bc.subject}”?`
+          : `Cancel the scheduled retry of “${bc.subject}”?`,
+        confirmLabel: 'Cancel retry',
+        busyLabel: 'Cancelling…',
+        cancelLabel: sending ? 'Keep sending' : 'Keep scheduled',
+        tone: 'danger',
+        body: (
+          <p>
+            {sending
+              ? 'Recipients it has not reached yet stay failed, and can be retried later. Emails already sent cannot be recalled.'
+              : 'Its recipients stay failed, and can be retried later.'}
+          </p>
+        ),
+        run: async () => {
+          await cancelBroadcast(bc.id);
+          toast.success('Retry cancelled');
+          await Promise.all([loadBroadcasts(), reloadDetail(bc.id)]);
+        },
+      });
+      return;
+    }
     confirmation.request({
       title: sending
         ? `Stop sending the broadcast “${bc.subject}”?`
@@ -381,62 +488,67 @@ export function BroadcastsTab() {
   }
 
   // The broadcast whose recipients are open. It opens at once (with a loading
-  // line) and shows a failure in place; an answer for a broadcast that is no
-  // longer open is dropped.
-  const [openId, setOpenId] = useState<string | null>(null);
-  const openIdRef = useRef<string | null>(null);
+  // line) and shows a failure in place; an answer for a broadcast or a filter
+  // that is no longer open is dropped.
+  const [openView, setOpenView] = useState<RecipientsView | null>(null);
+  const openViewRef = useRef<RecipientsView | null>(null);
+  const openId = openView?.id ?? null;
   const [detailError, setDetailError] = useState<string | null>(null);
 
   // The next recipients of the open broadcast, below the ones shown.
   const [moreLoading, setMoreLoading] = useState(false);
   const [moreError, setMoreError] = useState<string | null>(null);
 
-  const loadMoreRecipients = async (id: string, offset: number) => {
+  const loadMoreRecipients = async (view: RecipientsView, offset: number) => {
+    const { id, status } = view;
     setMoreLoading(true);
     setMoreError(null);
     try {
-      const page = await getBroadcastDetail(id, RECIPIENTS_MORE, offset);
-      if (openIdRef.current !== id) return;
-      // Added only below the rows it was asked for after: the same broadcast
-      // may have been closed and opened again since.
+      const page = await getBroadcastDetail(id, RECIPIENTS_MORE, offset, status);
+      if (openViewRef.current !== view) return;
+      // Added only below the rows it was asked for after.
       setBroadcastDetail((shown) =>
         shown?.broadcast.id === id && shown.recipients.length === offset
           ? { ...page, recipients: [...shown.recipients, ...page.recipients] }
           : shown,
       );
     } catch (err) {
-      if (openIdRef.current === id) setMoreError(getErrorMessage(err));
+      if (openViewRef.current === view) setMoreError(getErrorMessage(err));
     } finally {
-      if (openIdRef.current === id) setMoreLoading(false);
+      if (openViewRef.current === view) setMoreLoading(false);
     }
   };
 
-  const loadDetail = async (id: string) => {
+  const loadDetail = async (view: RecipientsView) => {
     setBroadcastDetailLoading(true);
     setDetailError(null);
     try {
-      const detail = await getBroadcastDetail(id);
-      if (openIdRef.current === id) setBroadcastDetail(detail);
+      const detail = await getBroadcastDetail(view.id, RECIPIENTS_FIRST_PAGE, 0, view.status);
+      if (openViewRef.current === view) setBroadcastDetail(detail);
     } catch (err) {
-      if (openIdRef.current === id) setDetailError(getErrorMessage(err));
+      if (openViewRef.current === view) setDetailError(getErrorMessage(err));
     } finally {
-      if (openIdRef.current === id) setBroadcastDetailLoading(false);
+      if (openViewRef.current === view) setBroadcastDetailLoading(false);
     }
   };
 
-  const toggleDetail = async (id: string) => {
+  /** Show other recipients, or none. Each call is a view of its own. */
+  const openRecipients = async (view: RecipientsView | null) => {
     setMoreLoading(false);
     setMoreError(null);
-    if (openIdRef.current === id) {
-      openIdRef.current = null;
-      setOpenId(null);
-      setBroadcastDetail(null);
-      return;
-    }
-    openIdRef.current = id;
-    setOpenId(id);
+    openViewRef.current = view;
+    setOpenView(view);
+    if (view) await loadDetail(view);
+  };
+
+  const toggleDetail = async (id: string) => {
     setBroadcastDetail(null);
-    await loadDetail(id);
+    await openRecipients(openViewRef.current?.id === id ? null : { id, status: null });
+  };
+
+  /** Read an open broadcast again, with the filter it has, after a write to it. */
+  const reloadDetail = async (id: string) => {
+    if (openViewRef.current?.id === id) await openRecipients({ ...openViewRef.current });
   };
 
   const hasDraft =
@@ -741,11 +853,11 @@ export function BroadcastsTab() {
                   <label htmlFor={fieldId('min-spend')} className={FORM_LABEL}>
                     Minimum spend today ({money.currency})
                   </label>
+                  {/* Text, not a number field: that one reads a typo as empty, which is everyone. */}
                   <input
                     id={fieldId('min-spend')}
-                    type="number"
-                    min="0"
-                    step="0.01"
+                    type="text"
+                    inputMode="decimal"
                     className={isSpendInvalid ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
                     placeholder="e.g. 5"
                     value={bcMinSpendToday}
@@ -798,15 +910,17 @@ export function BroadcastsTab() {
                         type="datetime-local"
                         aria-label="Scheduled send time"
                         aria-describedby={
-                          isScheduleMissing ? fieldId('schedule-missing') : undefined
+                          isScheduleMissing || isSchedulePast ? fieldId('schedule-hint') : undefined
                         }
                         className={`${CONTROL} mt-2`}
                         value={bcScheduledAt}
                         onChange={(e) => setBcScheduledAt(e.target.value)}
                       />
-                      {isScheduleMissing && (
-                        <p id={fieldId('schedule-missing')} className={FIELD_HINT}>
-                          Choose a date and time to schedule the broadcast.
+                      {(isScheduleMissing || isSchedulePast) && (
+                        <p id={fieldId('schedule-hint')} className={FIELD_HINT}>
+                          {isScheduleMissing
+                            ? 'Choose a date and time to schedule the broadcast.'
+                            : SCHEDULE_PASSED}
                         </p>
                       )}
                     </>
@@ -846,7 +960,13 @@ export function BroadcastsTab() {
                 <button
                   type="button"
                   onClick={() => void reviewSend()}
-                  disabled={busy || bcPreviewLoading || isSpendInvalid || isScheduleMissing}
+                  disabled={
+                    busy ||
+                    bcPreviewLoading ||
+                    isSpendInvalid ||
+                    isScheduleMissing ||
+                    isSchedulePast
+                  }
                   className={`${BUTTON_PRIMARY} sm:ml-auto`}
                 >
                   {bcScheduleMode === 'later' ? 'Schedule' : 'Send now'}
@@ -873,18 +993,40 @@ export function BroadcastsTab() {
         )}
 
         {/* History */}
+        {broadcastsError !== null && (
+          <div className="mb-3">
+            <AdminNotice
+              role="alert"
+              action={
+                <button
+                  type="button"
+                  onClick={() => void loadBroadcasts()}
+                  disabled={broadcastLoading}
+                  className={NOTICE_ACTION}
+                >
+                  Retry
+                </button>
+              }
+            >
+              Failed to load the send history: {broadcastsError}
+            </AdminNotice>
+          </div>
+        )}
         <div className={PANEL}>
           {broadcastLoading && broadcasts.length === 0 ? (
             <AdminLoading size="sm" />
           ) : broadcasts.length === 0 ? (
-            <AdminEmptyState variant="plain" title="No broadcasts yet." />
+            <AdminEmptyState
+              variant="plain"
+              title={broadcastsError === null ? 'No broadcasts yet.' : 'Send history unavailable.'}
+            />
           ) : (
             <div className="relative overflow-x-auto rounded-lg">
-              <table className="w-full min-w-[44rem] table-fixed text-[13px]">
+              <table className="w-full min-w-[46rem] table-fixed text-[13px]">
                 <colgroup>
                   <col />
-                  <col className="w-28" />
-                  <col className="w-28" />
+                  <col className="w-36" />
+                  <col className="w-36" />
                   <col className="w-48" />
                   <col className="w-28" />
                 </colgroup>
@@ -929,21 +1071,35 @@ export function BroadcastsTab() {
                                   ? 'bg-green-50 text-green-700'
                                   : bc.status === 'failed'
                                     ? 'bg-red-50 text-red-700'
-                                    : bc.status === 'sending'
+                                    : RUNNING.has(bc.status)
                                       ? 'bg-blue-50 text-blue-700'
                                       : bc.status === 'cancelled'
                                         ? 'bg-gray-100 text-gray-500'
                                         : 'bg-yellow-50 text-yellow-700'
                               }`}
                             >
-                              {bc.status}
+                              {bc.status.replace('_', ' ')}
                             </span>
                           </td>
                           <td className="px-4 py-2.5 text-right align-top tabular-nums text-gray-700">
-                            {bc.recipient_count.toLocaleString()}
+                            {bc.recipient_count.toLocaleString('en-US')}
+                            <div className="text-[11px] text-gray-500">
+                              {RECIPIENT_FILTERS.map(({ status, label }) =>
+                                status !== null && bc[`${status}_count`] > 0 ? (
+                                  <div
+                                    key={status}
+                                    className={status === 'failed' ? 'text-red-600' : undefined}
+                                  >
+                                    {bc[`${status}_count`].toLocaleString('en-US')}{' '}
+                                    {label.toLowerCase()}
+                                  </div>
+                                ) : null,
+                              )}
+                            </div>
                           </td>
                           <td className="whitespace-nowrap px-4 py-2.5 align-top text-[12px] text-gray-500">
-                            {bc.sent_at ? (
+                            {/* A scheduled retry was sent before, too. */}
+                            {bc.sent_at && !WAITING.has(bc.status) ? (
                               <span title={new Date(bc.sent_at).toLocaleString('en-US')}>
                                 Sent {relTime(bc.sent_at)}
                               </span>
@@ -955,10 +1111,10 @@ export function BroadcastsTab() {
                           </td>
                           <td className="py-2 pr-3 align-top">
                             <div className="flex items-center justify-end gap-0.5">
-                              {(bc.status === 'scheduled' || bc.status === 'sending') && (
+                              {(WAITING.has(bc.status) || RUNNING.has(bc.status)) && (
                                 <button
                                   type="button"
-                                  aria-label={`Cancel ${bc.status} broadcast ${bc.subject}`}
+                                  aria-label={`Cancel ${bc.status.replace('_', ' ')} broadcast ${bc.subject}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     confirmCancel(bc);
@@ -1004,7 +1160,7 @@ export function BroadcastsTab() {
                           <tr id={drawerId} className="border-b border-gray-100 bg-gray-50/60">
                             <td colSpan={5} className="px-4 pb-4 pt-1">
                               <div className="animate-admin-reveal">
-                                {broadcastDetailLoading ? (
+                                {broadcastDetailLoading && !broadcastDetail ? (
                                   <p
                                     role="status"
                                     className="flex items-center gap-2 text-[12px] text-gray-500"
@@ -1018,7 +1174,7 @@ export function BroadcastsTab() {
                                     action={
                                       <button
                                         type="button"
-                                        onClick={() => void loadDetail(bc.id)}
+                                        onClick={() => void reloadDetail(bc.id)}
                                         className={NOTICE_ACTION}
                                       >
                                         Retry
@@ -1029,8 +1185,39 @@ export function BroadcastsTab() {
                                   </AdminNotice>
                                 ) : broadcastDetail ? (
                                   <>
-                                    <div className="mb-2 text-[12px] font-medium text-gray-600">
-                                      Recipients ({broadcastDetail.total_recipients})
+                                    <BroadcastFailures
+                                      detail={broadcastDetail}
+                                      busy={busy}
+                                      onRetry={(at) => confirmRetry(broadcastDetail, at)}
+                                    />
+                                    <div
+                                      role="group"
+                                      aria-label="Recipients shown"
+                                      className="mb-2 flex flex-wrap items-center gap-1"
+                                    >
+                                      <span className="mr-1 text-[12px] font-medium text-gray-600">
+                                        Recipients
+                                      </span>
+                                      {RECIPIENT_FILTERS.map(({ status, label }) => (
+                                        <button
+                                          key={label}
+                                          type="button"
+                                          aria-pressed={openView?.status === status}
+                                          onClick={() => void openRecipients({ id: bc.id, status })}
+                                          className={`${ROW_ACTION} ${
+                                            openView?.status === status
+                                              ? 'bg-gray-200/70 text-gray-900'
+                                              : ''
+                                          }`}
+                                        >
+                                          {label} (
+                                          {recipientsWith(
+                                            broadcastDetail.broadcast,
+                                            status,
+                                          ).toLocaleString('en-US')}
+                                          )
+                                        </button>
+                                      ))}
                                     </div>
                                     <div className="relative overflow-x-auto rounded-md border border-gray-200 bg-white">
                                       <table className="w-full text-[12px]">
@@ -1092,8 +1279,9 @@ export function BroadcastsTab() {
                                             className={BUTTON_SECONDARY}
                                             disabled={moreLoading}
                                             onClick={() =>
+                                              openView &&
                                               void loadMoreRecipients(
-                                                bc.id,
+                                                openView,
                                                 broadcastDetail.recipients.length,
                                               )
                                             }

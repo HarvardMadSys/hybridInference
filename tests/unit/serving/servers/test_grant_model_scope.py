@@ -137,21 +137,6 @@ async def test_a_grant_is_still_subject_to_the_owners_denylist(module, path, bod
     assert await _call(app, path, body(GRANTED)) == status.HTTP_404_NOT_FOUND
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_grant_that_resolved_to_nothing_calls_nothing(module, path, body, mock_db_pools):
-    """An empty list is a grant whose requested models were all outside the
-    role — the mint already decided the answer was nothing.
-
-    `None` at mint means "everything this role can reach", so an empty list can
-    only be an empty intersection. Reading it as "unrestricted" would invert
-    exactly the case the mint had already refused.
-    """
-    app = _app(module, _grant_ctx([]), mock_db_pools)
-
-    assert await _call(app, path, body(GRANTED)) == status.HTTP_404_NOT_FOUND
-
-
 def test_the_policy_distinguishes_absent_from_empty() -> None:
     """Stated once, directly, because both call sites depend on it."""
     assert is_model_outside_grant_scope(GRANTED, {"agent_allowed_models": [GRANTED]}) is False

@@ -39,7 +39,7 @@ import { BatchConcurrencySection } from './BatchConcurrencySection';
 import { RoutewiseSettingsSection } from './RoutewiseSettingsSection';
 import { RuntimeSettingsSection } from './RuntimeSettingsSection';
 import { SettingsNav } from './SettingsNav';
-import { SettingsOverview } from './SettingsOverview';
+import { SettingsOverview } from './SettingsOverviewPanel';
 import { SignupPolicySection } from './SignupPolicySection';
 import { configLabel } from './configLabels';
 import { overviewItems } from './settingsOverview';

@@ -20,8 +20,10 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.adapters.reasoning_effort import ResolvedReasoning
+from serving.protocols.json_codec import format_sse_event_bytes
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
+from serving.stream import ContentSSEBytes, FramingSSEBytes
 from serving.utils.token_utils import (
     extract_cache_tokens,
     extract_reasoning_tokens,
@@ -32,7 +34,7 @@ from serving.utils.tokens import estimate_prompt_tokens_bounded
 from serving.utils.tool_json import loads_tool_json
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Iterator, Mapping
 
     from serving.stream import StreamChunk
 
@@ -628,21 +630,35 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
     return ""
 
 
-def messages_response_format(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Map Messages' unnamed schema to the named Chat Completions envelope."""
-    config = body.get("output_config")
-    fmt = config.get("format") if isinstance(config, dict) else None
-    if not isinstance(fmt, dict) or fmt.get("type") != "json_schema":
+def openai_response_format_from_output_config(
+    body: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return translated OpenAI ``response_format`` for a valid ``output_config.format``."""
+    output_cfg = body.get("output_config")
+    if not isinstance(output_cfg, dict):
         return None
-    schema = fmt.get("schema")
-    if not isinstance(schema, dict):
-        return None
-    return {"type": "json_schema", "json_schema": {"name": "response", "schema": schema}}
+    fmt = output_cfg.get("format")
+    if (
+        isinstance(fmt, dict)
+        and fmt.get("type") == "json_schema"
+        and isinstance(fmt.get("schema"), dict)
+    ):
+        name = fmt.get("name")
+        json_schema: dict[str, Any] = {
+            "name": name if isinstance(name, str) and name else "response",
+            "strict": bool(fmt.get("strict", True)),
+            "schema": fmt["schema"],
+        }
+        return {
+            "type": "json_schema",
+            "json_schema": json_schema,
+        }
+    return None
 
 
 def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {}
-    if response_format := messages_response_format(body):
+    if response_format := openai_response_format_from_output_config(body):
         params["response_format"] = response_format
     # A null field is an unset one, as on the chat surface: passed on as None,
     # the adapter's clamps raise TypeError before any upstream call.
@@ -686,6 +702,10 @@ def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
     elif body.get("thinking") == {"type": "disabled"}:
         # An explicit switch-off can be represented on compatible routes.
         params["thinking"] = {"type": "disabled"}
+    if isinstance(body.get("response_format"), dict):
+        # Written by the Anthropic router when translating `output_config.format`
+        # for an OpenAI-compatible route that declares `supports_structured_output`.
+        params["response_format"] = body["response_format"]
     return params
 
 
@@ -1680,7 +1700,31 @@ class OpenAIToAnthropicStreamTranslator:
             yield _ACTIVITY_FRAME
 
     def _sse(self, event: str, payload: dict[str, Any]) -> bytes:
-        return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+        has_content = False
+        if event == "content_block_delta":
+            delta = payload.get("delta")
+            if isinstance(delta, dict):
+                has_content = any(
+                    isinstance(delta.get(k), str) and bool(delta[k])
+                    for k in ("text", "thinking", "partial_json")
+                )
+        elif event == "content_block_start":
+            cb = payload.get("content_block")
+            if isinstance(cb, dict):
+                has_content = cb.get("type") == "tool_use" or any(
+                    isinstance(cb.get(k), str) and bool(cb[k]) for k in ("text", "thinking")
+                )
+        elif event not in (
+            "message_start",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+            "ping",
+            "error",
+        ):
+            has_content = True
+        raw = format_sse_event_bytes(event, payload)
+        return ContentSSEBytes(raw) if has_content else FramingSSEBytes(raw)
 
 
 # ---------------------------------------------------------------------------

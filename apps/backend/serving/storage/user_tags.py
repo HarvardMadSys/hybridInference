@@ -142,12 +142,14 @@ async def lock_tag(conn: Any, tag: str) -> None:
 
 #: The accounts the automatic rule matches for tag ``$1``: ``$2`` window hours,
 #: ``$3`` hours with requests at least. A CTE, so the detection and its
-#: preview share one definition.
+#: preview share one definition. The hours are made distinct before they are
+#: counted: ``COUNT(DISTINCT ...)`` sorts every request of the window, and spills
+#: that sort to disk, where the distinct account-hours fit in a small hash.
 _ACTIVITY_CTE = """
-WITH activity AS (
-    SELECT l.user_id,
-           COUNT(DISTINCT FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600))::int
-               AS active_hours
+WITH request_hours AS (
+    SELECT DISTINCT
+           l.user_id,
+           FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600) AS hours_ago
     FROM api_logs l
     LEFT JOIN user_tag_members d
       ON d.user_id = l.user_id AND d.tag = $1 AND d.source = 'dismissed'
@@ -156,8 +158,12 @@ WITH activity AS (
       AND l.user_id IS NOT NULL
       AND l.batch_job_id IS NULL
       AND (d.user_id IS NULL OR l.timestamp > d.assigned_at)
-    GROUP BY l.user_id
-    HAVING COUNT(DISTINCT FLOOR(EXTRACT(EPOCH FROM (NOW() - l.timestamp)) / 3600)) >= $3
+),
+activity AS (
+    SELECT user_id, COUNT(*)::int AS active_hours
+    FROM request_hours
+    GROUP BY user_id
+    HAVING COUNT(*) >= $3
 ),
 matched AS (
     SELECT a.user_id, a.active_hours
@@ -228,6 +234,24 @@ async def detect_members(conn: Any, tag: str) -> list[str] | None:
         _APPLY_SQL, tag, int(rule["auto_window_hours"]), int(rule["auto_min_active_hours"])
     )
     return [row["user_id"] for row in rows]
+
+
+async def add_manual_members(
+    conn: Any, tag: str, user_ids: Sequence[str], *, assigned_by: str | None
+) -> set[str]:
+    """Make existing accounts manual members of *tag*; return those that were not already."""
+    rows = await conn.fetch(
+        "INSERT INTO user_tag_members (user_id, tag, source, assigned_at, assigned_by) "
+        "SELECT id, $1, 'manual', NOW(), $3 FROM unnest($2::text[]) AS id "
+        "ON CONFLICT (user_id, tag) DO UPDATE "
+        "SET source = 'manual', assigned_at = NOW(), assigned_by = EXCLUDED.assigned_by "
+        "WHERE user_tag_members.source <> 'manual' "
+        "RETURNING user_id",
+        tag,
+        list(user_ids),
+        assigned_by,
+    )
+    return {row["user_id"] for row in rows}
 
 
 class PostgresUserTagsMixin:
@@ -361,18 +385,12 @@ class PostgresUserTagsMixin:
                     "SELECT id FROM users WHERE id = ANY($1::text[])", wanted
                 )
             }
-            rows = await conn.fetch(
-                "INSERT INTO user_tag_members (user_id, tag, source, assigned_at, assigned_by) "
-                "SELECT id, $1, 'manual', NOW(), $3 FROM unnest($2::text[]) AS id "
-                "ON CONFLICT (user_id, tag) DO UPDATE "
-                "SET source = 'manual', assigned_at = NOW(), assigned_by = EXCLUDED.assigned_by "
-                "WHERE user_tag_members.source <> 'manual' "
-                "RETURNING user_id",
+            changed = await add_manual_members(
+                conn,
                 name,
                 [user_id for user_id in wanted if user_id in known],
-                assigned_by,
+                assigned_by=assigned_by,
             )
-        changed = {row["user_id"] for row in rows}
         return (
             [user_id for user_id in wanted if user_id in changed],
             [user_id for user_id in wanted if user_id not in known],

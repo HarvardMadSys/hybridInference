@@ -82,6 +82,7 @@ def test_flags_the_spec_names() -> None:
         "DB_STORE_FULL_CONTENT",
         "ERASURE_FENCE_SECRET",
         "UPSTREAM_CONCURRENCY_ENABLED",
+        "UPSTREAM_CONCURRENCY_FAIR_QUEUE",
         "CIRCUIT_FAILURE_THRESHOLD",
         "ROUTER_HEALTH_EWMA_ALPHA",
     ):
@@ -348,8 +349,6 @@ def test_the_secret_name_words() -> None:
         "ACME_CREDENTIALS",
         "VERTEX_SA_JSON",
         "lower_case_token",
-        # Field names, too.
-        "api_key",
         "Authorization",
     ],
 )

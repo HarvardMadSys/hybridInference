@@ -65,7 +65,9 @@ The `fixed` router narrows a model's routes in this order:
    administrator enables such a route. `routewise` and `nimbus` models answer
    the same way. Inside a dispatch scope (a pool, a batch item's range, an exact
    dispatch) it's `AllCircuitsOpenError` instead, so the caller can look
-   elsewhere.
+   elsewhere. On `/v1/messages`, a `fixed` model's Anthropic-format route that
+   doesn't declare the media still gets the request when no other route can take
+   it, because it forwards the media.
 3. An administrator's `X-Route-Pin: <provider-or-endpoint-id>` on
    `/v1/chat/completions` selects that route with no fallback; a pin that
    matches nothing raises `ProviderPinError`.
@@ -202,6 +204,23 @@ a minute after it last changed. That minute doubles, up to 32, each time a rise
 draws a `429`. A request queued past `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC`
 fails over without counting against the breaker.
 
+A key's queue is shared fairly, so one caller who sends hundreds of requests at
+once doesn't hold everyone else back. Each slot that comes free goes to the
+waiting caller who has had the least time on that key, counting how long each
+caller's requests hold slots. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=false` serves the
+queue in arrival order instead; a change needs a restart.
+
+- A caller is an account, whatever API key it uses, or a client address when
+  sign-in is off. Batch items count against their owner.
+- Only time spent competing counts. A new or returning caller starts level with
+  the others, and one who had the key to itself starts at most 30 seconds behind.
+- No slot is kept idle: with room on the key, every request goes at once.
+- Heavy callers wait longer, so more of their requests time out, or go to the
+  [offload route](#queue-wait-offload) if there is one.
+- It orders the queue of a provider key only. The line at a self-hosted engine
+  with an [engine queue limit](#engine-queue-limit) stays in arrival order.
+- Time is counted per gateway process and lost on restart.
+
 Self-hosted engines schedule their own work and bypass the cap. Mark each
 route with `deployment_type` in `route:` or the Admin Routing tab. It affects
 only outbound admission and the hybrid composition's local/cloud split:
@@ -219,6 +238,7 @@ only outbound admission and the hybrid composition's local/cloud split:
 | `UPSTREAM_CONCURRENCY_MAX_LIMIT` | `64` | Highest the limit can rise |
 | `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` | `100` | Successful responses between increases |
 | `UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` | `30` | Longest a request waits for a slot before failing over |
+| `UPSTREAM_CONCURRENCY_FAIR_QUEUE` | `true` | Serves a full key's queue by who has had the least time on it; `false` serves it in arrival order |
 
 ## Queue-wait offload
 
@@ -439,17 +459,18 @@ uses a static catalog entry and an external socket.
 }
 ```
 
-Run Nimbus 0.3.0 on the gateway host with `--engine sglang`,
-`--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
+Install `llm-nimbus[server]>=0.4.0,<0.5` on the gateway host and run it with
+`--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
 `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to
 the same socket, including old and new instances during a rolling update.
 Only one Nimbus process can manage a given engine's queue.
 
-Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`,
-rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`.
-If you used `fcfs`, `greedy` or `all_remote`, review the
+`--policy` is `certified_commit` by default, or `eager` or `lazy`. If you
+upgrade from a release before 0.3.0, rename `fcfs_spillover` to `eager` and
+`fcfs_cutoff` to `lazy`. That release removed `fcfs`, `greedy` and
+`all_remote`: if you used one, review the
 [Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)
-before restarting. Those policies were removed.
+before restarting.
 
 SGLang can run on another host. Use its address in both `--engine-url` and
 `base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event

@@ -77,6 +77,13 @@ BATCH_MORE_QUEUED = "batch_more_queued"
 # entry in REQUEST_SCOPED_KEYS.
 UPSTREAM_QUEUE_DEADLINE = "upstream_queue_deadline"
 
+# req_ctx key holding the seconds a pooled request may still queue for an outbound
+# slot, whichever keys it queued on before. The OpenAI-compatible adapter pushes
+# it around each wait of one request, and ``upstream_limiter`` reads it for a
+# dispatch without UPSTREAM_QUEUE_DEADLINE or UPSTREAM_NO_WAIT, which bound the
+# wait themselves. Only ever pushed, like UPSTREAM_QUEUE_DEADLINE.
+UPSTREAM_SLOT_WAIT_LEFT = "upstream_slot_wait_left"
+
 # req_ctx key set (True) for a dispatch that takes an outbound slot only if one
 # is free at once and never waits for one: an experiment's shadow
 # (``serving.experiments.context``). No router sets it, so unlike
@@ -258,6 +265,8 @@ REQUEST_SCOPED_KEYS = (
     BATCH_MORE_QUEUED,
 )
 
+_REQUEST_SCOPED_KEYS_SET: frozenset[str] = frozenset(REQUEST_SCOPED_KEYS)
+
 
 def get() -> dict[str, Any]:
     """Return the current request-scoped context dict (empty if unset)."""
@@ -350,8 +359,10 @@ def reset_request_scope(**seed: Any) -> None:
     back afterwards, so a key the middleware always sets stays present.
     """
     current_value = _ctx.get()
-    current = current_value if current_value is not None else {}
-    values = {k: v for k, v in current.items() if k not in REQUEST_SCOPED_KEYS}
+    if not current_value:
+        _ctx.set(dict(seed))
+        return
+    values = {k: v for k, v in current_value.items() if k not in _REQUEST_SCOPED_KEYS_SET}
     values.update(seed)
     _ctx.set(values)
 

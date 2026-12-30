@@ -25,6 +25,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import responses
 from serving.stream import done_sentinel, make_final_usage_chunk
+from tests.fixtures.playground import INTERNAL, _client, _Deployment
 
 RESPONSES_TEST_API_KEY = "hyi-responses-test"
 OTHER_USER_API_KEY = "hyi-responses-other"
@@ -333,6 +334,79 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("part_type", ["input_file", "input_image"])
+@pytest.mark.parametrize("field", ["content", "output"])
+async def test_a_file_reference_is_refused_before_chat(
+    responses_client, responses_store, field, part_type, stream
+):
+    parts = [
+        {"type": "input_text", "text": "Describe this."},
+        {"type": part_type, "file_id": "file-private"},
+    ]
+    if field == "content":
+        items = [
+            {"role": "user", "content": "Hello"},
+            {"type": "message", "role": "user", "content": parts},
+        ]
+    else:
+        items = [
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": parts},
+        ]
+    TextAdapter.last_messages = []
+    r = await responses_client.post(
+        "/v1/responses",
+        json={"model": TEXT_MODEL, "input": items, "stream": stream},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert (error["type"], error["code"]) == ("invalid_request_error", "unsupported_file_reference")
+    assert f"input.1.{field}.1.file_id" in error["message"]
+    assert part_type in error["message"]
+    assert "file-private" not in r.text
+    assert TextAdapter.last_messages == []
+    assert responses_store.data == {}
+
+
+@pytest.mark.asyncio
+async def test_playground_responses_refuses_a_file_reference_before_streaming():
+    deployment = _Deployment()
+    parts = [{"type": "input_text", "text": "Read"}, {"type": "input_file", "file_id": "file-a"}]
+    items = [{"role": "user", "content": parts}]
+    async with _client(deployment, INTERNAL) as client:
+        r = await client.post(
+            "/internal/playground/responses",
+            json={"model": "open-model", "input": items, "stream": True},
+        )
+
+    assert r.status_code == 400
+    assert "input.0.content.1.file_id" in r.json()["detail"]["error"]["message"]
+    assert deployment.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_in_text_tool_arguments_and_tool_data_reaches_chat(responses_client):
+    data = {"type": "input_file", "file_id": "file-a"}
+    text = json.dumps(data)
+    items = [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        {"type": "function_call", "call_id": "c", "name": "read", "arguments": text},
+        {"type": "function_call_output", "call_id": "c", "output": data},
+    ]
+    r = await responses_client.post(
+        "/v1/responses", json={"model": TEXT_MODEL, "input": items}, headers=_auth()
+    )
+
+    assert r.status_code == 200, r.text
+    user, call, result = TextAdapter.last_messages
+    assert user["content"] == result["content"] == text
+    assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == data
+
+
+@pytest.mark.asyncio
 async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_counted(
     responses_client,
 ):
@@ -401,7 +475,7 @@ async def test_streaming_tool_call_events(responses_client):
         async for chunk in r.aiter_bytes():
             collected += chunk
     text = collected.decode()
-    assert '"type": "function_call"' in text
+    assert '"type":"function_call"' in text or '"type": "function_call"' in text
     assert "event: response.function_call_arguments.done" in text
     assert "event: response.completed" in text
     completed = next(
@@ -494,6 +568,18 @@ async def test_another_user_cannot_read_a_stored_response(responses_client):
 
     assert g.status_code == 404
     assert "my secret" not in g.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("escape", [r"\u0000", r"\ud800"])
+async def test_a_previous_response_id_no_row_can_have_is_a_404(responses_client, escape):
+    r = await responses_client.post(
+        "/v1/responses",
+        content=f'{{"model":"{TEXT_MODEL}","input":"hi","previous_response_id":"r{escape}"}}',
+        headers={**_auth(), "Content-Type": "application/json"},
+    )
+
+    assert r.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -704,6 +790,54 @@ async def test_a_stream_the_client_leaves_is_kept_as_interrupted(monkeypatch, re
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello"},
     ]
+
+
+def _tool_chunk(arguments: str, *, index: int = 0, finish: str | None = None) -> dict[str, Any]:
+    chunk = _chunk(finish=finish)
+    call = {
+        "index": index,
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "write", "arguments": arguments},
+    }
+    chunk["choices"][0]["delta"] = {"tool_calls": [call]}
+    return chunk
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_cut_off_by_the_client_is_not_stored(monkeypatch, responses_store):
+    """Its arguments end mid-JSON: the next turn would replay a call no provider accepts."""
+    events = await _open_stream(
+        monkeypatch,
+        responses_store,
+        [_chunk("Hello"), _tool_chunk('{"a":1}'), _tool_chunk('{"path":"/t', index=1)],
+    )
+
+    await _read_until(events, "/t")
+    await events.aclose()
+    await _drain_background()
+
+    row = responses_store.data["resp_walked_away"]
+    assert row["response"]["status"] == "incomplete"
+    assert [item["type"] for item in row["response"]["output"]] == ["message", "function_call"]
+    assert [call["id"] for call in row["messages"][-1]["tool_calls"]] == ["call_0"]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_the_model_finished_is_stored_when_the_client_leaves(
+    monkeypatch, responses_store
+):
+    """A call of a tool with no parameters may carry no arguments at all."""
+    events = await _open_stream(
+        monkeypatch, responses_store, [_tool_chunk("", finish="tool_calls"), _chunk("x")]
+    )
+
+    await _read_until(events, '"x"')
+    await events.aclose()
+    await _drain_background()
+
+    message = responses_store.data["resp_walked_away"]["messages"][-1]
+    assert [call["id"] for call in message["tool_calls"]] == ["call_0"]
 
 
 @pytest.mark.asyncio

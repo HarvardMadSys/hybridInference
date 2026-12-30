@@ -1,12 +1,13 @@
 """Base adapter interface and shared utilities for LLM providers."""
 
 import functools
+import json
 import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, ParamSpec, TypeVar, cast
 from urllib.parse import urlsplit
@@ -15,6 +16,7 @@ from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
 from serving.stream import StreamChunk, make_stream_chunk, new_completion_id
 from serving.utils.logging import get_logger
+from serving.utils.tokens import estimate_prompt_tokens_bounded, tool_and_reasoning_texts
 
 logger = get_logger(__name__)
 
@@ -57,6 +59,27 @@ def converts_client_body(convert: Callable[_P, _R]) -> Callable[_P, _R]:
             ) from exc
 
     return converted
+
+
+def estimate_request_prompt_tokens(
+    messages: list[dict[str, Any]], tools: Any = None, response_format: Any = None
+) -> int:
+    """Estimate the prompt a request is charged for when the upstream reports none.
+
+    All of its text, as for a cut-off request: the messages, the tool calls,
+    results and reasoning in them, plus the tool definitions and response format.
+    Bounded, so it may run on the event loop.
+    """
+    tool_texts: tuple[str, ...] = ()
+    if isinstance(tools, list) and tools:
+        with suppress(TypeError, ValueError, RecursionError):
+            tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    if response_format:
+        with suppress(TypeError, ValueError, RecursionError):
+            tool_texts += (json.dumps(response_format, ensure_ascii=False),)
+    return estimate_prompt_tokens_bounded(
+        messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
+    )
 
 
 ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
@@ -584,11 +607,16 @@ class BaseAdapter(ABC):
         ``send_chat`` to admit each attempt. ``extra_headers`` is accepted for interface
         compatibility but ignored by OpenAI-backed adapters.
         """
-        from serving.adapters.messages_chat import complete_messages_from_chat
+        from serving.adapters.anthropic_translator import messages_from_chat
+        from serving.adapters.messages_chat import finish_messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
-        return await complete_messages_from_chat(
-            send_chat or self.chat_completion, oai_messages, oai_params, body, usage_sink
+        send = send_chat or self.chat_completion
+        reply = await send(oai_messages, **oai_params)
+        if send_chat is None:
+            return messages_from_chat(reply, body, usage_sink)
+        return await finish_messages_from_chat(
+            reply, send, oai_messages, oai_params, body, usage_sink
         )
 
     async def stream_messages(

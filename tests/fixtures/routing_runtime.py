@@ -36,6 +36,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, compat, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
+from tests.fixtures.provider_key_states import ProviderKeyStates
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
@@ -131,7 +132,7 @@ class InMemoryVersionedRoutingDB:
         )
 
 
-class FakeOperationalStore:
+class FakeOperationalStore(ProviderKeyStates):
     """Operational store over ``InMemoryVersionedRoutingDB``."""
 
     def __init__(self, db: InMemoryVersionedRoutingDB) -> None:
@@ -451,9 +452,8 @@ def bind_versioned_reconciler(
         *,
         config_store: Any | None = None,
         op_store: Any | None = None,
-        expected_bound_db_key_ids: frozenset[str] | None = None,
     ) -> tuple[bool, bool]:
-        del config_store, op_store, expected_bound_db_key_ids
+        del config_store, op_store
         observed = db.stamp_for(reconciler.canonical_model_id(model_id))
         if not built_stamp.same_epoch(observed):
             return False, True
@@ -717,12 +717,6 @@ def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnly
             assert not cfg.extra_headers
         for removed_rec in view.removed_routes.values():
             assert not hasattr(removed_rec, "adapter")
-    for baseline in snapshot.catalog_baselines.values():
-        for route_base in baseline.routes:
-            assert not hasattr(route_base, "adapter")
-            assert route_base.config.api_key is None
-            assert route_base.config.api_keys is None
-            assert not route_base.config.extra_headers
 
     # 2. Chat / completion parity with LiveRoutingTable bundles and catalog_seeds.
     chat_map = dict(snapshot.chat_entries())
@@ -739,7 +733,6 @@ def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnly
             if not live_table.is_model_retired(alias):
                 live_chat_keys.add(alias)
     assert set(chat_map) == live_chat_keys
-    catalog_seeds = reconciler.catalog_seeds if reconciler is not None else {}
     for key, view in chat_map.items():
         bundle = live_table.resolve(key)
         assert bundle is not None
@@ -776,16 +769,7 @@ def assert_same_version_dual_read_consistency(services: AppServices) -> ReadOnly
         )
         assert [ep.endpoint_id for ep in view.eligible_endpoints] == eligible_expected
         assert thaw_value(view.capability_overrides) == thaw_value(bundle.capability_overrides)
-        if view.origin == "catalog":
-            assert view.model_id in snapshot.catalog_baselines
-            seed = catalog_seeds.get(view.model_id)
-            if seed is not None:
-                base_view = snapshot.catalog_baselines[view.model_id]
-                assert [(r.endpoint_id, r.yaml_weight) for r in base_view.routes] == [
-                    (rs.endpoint_id, float(rs.yaml_weight)) for rs in seed.routes
-                ]
-        else:
-            assert view.model_id not in snapshot.catalog_baselines
+        assert (view.origin == "catalog") == (view.model_id in reconciler.catalog_seeds)
         assert set(bundle.removed_routes) == set(view.removed_routes)
 
     # 3. Embedding parity with LiveRoutingTable embedding bundles.
@@ -945,7 +929,7 @@ async def assert_models_catalog_admission_dual_read_parity(
             name,
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         ) == concurrency.canonical_model_id(
             name,
             router=ref_router,
@@ -959,7 +943,7 @@ async def assert_models_catalog_admission_dual_read_parity(
                 surface=surface,
                 router=services.router,
                 embedding_adapters={},
-                routing_snapshot=snapshot,
+                model_view_lookup=snapshot.resolve_model,
             ) == concurrency.request_cost_estimate(
                 sample_body,
                 payload,

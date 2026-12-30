@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
 from serving.config.runtime_settings import get_runtime_settings_instance
+from serving.config.settings import has_role
 from serving.quota import native_limit, next_utc_midnight, resolve_quota
 
 if TYPE_CHECKING:
@@ -86,13 +87,14 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
     get_services,
+    playground_min_role,
     user_audit_actor,
 )
 from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage import account_rows, user_active_hours, user_activity
 from serving.storage.base import PasswordChangedError
-from serving.storage.utils import coerce_json_object
+from serving.storage.utils import coerce_json_object, like_escape
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
     TAG_QUOTA_MONTHLY_KEY,
@@ -172,11 +174,6 @@ _RECENT_REQUESTS_COUNT_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
-def _escape_ilike_substring_term(term: str) -> str:
-    """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-
-
 #: The model a request's row shows its user: the auto model it asked for, when
 #: an auto model served it (serving/auto_mode.py), and the logged model
 #: otherwise. A user is never shown which model served an auto request, so the
@@ -253,7 +250,7 @@ def _build_user_recent_requests_filters(
     where_clauses = ["user_id = $1"]
     params: list[Any] = [user_id]
     if model_id:
-        params.append(_escape_ilike_substring_term(model_id))
+        params.append(like_escape(model_id))
         where_clauses.append(f"{_SHOWN_MODEL_SQL} ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
     if api_key_id is not None:
         params.append(str(api_key_id))
@@ -373,8 +370,11 @@ def mask_key_prefix(key_prefix: str) -> str:
     return f"{key_prefix}{'*' * 20}"
 
 
-async def _user_info(op_store: Any, user_row: dict[str, Any]) -> UserInfo:
-    """Describe the signed-in account of *user_row* to the console."""
+async def _user_info(op_store: Any, user_row: dict[str, Any], playground_role: str) -> UserInfo:
+    """Describe the signed-in account of *user_row* to the console.
+
+    *playground_role* is the lowest role that may use the Playground.
+    """
     membership = await organizations.membership_of(op_store, user_row["id"])
     sso_only = organizations.is_sso_only(user_row, membership)
     # An account with neither a password nor a verified phone confirms
@@ -417,6 +417,7 @@ async def _user_info(op_store: Any, user_row: dict[str, Any]) -> UserInfo:
         ),
         sso_only=sso_only,
         research_consent_required=await research_consent.consent_pending(op_store, user_row),
+        playground_access=has_role(user_row["role"] or "free", playground_role),
     )
 
 
@@ -424,6 +425,7 @@ async def _user_info(op_store: Any, user_row: dict[str, Any]) -> UserInfo:
 async def get_current_user_info(
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
+    playground_role: str = Depends(playground_min_role),
 ) -> UserInfo:
     """Get current user information.
 
@@ -437,7 +439,7 @@ async def get_current_user_info(
     if not user_row:
         raise UserNotFoundError(current_user["user_id"])
 
-    return await _user_info(op_store, user_row)
+    return await _user_info(op_store, user_row, playground_role)
 
 
 @router.post("/research-consent", response_model=ResearchConsentResponse)
@@ -1000,9 +1002,9 @@ async def delete_api_key(
 ) -> APIKeyDeleteResponse:
     """Revoke an active key or remove a revoked key owned by the current user.
 
-    A revoked key is not removed (409) while it holds the account's quota for
-    the next key -- the account has no unrevoked key -- and that quota is
-    tighter than a new key's.
+    A revoked key is not removed (409) while it alone holds the account's quota
+    for the next key -- the account has no unrevoked key and does not record
+    that quota itself -- and the quota is tighter than a new key's.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1034,7 +1036,11 @@ async def delete_api_key(
     await log_admin_action(
         op_store,
         action=action,
-        details={"actor": "user", "key_prefix": key_prefix},
+        details={
+            "actor": "user",
+            "key_prefix": key_prefix,
+            **({"disconnected_application": True} if result.disconnected_application else {}),
+        },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(account_id),
     )
@@ -1409,6 +1415,7 @@ async def update_profile(
     body: UserProfileUpdate,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
+    playground_role: str = Depends(playground_min_role),
 ) -> UserInfo:
     """Update user profile information.
 
@@ -1435,7 +1442,7 @@ async def update_profile(
 
     logger.info(f"Profile updated for user: {current_user['user_id']}")
 
-    return await _user_info(op_store, user_row)
+    return await _user_info(op_store, user_row, playground_role)
 
 
 @router.post("/change-password", response_model=ChangePasswordResponse)

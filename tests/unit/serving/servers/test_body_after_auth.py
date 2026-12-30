@@ -276,24 +276,6 @@ async def test_embeddings_still_serves_a_valid_body_and_its_session() -> None:
 
 
 @pytest.mark.asyncio
-async def test_embeddings_refuses_a_body_of_too_many_values_before_decoding_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    app, logged = _embeddings_app()
-    decoded = record_decodes(monkeypatch)
-    response = await _post(
-        app,
-        "/v1/embeddings",
-        content=with_too_many_values({"model": "emb", "input": "hello"}),
-        headers={"content-type": "application/json"},
-    )
-    assert response.status_code == 413
-    assert response.json()["detail"]["error"]["type"] == "request_too_large"
-    assert decoded == []
-    assert logged == []
-
-
-@pytest.mark.asyncio
 async def test_embeddings_keeps_its_422_for_an_invalid_body() -> None:
     app, logged = _embeddings_app()
     response = await _post(

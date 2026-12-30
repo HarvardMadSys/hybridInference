@@ -91,22 +91,6 @@ describe('the organization console', () => {
     expect(screen.getByRole('link', { name: 'Members' })).not.toHaveAttribute('aria-current');
   });
 
-  it('shows the name the organization has now, and reads the profile again, after a rename', () => {
-    // The profile still has the name from when the page loaded.
-    signedIn({ organization: ADMIN_OF });
-    state.organization.mockReturnValue({ data: { id: 'o-1', name: 'Example Institute' } });
-
-    render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(screen.getByRole('heading', { name: 'Example Institute' })).toBeInTheDocument();
-    // The navigation entry and the audit log take the name from the profile.
-    expect(state.refreshUser).toHaveBeenCalledTimes(1);
-  });
-
   it('asks once for the profile when the profile comes back with the old name', () => {
     signedIn({ organization: ADMIN_OF });
     state.organization.mockReturnValue({ data: { id: 'o-1', name: 'Example Institute' } });
@@ -124,6 +108,7 @@ describe('the organization console', () => {
       </OrganizationLayout>,
     );
 
+    expect(screen.getByRole('heading', { name: 'Example Institute' })).toBeInTheDocument();
     expect(state.refreshUser).toHaveBeenCalledTimes(1);
   });
 

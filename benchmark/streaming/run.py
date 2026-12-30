@@ -30,10 +30,10 @@ from typing import Any, Literal
 
 from benchmark.common import harness
 from benchmark.common.cluster import (
+    ClusterQueueDepthPoller,
     MultiRssPoller,
     ResourceScope,
     WorkerCluster,
-    aggregate_synchronized_peaks,
     aggregate_worker_telemetry,
     apply_cpu_affinity,
     merge_worker_probe_samples,
@@ -55,13 +55,24 @@ from benchmark.common.config import (
     load_cpu_plan,
     validate_run_spec,
 )
-from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.database import (
+    DatabaseHandle,
+    fetch_owners,
+    managed_database,
+    snapshot_post_trial,
+    snapshot_pre_trial,
+)
+from benchmark.common.protocols import (
+    direct_calibration_protocol,
+    expected_log_surface,
+    measure_input_profile,
+    write_payload_template,
+)
 from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
     build_drain_state,
     reconcile_trial,
-    snapshot_counters,
 )
 from benchmark.common.report import (
     build_manifest,
@@ -204,88 +215,6 @@ def _require_idle_or_record(
 
 
 _OMIT_ZERO_LOAD_FLAGS = frozenset({"drain_timeout_sec", "disconnect_count"})
-
-
-class _ClusterQueueDepthPoller:
-    """Poll ``/__bench__/progress`` across all workers as synchronized ticks on one clock."""
-
-    def __init__(
-        self,
-        cluster: WorkerCluster,
-        *,
-        interval_sec: float = 1.0,
-        expected_accounting_mode: str | None = None,
-    ) -> None:
-        self._cluster = cluster
-        self._interval_sec = max(0.05, interval_sec)
-        self._expected_accounting_mode = expected_accounting_mode
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._t0 = 0.0
-        self._samples: dict[str, list[tuple[float, int]]] = {
-            w.worker_id: [] for w in cluster.workers
-        }
-        self._snapshots: list[tuple[float, dict[str, int | None]]] = []
-        self._validation_errors: list[str] = []
-
-    def start(self) -> None:
-        self._t0 = time.monotonic()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        roster = self._cluster.expected_roster()
-        while not self._stop.wait(self._interval_sec):
-            elapsed = time.monotonic() - self._t0
-            progs, errs, _skew = self._cluster.progress_all(phase="steady")
-            for wid, err in errs.items():
-                self._validation_errors.append(f"progress:worker_error:{wid}({err})")
-            val = validate_worker_snapshots(
-                expected_workers=roster,
-                snapshots_by_worker=progs,
-                expected_accounting_mode=self._expected_accounting_mode,
-                stage="progress",
-            )
-            if not val["valid"]:
-                self._validation_errors.extend(val["reasons"])
-            snap: dict[str, int | None] = {}
-            for w in self._cluster.workers:
-                prog = progs.get(w.worker_id)
-                if not isinstance(prog, dict):
-                    snap[w.worker_id] = None
-                    continue
-                queued = (prog.get("logs") or {}).get("queued")
-                if isinstance(queued, int) and not isinstance(queued, bool):
-                    self._samples[w.worker_id].append((elapsed, queued))
-                    snap[w.worker_id] = queued
-                else:
-                    snap[w.worker_id] = None
-            self._snapshots.append((elapsed, snap))
-
-    def stop(
-        self, *, win_start: float, win_end: float
-    ) -> tuple[list[int], dict[str, list[tuple[float, int]]]]:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        in_win = {
-            wid: [(ts, q) for ts, q in pts if win_start <= ts < win_end]
-            for wid, pts in self._samples.items()
-        }
-        aligned = aggregate_synchronized_peaks(
-            self._snapshots,
-            expected_worker_ids=[w.worker_id for w in self._cluster.workers],
-            win_start=win_start,
-            win_end=win_end,
-        )
-        totals = [round(pt["total"]) for pt in aligned["timeline"]]
-        return totals, in_win
-
-    def synchronized_snapshots(self) -> list[tuple[float, dict[str, int | None]]]:
-        return list(self._snapshots)
-
-    def validation_errors(self) -> list[str]:
-        return list(dict.fromkeys(self._validation_errors))
 
 
 def _wait_idle_cluster(
@@ -991,7 +920,7 @@ def _begin_streaming_trial_audit_cluster(
     db_handle: DatabaseHandle, cluster: WorkerCluster, accounting_mode: str
 ) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
     """Snapshot shared DB billing counters once and reset probes on every worker PID."""
-    before, last_id = asyncio.run(_snapshot_streaming_pre_trial_async(db_handle))
+    before, last_id = asyncio.run(snapshot_pre_trial(db_handle))
     cluster.begin_all(expected_accounting_mode=accounting_mode)
     return before, last_id
 
@@ -1073,7 +1002,7 @@ def _finish_streaming_trial_audit_cluster(
     val_errs.extend(probe_val_errs)
 
     after_counters, logs, reservations_after = asyncio.run(
-        _snapshot_streaming_post_trial_async(db_handle, last_log_id)
+        snapshot_post_trial(db_handle, last_log_id)
     )
     req_rows = (
         json.loads(records_path.read_text(encoding="utf-8")) if records_path.is_file() else None
@@ -1150,99 +1079,17 @@ def _wait_backend_drain(
         time.sleep(0.05)
 
 
-async def _fetch_streaming_owners_async(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    try:
-        rows = await conn.fetch("SELECT user_id, id, project_id FROM api_keys ORDER BY id")
-        return [(str(r[0]), int(r[1]), str(r[2])) for r in rows]
-    finally:
-        await conn.close()
-
-
-def _fetch_streaming_owners(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
-    """Load seeded ``(user_id, key_id, project_id)`` tuples in key-file order."""
-    return asyncio.run(_fetch_streaming_owners_async(db_handle))
-
-
-async def _snapshot_streaming_pre_trial_async(
-    db_handle: DatabaseHandle,
-) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    try:
-        before = await snapshot_counters(conn, bucketed=True)
-        last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
-        return before, last_id
-    finally:
-        await conn.close()
-
-
 def _begin_streaming_trial_audit(
     db_handle: DatabaseHandle, gw_url: str, accounting_mode: str
 ) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
     """Snapshot pre-trial billing counters and reset the gateway per-trial probe."""
-    before, last_id = asyncio.run(_snapshot_streaming_pre_trial_async(db_handle))
+    before, last_id = asyncio.run(snapshot_pre_trial(db_handle))
     begin_resp = harness._http_json(f"{gw_url}/__bench__/begin", method="POST", timeout=10.0)
     if begin_resp.get("mode") != accounting_mode:
         raise RuntimeError(
             f"accounting mode mismatch: expected {accounting_mode!r}, got {begin_resp.get('mode')!r}"
         )
     return before, last_id
-
-
-async def _snapshot_streaming_post_trial_async(
-    db_handle: DatabaseHandle, last_log_id: int
-) -> tuple[dict[tuple[str, ...], tuple[int, int]], list[dict[str, Any]], int]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    try:
-        after = await snapshot_counters(conn, bucketed=True)
-        logs = [
-            dict(r)
-            for r in await conn.fetch(
-                """SELECT request_id, user_id,
-                key_id AS col_key_id,
-                project_id AS col_project_id,
-                metadata->>'api_key_id' AS kid,
-                metadata->>'project_id' AS project_id,
-                coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
-                status_code, round(cost_usd * 1000000)::bigint AS amount,
-                prompt_tokens, completion_tokens,
-                coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
-                prompt IS NOT NULL AS has_content,
-                metadata->'spend_charged_days' AS spend_charged_days,
-                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS logged_day
-                FROM api_logs
-                WHERE id > $1""",
-                last_log_id,
-            )
-        ]
-        reservations = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-        return after, logs, reservations
-    finally:
-        await conn.close()
 
 
 def _finish_streaming_trial_audit(
@@ -1267,7 +1114,7 @@ def _finish_streaming_trial_audit(
     )
     samples = harness._http_json(f"{gw_url}/__bench__/samples", timeout=15.0)
     after_counters, logs, reservations_after = asyncio.run(
-        _snapshot_streaming_post_trial_async(db_handle, last_log_id)
+        snapshot_post_trial(db_handle, last_log_id)
     )
     req_rows = (
         json.loads(records_path.read_text(encoding="utf-8")) if records_path.is_file() else None
@@ -1394,7 +1241,7 @@ def run_from_spec(
                     db_password=db_handle.password,
                 )
             )
-            owners = _fetch_streaming_owners(db_handle)
+            owners = asyncio.run(fetch_owners(db_handle))
             contract = UsageContract.standard_synthetic(
                 frames=traf.frames,
                 price_per_million=data.price_per_million,
@@ -1402,7 +1249,46 @@ def run_from_spec(
                 prompt_bytes=traf.prompt_bytes,
                 frame_interval_ms=traf.frame_interval_ms,
                 padding_style="streaming",
+                protocol=traf.protocol,
+                input_profile=traf.input_profile,
+                expected_surface=expected_log_surface(traf.protocol),
             )
+
+            direct_proto = direct_calibration_protocol(traf.protocol)
+            gw_payload_tmpl: Path | None = None
+            direct_payload_tmpl: Path | None = None
+            if traf.input_profile != "custom":
+                gw_payload_tmpl = tmpdir / f"payload_{traf.protocol}_{traf.input_profile}.json"
+                input_profile_metrics = write_payload_template(
+                    gw_payload_tmpl,
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    input_profile=traf.input_profile,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                ).to_dict()
+                direct_payload_tmpl = (
+                    tmpdir / f"payload_direct_{direct_proto}_{traf.input_profile}.json"
+                )
+                write_payload_template(
+                    direct_payload_tmpl,
+                    protocol=direct_proto,
+                    model=harness.BENCH_UPSTREAM_MODEL,
+                    input_profile=traf.input_profile,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                )
+            else:
+                input_profile_metrics = measure_input_profile(
+                    "custom",
+                    protocol=traf.protocol,
+                    model=harness.BENCH_MODEL_ID,
+                    stream=True,
+                    frames=traf.frames,
+                    prompt_bytes=traf.prompt_bytes,
+                ).to_dict()
 
             direct = None
             if not traf.skip_direct:
@@ -1414,8 +1300,12 @@ def run_from_spec(
                     load_cpus=load_cpus,
                     shared_cpus=allocation.shared,
                     concurrency=max_c,
+                    protocol=direct_proto,
+                    payload_template=direct_payload_tmpl,
                     **common,
                 )
+                if isinstance(direct, dict):
+                    direct["direct_calibration_protocol"] = direct_proto
                 _wait_idle(mock_url)
 
             use_cluster = dep.workers > 1 or dep.topology == "ports"
@@ -1486,6 +1376,8 @@ def run_from_spec(
                 duration_sec=2.0,
                 drain_timeout_sec=10.0,
                 prompt_bytes=traf.prompt_bytes,
+                protocol=traf.protocol,
+                payload_template=gw_payload_tmpl,
             )
             if cluster is not None:
                 _require_idle_cluster_or_record(
@@ -1533,7 +1425,7 @@ def run_from_spec(
                             cluster.pids_by_worker, interval_sec=obs.sample_interval_sec
                         )
                         poller.start()
-                        q_poller = _ClusterQueueDepthPoller(
+                        q_poller = ClusterQueueDepthPoller(
                             cluster,
                             interval_sec=obs.sample_interval_sec,
                             expected_accounting_mode=data.accounting_mode,
@@ -1556,6 +1448,8 @@ def run_from_spec(
                             records_file=records_path,
                             mock_events_file=mock_events_path,
                             concurrency=conc,
+                            protocol=traf.protocol,
+                            payload_template=gw_payload_tmpl,
                             **tel_flag_kwargs,
                             **common,
                         )
@@ -1776,6 +1670,8 @@ def run_from_spec(
                             mock_events_file=mock_events_path,
                             concurrency=conc,
                             telemetry_url=gw_url,
+                            protocol=traf.protocol,
+                            payload_template=gw_payload_tmpl,
                             **common,
                         )
                         rss = s_poller.stop(
@@ -1868,6 +1764,21 @@ def run_from_spec(
                 else:
                     _wait_idle(mock_url, gw_url)
                 disc_count = max(16, dep.workers * 4)
+                disc_frames = max(traf.frames, 200)
+                disc_payload_tmpl: Path | None = None
+                if traf.input_profile != "custom":
+                    disc_payload_tmpl = (
+                        tmpdir / f"payload_disc_{traf.protocol}_{traf.input_profile}.json"
+                    )
+                    write_payload_template(
+                        disc_payload_tmpl,
+                        protocol=traf.protocol,
+                        model=harness.BENCH_MODEL_ID,
+                        input_profile=traf.input_profile,
+                        stream=True,
+                        frames=disc_frames,
+                        prompt_bytes=traf.prompt_bytes,
+                    )
                 disc = _run_load(
                     engine_bin,
                     target_arg,
@@ -1877,11 +1788,13 @@ def run_from_spec(
                     shared_cpus=allocation.shared,
                     keys_file=keys_file,
                     concurrency=disc_count,
-                    frames=max(traf.frames, 200),
+                    frames=disc_frames,
                     frame_interval_ms=traf.frame_interval_ms,
                     ramp_sec=0,
                     duration_sec=5.0,
                     prompt_bytes=traf.prompt_bytes,
+                    protocol=traf.protocol,
+                    payload_template=disc_payload_tmpl,
                     disconnect_count=disc_count,
                 )
                 if (
@@ -1947,12 +1860,37 @@ def run_from_spec(
                 "diagnosis": diagnose_first_bottleneck(rungs, mode=exp.check_mode),
             }
             if obs.output_dir is not None:
+                obs_avgs = [
+                    float((t.get("streaming") or {}).get("request_bytes_avg") or 0.0)
+                    for t in unified_trials
+                    if isinstance((t.get("streaming") or {}).get("request_bytes_avg"), (int, float))
+                    and float(t["streaming"]["request_bytes_avg"]) > 0
+                ]
+                obs_maxes = [
+                    int(t["streaming"]["request_bytes_max"])
+                    for t in unified_trials
+                    if isinstance((t.get("streaming") or {}).get("request_bytes_max"), int)
+                    and int(t["streaming"]["request_bytes_max"]) > 0
+                ]
+                final_profile_metrics = dict(input_profile_metrics)
+                if obs_avgs:
+                    final_profile_metrics["observed_request_bytes_avg"] = round(
+                        sum(obs_avgs) / len(obs_avgs), 3
+                    )
+                    final_profile_metrics["observed_request_bytes_max"] = (
+                        max(obs_maxes) if obs_maxes else None
+                    )
                 manifest = build_manifest(
                     spec=spec,
                     allocation=allocation,
                     engine=engine_info,
                     database=db_handle,
-                    runtime=gw_rt,
+                    runtime={
+                        **dict(gw_rt),
+                        "protocol": traf.protocol,
+                        "direct_calibration_protocol": direct_proto,
+                        "input_profile_metrics": final_profile_metrics,
+                    },
                     calibration=direct,
                     disconnect_check=disc,
                     workers_roster=workers_roster,

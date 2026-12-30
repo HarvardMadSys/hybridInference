@@ -119,7 +119,12 @@ def test_a_translated_stream_with_such_arguments_finishes():
     ) + b"".join(translator.finalize())
 
     assert b"answer" in out
-    assert b'"name": "f1"' in out
+    parsed_events = [
+        json.loads(line[6:])
+        for line in out.decode("utf-8").splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(ev.get("content_block", {}).get("name") == "f1" for ev in parsed_events)
     assert b"message_stop" in out
 
 
@@ -148,33 +153,6 @@ async def test_a_stream_frame_nested_too_deeply_is_skipped(feed):
         )
         out = "".join(event for chunk in chunks for event in translator.feed(chunk))
     assert "answer" in out
-
-
-@pytest.mark.asyncio
-async def test_an_upstream_frame_nested_too_deeply_does_not_end_the_stream():
-    """Some engines stream ``arguments`` as a decoded object, as deep as the model wrote it."""
-    adapter = OpenAICompatAdapter(
-        ModelConfig(id="m", name="m", provider="mock", base_url="https://mock.example", api_key="k")
-    )
-
-    async def frames(*_args, **_kwargs):
-        call = f'{{"index": 0, "function": {{"name": "f", "arguments": {_nested(200_000)}}}}}'
-        yield 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}'
-        yield f'data: {{"choices": [{{"index": 0, "delta": {{"tool_calls": [{call}]}}}}]}}'
-        yield 'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}'
-        yield "data: [DONE]"
-
-    adapter.http = MagicMock(stream_post=frames)
-    out = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
-    assert any(
-        isinstance(chunk, dict)
-        and any(
-            (choice.get("delta") or {}).get("content") == "answer"
-            for choice in chunk.get("choices") or ()
-        )
-        for chunk in out
-    )
-    assert isinstance(out[-1], str) and out[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.parametrize("depth", DEPTHS)

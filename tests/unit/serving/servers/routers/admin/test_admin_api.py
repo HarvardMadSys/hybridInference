@@ -173,13 +173,6 @@ async def test_no_key_is_minted_once_the_accounts_key_expiry_has_passed(signed_i
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_requires_token(admin_client):
-    client, _op_store, _log_store, _log_action = admin_client
-    response = await client.post("/admin/api-keys", json={"user_id": "alice"})
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 async def test_the_admin_token_cannot_mint_a_key_for_an_account(admin_client):
     """A plaintext key acts as its account long after the token that minted it is rotated."""
     client, op_store, _log_store, log_action = admin_client

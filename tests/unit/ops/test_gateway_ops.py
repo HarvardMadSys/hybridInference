@@ -47,7 +47,8 @@ def _switches(calls):
 
 def test_an_accepted_deploy_is_pinned_and_recorded_only_after_acceptance(tmp_path, monkeypatch):
     args = arguments(tmp_path)
-    monkeypatch.setattr(ops, "_running_images", lambda _: OLD)
+    accepted = {"backend": "sha256:" + "e" * 64, "frontend": "sha256:" + "f" * 64}
+    monkeypatch.setattr(ops, "_running_images", Mock(side_effect=[OLD, accepted]))
     monkeypatch.setattr(ops, "command", Mock())
     seen = []
     monkeypatch.setattr(
@@ -63,6 +64,123 @@ def test_an_accepted_deploy_is_pinned_and_recorded_only_after_acceptance(tmp_pat
         f"BACKEND_IMAGE={args.backend_image}\nFRONTEND_IMAGE={args.frontend_image}\n"
     )
     assert pin.stat().st_mode & 0o777 == 0o600
+
+
+def test_deploying_the_running_release_again_keeps_the_rollback_target(tmp_path, monkeypatch):
+    args = arguments(tmp_path)
+    new = {"backend": "sha256:" + "e" * 64, "frontend": "sha256:" + "f" * 64}
+    running = OLD
+
+    def run(argv, **kwargs):
+        nonlocal running
+        if "--no-build" in argv:
+            running = new
+
+    monkeypatch.setattr(ops, "command", run)
+    monkeypatch.setattr(ops, "_running_images", lambda _: running)
+    monkeypatch.setattr(ops, "_wait", Mock())
+    ops.deploy(args)
+    ops.deploy(args)
+    assert json.loads((args.state / "previous.json").read_text()) == OLD
+
+    # An attempt that died between switching and accepting left the accepted
+    # release in current.json: a retry must return to that one.
+    accepted = {name: f"example/{name}@sha256:" + "9" * 64 for name in new}
+    ops._write_json(args.state / "current.json", accepted)
+    ops.deploy(args)
+    assert json.loads((args.state / "previous.json").read_text()) == accepted
+
+
+@pytest.mark.parametrize("recovery", ["forward", "partial", "back", "back-to-image-ids"])
+def test_deploy_after_an_interrupted_switch_never_records_the_unaccepted_images(
+    tmp_path, monkeypatch, recovery
+):
+    args = arguments(tmp_path)
+    # A -> B passed acceptance. An interrupted deploy left C (or only its
+    # backend) running. Docker reports image IDs, not the requested digests.
+    accepted = {name: f"registry/{name}@sha256:" + "9" * 64 for name in OLD}
+    interrupted = {"backend": "sha256:" + "1" * 64, "frontend": "sha256:" + "2" * 64}
+    after = {"backend": "sha256:" + "3" * 64, "frontend": "sha256:" + "4" * 64}
+    if recovery == "partial":
+        interrupted["frontend"] = CURRENT["frontend"]
+        after["backend"] = interrupted["backend"]
+    elif recovery == "back":
+        args.backend_image, args.frontend_image = accepted["backend"], accepted["frontend"]
+        after = CURRENT
+    elif recovery == "back-to-image-ids":
+        # A rollback may have recorded B as local image IDs.
+        accepted = after = CURRENT
+    ops._write_json(args.state / "previous.json", OLD)
+    ops._write_json(args.state / "current.json", accepted)
+    ops._pin(args.state, accepted)
+    monkeypatch.setattr(ops, "_running_images", Mock(side_effect=[interrupted, after]))
+    monkeypatch.setattr(ops, "command", Mock())
+    monkeypatch.setattr(ops, "_wait", Mock())
+
+    ops.deploy(args)
+
+    expected = OLD if recovery.startswith("back") else accepted
+    assert json.loads((args.state / "previous.json").read_text()) == expected
+    assert json.loads((args.state / "current.json").read_text()) == {
+        "backend": args.backend_image,
+        "frontend": args.frontend_image,
+    }
+
+
+def test_a_failed_retry_restores_the_accepted_pair_not_the_partial_switch(tmp_path, monkeypatch):
+    args = arguments(tmp_path)
+    ops._write_json(args.state / "previous.json", OLD)
+    ops._write_json(args.state / "current.json", CURRENT)
+    ops._pin(args.state, CURRENT)
+    partial = {**CURRENT, "backend": "sha256:" + "7" * 64}
+    monkeypatch.setattr(ops, "_running_images", lambda _: partial)
+    monkeypatch.setattr(ops, "command", Mock())
+    switch = Mock()
+    monkeypatch.setattr(ops, "_switch", switch)
+    monkeypatch.setattr(ops, "_wait", Mock(side_effect=[ValueError("not ready"), None]))
+
+    with pytest.raises(ValueError, match="not ready"):
+        ops.deploy(args)
+
+    assert switch.call_args.args == (args.compose, CURRENT)
+    assert json.loads((args.state / "current.json").read_text()) == CURRENT
+    assert json.loads((args.state / "previous.json").read_text()) == OLD
+
+
+def test_invalid_accepted_record_stops_before_migration(tmp_path, monkeypatch):
+    args = arguments(tmp_path)
+    ops._pin(args.state, CURRENT)
+    ops._write_json(args.state / "current.json", {"backend": "latest"})
+    monkeypatch.setattr(ops, "_running_images", lambda _: OLD)
+    run = Mock()
+    monkeypatch.setattr(ops, "command", run)
+    monkeypatch.setattr(ops, "_wait", Mock())
+
+    with pytest.raises(ValueError, match="Recorded current artifacts are invalid"):
+        ops.deploy(args)
+
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["accepted", "restore"])
+def test_deploy_after_returning_to_source_uses_the_running_build(tmp_path, monkeypatch, fails):
+    args = arguments(tmp_path)
+    # Removing images.env opts back into source builds without clearing current.json.
+    ops._write_json(args.state / "current.json", OLD)
+    new = dict.fromkeys(CURRENT, "sha256:" + "7" * 64)
+    monkeypatch.setattr(ops, "_running_images", Mock(side_effect=[CURRENT, new]))
+    monkeypatch.setattr(ops, "command", Mock())
+    switch = Mock()
+    monkeypatch.setattr(ops, "_switch", switch)
+    if fails:
+        monkeypatch.setattr(ops, "_wait", Mock(side_effect=[ValueError("not ready"), None]))
+        with pytest.raises(ValueError, match="not ready"):
+            ops.deploy(args)
+        assert switch.call_args.args == (args.compose, CURRENT)
+    else:
+        monkeypatch.setattr(ops, "_wait", Mock())
+        ops.deploy(args)
+        assert json.loads((args.state / "previous.json").read_text()) == CURRENT
 
 
 @pytest.mark.parametrize(

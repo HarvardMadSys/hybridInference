@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .snapshot import SnapshotStamp
 
 __all__ = [
+    "ProviderKeyRows",
     "ResolvedCredentials",
     "adapter_sends_no_key",
     "commit_bundle_key_pools",
@@ -57,6 +58,17 @@ class ResolvedCredentials:
     provider_serves_without_key: bool | None = None
     staged_env_tiers: dict[str, str] | None = None
     staged_db_tiers: dict[str, str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderKeyRows:
+    """What the database holds about one provider's keys, as one compile read it."""
+
+    env_tiers: dict[str, str]
+    db_tiers: dict[str, str]
+    disabled_env_hashes: frozenset[str]
+    active_db_keys: tuple[str, ...]
+    shared_db_keys: tuple[str, ...]
 
 
 def _unique_strings(values: Sequence[str]) -> list[str]:
@@ -135,36 +147,25 @@ async def load_unsynced_provider(op_store: Any, provider: str) -> None:
 
 
 async def _shared_db_keys(
-    op_store: Any, key_provider: str, bound_db_key_ids: frozenset[str] | set[str] | None
+    op_store: Any,
+    key_provider: str,
+    bound_db_key_ids: frozenset[str] | set[str] | None,
+    active_db_keys: Sequence[str],
 ) -> list[str]:
     """Return the provider's active keys that no route has taken for itself."""
     if bound_db_key_ids is None:
         bound_db_key_ids = await dynamic_keys._list_route_bound_db_key_ids(op_store)
+    if not bound_db_key_ids:
+        return list(active_db_keys)
     return list(
         await op_store.list_provider_keys_full(key_provider, exclude_ids=set(bound_db_key_ids))
     )
 
 
-async def resolve_route_credentials(
-    op_store: Any,
-    *,
-    key_provider: str,
-    api_key_id: str | None,
-    restoring: bool = True,
-    nimbus_keyless: bool = False,
-    bound_db_key_ids: frozenset[str] | set[str] | None = None,
-    respect_live_disabled_cache: bool = False,
-) -> ResolvedCredentials:
-    """Resolve credential material privately without mutating live pools pre-publish."""
-    if nimbus_keyless and api_key_id is None:
-        return ResolvedCredentials(
-            api_key=None,
-            api_keys=None,
-            active_keys_for_fp=None,
-            serves_without_key=False,
-            key_provider=key_provider,
-        )
-
+async def _read_provider_key_rows(
+    op_store: Any, key_provider: str, bound_db_key_ids: frozenset[str] | set[str] | None
+) -> ProviderKeyRows:
+    """Read the stored key tiers, disabled env keys and active keys of *key_provider*."""
     try:
         env_min_roles = dict(await op_store.list_provider_env_key_min_roles(key_provider))
     except Exception as exc:
@@ -188,13 +189,58 @@ async def resolve_route_credentials(
         ) from exc
     try:
         active_db_list = list(await op_store.list_provider_keys_full(key_provider))
-        shared_db_list = await _shared_db_keys(op_store, key_provider, bound_db_key_ids)
+        shared_db_list = await _shared_db_keys(
+            op_store, key_provider, bound_db_key_ids, active_db_list
+        )
     except Exception as exc:
         raise RoutingUnavailableError(
             f"Failed to load provider keys for {key_provider}: {exc}"
         ) from exc
+    return ProviderKeyRows(
+        env_tiers=env_min_roles,
+        db_tiers=db_min_roles,
+        disabled_env_hashes=disabled_hashes,
+        active_db_keys=tuple(active_db_list),
+        shared_db_keys=tuple(shared_db_list),
+    )
 
-    active_db_set = frozenset(active_db_list)
+
+async def resolve_route_credentials(
+    op_store: Any,
+    *,
+    key_provider: str,
+    api_key_id: str | None,
+    restoring: bool = True,
+    nimbus_keyless: bool = False,
+    bound_db_key_ids: frozenset[str] | set[str] | None = None,
+    respect_live_disabled_cache: bool = False,
+    key_rows: dict[str, ProviderKeyRows] | None = None,
+) -> ResolvedCredentials:
+    """Resolve credential material privately without mutating live pools pre-publish.
+
+    *key_rows* holds the rows read so far by one compile, by key provider, so that
+    its routes share one read. Never keep it for a second compile or a retry.
+    """
+    if nimbus_keyless and api_key_id is None:
+        return ResolvedCredentials(
+            api_key=None,
+            api_keys=None,
+            active_keys_for_fp=None,
+            serves_without_key=False,
+            key_provider=key_provider,
+        )
+
+    rows = key_rows.get(key_provider) if key_rows is not None else None
+    if rows is None:
+        rows = await _read_provider_key_rows(op_store, key_provider, bound_db_key_ids)
+        if key_rows is not None:
+            key_rows[key_provider] = rows
+    env_min_roles = dict(rows.env_tiers)
+    db_min_roles = dict(rows.db_tiers)
+    disabled_hashes = rows.disabled_env_hashes
+    shared_db_list = rows.shared_db_keys
+
+    active_db_set = frozenset(rows.active_db_keys)
     shared_db_set = frozenset(shared_db_list)
     configured_provider_env = tuple(
         _unique_strings(
@@ -349,7 +395,7 @@ async def stage_provider_credential_state(
     db_min_roles = dict(await op_store.list_provider_key_min_roles(key_provider))
     disabled_hashes = frozenset(await op_store.list_disabled_provider_env_key_hashes(key_provider))
     active_db_list = list(await op_store.list_provider_keys_full(key_provider))
-    shared_db_list = await _shared_db_keys(op_store, key_provider, bound_db_key_ids)
+    shared_db_list = await _shared_db_keys(op_store, key_provider, bound_db_key_ids, active_db_list)
     configured_provider_env = tuple(
         _unique_strings(
             [k for k in dynamic_keys.configured_env_keys_for_provider(key_provider) if k.strip()]

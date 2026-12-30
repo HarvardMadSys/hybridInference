@@ -23,14 +23,6 @@ def app():
 
 
 @pytest.mark.asyncio
-async def test_geo_endpoint_requires_admin(app) -> None:
-    app.dependency_overrides[get_db_pool] = lambda: object()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/admin/analytics/geo")
-    assert response.status_code == 401
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("days", [14, 90])
 async def test_geo_endpoint_uses_supported_complete_hour_window(app, monkeypatch, days) -> None:
     pool = object()

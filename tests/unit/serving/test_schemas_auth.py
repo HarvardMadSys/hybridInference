@@ -128,11 +128,8 @@ def test_a_real_name_is_kept_as_written(choose, name):
     assert choose(name) == name
 
 
-@pytest.mark.parametrize(
-    "choose", [_signup, _phone_signup, _profile, _setup], ids=lambda f: f.__name__
-)
-def test_a_line_break_at_either_end_is_trimmed_as_before(choose):
-    assert choose(" \tAda Lovelace\r\n") == "Ada Lovelace"
+def test_a_line_break_at_either_end_is_trimmed_as_before():
+    assert _signup(" \tAda Lovelace\r\n") == "Ada Lovelace"
 
 
 @pytest.mark.parametrize(

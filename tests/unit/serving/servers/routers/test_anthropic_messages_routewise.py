@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -38,6 +38,7 @@ from serving.servers.routers import anthropic_messages, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.spend_ledger import ledger_for
+from tests.fixtures.cost_increments import written_costs
 
 MODEL = "glm-5.3-flash"
 
@@ -303,8 +304,12 @@ async def test_messages_routewise_selects_lower_cost_openrouter_pin_and_records_
     assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     assert "upstream_cost_usd" not in row["metadata"]
     # Caller billed at cheap route's pricing: 100 * 0.5/1e6 + 50 * 1.0/1e6 = 0.0001.
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0001), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0001),
+        None,
+        1,
     )
     # Online learning profile received the /v1/messages observation:
     # timed TTFT sample for streaming, untimed success for non-streaming.
@@ -337,6 +342,7 @@ async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_l
         upstream_cost=0.000081,
         reply_text="wrong",
     )
+    adapter.config.supports_structured_output = True
     post = adapter._post_with_pool
 
     async def answer(*args, **kwargs):
@@ -368,8 +374,12 @@ async def test_messages_retry_bills_both_answers_but_routewise_learns_only_the_l
         await logger.stop()
 
     assert calls["count"] == 2
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.00017), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.00017),
+        None,
+        1,
     )
     row = log_store.log_request.await_args.kwargs
     assert row["usage"]["prompt_tokens"] == 180
@@ -404,6 +414,7 @@ async def test_messages_cancelled_retry_keeps_the_last_reply_price(
             upstream_cost=0.0,
             reply_text="unused",
         )
+        adapter.config.supports_structured_output = True
         adapters.append(adapter)
     pending, completed = adapters
     table.register_route(MODEL, [(pending, 1.0), (completed, 1.0)])
@@ -460,8 +471,12 @@ async def test_messages_cancelled_retry_keeps_the_last_reply_price(
         assert row["usage"]["prompt_tokens"] == 100
         assert "usage_estimated" not in row["metadata"]
     tokens = row["usage"]["prompt_tokens"] + 10
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(tokens * price / 1_000_000), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(tokens * price / 1_000_000),
+        None,
+        1,
     )
 
 
@@ -570,8 +585,12 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
     assert row["upstream_cost_usd"] == pytest.approx(0.000095)
     assert row["metadata"]["openrouter_provider"] == "Z.AI"
     assert "upstream_cost_usd" not in row["metadata"]
-    op_store.increment_user_cost.assert_awaited_once_with(
-        "test-user", pytest.approx(0.0002), day=ANY, api_key_id=None, requests=1
+    [cost] = written_costs(op_store)
+    assert (cost.user_id, cost.cost_usd, cost.api_key_id, cost.requests) == (
+        "test-user",
+        pytest.approx(0.0002),
+        None,
+        1,
     )
 
 
@@ -769,9 +788,8 @@ def test_merge_stream_routing_chunk_drops_primary_pricing_when_hedge_backup_wins
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_failure_observation(
-    monkeypatch, stream: bool
+    monkeypatch,
 ) -> None:
     """Image request to a text-only RouteWise model on /v1/messages returns 400 (never 502) and records no failure."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -801,7 +819,7 @@ async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_f
     image_payload = {
         "model": MODEL,
         "max_tokens": 64,
-        "stream": stream,
+        "stream": True,
         "messages": [
             {
                 "role": "user",
@@ -876,9 +894,8 @@ def _text_and_muted_image_routes() -> tuple[FixedRouter, ModelRouterRegistry, li
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
-    monkeypatch, stream: bool
+    monkeypatch,
 ) -> None:
     """Only a muted route takes the image: the request's to change, never a 503 to retry."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -896,7 +913,7 @@ async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
                 json={
                     "model": MODEL,
                     "max_tokens": 64,
-                    "stream": stream,
+                    "stream": True,
                     "messages": _IMAGE_MESSAGES,
                 },
             )
@@ -1166,15 +1183,15 @@ async def test_messages_nimbus_fixed_cancel(monkeypatch, sent, fallback, timeout
     assert row["status_code"] == (504 if timeout else 499)
     assert table.endpoint_health_registry.snapshot()[target.config.endpoint_id]["availability"] == 1
     if not sent:
-        op.increment_user_cost.assert_not_awaited()
+        op.increment_user_costs.assert_not_awaited()
         return
     assert row["provider"] == "openrouter"
     assert row["metadata"]["endpoint_id"] == target.config.endpoint_id
     assert row["pricing"]["prompt"] == "2"
     if fallback:
         assert row["metadata"]["failed_attempts"][0]["endpoint_id"] == first.config.endpoint_id
-    op.increment_user_cost.assert_awaited_once()
-    assert op.increment_user_cost.await_args.args[1] == pytest.approx(
+    op.increment_user_costs.assert_awaited_once()
+    assert written_costs(op)[-1].cost_usd == pytest.approx(
         row["usage"]["prompt_tokens"] * 2 / 1_000_000
     )
 
@@ -1317,3 +1334,107 @@ async def test_messages_routewise_lowers_xhigh_only_where_every_route_takes_high
     assert "from-other" in resp.text
     [params] = dispatched
     assert params.get("reasoning_effort") == sent
+
+
+@pytest.mark.parametrize(
+    ("limit", "reserved", "backup", "status"),
+    [
+        (-1, False, False, 400),
+        (0, False, False, 400),
+        (True, False, False, 400),
+        (1.5, False, False, 400),
+        (64, True, False, 429),
+        (64, True, False, 503),
+        (64, True, True, 200),
+        (64, False, False, 200),
+    ],
+)
+@pytest.mark.asyncio
+async def test_messages_quota_requires_a_valid_budget_and_a_usable_key(
+    monkeypatch, limit, reserved, backup, status
+):
+    from serving.adapters import OpenAICompatAdapter
+    from serving.http import AsyncHTTPClient
+    from serving.utils import context as req_ctx
+    from tests.fixtures.routewise import _quota_pool, _seed_quota_snapshots, _warm_envelope
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    route = OpenAICompatAdapter(
+        ModelConfig(
+            id=MODEL,
+            name=MODEL,
+            endpoint_id=f"{MODEL}:quota",
+            provider="chutes",
+            base_url="https://quota.test/v1",
+            api_keys=["only"],
+            provider_type="quota",
+            quota={"limit": 100},
+            quota_source={
+                "provider": "chutes",
+                "usage_label": "Daily requests",
+                "unit": "requests",
+            },
+            pricing={"prompt": "0.5", "completion": "1"},
+            max_output_length=1024,
+        )
+    )
+    if status == 503:
+        route.ensure_key_pool().remove_key("only")
+    elif reserved:
+        route.ensure_key_pool().set_key_min_role("only", "admin")
+    calls = AsyncMock(
+        return_value={
+            "id": "c",
+            "choices": [
+                {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2},
+        }
+    )
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", calls)
+    routes = [(route, 1.0)]
+    if backup:
+        other, backup_calls = _make_or_adapter(
+            endpoint_id=f"{MODEL}:backup",
+            pin=None,
+            prompt_price="3",
+            completion_price="5",
+            served_subprovider="backup",
+            upstream_cost=0.001,
+            reply_text="backup",
+        )
+        routes.append((other, 1.0))
+    table = FixedRouter()
+    table.register_route(MODEL, routes)
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    _warm_envelope(router, model_id=MODEL, lower=0.0000001, upper=0.001)
+    _seed_quota_snapshots(router, used=10)
+    pool = _quota_pool(router)
+    app, log, _ = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    try:
+        with req_ctx.push(**{req_ctx.USER_ROLE: "internal"}):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    "/v1/messages",
+                    json={
+                        "model": MODEL,
+                        "max_tokens": limit,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+        charged = status == 200 and not backup
+        assert pool.remaining == (89 if charged else 90)
+        assert response.status_code == status
+        assert calls.await_count == int(charged)
+        if backup:
+            assert backup_calls["count"] == 1
+    finally:
+        await log.stop()

@@ -82,10 +82,6 @@ vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   // The projects panel loads on its own; these tests are about the rest.
   getUserProjects: vi.fn(() => new Promise(() => {})),
-  getUserPortraitHistory: vi.fn(() => new Promise(() => {})),
-  getUserPortraitDays: vi.fn(() => new Promise(() => {})),
-  getUserPortraitMonth: vi.fn(() => new Promise(() => {})),
-  writeUserPortraitMonth: vi.fn(),
   listModelVisibility: vi.fn(),
   updateUser: vi.fn(),
   approveUser: vi.fn(),
@@ -97,6 +93,7 @@ vi.mock('@/lib/api/admin', () => ({
 }));
 vi.mock('./SummaryCards', () => ({ SummaryCards: () => null }));
 vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
+vi.mock('./JoinCodesPanel', () => ({ JoinCodesPanel: () => null }));
 vi.mock('./SavedViews', () => ({ SavedViews: () => null }));
 vi.mock('./FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('./hooks/useUserCostHistory', () => ({ useBulkCostHistory: () => ({ data: {} }) }));

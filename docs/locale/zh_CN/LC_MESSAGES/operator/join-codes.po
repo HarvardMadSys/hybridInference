@@ -1,0 +1,290 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/join-codes.md:1
+msgid "Join codes for a class or workshop"
+msgstr "课程或工作坊的加入码"
+
+#: ../operator/join-codes.md:3
+msgid ""
+"A join code lets a group sign up without waiting for approval. Each "
+"account made with one is active once its email address is verified, and "
+"gets a [user tag](user-tags.md) whose limits it is held to."
+msgstr "加入码让一组人注册时无需等待审核。用它注册的账号在邮箱验证后即可使用，并带上一个[用户标签](user-tags.md)，受该标签的限制约束。"
+
+#: ../operator/join-codes.md:5
+msgid "Make a code"
+msgstr "创建加入码"
+
+#: ../operator/join-codes.md:7
+msgid ""
+"Under **Users → User tags**, create a tag for the group and give it a "
+"daily or monthly quota. The quota is for each account, not the group "
+"together: 30 accounts with 2 USD a day can spend 60 USD a day. Without "
+"one, each account may spend up to the default quota."
+msgstr ""
+"在 **Users → User tags** 中为这组人创建一个标签，并设置每日或每月额度。额度按每个账号计算，而不是整组共用：30 "
+"个账号、每天 2 美元，一天最多可花 60 美元。不设额度时，每个账号最多可用到默认额度。"
+
+#: ../operator/join-codes.md:8
+msgid ""
+"Under **Users → Join codes**, choose **New join code** and fill in a "
+"label, the tag, how many accounts it may make, its last day and, if you "
+"like, an email domain."
+msgstr ""
+"在 **Users → Join codes** 中选择 **New join "
+"code**，填写名称、标签、最多可注册的账号数、最后有效日期，以及可选的邮箱域名。"
+
+#: ../operator/join-codes.md:9
+msgid ""
+"Confirm with your password, a code from your authenticator or a fresh "
+"single sign-on."
+msgstr "用密码、身份验证器中的验证码或重新单点登录来确认。"
+
+#: ../operator/join-codes.md:10
+msgid ""
+"Copy the code or its link. The gateway keeps only a hash, so neither is "
+"shown again."
+msgstr "复制加入码或其链接。网关只保存哈希，两者都不会再次显示。"
+
+#: ../operator/join-codes.md:12
+msgid ""
+"Students open the link, or enter the code under **Join code** when they "
+"sign up by email. To see the group, filter **Users** by the tag."
+msgstr "学生打开链接，或在用邮箱注册时把加入码填到 **Join code** 一栏。要查看这组人，在 **Users** 中按标签过滤。"
+
+#: ../operator/join-codes.md:14
+msgid ""
+"A code can't be edited. For more accounts or a later date, make another "
+"one with the same tag."
+msgstr "加入码创建后不能修改。需要更多账号或更晚的日期时，用同一个标签再创建一个。"
+
+#: ../operator/join-codes.md:16
+msgid "What a code does and doesn't open"
+msgstr "加入码放行什么，不放行什么"
+
+#: ../operator/join-codes.md:18
+msgid "Check at sign-up"
+msgstr "注册时的检查"
+
+#: ../operator/join-codes.md:18
+msgid "With a live code"
+msgstr "使用有效加入码时"
+
+#: ../operator/join-codes.md:20
+msgid "Approval"
+msgstr "审核"
+
+#: ../operator/join-codes.md:20
+msgid "Skipped, whatever the address's domain."
+msgstr "跳过，与邮箱域名无关。"
+
+#: ../operator/join-codes.md:21
+msgid "Sign-ups per client address"
+msgstr "每个客户端地址的注册次数"
+
+#: ../operator/join-codes.md:21
+msgid "Counted against the code instead, so a class behind one address gets in."
+msgstr "改为计入该加入码，因此同一地址后的整个班级都能注册。"
+
+#: ../operator/join-codes.md:22
+msgid "Email verification"
+msgstr "邮箱验证"
+
+#: ../operator/join-codes.md:22
+msgid "Unchanged: required while `signup_require_email_verification` is on."
+msgstr "不变：`signup_require_email_verification` 开启时必须验证。"
+
+#: ../operator/join-codes.md:23
+msgid "Disposable email domains, captcha, terms"
+msgstr "一次性邮箱域名、验证码、条款"
+
+#: ../operator/join-codes.md:23
+msgid "Unchanged."
+msgstr "不变。"
+
+#: ../operator/join-codes.md:24
+msgid "Role"
+msgstr "角色"
+
+#: ../operator/join-codes.md:24
+msgid "Unchanged: every sign-up is `free`."
+msgstr "不变：所有注册账号都是 `free`。"
+
+#: ../operator/join-codes.md:25
+msgid "Closed public sign-up"
+msgstr "已关闭的公开注册"
+
+#: ../operator/join-codes.md:25
+msgid "Stays closed."
+msgstr "仍然关闭。"
+
+#: ../operator/join-codes.md:27
+msgid ""
+"A code that is mistyped, expired, revoked or used up refuses the sign-up,"
+" so a student can fix it instead of landing in the approval queue. Codes "
+"don't work with phone or single sign-on sign-up."
+msgstr "加入码输错、过期、被撤销或用完时，注册会被拒绝，学生可以改正后重试，而不会进入审核队列。手机号注册和单点登录注册不支持加入码。"
+
+#: ../operator/join-codes.md:29
+msgid ""
+"An email domain takes `example.edu` alone, or `*.example.edu` for the "
+"domains below it. It proves something only while sign-up requires email "
+"verification; otherwise anyone can type an address there."
+msgstr ""
+"邮箱域名填 `example.edu` 只接受该域名本身，填 `*.example.edu` "
+"则接受其下的子域名。只有在注册要求邮箱验证时，这项限制才有意义；否则任何人都可以随手填一个该域名的地址。"
+
+#: ../operator/join-codes.md:31
+msgid "If a code leaks"
+msgstr "加入码泄露时"
+
+#: ../operator/join-codes.md:33
+msgid ""
+"Choose **Revoke**: the code stops at once in every process, and the "
+"accounts it made stay as they are. **Accounts** on the same row lists "
+"them, so you can suspend the ones you don't recognize. Then make a new "
+"code for the group."
+msgstr ""
+"选择 **Revoke**：加入码立即在所有进程中失效，已注册的账号保持不变。同一行的 **Accounts** "
+"会列出这些账号，你可以停用不认识的账号，然后为这组人创建新的加入码。"
+
+#: ../operator/join-codes.md:35
+msgid ""
+"Until you revoke it, a stranger can make at most the accounts the code "
+"has left, each held to the tag's limits. Every sign-up takes a use, even "
+"one whose address is never verified, and deleting an account gives none "
+"back, so a stranger can also use a code up."
+msgstr "撤销之前，陌生人最多只能注册该加入码剩余次数的账号，每个账号都受标签限制约束。每次注册都会占用一次，即使邮箱从未验证；删除账号也不会退回次数，因此陌生人也可能把加入码用完。"
+
+#: ../operator/join-codes.md:37
+msgid ""
+"Codes are random, 60 bits long, and a client that sends 30 unknown ones "
+"in an hour is refused for the rest of it, counted in each process. A code"
+" that ran out or was revoked doesn't count."
+msgstr ""
+"加入码是随机生成的，长 60 位（bit）。一个客户端一小时内提交 30 "
+"个不存在的加入码后，在这一小时内会被拒绝；次数按进程分别计算。已用完或已撤销的加入码不计入。"
+
+#: ../operator/join-codes.md:39
+msgid "Admin API"
+msgstr "管理 API"
+
+#: ../operator/join-codes.md:41
+msgid ""
+"Endpoints need admin authentication (a console session or `ADMIN_TOKEN`)."
+" Making a code also needs a signed-in administrator who confirms, so "
+"`ADMIN_TOKEN` can't."
+msgstr "这些端点需要管理员认证（控制台会话或 `ADMIN_TOKEN`）。创建加入码还需要已登录的管理员确认，因此 `ADMIN_TOKEN` 不能创建。"
+
+#: ../operator/join-codes.md:43
+msgid "Method and path"
+msgstr "方法与路径"
+
+#: ../operator/join-codes.md:43
+msgid "What it does"
+msgstr "作用"
+
+#: ../operator/join-codes.md:45
+msgid "`GET /admin/join-codes`"
+msgstr "`GET /admin/join-codes`"
+
+#: ../operator/join-codes.md:45
+msgid ""
+"All codes with their uses and `status` (`live`, `revoked`, `tag_deleted`,"
+" `expired` or `used_up`), live ones first."
+msgstr ""
+"所有加入码及其使用次数和 `status`（`live`、`revoked`、`tag_deleted`、`expired` 或 "
+"`used_up`），有效的排在前面。"
+
+#: ../operator/join-codes.md:46
+msgid "`POST /admin/join-codes`"
+msgstr "`POST /admin/join-codes`"
+
+#: ../operator/join-codes.md:46
+msgid ""
+"Make a code: `label`, `tag`, `max_uses` (1 to 1000), `expires_at` (with a"
+" time zone, within a year), optional `email_domain`, and `password`. Only"
+" this answer holds the `code`."
+msgstr ""
+"创建加入码：`label`、`tag`、`max_uses`（1 到 1000）、`expires_at`（带时区，一年以内）、可选的 "
+"`email_domain`，以及 `password`。只有这次响应包含 `code`。"
+
+#: ../operator/join-codes.md:47
+#, python-brace-format
+msgid "`POST /admin/join-codes/{id}/revoke`"
+msgstr "`POST /admin/join-codes/{id}/revoke`"
+
+#: ../operator/join-codes.md:47
+msgid "Stop a code for good."
+msgstr "永久停用一个加入码。"
+
+#: ../operator/join-codes.md:48
+#, python-brace-format
+msgid "`GET /admin/join-codes/{id}/accounts`"
+msgstr "`GET /admin/join-codes/{id}/accounts`"
+
+#: ../operator/join-codes.md:48
+msgid "The accounts it made, latest first."
+msgstr "用它注册的账号，最新的在前。"
+
+#: ../operator/join-codes.md:50
+msgid ""
+"The audit log records `join_code.create` and `join_code.revoke`, and each"
+" account's `create_user` entry names the code and tag it came with."
+msgstr ""
+"审计日志记录 `join_code.create` 和 `join_code.revoke`；每个账号的 `create_user` "
+"条目会写明所用的加入码和标签。"
+
+#: ../operator/join-codes.md:52
+msgid ""
+"Deleting a code's tag stops the code, since its accounts would have no "
+"limits."
+msgstr "删除加入码的标签会使加入码失效，因为之后注册的账号将没有任何限制。"
+
+#: ../operator/join-codes.md:54
+msgid "Disable join codes for a deployment"
+msgstr "为整个部署禁用加入码"
+
+#: ../operator/join-codes.md:56
+msgid "In **Admin → Settings → General → Site configuration → Features**, turn off **Join codes** and save. This stores `features.join_codes: false` in `SITE_CONFIGURATION`. Other workers pick up the change on their next configuration refresh, normally within 10 seconds. No restart is required. A missing or null switch keeps codes on. Upgrade all gateway workers before saving this field."
+msgstr "在 **Admin → Settings → General → Site configuration → Features** 中关闭 **Join codes** 并保存。这会在 `SITE_CONFIGURATION` 中写入 `features.join_codes: false`。其他进程会在下次刷新配置时生效，通常在 10 秒内，无需重启。省略该开关或设为 null 时，加入码仍可使用。保存前请先升级所有网关进程。"
+
+#: ../operator/join-codes.md:58
+msgid ""
+"Check that `GET /site-config` reports `join_codes_enabled: false` at the top "
+"level. The four Admin endpoints above return `404`. An updated console "
+"hides the panel and sign-up field and ignores codes in links. Older consoles "
+"may still show them, but the gateway refuses a nonblank `join_code` on "
+"email or phone sign-up with `400` before creating an account. Sign-up "
+"without a code follows the usual approval policy."
+msgstr ""
+"确认 `GET /site-config` 的响应顶层包含 `join_codes_enabled: false`。上面的四个管理端点均返回 `404`。"
+"新版控制台隐藏加入码面板和注册输入框，并忽略链接中的加入码。旧版控制台可能仍会显示这些入口，但只要邮箱或手机号注册请求携带非空的 "
+"`join_code`，网关就会在创建账号前返回 `400`。不带加入码的注册仍按原有策略审核。"
+
+#: ../operator/join-codes.md:60
+msgid ""
+"Keep the database migrations. Disabling codes does not revoke them or "
+"change existing accounts. If you turn codes back on, any still valid can "
+"be used again."
+msgstr "保留数据库迁移。禁用加入码不会撤销已有的码，也不会更改现有账号。重新开启后，仍然有效的加入码可以继续使用。"

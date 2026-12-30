@@ -17,6 +17,7 @@ from serving.spend_ledger import SpendLedger, counted_amount, utc_day
 from serving.storage.base import CostIncrement
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
+from tests.fixtures.cost_increments import add_cost
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -70,7 +71,7 @@ async def _key(pool, key_id: int) -> tuple[str, int, str]:
 async def test_a_coalesced_batch_adds_exactly_what_the_separate_increments_would(counters):
     store, pool = counters
     for cost in COSTS:
-        await store.increment_user_cost("u-ctr-separate", cost, day=DAY, api_key_id=9001)
+        await add_cost(store, "u-ctr-separate", cost, day=DAY, api_key_id=9001)
 
     await store.increment_user_costs(
         [
@@ -91,7 +92,7 @@ async def test_a_coalesced_batch_adds_exactly_what_the_separate_increments_would
 
 async def test_one_batch_writes_many_users_keys_and_days_onto_existing_rows(counters):
     store, pool = counters
-    await store.increment_user_cost("u-ctr-a", 1.0, day=DAY, api_key_id=9011)
+    await add_cost(store, "u-ctr-a", 1.0, day=DAY, api_key_id=9011)
 
     await store.increment_user_costs(
         [
@@ -124,7 +125,7 @@ async def test_a_counter_that_would_overflow_holds_back_no_one_elses(counters):
     """
     store, pool = counters
     today = utc_day()
-    await store.increment_user_cost("u-ctr-full", 999999.5, day=today)
+    await add_cost(store, "u-ctr-full", 999999.5, day=today)
     with pytest.raises(asyncpg.exceptions.NumericValueOutOfRangeError):
         await store.increment_user_costs(
             [

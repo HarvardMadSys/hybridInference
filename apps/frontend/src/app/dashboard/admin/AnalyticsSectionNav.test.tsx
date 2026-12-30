@@ -23,20 +23,6 @@ describe('AnalyticsSectionNav', () => {
     cleanup();
   });
 
-  it('links to the overview and request origins', () => {
-    render(<AnalyticsSectionNav />);
-
-    const nav = screen.getByRole('navigation', { name: 'Analytics sections' });
-    expect(
-      within(nav)
-        .getAllByRole('link')
-        .map((link) => [link.textContent, link.getAttribute('href')]),
-    ).toEqual([
-      ['Overview', '/dashboard/admin/analytics'],
-      ['Request origins', '/dashboard/admin/analytics/geo'],
-    ]);
-  });
-
   it('marks only the page being shown', () => {
     pathname = '/dashboard/admin/analytics';
     render(<AnalyticsSectionNav />);

@@ -7,6 +7,7 @@ let agentsEnabled = false;
 let agentsUrl = '';
 let organizationsEnabled = true;
 let role = 'internal';
+let playgroundAccess: boolean | undefined;
 let organization: { id: string; name: string; role: 'member' | 'admin' } | null = null;
 
 vi.mock('next/navigation', () => ({
@@ -14,7 +15,11 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/components/providers', () => ({
-  useAuth: () => ({ state: { user: { id: 'internal-user', role, organization } } }),
+  useAuth: () => ({
+    state: {
+      user: { id: 'internal-user', role, organization, playground_access: playgroundAccess },
+    },
+  }),
 }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
@@ -43,6 +48,7 @@ function reset() {
   agentsUrl = '';
   organizationsEnabled = true;
   role = 'internal';
+  playgroundAccess = undefined;
   organization = null;
   batchEntry = false;
   batchError = null;
@@ -87,9 +93,7 @@ describe('ConsoleNav administration and feature access', () => {
   it.each([
     ['free', false, [], [], false],
     ['free', true, [], [], true],
-    ['pro', true, [], [], true],
     ['internal', false, ['Chat', 'Agents'], [], false],
-    ['internal', true, ['Chat', 'Agents'], [], true],
     ['admin', true, ['Chat', 'Agents'], ['Admin Console', 'pgAdmin'], true],
     ['admin', false, ['Chat', 'Agents'], ['Admin Console', 'pgAdmin'], false],
   ])(
@@ -107,6 +111,24 @@ describe('ConsoleNav administration and feature access', () => {
         );
       }
       expect(screen.queryAllByRole('link', { name: 'Batches' })).toHaveLength(batches ? 1 : 0);
+    },
+  );
+
+  it.each([
+    ['free', true, true],
+    ['internal', false, false],
+  ])(
+    'offers Chat to a %s user as the gateway says (%s), and Agents by role alone',
+    (userRole, access, offered) => {
+      role = userRole;
+      playgroundAccess = access;
+
+      render(<ConsoleNav />);
+
+      expect(screen.queryAllByRole('link', { name: 'Chat' })).toHaveLength(offered ? 1 : 0);
+      expect(screen.queryAllByRole('link', { name: 'Agents' })).toHaveLength(
+        userRole === 'internal' ? 1 : 0,
+      );
     },
   );
 

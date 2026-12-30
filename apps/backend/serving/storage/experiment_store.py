@@ -24,7 +24,8 @@ Writes
 Text
     The prompt and both answers are stored only when the experiment asked for
     text and the deployment stores full content (``DB_STORE_FULL_CONTENT``),
-    bounded as ``api_logs`` bounds content. Otherwise each answer keeps only
+    bounded as ``api_logs`` bounds content, and not for a declined sample,
+    which has one answer and nothing to compare it with. Otherwise each answer keeps only
     its length and a keyed 64-bit hash of it, enough to count identical answers
     without keeping either.
 
@@ -71,6 +72,7 @@ from typing import TYPE_CHECKING, Any
 from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS, elide_middle
 from serving.storage.erasure_fence import api_logs_fence_keys, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
+from serving.storage.user_activity import DECODE_MIN_TOKENS, DECODE_MIN_WINDOW_MS
 from serving.storage.utils import clamp_int32, command_tag_count, strip_null_bytes
 from serving.utils.logging import get_logger
 
@@ -279,6 +281,7 @@ OUTCOME_FILTERS: Mapping[str, str] = {
 METRICS: tuple[str, ...] = (
     "latency_ms",
     "ttft_ms",
+    "decode_tps",
     "completion_tokens",
     "response_chars",
     "cost_usd",
@@ -294,8 +297,49 @@ _WINDOW = (
 )
 
 
+def _decode_window_ms(arm: str) -> str:
+    """Time after the first token. On fallback only TTFT restarts, not latency."""
+    return (
+        f"({arm}_latency_ms - "
+        f"COALESCE((metadata ->> '{arm}_ttft_from_entry_ms')::integer, {arm}_ttft_ms))"
+    )
+
+
+def _decodes(arm: str) -> str:
+    """Whether *arm*'s stream ran long enough for its output speed to mean anything."""
+    return (
+        f"{arm}_ttft_ms > 0 AND {_decode_window_ms(arm)} >= {DECODE_MIN_WINDOW_MS} "
+        f"AND {arm}_completion_tokens >= {DECODE_MIN_TOKENS}"
+    )
+
+
+def _decode_tps(arm: str) -> str:
+    """*arm*'s output speed in tokens a second: those after the first, over the time after it.
+
+    NULL unless the sample is a stream whose speed is measurable in both arms.
+    Judged arm by arm, a faster arm would lose more of its quick answers to the
+    minimum decode time than the other, and the two would describe different
+    requests.
+    """
+    return (
+        f"(CASE WHEN stream AND {_decodes('primary')} AND {_decodes('shadow')} "
+        f"THEN ({arm}_completion_tokens - 1)::float8 * 1000.0 "
+        f"/ {_decode_window_ms(arm)} END)"
+    )
+
+
+#: The measurements worked out from a row's columns rather than read from one.
+_DERIVED = {"decode_tps": _decode_tps}
+
+
+def _arm_value(arm: str, metric: str) -> str:
+    """The SQL of *metric* for one arm of a row."""
+    derive = _DERIVED.get(metric)
+    return derive(arm) if derive is not None else f"{arm}_{metric}"
+
+
 def _metric_selects(metric: str) -> str:
-    primary, shadow = f"primary_{metric}", f"shadow_{metric}"
+    primary, shadow = _arm_value("primary", metric), _arm_value("shadow", metric)
     delta = f"({shadow} - {primary})"
     fractions = ", ".join(str(p) for p in _PERCENTILES)
     parts = []
@@ -392,7 +436,9 @@ SELECT {key} AS key,
     count(*) FILTER (WHERE decline_reason IS NOT NULL) AS declined,
     avg(shadow_latency_ms - primary_latency_ms) FILTER (WHERE {_BOTH_OK})
         AS latency_delta_ms,
-    avg(shadow_ttft_ms - primary_ttft_ms) FILTER (WHERE {_BOTH_OK}) AS ttft_delta_ms
+    avg(shadow_ttft_ms - primary_ttft_ms) FILTER (WHERE {_BOTH_OK}) AS ttft_delta_ms,
+    avg({_decode_tps("shadow")} - {_decode_tps("primary")}) FILTER (WHERE {_BOTH_OK})
+        AS decode_tps_delta
 FROM {TABLE}
 WHERE {_WINDOW}
 GROUP BY 1
@@ -419,7 +465,11 @@ SELECT to_timestamp(floor(extract(epoch FROM created_at)::float8 / $5::integer) 
     percentile_cont(0.5) WITHIN GROUP (ORDER BY primary_ttft_ms::float8)
         FILTER (WHERE {_BOTH_OK}) AS primary_ttft_p50,
     percentile_cont(0.5) WITHIN GROUP (ORDER BY shadow_ttft_ms::float8)
-        FILTER (WHERE {_BOTH_OK}) AS shadow_ttft_p50
+        FILTER (WHERE {_BOTH_OK}) AS shadow_ttft_p50,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY {_decode_tps("primary")})
+        FILTER (WHERE {_BOTH_OK}) AS primary_decode_tps_p50,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY {_decode_tps("shadow")})
+        FILTER (WHERE {_BOTH_OK}) AS shadow_decode_tps_p50
 FROM {TABLE}
 WHERE {_WINDOW}
 GROUP BY 1
@@ -517,6 +567,8 @@ class ArmOutcome:
     served_model_id: str | None = None
     latency_ms: int | None = None
     ttft_ms: int | None = None
+    #: First token from request entry when it differs from the serving attempt's TTFT.
+    ttft_from_entry_ms: int | None = field(default=None, kw_only=True)
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     reasoning_tokens: int | None = None
@@ -774,8 +826,12 @@ class ExperimentStore:
     # -- writes ---------------------------------------------------------------
 
     def keeps_text(self, sample: ExperimentResult) -> bool:
-        """Whether a write of *sample* stores its prompt and answers."""
-        return self.persist_text and sample.store_text
+        """Whether a write of *sample* stores its prompt and answers.
+
+        A declined sample has no second answer to read against the user's. Its
+        text is in the request log, if the request was logged.
+        """
+        return self.persist_text and sample.store_text and sample.decline_reason is None
 
     def digest(self, text: str | None) -> tuple[int | None, int | None]:
         """An answer's length and keyed hash, as a write of its text would store them."""
@@ -807,12 +863,13 @@ class ExperimentStore:
             "prompt": (
                 _bounded(sample.prompt_text, LOGGED_CONTENT_MAX_CHARS) if keep_text else None
             ),
-            "metadata": json.dumps(
-                strip_null_bytes(dict(sample.metadata)), default=str, separators=(",", ":")
-            ),
         }
+        metadata = dict(sample.metadata)
         for arm, outcome in (("primary", sample.primary), ("shadow", sample.shadow)):
             outcome = outcome or _NO_ARM
+            # Separate keys so a later write of one arm leaves the other's clock alone.
+            if (entry_ms := clamp_int32(outcome.ttft_from_entry_ms)) is not None:
+                metadata[f"{arm}_ttft_from_entry_ms"] = entry_ms
             text = outcome.response_text
             values.update(
                 {
@@ -851,6 +908,9 @@ class ExperimentStore:
                 "shadow_status_code": clamp_int32(shadow.status_code),
                 "shadow_error_class": _label(shadow.error_class),
                 "shadow_started_after_ms": clamp_int32(shadow.started_after_ms),
+                "metadata": json.dumps(
+                    strip_null_bytes(metadata), default=str, separators=(",", ":")
+                ),
             }
         )
         return values
@@ -1276,6 +1336,7 @@ def _summary(
                     "declined": int(r["declined"]),
                     "latency_delta_ms": _float(r["latency_delta_ms"]),
                     "ttft_delta_ms": _float(r["ttft_delta_ms"]),
+                    "decode_tps_delta": _float(r["decode_tps_delta"]),
                 }
                 for r in rows
             ]
@@ -1302,6 +1363,8 @@ def _summary(
                         "shadow_latency_p50",
                         "primary_ttft_p50",
                         "shadow_ttft_p50",
+                        "primary_decode_tps_p50",
+                        "shadow_decode_tps_p50",
                     )
                 },
             }

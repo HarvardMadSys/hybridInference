@@ -4,6 +4,7 @@ import { useMoney } from '@/lib/hooks/useMoney';
 import { useCallback, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
+import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -19,6 +20,7 @@ import {
 } from '@/lib/api/admin';
 import { SummaryCards } from './SummaryCards';
 import { UserTagsPanel } from './UserTagsPanel';
+import { JoinCodesPanel } from './JoinCodesPanel';
 import { useReports } from '@/report-ui/useReports';
 import { SavedViews } from './SavedViews';
 import { FilterBar } from './FilterBar';
@@ -71,6 +73,7 @@ function listLabels(labels: string[]): string {
 
 export default function UsersTab() {
   const { currency } = useMoney();
+  const { joinCodesEnabled } = useSiteConfig();
   const { DuplicateAccounts, portraits, automation } = useReports();
   const toast = useAccountToast();
   // Filter state — initialized from URL on mount so reload + shared links
@@ -441,6 +444,10 @@ export default function UsersTab() {
         activeTag={filterState.tag ?? null}
         onShowMembers={(tag) => changeFilters({ ...filterState, tag })}
       />
+
+      {joinCodesEnabled && (
+        <JoinCodesPanel onShowMembers={(tag) => changeFilters({ ...filterState, tag })} />
+      )}
 
       {DuplicateAccounts && <DuplicateAccounts />}
 

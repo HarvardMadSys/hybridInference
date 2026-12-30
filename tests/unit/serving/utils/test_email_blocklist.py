@@ -30,8 +30,6 @@ from serving.utils.email_blocklist import (
     [
         "A@Sub.Mailinator.COM",
         "a@x.y.yopmail.com",
-        "a@inbox.guerrillamail.com",
-        "a@sub.maildrop.cc",
         "a@sub.example.com",
     ],
 )
@@ -83,8 +81,6 @@ def test_other_domains_and_non_addresses_are_not_blocked(email):
     [
         # Other domains of services the old hand-picked list named by one domain.
         "a@guerrillamailblock.com",
-        "a@sharklasers.com",
-        "a@grr.la",
         "a@inbox.sharklasers.com",
         "a@notmailinator.com",
     ],

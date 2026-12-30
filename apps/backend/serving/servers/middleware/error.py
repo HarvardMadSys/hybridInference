@@ -16,6 +16,8 @@ from serving.utils.errors import categorize_exception
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -73,10 +75,9 @@ def _build_error_response(
     *,
     code: int | None = None,
     typ: str = "server_error",
-    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a standardized error response payload."""
-    detail = ErrorDetail(type=typ, message=message, code=code, **(extra or {}))
+    detail = ErrorDetail(type=typ, message=message, code=code)
     return ErrorResponse(error=detail).model_dump()
 
 
@@ -94,11 +95,11 @@ class FallbackErrorMiddleware:
 
         response_started = False
 
-        async def send_wrapper(message: dict) -> None:
+        def send_wrapper(message: dict) -> Awaitable[None]:
             nonlocal response_started
             if message["type"] == "http.response.start":
                 response_started = True
-            await send(message)
+            return send(message)
 
         try:
             await self.app(scope, receive, send_wrapper)

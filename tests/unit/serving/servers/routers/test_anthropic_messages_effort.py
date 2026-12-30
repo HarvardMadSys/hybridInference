@@ -196,11 +196,11 @@ async def test_the_effort_is_dropped_and_the_turn_still_runs(
 
 @pytest.fixture
 def logged(monkeypatch) -> list[dict]:
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import settlement as messages_settlement
 
     rows: list[dict] = []
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_settlement,
         "_schedule_log_store_task",
         lambda **row: rows.append(row),
     )

@@ -81,7 +81,9 @@ def build_reproduce_command(spec: RunSpec) -> str:
         spec.routing,
         spec.observability,
     )
-    args: list[str] = ["--scenario", exp.scenario]
+    args: list[str] = (
+        ["--suite", exp.suite] if exp.suite == "routing-smoke" else ["--scenario", exp.scenario]
+    )
     if exp.scenario == "streaming":
         args.extend(["--concurrencies", ",".join(str(c) for c in traf.concurrencies)])
         args.extend(["--check", exp.check_mode])
@@ -128,10 +130,12 @@ def build_reproduce_command(spec: RunSpec) -> str:
             args.extend(["--long-ttft-ms", str(mx.long_ttft_ms)])
             args.extend(["--long-frame-interval-ms", str(mx.long_frame_interval_ms)])
             args.extend(["--long-prompt-bytes", str(mx.long_prompt_bytes)])
+            args.extend(["--long-input-profile", mx.long_input_profile])
             args.extend(["--short-frames", str(mx.short_frames)])
             args.extend(["--short-ttft-ms", str(mx.short_ttft_ms)])
             args.extend(["--short-frame-interval-ms", str(mx.short_frame_interval_ms)])
             args.extend(["--short-prompt-bytes", str(mx.short_prompt_bytes)])
+            args.extend(["--short-input-profile", mx.short_input_profile])
             if mx.short_warm_sec:
                 args.extend(["--short-warm-sec", str(mx.short_warm_sec)])
             if mx.short_stages:
@@ -181,8 +185,30 @@ def build_reproduce_command(spec: RunSpec) -> str:
         args.append("--single-project")
     if data.contention_checks:
         args.append("--contention-checks")
-    args.extend(["--router", rout.router])
+    if data.protocol_checks:
+        args.append("--protocol-checks")
+    if data.compare_full_content:
+        args.append("--compare-full-content")
+    from benchmark.common.config import is_routing_run
+
+    if exp.suite != "routing-smoke":
+        args.extend(["--router", rout.router])
+    if is_routing_run(spec):
+        args.extend(["--routing-profile", rout.profile])
+        if rout.routewise_candidates != 2:
+            args.extend(["--routewise-candidates", str(rout.routewise_candidates)])
+        if rout.routewise_hedge:
+            args.append("--routewise-hedge")
+        if rout.nimbus_mode is not None:
+            args.extend(["--nimbus-mode", rout.nimbus_mode])
+        if rout.nimbus_cloud != "fixed":
+            args.extend(["--nimbus-cloud", rout.nimbus_cloud])
+        if rout.frames_per_flush != 1:
+            args.extend(["--frames-per-flush", str(rout.frames_per_flush)])
+        if rout.profile_cpu:
+            args.append("--profile-cpu")
     args.extend(["--protocol", traf.protocol])
+    args.extend(["--input-profile", traf.input_profile])
     if dep.cpu_plan is not None and not dep.cpu_plan.shared:
         args.extend(["--cpu-plan", "$CPU_PLAN"])
     if dep.engine_bin is not None:
@@ -250,9 +276,12 @@ def _normalize_disconnect_check(
             "status": status,
             "passed": passed,
             "skipped": False,
+            "protocol": disconnect_check.get("protocol"),
             "requested": int(disconnect_check.get("requested", 0)),
             "cancelled_after_frame_2": int(disconnect_check.get("cancelled_after_frame_2", 0)),
             "drain_elapsed_ms": disconnect_check.get("drain_elapsed_ms"),
+            "request_bytes_avg": disconnect_check.get("request_bytes_avg"),
+            "request_bytes_max": disconnect_check.get("request_bytes_max"),
             "upstream_released": bool(disconnect_check.get("upstream_released", False)),
             "reacquire_all_ok": disconnect_check.get("reacquire_all_ok"),
             "reacquire_checks": list(disconnect_check.get("reacquire_checks") or []),
@@ -297,6 +326,7 @@ def build_manifest(
     disconnect_check: dict[str, Any] | None = None,
     workers_roster: list[dict[str, Any]] | None = None,
     contention_checks: dict[str, Any] | None = None,
+    protocol_checks: dict[str, Any] | None = None,
     rlimit_nofile: tuple[int, int] | None = None,
     git_info: dict[str, Any] | None = None,
     run_id: str | None = None,
@@ -339,6 +369,7 @@ def build_manifest(
         "disconnect_check": disc_record,
         "workers": list(workers_roster) if workers_roster is not None else [],
         "contention_checks": contention_checks,
+        "protocol_checks": protocol_checks,
         "thresholds": {
             "check_mode": spec.experiment.check_mode,
             "ttft_p99_budget_ms": spec.experiment.ttft_p99_budget_ms,
@@ -660,6 +691,9 @@ def _evaluate_streaming_verdict(
             "missing_usage_streams",
             "usage_mismatch_streams",
             "trailing_after_done_streams",
+            "block_protocol_errors",
+            "stop_reason_mismatch_streams",
+            "spliced_streams",
         )
     )
     log_q_raw = telemetry.get("log_queue")
@@ -1267,7 +1301,7 @@ def build_streaming_trial_record(
             "target_frames_per_sec": float(load.get("target_frames_per_sec", 0.0)),
             "requests_started": int(load.get("requests_started", 0)),
             "streams_completed": int(load.get("streams_completed", 0)),
-            "added_ttft_ms": dict(load.get("added_ttft_ms") or {}),
+            "added_ttft_ms": _normalize_added_ttft(load.get("added_ttft_ms")),
             "itl_ms": dict(load.get("itl_ms") or {}),
             "max_stall_ms": load.get("max_stall_ms"),
             "negative_added_ttft_count": int(load.get("negative_added_ttft_count", 0)),
@@ -1277,6 +1311,10 @@ def build_streaming_trial_record(
             "error_rate": float(load.get("error_rate", 0.0)),
             "window_error_rate": float(load.get("window_error_rate", 0.0)),
             "error_reasons": dict(load.get("error_reasons") or {}),
+            "wire_sse_events": load.get("wire_sse_events"),
+            "wire_bytes": load.get("wire_bytes"),
+            "request_bytes_avg": load.get("request_bytes_avg"),
+            "request_bytes_max": load.get("request_bytes_max"),
             "integrity": dict(load.get("integrity") or {}),
         },
         "short": None,
@@ -1693,6 +1731,10 @@ def build_throughput_trial_record(
             "measured_window_sec": go_win_s,
             "has_window_time_evidence": bool(load.get("has_window_time_evidence", False)),
             "scheduler_ms": dict(load.get("scheduler_ms") or {}),
+            "wire_sse_events": load.get("wire_sse_events"),
+            "wire_bytes": load.get("wire_bytes"),
+            "request_bytes_avg": load.get("request_bytes_avg"),
+            "request_bytes_max": load.get("request_bytes_max"),
             "outcomes": dict(load.get("outcomes") or {}),
         },
         "memory": memory,
@@ -2547,6 +2589,8 @@ def build_mixed_trial_record(
         ]
 
     long_active = bool(long_data.get("active", int(long_data.get("concurrency", 0)) > 0))
+    if "added_ttft_ms" in long_data:
+        long_data["added_ttft_ms"] = _normalize_added_ttft(long_data.get("added_ttft_ms"))
     short_active = bool(short_data.get("active", int(short_data.get("expected_scheduled", 0)) > 0))
     avg_active = float(long_data.get("avg_active_streams", 0.0)) if long_active else None
     memory = compute_rss_memory_metrics(
@@ -2747,6 +2791,9 @@ def build_mixed_trial_record(
                 "missing_usage_streams",
                 "usage_mismatch_streams",
                 "trailing_after_done_streams",
+                "block_protocol_errors",
+                "stop_reason_mismatch_streams",
+                "spliced_streams",
             )
         )
         if l_bad > 0:
@@ -3138,15 +3185,56 @@ def _aggregate_run_verdict(
             ]
         )
     )
+    rt_vals = [
+        t["verdict"].get("routing_verified")
+        for t in trials
+        if "routing_verified" in (t.get("verdict") or {})
+    ]
+    routing_verified: bool | None = None
+    if rt_vals:
+        if any(v is False for v in rt_vals):
+            routing_verified = False
+        elif all(v is True for v in rt_vals):
+            routing_verified = True
+        else:
+            routing_verified = None
+
     return {
         "valid": valid,
-        "delivery_pass": delivery,
+        "delivery_pass": delivery and (routing_verified is True if rt_vals else True),
         "accounted": accounted,
         "target_pass": target_pass,
         "disconnect_pass": disconnect_pass,
         "contention_pass": contention_pass,
+        **({"routing_verified": routing_verified} if rt_vals else {}),
         "reasons": reasons,
     }
+
+
+def _normalize_added_ttft(raw: Any) -> dict[str, Any]:
+    """Normalize Go added_ttft_ms so count==0 reports unpaired/null instead of misleading 0.0."""
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    cnt = out.get("count")
+    if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt == 0:
+        out["p50"] = None
+        out["p95"] = None
+        out["p99"] = None
+        out["max"] = None
+        out["unpaired"] = True
+    return out
+
+
+def _fmt_ttft_p99(ttft_obj: Any) -> str:
+    if not isinstance(ttft_obj, dict):
+        return "null"
+    cnt = ttft_obj.get("count")
+    if ttft_obj.get("unpaired") or (
+        isinstance(cnt, int) and not isinstance(cnt, bool) and cnt == 0
+    ):
+        return "unpaired"
+    return _fmt_opt(ttft_obj.get("p99"))
 
 
 def _fmt_opt(val: float | int | None, suffix: str = "", digits: int = 2) -> str:
@@ -3234,6 +3322,24 @@ def render_summary_markdown(
         )
         lines.append("")
 
+    if isinstance(manifest.get("protocol_checks"), dict):
+        pc = manifest["protocol_checks"]
+        pscope = pc.get("execution_scope") if isinstance(pc.get("execution_scope"), dict) else {}
+        topo = pscope.get("topology", "single_gateway_isolated")
+        pworkers = pscope.get("workers", 1)
+        extra_note = (
+            ", metadata_vs_full_content=`smoke_sample_only(n=1/cell, not_overhead_benchmark)`"
+            if pc.get("compare_full_content")
+            else ""
+        )
+        lines.append(
+            f"- **Protocol Checks** (isolated single-gateway, separate from main trial verdict): "
+            f"all_passed=`{pc.get('all_passed')}`, topology=`{topo}`, workers={pworkers}, "
+            f"protocols=`{','.join(pc.get('protocols') or ())}`, "
+            f"cases={len(pc.get('cases') or {})}{extra_note}"
+        )
+        lines.append("")
+
     if manifest.get("calibration"):
         cal = manifest["calibration"]
         lines.append(f"**Calibration (Direct Baseline)**: `{json.dumps(cal, sort_keys=True)}`")
@@ -3270,7 +3376,7 @@ def render_summary_markdown(
                 f"| `{t['trial_id']}` | {s.get('concurrency', 0)} | "
                 f"{s.get('avg_active_streams', 0.0):.1f}/{s.get('peak_active_streams', 0)} | "
                 f"{s.get('delivered_frames_per_sec', 0.0):,.1f} | "
-                f"{_fmt_opt((s.get('added_ttft_ms') or {}).get('p99'))} | "
+                f"{_fmt_ttft_p99(s.get('added_ttft_ms'))} | "
                 f"{_fmt_opt((s.get('itl_ms') or {}).get('p99'))} | "
                 f"{_fmt_opt(cpu_tot, suffix='%', digits=1)} | "
                 f"{_fmt_opt(m.get('warmup_idle_rss_mb'))} | "
@@ -3282,7 +3388,6 @@ def render_summary_markdown(
         w_cnt = int((run_spec.get("deployment") or {}).get("workers", 1))
         router_name = str((run_spec.get("routing") or {}).get("router", "fixed"))
         proto_name = str((run_spec.get("traffic") or {}).get("protocol", "chat"))
-        env_label = f"W={w_cnt} / {router_name} / {proto_name}"
 
         def _fmt_deg(metric_obj: dict[str, Any] | None, unit: str = "ms") -> str:
             if not isinstance(metric_obj, dict):
@@ -3339,8 +3444,14 @@ def render_summary_markdown(
             else:
                 short_p99_cell = "—"
             first_fail = (v.get("reasons") or ["none"])[0]
+            row_router = str(
+                (t.get("key") or {}).get("strategy")
+                or (t.get("routing") or {}).get("strategy")
+                or router_name
+            )
+            row_env_label = f"W={w_cnt} / {row_router} / {proto_name}"
             lines.append(
-                f"| `{env_label}` (`{t['trial_id']}`) | {c_cfg} / {c_act:.2f} | "
+                f"| `{row_env_label}` (`{t['trial_id']}`) | {c_cfg} / {c_act:.2f} | "
                 f"{r_plan_cell} / {r_comp:.2f} | {itl_cell} | {short_p99_cell} | "
                 f"`{v.get('accounted')}` | `{first_fail}` |"
             )
@@ -3361,7 +3472,7 @@ def render_summary_markdown(
             v = t.get("verdict") or {}
             cpu_tot = _safe_cpu_total(t)
             l_metrics = (
-                f"{_fmt_opt((s_long.get('added_ttft_ms') or {}).get('p99'))} / "
+                f"{_fmt_ttft_p99(s_long.get('added_ttft_ms'))} / "
                 f"{_fmt_opt((s_long.get('itl_ms') or {}).get('p99'))} / "
                 f"{_fmt_opt((s_long.get('itl_ms') or {}).get('p999'))} / "
                 f"{_fmt_opt(s_long.get('max_silence_ms'))}"

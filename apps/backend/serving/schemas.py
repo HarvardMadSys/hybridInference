@@ -111,6 +111,75 @@ def required_modalities(messages: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(required)
 
 
+#: Content part types that can name a stored file: the media parts and the file ones.
+_FILE_PART_TYPES = frozenset({*CONTENT_BLOCK_MODALITY, "file", "input_file", "document"})
+
+
+def _nested_content_blocks(part: dict[str, Any], kind: str) -> list[Any] | None:
+    """The content blocks a recognized container holds, or None.
+
+    Only a ``tool_result`` list, and a document whose ``source`` is a content
+    source, are content blocks. A tool call's arguments, or an object a caller
+    put in a result, are not.
+    """
+    if kind == "tool_result":
+        held = part.get("content")
+    elif kind == "document":
+        source = part.get("source")
+        held = (
+            source.get("content")
+            if isinstance(source, dict) and source.get("type") == "content"
+            else None
+        )
+    else:
+        return None
+    return held if isinstance(held, list) else None
+
+
+def _part_names_a_file(part: Any) -> bool:
+    """Whether *part*, or a recognized content block inside it, names a file by ``file_id``."""
+    pending = [part]
+    while pending:
+        held = pending.pop()
+        if not isinstance(held, dict):
+            continue
+        kind = held.get("type")
+        if not isinstance(kind, str):
+            continue
+        if kind in _FILE_PART_TYPES and held.get("file_id") is not None:
+            return True
+        if kind in _FILE_PART_TYPES and any(
+            isinstance(value, dict) and value.get("file_id") is not None for value in held.values()
+        ):
+            return True
+        nested = _nested_content_blocks(held, kind)
+        if nested is not None:
+            pending.extend(nested)
+    return False
+
+
+def file_reference_index(content: Any) -> int | None:
+    """Return the index of the first content part that names a file by ``file_id``, or None.
+
+    The id is on the part (``input_file``, ``input_image``) or on an object it
+    holds (``file``, or the ``source`` of an Anthropic block). Only a part of a
+    type that carries a file is read: a ``file_id`` in a tool call's arguments
+    or a tool's result is the caller's own data. A bare part not wrapped in a
+    list is index 0.
+
+    A ``tool_result`` whose ``content`` is a list, and a ``document`` whose
+    ``source`` is ``{"type": "content", "content": [...]}``, hold content blocks
+    of their own. Those are checked the same way, and the index returned is the
+    top-level part's. The walk is iterative, so a deeply nested result cannot
+    overflow the stack.
+    """
+    parts = content if isinstance(content, list) else [content]
+    for index, part in enumerate(parts):
+        if _part_names_a_file(part):
+            return index
+    return None
+
+
 class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
     """Single chat message with role and content.
 
@@ -138,6 +207,23 @@ class ChatMessage(BaseModel):  # type: ignore[no-any-unimported]
 
     # Ignore unknown extra fields to be permissive with client payloads
     model_config = ConfigDict(extra="ignore")
+
+    @field_validator("content")
+    @classmethod
+    def _no_file_reference(cls, value: Any) -> Any:
+        """Refuse a file named by ``file_id``.
+
+        The gateway holds no file a chat request may use (``/v1/files`` is for
+        batches only), and a provider's file ids belong to the account the
+        gateway calls it with, which callers cannot upload to.
+        """
+        index = file_reference_index(value)
+        if index is not None:
+            raise ValueError(
+                f"part {index} names a file by file_id, which is not supported; "
+                "send the content inline, to a model that accepts it"
+            )
+        return value
 
 
 class ResponseFormat(BaseModel):  # type: ignore[no-any-unimported]

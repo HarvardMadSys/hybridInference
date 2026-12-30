@@ -24,6 +24,10 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.servers.routers import anthropic_messages as amod
 from serving.servers.sse import SSEParser
+from serving.surfaces.messages import (
+    settlement as messages_settlement,
+    streaming as messages_streaming,
+)
 
 NATIVE_MODEL = "claude-opus-4.7"
 
@@ -63,9 +67,9 @@ def quiet_alerts(monkeypatch):
 def captured_log(monkeypatch):
     """Capture what would have been persisted, so usage is inspectable."""
     captured: dict = {}
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs)
+    )
     return captured
 
 
@@ -298,7 +302,9 @@ async def test_oversized_accounting_frame_does_not_disrupt_client_stream(
     )
 
     orig_parser = amod._MessagesSSEParser
-    monkeypatch.setattr(amod, "_MessagesSSEParser", lambda: orig_parser(max_frame_chars=128))
+    monkeypatch.setattr(
+        messages_streaming, "_MessagesSSEParser", lambda: orig_parser(max_frame_chars=128)
+    )
 
     oversized_partial = b"event: content_block_delta\ndata: " + b"x" * 256
     trailing_event = _UNTERMINATED_MESSAGE_DELTA + b"\n"
@@ -434,8 +440,8 @@ def relay(anthropic_test_client, monkeypatch, quiet_alerts):
                 raise exc
 
         if silent:
-            monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.01)
-            monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.02)
+            monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.01)
+            monkeypatch.setattr(messages_streaming, "_MAX_STREAM_IDLE", 0.02)
         monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
         out = await _drain(anthropic_test_client)
         await asyncio.sleep(0)
@@ -595,7 +601,7 @@ async def test_a_heartbeat_always_goes_between_two_events(
             await asyncio.sleep(0)
         yield body.removeprefix(whole + begun)
 
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     out = await _drain(anthropic_test_client)
@@ -620,7 +626,7 @@ async def test_a_heartbeat_goes_out_while_one_long_event_arrives(
             yield bytes([byte])
         yield _STOP_REASON + _MESSAGE_STOP
 
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.05)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     out = await _drain(anthropic_test_client)
@@ -628,3 +634,84 @@ async def test_a_heartbeat_goes_out_while_one_long_event_arrives(
 
     assert _pauses_between(_TEXT, _WHOLE_STREAM.removeprefix(_TEXT), out)
     assert captured_log["status_code"] == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["input", "output", "zero_input", "zero_output", "cached"])
+@pytest.mark.parametrize("data_only", [False, True])
+async def test_native_stream_estimates_only_missing_counts(relay, captured_log, side, data_only):
+    start = _MESSAGE_START
+    end = _STOP_REASON
+    if side == "input":
+        end = _MESSAGE_STOP
+    if side == "output":
+        start = start.replace(b'"input_tokens":4,', b"")
+    if side == "zero_input":
+        start = start.replace(b'"input_tokens":4', b'"input_tokens":0')
+    if side == "zero_output":
+        start = start.replace(b'"output_tokens":0', b'"output_tokens":1')
+        end = end.replace(b'"output_tokens":7', b'"output_tokens":0')
+    if side == "cached":
+        start = start.replace(b'"input_tokens":4', b'"input_tokens":0,"cache_read_input_tokens":80')
+        end = _MESSAGE_STOP
+    wire = start + _TEXT_DELTA.replace(b'"hi"', b'"a long enough answer to count"') + end
+    if data_only:
+        wire = re.sub(rb"event: [^\n]+\n", b"", wire)
+    assert await relay(wire) == wire
+    usage = captured_log["usage"]
+    assert captured_log["charge"]
+    if side == "output":
+        assert usage["input_tokens"] > 0
+    else:
+        assert usage["input_tokens"] == (0 if side in ("zero_input", "cached") else 4)
+    if side == "cached":
+        assert usage["cache_read_input_tokens"] == 80
+    if side in ("input", "cached"):
+        assert usage["output_tokens"] > 0
+    else:
+        assert usage["output_tokens"] == (0 if side == "zero_output" else 7)
+    assert bool(captured_log["metadata"].get("usage_estimated")) == (
+        side in ("input", "output", "cached")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True])
+async def test_close_at_unfinished_eof_keeps_the_failure(
+    relay,
+    captured_log,
+    outcomes,
+    monkeypatch,
+    anthropic_app_services,
+    anthropic_compat_router,
+    routed,
+):
+    """Simulate the response consumer closing exactly at the flushed final delta."""
+    if routed:
+        from routing.model_router_registry import ModelRouterRegistry
+
+        anthropic_app_services.model_router_registry = ModelRouterRegistry(
+            {NATIVE_MODEL: {"router": "routewise"}}, shared_fixed_router=anthropic_compat_router
+        )
+        router = anthropic_app_services.model_router_registry.get_router(NATIVE_MODEL)
+        monkeypatch.setattr(
+            router._health_registry, "record_failure", lambda *a, **kw: outcomes.append("fail")
+        )
+    original = messages_streaming.run_messages_stream_gen
+
+    async def close_at_delta(*args, **kwargs):
+        frames = original(*args, **kwargs)
+        async for frame in frames:
+            yield frame
+            if b"content_block_delta" in frame:
+                await frames.aclose()
+                return
+
+    monkeypatch.setattr(messages_streaming, "run_messages_stream_gen", close_at_delta)
+    out = await relay(_TEXT.rstrip(b"\n"))
+    assert b"content_block_delta" in out
+    assert b"event: error" not in out
+    assert captured_log["status_code"] == 502
+    assert captured_log["charge"] is False
+    assert not any(captured_log["usage"].values())
+    assert outcomes.count("fail") == 1

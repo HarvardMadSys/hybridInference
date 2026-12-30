@@ -1,4 +1,9 @@
-"""API playground for testing LLM models interactively, for internal users and above."""
+"""API playground for testing LLM models interactively, in the console.
+
+Open to internal users and above, or to the lower role the
+``playground_min_role`` runtime setting names. Such a caller is held to what its
+API key would be: the models it may call, its quotas and its concurrency cap.
+"""
 
 from __future__ import annotations
 
@@ -43,7 +48,7 @@ from serving.servers.deps import (
     get_router,
     get_services,
     get_user_concurrency_limiter,
-    require_role,
+    require_playground_access,
 )
 from serving.servers.request_body import (
     json_body_after,
@@ -52,12 +57,7 @@ from serving.servers.request_body import (
     take_json_body,
 )
 from serving.servers.routers.anthropic_messages import (
-    MALFORMED_BODY,
-    MessagesConstraints,
-    MessagesServices,
-    MessagesStream,
     _unstarted_stream_release,
-    execute_messages,
     serve_messages_http,
 )
 from serving.servers.routers.completions import (
@@ -74,13 +74,25 @@ from serving.servers.routers.responses import (
     render_responses_http,
 )
 from serving.servers.streaming_response import close_body
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.spend_ledger import SPEND_CHECK_KEY, spend_check_of
 from serving.surfaces.context import (
     ExecutionContext,
     InteractiveAdmission,
     admission_from,
     read_only,
+)
+from serving.surfaces.messages.execution import (
+    MALFORMED_BODY,
+    MessagesConstraints,
+    MessagesServices,
+    MessagesStream,
+    execute_messages,
 )
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
@@ -101,10 +113,12 @@ router = APIRouter(prefix="/internal/playground", tags=["Playground"])
 # under `_PLAYGROUND_ROUTE_KEY` instead of dropping the field outright.
 #
 # Internal-only by construction: this republish lives here, not in the shared
-# `sanitize_chunk` used by the public completions path, and the upstream's
-# host:port in it is shown to administrators only. The name deliberately avoids
-# containing `_routing` as a substring so that "the internal blob never appears
-# on the wire" stays checkable with a plain substring assertion.
+# `sanitize_chunk` used by the public completions path; a caller below the
+# internal role, whom `playground_min_role` may let in, gets none of it; and the
+# upstream's host:port in it is shown to administrators only. The name
+# deliberately avoids containing `_routing` as a substring so that "the internal
+# blob never appears on the wire" stays checkable with a plain substring
+# assertion.
 _PLAYGROUND_ROUTE_KEY = "_playground_route"
 
 
@@ -116,7 +130,7 @@ class PlaygroundProviderItem(BaseModel):
 
 
 class PlaygroundModelItem(BaseModel):
-    """Canonical model metadata exposed to the admin playground."""
+    """Canonical model metadata exposed to the playground."""
 
     id: str
     name: str
@@ -219,14 +233,11 @@ async def _prepare_playground_spend_check(
     return spend_check_of(user)
 
 
-_internal_role = require_role("internal")
-
-
-async def _require_internal(
-    current_user: dict[str, Any] = Depends(_internal_role),
+async def _playground_caller(
+    current_user: dict[str, Any] = Depends(require_playground_access),
     op_store: Any = Depends(get_operational_store),
 ) -> dict[str, Any]:
-    """The session's caller with the internal role, and the models that are off for it.
+    """The session's caller, once its role is let in, and the models that are off for it.
 
     The session context is built for the dashboard and names no model. Model
     access reads ``disabled_models`` from the caller, as it does for an API
@@ -246,7 +257,7 @@ async def _require_internal(
 
 async def _playground_slot(
     request: Request,
-    user: dict[str, Any] = Depends(_require_internal),
+    user: dict[str, Any] = Depends(_playground_caller),
     limiter: Any = Depends(get_user_concurrency_limiter),
     op_store: Any = Depends(get_operational_store),
     router_exec: Any = Depends(get_router),
@@ -258,7 +269,7 @@ async def _playground_slot(
     The playground runs on the console session, not an API key, so the API
     surfaces' admission (``servers.concurrency.enforce_user_concurrency``) never
     reaches it. This delegates to :func:`serving.servers.concurrency.admit_interactive_request`
-    using the exact same ``_require_internal`` caller identity (carrying account
+    using the exact same ``_playground_caller`` caller identity (carrying account
     and organization ``disabled_models``) that the route handlers execute with,
     so Auto-tier spend reservation and execution agree on disabled candidates
     while keeping role refusal ordering and shared convergence/cleanup semantics.
@@ -292,7 +303,7 @@ async def _playground_slot(
 
 @router.get("/models")
 async def list_models(
-    _admin: dict[str, Any] = Depends(_require_internal),
+    _admin: dict[str, Any] = Depends(_playground_caller),
     services=Depends(get_services),
     router_exec=Depends(get_router),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -548,7 +559,7 @@ def _with_route_frame(
 
 
 #: The playground's caller check, shared by the routes and the body read below.
-_chat_body = json_body_after(_require_internal, PlaygroundChatRequest)
+_chat_body = json_body_after(_playground_caller, PlaygroundChatRequest)
 
 
 def _public_chat_request(body: PlaygroundChatRequest) -> dict[str, Any]:
@@ -584,7 +595,7 @@ def _public_chat_request(body: PlaygroundChatRequest) -> dict[str, Any]:
 async def playground_chat(
     request: Request,
     http_response: Response,
-    caller: dict[str, Any] = Depends(_require_internal),
+    caller: dict[str, Any] = Depends(_playground_caller),
     _slot: InteractiveAdmission = Depends(_playground_slot),
     body: PlaygroundChatRequest = Depends(_chat_body),
     router_exec=Depends(get_router),
@@ -600,8 +611,8 @@ async def playground_chat(
     """Stream a chat completion through the public surface's own execution.
 
     Model access, pricing, routing, logging, billing and the admin provider pin
-    are the public route's. This supplies the console session's identity and
-    appends the playground's routing badge.
+    are the public route's. This supplies the console session's identity and,
+    for internal users and above, appends the playground's routing badge.
     """
     # The validated model is all this reads of the body (serving.servers.request_body).
     release_json_body(request)
@@ -625,6 +636,7 @@ async def playground_chat(
             admission=admission_from(_slot),
             batch=None,
             timeout_probe=timeout_probe(request),
+            playground=True,
         ),
         ChatServices(
             router=router_exec,
@@ -645,7 +657,10 @@ async def playground_chat(
             await outcome.aclose()
             raise
     response = await render_chat_http(outcome, request, http_response)
-    if isinstance(outcome, ChatStream) and isinstance(response, StreamingResponse):
+    # An account below that learns no more of the routes than through the API,
+    # which does not name the endpoint that served a request.
+    shows_route = has_role(str(caller.get("role") or "free"), "internal")
+    if shows_route and isinstance(outcome, ChatStream) and isinstance(response, StreamingResponse):
         return _with_route_frame(response, outcome, show_host=is_admin)
     return response
 
@@ -660,7 +675,7 @@ _RESPONSES_SSE_HEADERS = {
 @estimated_as("responses")
 async def playground_responses(
     request: Request,
-    caller: dict[str, Any] = Depends(_require_internal),
+    caller: dict[str, Any] = Depends(_playground_caller),
     _slot: InteractiveAdmission = Depends(_playground_slot),
     router_exec=Depends(get_router),
     log_store=Depends(get_log_store),
@@ -694,6 +709,7 @@ async def playground_responses(
             admission=admission_from(_slot),
             batch=None,
             timeout_probe=timeout_probe(request),
+            playground=True,
         ),
         ResponsesServices(
             chat=ChatServices(
@@ -711,7 +727,10 @@ async def playground_responses(
     )
     # As on /v1/responses: the call holds the body, and this frame does not.
     del body
-    result = await executing
+    try:
+        result = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     return await render_responses_http(
         result, request, streams=_streams, headers=_RESPONSES_SSE_HEADERS
     )
@@ -721,7 +740,7 @@ async def playground_responses(
 @estimated_as("messages")
 async def playground_messages(
     request: Request,
-    caller: dict[str, Any] = Depends(_require_internal),
+    caller: dict[str, Any] = Depends(_playground_caller),
     _slot: InteractiveAdmission = Depends(_playground_slot),
     router_exec=Depends(get_router),
     log_store=Depends(get_log_store),
@@ -743,7 +762,7 @@ async def playground_messages(
         body = MALFORMED_BODY
     caller = _authenticated_caller(caller)
     publish_caller_role(caller)
-    outcome = await execute_messages(
+    executing = execute_messages(
         body,
         ExecutionContext(
             user_ctx=read_only(caller),
@@ -751,6 +770,7 @@ async def playground_messages(
             admission=admission_from(_slot),
             batch=None,
             timeout_probe=timeout_probe(request),
+            playground=True,
         ),
         MessagesServices(
             router=router_exec,
@@ -762,4 +782,8 @@ async def playground_messages(
         ),
         MessagesConstraints.online(),
     )
+    try:
+        outcome = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return JSONResponse(status_code=499, content=None)
     return await serve_messages_http(request, outcome, _streams)

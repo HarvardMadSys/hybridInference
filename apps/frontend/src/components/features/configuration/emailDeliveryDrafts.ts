@@ -14,7 +14,7 @@ import { appliesNow, currentInput, matchingChoice, type ConfigDrafts } from './c
 export const EMAIL_CATEGORY = 'email';
 export const EMAIL_PROVIDER_KEY = 'EMAIL_PROVIDER';
 /** The sender of every built-in transport, SMTP and Cloudflare alike, despite the names. */
-export const SENDER_KEYS: readonly string[] = ['SMTP_FROM_EMAIL', 'SMTP_FROM_NAME'];
+const SENDER_KEYS: readonly string[] = ['SMTP_FROM_EMAIL', 'SMTP_FROM_NAME'];
 const SENDER_ADDRESS_KEY = 'SMTP_FROM_EMAIL';
 
 export interface EmailProviderInfo {
@@ -138,7 +138,7 @@ export function selectedEmailProvider(entry: ConfigEntry, drafts: ConfigDrafts):
 }
 
 /** The transport the saved configuration sends through. */
-export function savedEmailProvider(entry: ConfigEntry): string {
+function savedEmailProvider(entry: ConfigEntry): string {
   return asChoice(entry, entry.value === null ? '' : String(entry.value));
 }
 

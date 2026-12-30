@@ -27,19 +27,20 @@ if TYPE_CHECKING:
 
 from serving.http import mask_sent_keys, stream_post_validated
 from serving.servers.middleware.request_log import loggable_url
-from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
-from serving.utils.tokens import dispatched_output_cap
+from serving.utils.token_utils import optional_token_count
+from serving.utils.tokens import dispatched_output_cap, estimate_text_tokens
 
-from .base import BaseAdapter
+from .base import BaseAdapter, estimate_request_prompt_tokens
 from .claude_format import (
     ClaudeChatStreamState,
     chat_fields,
     convert_messages,
     map_stop_reason,
     parse_response_content,
-    parse_usage,
+    reply_usage,
     report_usage_so_far,
 )
 from .openai_compat import _INCOMPLETE_STREAM_ERROR, completion_timeout_s, idle_bounded
@@ -113,7 +114,7 @@ class ClaudeAdapter(BaseAdapter):
             raise RuntimeError(f"Upstream API error: {error_msg}")
 
         content, tool_calls = parse_response_content(data.get("content", []))
-        usage = parse_usage(data.get("usage", {}))
+        usage = reply_usage(data, messages, payload.get("tools"))
         finish_reason = map_stop_reason(data.get("stop_reason", "end_turn"))
 
         return self.format_response(
@@ -249,8 +250,10 @@ class ClaudeAdapter(BaseAdapter):
 
                     # Extract usage
                     usage_data = chunk_data.get("usage") or {}
-                    state.input_tokens = int(usage_data.get("input_tokens", 0) or 0)
-                    state.output_tokens = int(usage_data.get("output_tokens", 0) or 0)
+                    input_tokens = optional_token_count(usage_data.get("input_tokens"))
+                    output_tokens = optional_token_count(usage_data.get("output_tokens"))
+                    state.input_tokens = input_tokens or 0
+                    state.output_tokens = output_tokens or 0
                     state.cache_read_input_tokens = int(
                         usage_data.get("cache_read_input_tokens", 0) or 0
                     )
@@ -262,13 +265,8 @@ class ClaudeAdapter(BaseAdapter):
                         or usage_data.get("cache_read_input_tokens") is not None
                     )
                     thinking_tokens = int(usage_data.get("thinking_tokens", 0) or 0)
-                    # Disjoint counts: a prompt read whole from the cache has 0 input.
-                    prompt_tokens = (
-                        state.input_tokens
-                        + state.cache_read_input_tokens
-                        + state.cache_creation_input_tokens
-                    )
-                    report_usage_so_far(chunk_data, state.usage_so_far())
+                    reported = state.usage_so_far()
+                    report_usage_so_far(chunk_data, reported)
 
                     if full_text:
                         total_content = full_text
@@ -288,24 +286,30 @@ class ClaudeAdapter(BaseAdapter):
                         if finish_reason in (None, "", "stop"):
                             finish_reason = "tool_calls"
 
-                    # Carries the finish reason too, tool calls included.
-                    yield make_final_usage_chunk(
-                        model=self.config.id,
-                        messages=messages,
-                        total_content=total_content,
-                        prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
-                        completion_tokens_override=(
-                            state.output_tokens if state.output_tokens > 0 else None
-                        ),
-                        finish_reason=finish_reason,
-                        provider=self.config.provider,
-                        base_url=self.config.base_url,
-                        cache_read_tokens=state.cache_read_input_tokens,
-                        cache_write_tokens=state.cache_creation_input_tokens,
-                        cache_read_reported=state.cache_read_reported,
-                        reasoning_tokens=thinking_tokens,
-                        completion_id=completion_id,
+                    # A complete message's zeros are final, not message_start placeholders.
+                    # A cache-only prompt is already counted by usage_so_far().
+                    if input_tokens is None and not reported["prompt_tokens"]:
+                        state.input_tokens = estimate_request_prompt_tokens(
+                            messages, payload.get("tools")
+                        )
+                    if output_tokens is None:
+                        tool_text = "".join(
+                            (call["function"]["name"] or "") + call["function"]["arguments"]
+                            for call in tool_calls_list
+                        )
+                        state.output_tokens = estimate_text_tokens(total_content + tool_text)
+
+                    final = self.format_stream_chunk(
+                        "", self.config.id, finish_reason=finish_reason, completion_id=completion_id
                     )
+                    final["usage"] = state.usage_so_far()
+                    if thinking_tokens > 0:
+                        final["usage"]["reasoning_tokens"] = thinking_tokens
+                    final["_routing"] = {
+                        "provider": self.config.provider,
+                        "base_url": self.config.base_url,
+                    }
+                    yield final
                     upstream_outcome = 200
                     yield done_sentinel()
                     return
@@ -350,5 +354,11 @@ class ClaudeAdapter(BaseAdapter):
             "base_url": self.config.base_url,
             "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        for chunk in state.final_chunks(self, completion_id=completion_id, routing=routing):
+        for chunk in state.final_chunks(
+            self,
+            completion_id=completion_id,
+            messages=messages,
+            tools=payload.get("tools"),
+            routing=routing,
+        ):
             yield chunk

@@ -12,6 +12,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -274,28 +276,125 @@ func isValidBenchID(s string) bool {
 	return true
 }
 
-func newStreamRequest(
-	ctx context.Context, endpoint, apiKey, model, benchID string, frames int, intervalMs float64, padding string,
-) (*http.Request, error) {
-	content := fmt.Sprintf("[bench_id:%s][frames:%d][interval_ms:%.3f] %s", benchID, frames, intervalMs, padding)
-	body, _ := json.Marshal(map[string]any{
-		"model": model, "stream": true,
-		"stream_options": map[string]any{"include_usage": true},
-		"messages":       []map[string]string{{"role": "user", "content": content}},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+const payloadTagPlaceholder = "__BENCH_TAG__"
+
+func normalizeProtocol(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" || p == "chat" {
+		return "chat", nil
+	}
+	if p == "messages" {
+		return "messages", nil
+	}
+	if p == "responses" {
+		return "", errors.New("protocol \"responses\" is deferred; supported protocols are chat and messages")
+	}
+	return "", fmt.Errorf("unsupported protocol %q (expected chat or messages)", raw)
+}
+
+func endpointPathForProtocol(proto string) string {
+	if proto == "messages" {
+		return "/v1/messages"
+	}
+	return "/v1/chat/completions"
+}
+
+func expectedStopReason(proto string) string {
+	if proto == "messages" {
+		return "end_turn"
+	}
+	return "stop"
+}
+
+func loadPayloadTemplate(path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	if !bytes.Contains(raw, []byte(payloadTagPlaceholder)) {
+		return nil, fmt.Errorf("payload template %s missing %s placeholder", path, payloadTagPlaceholder)
+	}
+	return raw, nil
+}
+
+func applyProtocolHeaders(req *http.Request, protocol, apiKey, benchID string) {
 	req.Header.Set("Content-Type", "application/json")
 	if benchID != "" {
 		req.Header.Set("X-Request-ID", benchID)
 		req.Header.Set("User-Agent", benchID)
 	}
+	if protocol == "messages" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if apiKey != "" {
+			req.Header.Set("x-api-key", apiKey)
+		}
+		return
+	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	return req, nil
+}
+
+func marshalProtocolBody(protocol, model, content string, stream bool, maxTokens int) []byte {
+	if protocol == "messages" {
+		if maxTokens < 16 {
+			maxTokens = 64
+		}
+		body, _ := json.Marshal(map[string]any{
+			"model":      model,
+			"max_tokens": maxTokens,
+			"stream":     stream,
+			"messages":   []map[string]string{{"role": "user", "content": content}},
+		})
+		return body
+	}
+	payload := map[string]any{
+		"model":    model,
+		"stream":   stream,
+		"messages": []map[string]string{{"role": "user", "content": content}},
+	}
+	if maxTokens > 0 {
+		payload["max_tokens"] = maxTokens
+	}
+	if stream {
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	}
+	body, _ := json.Marshal(payload)
+	return body
+}
+
+func newProtocolStreamRequest(
+	ctx context.Context,
+	endpoint, protocol, apiKey, model, benchID string,
+	frames int,
+	intervalMs float64,
+	padding string,
+	payloadTemplate []byte,
+) (*http.Request, int64, error) {
+	tag := fmt.Sprintf("[bench_id:%s][frames:%d][interval_ms:%.3f]", benchID, frames, intervalMs)
+	var body []byte
+	if len(payloadTemplate) > 0 {
+		body = bytes.Replace(payloadTemplate, []byte(payloadTagPlaceholder), []byte(tag), 1)
+	} else {
+		maxTok := max(64, frames*4)
+		body = marshalProtocolBody(protocol, model, tag+" "+padding, true, maxTok)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	applyProtocolHeaders(req, protocol, apiKey, benchID)
+	return req, int64(len(body)), nil
+}
+
+func newStreamRequest(
+	ctx context.Context, endpoint, apiKey, model, benchID string, frames int, intervalMs float64, padding string,
+) (*http.Request, error) {
+	req, _, err := newProtocolStreamRequest(ctx, endpoint, "chat", apiKey, model, benchID, frames, intervalMs, padding, nil)
+	return req, err
 }
 
 type sseChunk struct {
@@ -303,95 +402,253 @@ type sseChunk struct {
 		Delta struct {
 			Content string `json:"content"`
 		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
+	Error json.RawMessage `json:"error"`
+}
+
+type sseStreamOutcome struct {
+	SawDone             bool
+	SawUsage            bool
+	TrailingAfterDone   bool
+	PromptTokens        int
+	CompletionTokens    int
+	WireEvents          int64
+	WireBytes           int64
+	BlockProtocolErrors int64
+	StopReason          string
+	ReadErr             error
 }
 
 // forEachSSEFrame parses SSE lines from body, calling onFrame for each numbered content
 // frame. Returning false from onFrame stops reading early (used by disconnect checks).
 func forEachSSEFrame(body io.Reader, onFrame func(idx int) bool) (sawDone bool, readErr error) {
-	sawDone, _, _, _, _, readErr = forEachSSEFrameWithUsage(body, onFrame)
-	return sawDone, readErr
+	out := consumeProtocolSSE(body, "chat", 0, onFrame)
+	return out.SawDone, out.ReadErr
 }
 
 func forEachSSEFrameWithUsage(
 	body io.Reader, onFrame func(idx int) bool,
 ) (sawDone, sawUsage, trailingAfterDone bool, promptTokens, completionTokens int, readErr error) {
-	reader := bufio.NewReaderSize(body, 8192)
-	pending := ""
-	consumePending := func() bool {
-		for len(pending) > 0 {
-			start := strings.IndexByte(pending, '[')
-			if start < 0 {
-				pending = ""
-				return true
+	out := consumeProtocolSSE(body, "chat", 0, onFrame)
+	return out.SawDone, out.SawUsage, out.TrailingAfterDone, out.PromptTokens, out.CompletionTokens, out.ReadErr
+}
+
+func isValidSourceTag(tag string) bool {
+	if len(tag) == 0 || len(tag) > 64 {
+		return false
+	}
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFrameIndex(s string) (int, bool) {
+	if len(s) != 8 || s[0] != '[' || s[7] != ']' {
+		return 0, false
+	}
+	n := 0
+	for i := 1; i < 7; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
+}
+
+func isPartialFrameIndexPrefix(s string) bool {
+	if len(s) == 0 || len(s) >= 8 || s[0] != '[' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSingleFrameContent parses either plain "[000000]" or source-tagged "{src:<tag>}[000000]".
+func parseSingleFrameContent(content string) (idx int, src string, ok bool) {
+	if strings.HasPrefix(content, "{src:") {
+		closeIdx := strings.IndexByte(content, '}')
+		if closeIdx <= 5 {
+			return 0, "", false
+		}
+		tag := content[5:closeIdx]
+		if !isValidSourceTag(tag) {
+			return 0, "", false
+		}
+		n, valid := parseFrameIndex(content[closeIdx+1:])
+		if !valid {
+			return 0, "", false
+		}
+		return n, tag, true
+	}
+	n, valid := parseFrameIndex(content)
+	if !valid {
+		return 0, "", false
+	}
+	return n, "", true
+}
+
+func consumeNumberedMarkers(pending string, allowSourceTag bool, onFrame func(idx int, src string) bool) (string, bool) {
+	for len(pending) > 0 {
+		start := strings.IndexByte(pending, '[')
+		if allowSourceTag {
+			if brace := strings.IndexByte(pending, '{'); brace >= 0 && (start < 0 || brace < start) {
+				start = brace
 			}
-			if start > 0 {
-				pending = pending[start:]
-			}
-			if len(pending) < 8 {
-				// Keep potential split marker prefix ("[", "[0", ..., "[000000") across SSE chunks.
-				allDigits := true
-				for i := 1; i < len(pending); i++ {
-					if pending[i] < '0' || pending[i] > '9' {
-						allDigits = false
-						break
-					}
-				}
-				if allDigits {
-					return true
+		}
+		if start < 0 {
+			return "", true
+		}
+		if start > 0 {
+			pending = pending[start:]
+		}
+		if pending[0] == '{' {
+			if len(pending) < 5 {
+				if strings.HasPrefix("{src:", pending) {
+					return pending, true
 				}
 				pending = pending[1:]
 				continue
 			}
-			if pending[7] == ']' {
-				n := 0
-				valid := true
-				for i := 1; i < 7; i++ {
-					if pending[i] < '0' || pending[i] > '9' {
-						valid = false
-						break
-					}
-					n = n*10 + int(pending[i]-'0')
+			if !strings.HasPrefix(pending, "{src:") {
+				pending = pending[1:]
+				continue
+			}
+			closeIdx := strings.IndexByte(pending, '}')
+			if closeIdx < 0 {
+				// Wait for more chunk bytes if plausible tag is still arriving.
+				if len(pending) <= 70 {
+					return pending, true
 				}
-				if valid {
-					pending = pending[8:]
-					if !onFrame(n) {
-						return false
+				pending = pending[1:]
+				continue
+			}
+			tag := pending[5:closeIdx]
+			if !isValidSourceTag(tag) {
+				pending = pending[1:]
+				continue
+			}
+			rest := pending[closeIdx+1:]
+			if len(rest) == 0 || isPartialFrameIndexPrefix(rest) {
+				return pending, true
+			}
+			if len(rest) >= 8 {
+				if n, valid := parseFrameIndex(rest[:8]); valid {
+					pending = rest[8:]
+					if !onFrame(n, tag) {
+						return pending, false
 					}
 					continue
 				}
 			}
 			pending = pending[1:]
+			continue
 		}
-		return true
+		// Plain "[000000]" marker without source tag.
+		if isPartialFrameIndexPrefix(pending) {
+			return pending, true
+		}
+		if len(pending) >= 8 {
+			if n, valid := parseFrameIndex(pending[:8]); valid {
+				pending = pending[8:]
+				if !onFrame(n, "") {
+					return pending, false
+				}
+				continue
+			}
+		}
+		pending = pending[1:]
 	}
+	return "", true
+}
 
+func consumeProtocolSSE(
+	body io.Reader, protocol string, slowReadMs float64, onFrame func(idx int) bool,
+) sseStreamOutcome {
+	return readProtocolSSE(body, protocol, slowReadMs, false, func(idx int, _ string) bool { return onFrame(idx) })
+}
+
+func readProtocolSSE(
+	body io.Reader, protocol string, slowReadMs float64, allowSourceTag bool, onFrame func(idx int, src string) bool,
+) sseStreamOutcome {
+	if protocol == "messages" {
+		return consumeMessagesSSE(body, slowReadMs, allowSourceTag, onFrame)
+	}
+	return consumeChatSSE(body, slowReadMs, allowSourceTag, onFrame)
+}
+
+func consumeChatSSE(
+	body io.Reader, slowReadMs float64, allowSourceTag bool, onFrame func(idx int, src string) bool,
+) sseStreamOutcome {
+	var out sseStreamOutcome
+	reader := bufio.NewReaderSize(body, 8192)
+	pending := ""
+	sawFinishReason := false
+	slowDur := time.Duration(slowReadMs * float64(time.Millisecond))
 	for {
 		line, err := reader.ReadBytes('\n')
+		out.WireBytes += int64(len(line))
 		if len(line) > 0 && bytes.HasPrefix(line, []byte("data:")) {
 			raw := bytes.TrimSpace(line[5:])
-			if sawDone {
+			if len(raw) > 0 {
+				out.WireEvents++
+				if slowDur > 0 {
+					time.Sleep(slowDur)
+				}
+			}
+			if out.SawDone {
 				if len(raw) > 0 {
-					trailingAfterDone = true
+					out.TrailingAfterDone = true
 				}
 			} else if bytes.Equal(raw, []byte("[DONE]")) {
-				sawDone = true
-			} else if bytes.Contains(raw, []byte("delta")) || bytes.Contains(raw, []byte("usage")) {
+				out.SawDone = true
+			} else if len(raw) > 0 {
 				var ch sseChunk
-				if json.Unmarshal(raw, &ch) == nil {
-					if ch.Usage != nil {
-						sawUsage = true
-						promptTokens = ch.Usage.PromptTokens
-						completionTokens = ch.Usage.CompletionTokens
+				if json.Unmarshal(raw, &ch) != nil {
+					out.BlockProtocolErrors++
+				} else {
+					errTrim := bytes.TrimSpace(ch.Error)
+					if len(errTrim) > 0 && !bytes.Equal(errTrim, []byte("null")) {
+						out.BlockProtocolErrors++
 					}
-					if len(ch.Choices) > 0 && ch.Choices[0].Delta.Content != "" {
-						pending += ch.Choices[0].Delta.Content
-						if !consumePending() {
-							return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, nil
+					if ch.Usage != nil {
+						out.SawUsage = true
+						out.PromptTokens = ch.Usage.PromptTokens
+						out.CompletionTokens = ch.Usage.CompletionTokens
+					}
+					if len(ch.Choices) > 0 {
+						if ch.Choices[0].Delta.Content != "" {
+							if sawFinishReason {
+								out.BlockProtocolErrors++
+							}
+							var cont bool
+							pending, cont = consumeNumberedMarkers(pending+ch.Choices[0].Delta.Content, allowSourceTag, onFrame)
+							if !cont {
+								return out
+							}
+						}
+						if ch.Choices[0].FinishReason != "" {
+							if sawFinishReason {
+								out.BlockProtocolErrors++
+							} else {
+								sawFinishReason = true
+								out.StopReason = ch.Choices[0].FinishReason
+							}
 						}
 					}
 				}
@@ -399,11 +656,252 @@ func forEachSSEFrameWithUsage(
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				readErr = err
+				out.ReadErr = err
 			}
-			return sawDone, sawUsage, trailingAfterDone, promptTokens, completionTokens, readErr
+			if pending != "" {
+				out.BlockProtocolErrors++
+			}
+			return out
 		}
 	}
+}
+
+func consumeMessagesSSE(body io.Reader, slowReadMs float64, allowSourceTag bool, onFrame func(idx int, src string) bool) sseStreamOutcome {
+	var out sseStreamOutcome
+	reader := bufio.NewReaderSize(body, 8192)
+	pending := ""
+	slowDur := time.Duration(slowReadMs * float64(time.Millisecond))
+	sawMsgStart := false
+	sawMsgDelta := false
+	openBlockIdx := -1
+	openBlockType := ""
+	expectedNextBlockIdx := 0
+	startInputSeed := 0
+	hasTerminalInput := false
+
+	processEvent := func(raw []byte) bool {
+		if len(raw) == 0 {
+			return true
+		}
+		out.WireEvents++
+		if slowDur > 0 {
+			time.Sleep(slowDur)
+		}
+		if out.SawDone {
+			out.TrailingAfterDone = true
+			return true
+		}
+		var ev struct {
+			Type         string `json:"type"`
+			Index        *int   `json:"index"`
+			ContentBlock *struct {
+				Type string `json:"type"`
+			} `json:"content_block"`
+			Delta *struct {
+				Type       string `json:"type"`
+				Text       string `json:"text"`
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+			Message *struct {
+				Usage *struct {
+					InputTokens int `json:"input_tokens"`
+				} `json:"usage"`
+			} `json:"message"`
+			Usage *struct {
+				InputTokens  *int `json:"input_tokens"`
+				OutputTokens *int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(raw, &ev) != nil {
+			out.BlockProtocolErrors++
+			return true
+		}
+		switch ev.Type {
+		case "ping":
+			return true
+		case "error":
+			out.BlockProtocolErrors++
+			return true
+		case "message_start":
+			if sawMsgStart {
+				out.BlockProtocolErrors++
+			}
+			sawMsgStart = true
+			if ev.Message != nil && ev.Message.Usage != nil {
+				startInputSeed = ev.Message.Usage.InputTokens
+			}
+		case "content_block_start":
+			if !sawMsgStart || sawMsgDelta || openBlockIdx >= 0 || ev.Index == nil || *ev.Index != expectedNextBlockIdx || ev.ContentBlock == nil || ev.ContentBlock.Type == "" {
+				out.BlockProtocolErrors++
+			}
+			if ev.Index != nil {
+				openBlockIdx = *ev.Index
+				expectedNextBlockIdx = *ev.Index + 1
+				if ev.ContentBlock != nil {
+					openBlockType = ev.ContentBlock.Type
+				} else {
+					openBlockType = ""
+				}
+			}
+		case "content_block_delta":
+			if !sawMsgStart || sawMsgDelta || openBlockIdx < 0 || ev.Index == nil || *ev.Index != openBlockIdx || ev.Delta == nil || ev.Delta.Type == "" {
+				out.BlockProtocolErrors++
+			} else {
+				switch ev.Delta.Type {
+				case "text_delta":
+					if openBlockType != "text" {
+						out.BlockProtocolErrors++
+					}
+				case "thinking_delta", "signature_delta":
+					if openBlockType != "thinking" {
+						out.BlockProtocolErrors++
+					}
+				case "input_json_delta":
+					if openBlockType != "tool_use" {
+						out.BlockProtocolErrors++
+					}
+				default:
+					out.BlockProtocolErrors++
+				}
+			}
+			if ev.Delta != nil && ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
+				var cont bool
+				pending, cont = consumeNumberedMarkers(pending+ev.Delta.Text, allowSourceTag, onFrame)
+				if !cont {
+					return false
+				}
+			}
+		case "content_block_stop":
+			if !sawMsgStart || sawMsgDelta || openBlockIdx < 0 || ev.Index == nil || *ev.Index != openBlockIdx {
+				out.BlockProtocolErrors++
+			} else {
+				openBlockIdx = -1
+				openBlockType = ""
+			}
+		case "message_delta":
+			if !sawMsgStart || sawMsgDelta || openBlockIdx >= 0 {
+				out.BlockProtocolErrors++
+			}
+			sawMsgDelta = true
+			if ev.Delta != nil && ev.Delta.StopReason != "" {
+				out.StopReason = ev.Delta.StopReason
+			}
+			if ev.Usage != nil {
+				out.SawUsage = true
+				if ev.Usage.InputTokens != nil {
+					out.PromptTokens = *ev.Usage.InputTokens
+					hasTerminalInput = true
+				}
+				if ev.Usage.OutputTokens != nil {
+					out.CompletionTokens = *ev.Usage.OutputTokens
+				}
+			}
+		case "message_stop":
+			if !sawMsgStart || openBlockIdx >= 0 || !sawMsgDelta {
+				out.BlockProtocolErrors++
+			}
+			out.SawDone = true
+		}
+		return true
+	}
+
+	for {
+		line, err := reader.ReadBytes('\n')
+		out.WireBytes += int64(len(line))
+		if len(line) > 0 && bytes.HasPrefix(line, []byte("data:")) {
+			raw := bytes.TrimSpace(line[5:])
+			if !processEvent(raw) {
+				return out
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				out.ReadErr = err
+			}
+			if !hasTerminalInput && startInputSeed > 0 {
+				out.PromptTokens = startInputSeed
+			}
+			if !sawMsgStart || !sawMsgDelta || openBlockIdx >= 0 || pending != "" {
+				if out.SawDone {
+					out.BlockProtocolErrors++
+				}
+			}
+			return out
+		}
+	}
+}
+
+func parseNonStreamProtocolResponse(
+	data []byte, protocol string, requireUsage bool, expectedPromptTokens int, allowSourceTag bool,
+) (ok, sawUsage bool, promptTok, compTok int, winnerSource string) {
+	var content string
+	if protocol == "messages" {
+		var reply struct {
+			Type       string `json:"type"`
+			Role       string `json:"role"`
+			StopReason string `json:"stop_reason"`
+			Content    []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Usage *struct {
+				InputTokens  int `json:"input_tokens"`
+				OutputTokens int `json:"output_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(data, &reply) != nil {
+			return false, false, 0, 0, ""
+		}
+		if reply.Usage != nil {
+			sawUsage = true
+			promptTok = reply.Usage.InputTokens
+			compTok = reply.Usage.OutputTokens
+		}
+		var text strings.Builder
+		for _, b := range reply.Content {
+			if b.Type == "text" {
+				text.WriteString(b.Text)
+			}
+		}
+		if reply.Type != "message" || reply.Role != "assistant" || reply.StopReason != "end_turn" {
+			return false, sawUsage, promptTok, compTok, ""
+		}
+		content = text.String()
+	} else {
+		var reply struct {
+			Usage *struct {
+				Prompt     int `json:"prompt_tokens"`
+				Completion int `json:"completion_tokens"`
+			} `json:"usage"`
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal(data, &reply) != nil {
+			return false, false, 0, 0, ""
+		}
+		if reply.Usage != nil {
+			sawUsage = true
+			promptTok = reply.Usage.Prompt
+			compTok = reply.Usage.Completion
+		}
+		if len(reply.Choices) != 1 || reply.Choices[0].FinishReason != "stop" {
+			return false, sawUsage, promptTok, compTok, ""
+		}
+		content = reply.Choices[0].Message.Content
+	}
+	idx, src, valid := parseSingleFrameContent(content)
+	if !valid || idx != 0 || (!allowSourceTag && src != "") {
+		return false, sawUsage, promptTok, compTok, ""
+	}
+	winnerSource = src
+	if requireUsage && (!sawUsage || (expectedPromptTokens > 0 && promptTok != expectedPromptTokens) || compTok != 1) {
+		return false, sawUsage, promptTok, compTok, winnerSource
+	}
+	return true, sawUsage, promptTok, compTok, winnerSource
 }
 
 // ---------------------------------------------------------------------------
@@ -411,40 +909,143 @@ func forEachSSEFrameWithUsage(
 // ---------------------------------------------------------------------------
 
 type mockReqBody struct {
-	Model         string `json:"model"`
-	Stream        bool   `json:"stream"`
+	Model         string            `json:"model"`
+	Stream        bool              `json:"stream"`
+	Rid           string            `json:"rid"`
+	Tools         []json.RawMessage `json:"tools"`
+	ToolChoice    json.RawMessage   `json:"tool_choice"`
 	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 }
 
-type mockStats struct {
-	ActiveStreams     int64 `json:"active_streams"`
+type mockEndpointSpec struct {
+	Alias                  string   `json:"alias"`
+	Addr                   string   `json:"addr"`
+	FrameSourceTag         string   `json:"frame_source_tag,omitempty"`
+	TTFTMs                 *float64 `json:"ttft_ms,omitempty"`
+	LongTTFTMs             *float64 `json:"long_ttft_ms,omitempty"`
+	ShortTTFTMs            *float64 `json:"short_ttft_ms,omitempty"`
+	FailStatus             int      `json:"fail_status,omitempty"`
+	FailEvery              int      `json:"fail_every,omitempty"`
+	NimbusLocal            bool     `json:"nimbus_local,omitempty"`
+	ShortStreamSingleFrame bool     `json:"short_stream_single_frame,omitempty"`
+}
+
+type mockEndpointRuntime struct {
+	spec              mockEndpointSpec
+	total             atomic.Int64
+	business          atomic.Int64
+	probes            atomic.Int64
+	completed         atomic.Int64
+	errors            atomic.Int64
+	cancelled         atomic.Int64
+	inFlight          atomic.Int64
+	activeStreams     atomic.Int64
+	ridPresent        atomic.Int64
+	toolChoicePresent atomic.Int64
+}
+
+type mockEndpointStats struct {
 	TotalRequests     int64 `json:"total_requests"`
-	CompletedStreams  int64 `json:"completed_streams"`
-	ClientDisconnects int64 `json:"client_disconnects"`
+	BusinessRequests  int64 `json:"business_requests"`
+	ProbeRequests     int64 `json:"probe_requests"`
+	Completed         int64 `json:"completed"`
+	Errors            int64 `json:"errors"`
+	Cancelled         int64 `json:"cancelled"`
 	InFlight          int64 `json:"in_flight"`
-	PeakInFlight      int64 `json:"peak_in_flight"`
+	ActiveStreams     int64 `json:"active_streams"`
+	RidPresent        int64 `json:"rid_present"`
+	ToolChoicePresent int64 `json:"tool_choice_present"`
+}
+
+type mockStats struct {
+	ActiveStreams     int64                        `json:"active_streams"`
+	TotalRequests     int64                        `json:"total_requests"`
+	BusinessRequests  int64                        `json:"business_requests,omitempty"`
+	ProbeRequests     int64                        `json:"probe_requests,omitempty"`
+	CompletedStreams  int64                        `json:"completed_streams"`
+	ClientDisconnects int64                        `json:"client_disconnects"`
+	InFlight          int64                        `json:"in_flight"`
+	PeakInFlight      int64                        `json:"peak_in_flight"`
+	PerEndpoint       map[string]mockEndpointStats `json:"per_endpoint,omitempty"`
+}
+
+type mockToolSummary struct {
+	Type         string `json:"type"`
+	Name         string `json:"name"`
+	SchemaSHA256 string `json:"schema_sha256"`
+	Valid        bool   `json:"valid"`
+}
+
+func summarizeMockTools(rawTools []json.RawMessage) []mockToolSummary {
+	if len(rawTools) == 0 {
+		return nil
+	}
+	out := make([]mockToolSummary, 0, len(rawTools))
+	for _, raw := range rawTools {
+		var t struct {
+			Type     string `json:"type"`
+			Function *struct {
+				Name        string         `json:"name"`
+				Description string         `json:"description"`
+				Parameters  map[string]any `json:"parameters"`
+			} `json:"function"`
+		}
+		summary := mockToolSummary{}
+		if json.Unmarshal(raw, &t) == nil {
+			summary.Type = t.Type
+			if t.Function != nil {
+				summary.Name = t.Function.Name
+				if t.Function.Parameters != nil {
+					var buf bytes.Buffer
+					enc := json.NewEncoder(&buf)
+					enc.SetEscapeHTML(false)
+					if enc.Encode(t.Function.Parameters) == nil {
+						canon := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+						sum := sha256.Sum256(canon)
+						summary.SchemaSHA256 = hex.EncodeToString(sum[:])
+					}
+					typeStr, _ := t.Function.Parameters["type"].(string)
+					props, hasProps := t.Function.Parameters["properties"].(map[string]any)
+					if t.Type == "function" && strings.TrimSpace(t.Function.Name) != "" && typeStr == "object" && hasProps && len(props) > 0 && summary.SchemaSHA256 != "" {
+						summary.Valid = true
+					}
+				}
+			}
+		}
+		out = append(out, summary)
+	}
+	return out
 }
 
 type mockAttemptEvent struct {
-	Seq              int64   `json:"seq"`
-	BenchID          string  `json:"bench_id"`
-	EndpointAlias    string  `json:"endpoint_alias"`
-	AttemptSeq       int     `json:"attempt_seq"`
-	Model            string  `json:"model"`
-	Stream           bool    `json:"stream"`
-	ResponsePlan     string  `json:"response_plan,omitempty"`
-	TargetTTFTMs     float64 `json:"target_ttft_ms,omitempty"`
-	ReceivedUnixUs   int64   `json:"received_unix_us"`
-	FirstContentUs   int64   `json:"first_content_us"`
-	EndUs            int64   `json:"end_us"`
-	Status           int     `json:"status"`
-	Outcome          string  `json:"outcome"`
-	FramesSent       int     `json:"frames_sent"`
-	PromptTokens     int     `json:"prompt_tokens"`
-	CompletionTokens int     `json:"completion_tokens"`
-	UsageReported    bool    `json:"usage_reported"`
+	Seq               int64             `json:"seq"`
+	BenchID           string            `json:"bench_id"`
+	EndpointAlias     string            `json:"endpoint_alias"`
+	AttemptSeq        int               `json:"attempt_seq"`
+	Model             string            `json:"model"`
+	Stream            bool              `json:"stream"`
+	IsProbe           bool              `json:"is_probe,omitempty"`
+	RidPresent        bool              `json:"rid_present,omitempty"`
+	Rid               string            `json:"rid,omitempty"`
+	ToolChoicePresent bool              `json:"tool_choice_present,omitempty"`
+	RequestPath       string            `json:"request_path,omitempty"`
+	RequestBytes      int               `json:"request_bytes,omitempty"`
+	ToolsCount        int               `json:"tools_count,omitempty"`
+	Tools             []mockToolSummary `json:"tools,omitempty"`
+	ResponsePlan      string            `json:"response_plan,omitempty"`
+	TargetTTFTMs      float64           `json:"target_ttft_ms,omitempty"`
+	ReceivedUnixUs    int64             `json:"received_unix_us"`
+	FirstContentUs    int64             `json:"first_content_us"`
+	EndUs             int64             `json:"end_us"`
+	Status            int               `json:"status"`
+	Outcome           string            `json:"outcome"`
+	FramesSent        int               `json:"frames_sent"`
+	ContentFlushes    int               `json:"content_flushes,omitempty"`
+	PromptTokens      int               `json:"prompt_tokens"`
+	CompletionTokens  int               `json:"completion_tokens"`
+	UsageReported     bool              `json:"usage_reported"`
 }
 
 type mockEventsResponse struct {
@@ -511,9 +1112,10 @@ func (b *mockBarrier) wait(ctx context.Context, timeout time.Duration) (reached 
 
 type mockServer struct {
 	defaultTTFT, defaultInterval                                        time.Duration
-	defaultFrames                                                       int
+	defaultFrames, framesPerFlush                                       int
 	expectedModel                                                       string
 	active, total, completed, disconnects, droppedTiming, droppedEvents atomic.Int64
+	businessTotal, probeTotal                                           atomic.Int64
 	inFlight, peakInFlight                                              atomic.Int64
 	timingsMu                                                           sync.Mutex
 	timings                                                             map[string]int64
@@ -523,6 +1125,58 @@ type mockServer struct {
 	nextEventSeq                                                        int64
 	barriersMu                                                          sync.Mutex
 	barriers                                                            map[string]*mockBarrier
+	endpointsMu                                                         sync.Mutex
+	endpoints                                                           map[string]*mockEndpointRuntime
+	endpointURLs                                                        map[string]string
+}
+
+func (m *mockServer) getOrCreateEndpoint(alias string) *mockEndpointRuntime {
+	m.endpointsMu.Lock()
+	defer m.endpointsMu.Unlock()
+	if m.endpoints == nil {
+		m.endpoints = make(map[string]*mockEndpointRuntime)
+	}
+	ep, ok := m.endpoints[alias]
+	if !ok {
+		ep = &mockEndpointRuntime{spec: mockEndpointSpec{Alias: alias}}
+		m.endpoints[alias] = ep
+	}
+	return ep
+}
+
+func (m *mockServer) snapshotPerEndpoint() map[string]mockEndpointStats {
+	m.endpointsMu.Lock()
+	defer m.endpointsMu.Unlock()
+	if len(m.endpoints) == 0 {
+		return nil
+	}
+	out := make(map[string]mockEndpointStats, len(m.endpoints))
+	for alias, ep := range m.endpoints {
+		out[alias] = mockEndpointStats{
+			TotalRequests:     ep.total.Load(),
+			BusinessRequests:  ep.business.Load(),
+			ProbeRequests:     ep.probes.Load(),
+			Completed:         ep.completed.Load(),
+			Errors:            ep.errors.Load(),
+			Cancelled:         ep.cancelled.Load(),
+			InFlight:          ep.inFlight.Load(),
+			ActiveStreams:     ep.activeStreams.Load(),
+			RidPresent:        ep.ridPresent.Load(),
+			ToolChoicePresent: ep.toolChoicePresent.Load(),
+		}
+	}
+	return out
+}
+
+func hasForcedToolChoice(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if bytes.Equal(trimmed, []byte(`"auto"`)) || bytes.Equal(trimmed, []byte(`"none"`)) {
+		return false
+	}
+	return true
 }
 
 func (m *mockServer) enterInFlight() {
@@ -574,7 +1228,7 @@ func (m *mockServer) nextAttempt(benchID string) int {
 }
 
 func (m *mockServer) recordAttempt(ev mockAttemptEvent) {
-	if ev.BenchID == "" {
+	if ev.BenchID == "" && !ev.IsProbe {
 		return
 	}
 	m.eventsMu.Lock()
@@ -636,9 +1290,23 @@ func (m *mockServer) resetAll() {
 	m.droppedEvents.Store(0)
 
 	m.total.Store(0)
+	m.businessTotal.Store(0)
+	m.probeTotal.Store(0)
 	m.completed.Store(0)
 	m.disconnects.Store(0)
 	m.peakInFlight.Store(m.inFlight.Load())
+	m.endpointsMu.Lock()
+	for _, ep := range m.endpoints {
+		ep.total.Store(0)
+		ep.business.Store(0)
+		ep.probes.Store(0)
+		ep.completed.Store(0)
+		ep.errors.Store(0)
+		ep.cancelled.Store(0)
+		ep.ridPresent.Store(0)
+		ep.toolChoicePresent.Store(0)
+	}
+	m.endpointsMu.Unlock()
 	m.barriersMu.Lock()
 	m.barriers = make(map[string]*mockBarrier)
 	m.barriersMu.Unlock()
@@ -653,10 +1321,14 @@ func (m *mockServer) swapTimings() (map[string]int64, int64) {
 }
 
 func (m *mockServer) handleCompletions(w http.ResponseWriter, r *http.Request) {
-	m.handleCompletionsWithAlias(w, r, "")
+	m.handleCompletionsWithEndpoint(w, r, "", nil)
 }
 
 func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.Request, defaultAlias string) {
+	m.handleCompletionsWithEndpoint(w, r, defaultAlias, nil)
+}
+
+func (m *mockServer) handleCompletionsWithEndpoint(w http.ResponseWriter, r *http.Request, defaultAlias string, epRT *mockEndpointRuntime) {
 	tRecv := time.Now()
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -674,20 +1346,44 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		model = "bench-upstream"
 	}
 	benchID := extractBracketTag(body, []byte("[bench_id:"))
+	isProbe := benchID == "" && (bytes.Contains(body, []byte("Write a one-sentence greeting.")) || strings.TrimSpace(r.Header.Get("X-Probe")) != "")
+	ridPresent := strings.TrimSpace(req.Rid) != ""
+	toolChoicePresent := hasForcedToolChoice(req.ToolChoice)
 	endpointAlias := defaultAlias
+	if endpointAlias == "" && epRT != nil && epRT.spec.Alias != "" {
+		endpointAlias = epRT.spec.Alias
+	}
 	if endpointAlias == "" {
 		endpointAlias = "primary"
 		if strings.HasPrefix(r.URL.Path, "/secondary/") {
 			endpointAlias = "secondary"
 		}
 	}
+	if epRT == nil {
+		epRT = m.getOrCreateEndpoint(endpointAlias)
+	}
+	planTag := extractBracketTag(body, []byte("[plan:"))
+	if planTag != "" && (!isValidBenchID(planTag) || len(planTag) > 32) {
+		planTag = ""
+	}
+	framesExplicit := false
 	nFrames := m.defaultFrames
 	if parsed, err := strconv.Atoi(extractBracketTag(body, []byte("[frames:"))); err == nil && parsed > 0 {
 		nFrames = parsed
+		framesExplicit = true
 	}
 	interval := m.defaultInterval
 	if parsed, err := strconv.ParseFloat(extractBracketTag(body, []byte("[interval_ms:")), 64); err == nil && parsed >= 0 {
 		interval = time.Duration(parsed * float64(time.Millisecond))
+	}
+	if isProbe {
+		nFrames = 1
+		interval = 0
+	} else if planTag == "short" && !framesExplicit && req.Stream && (ridPresent || epRT.spec.NimbusLocal || epRT.spec.ShortStreamSingleFrame) {
+		// Nimbus admission promotes non-streaming client chat requests to buffered upstream streams
+		// across the model's routes (both local SGLang with rid and cloud offload targets).
+		nFrames = 1
+		interval = 0
 	}
 	ttft := m.defaultTTFT
 	hasPlanOverride := false
@@ -695,11 +1391,17 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		ttft = time.Duration(parsed * float64(time.Millisecond))
 		hasPlanOverride = true
 	}
-	planTag := extractBracketTag(body, []byte("[plan:"))
-	if planTag != "" && (!isValidBenchID(planTag) || len(planTag) > 32) {
-		planTag = ""
-	}
 	if planTag != "" {
+		hasPlanOverride = true
+	}
+	if planTag == "long" && epRT.spec.LongTTFTMs != nil && *epRT.spec.LongTTFTMs >= 0 {
+		ttft = time.Duration(*epRT.spec.LongTTFTMs * float64(time.Millisecond))
+		hasPlanOverride = true
+	} else if planTag == "short" && epRT.spec.ShortTTFTMs != nil && *epRT.spec.ShortTTFTMs >= 0 {
+		ttft = time.Duration(*epRT.spec.ShortTTFTMs * float64(time.Millisecond))
+		hasPlanOverride = true
+	} else if epRT.spec.TTFTMs != nil && *epRT.spec.TTFTMs >= 0 {
+		ttft = time.Duration(*epRT.spec.TTFTMs * float64(time.Millisecond))
 		hasPlanOverride = true
 	}
 	stallFrame := -1
@@ -717,21 +1419,48 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 	}
 
 	m.total.Add(1)
+	epRT.total.Add(1)
+	var epBizSeq int64
+	if isProbe {
+		m.probeTotal.Add(1)
+		epRT.probes.Add(1)
+	} else {
+		m.businessTotal.Add(1)
+		epBizSeq = epRT.business.Add(1)
+	}
+	if ridPresent {
+		epRT.ridPresent.Add(1)
+	}
+	if toolChoicePresent {
+		epRT.toolChoicePresent.Add(1)
+	}
 	m.enterInFlight()
-	defer m.inFlight.Add(-1)
+	epRT.inFlight.Add(1)
+	defer func() {
+		epRT.inFlight.Add(-1)
+		m.inFlight.Add(-1)
+	}()
 	attemptSeq := m.nextAttempt(benchID)
 	ev := mockAttemptEvent{
-		BenchID:        benchID,
-		EndpointAlias:  endpointAlias,
-		AttemptSeq:     attemptSeq,
-		Model:          model,
-		Stream:         req.Stream,
-		ResponsePlan:   planTag,
-		ReceivedUnixUs: tRecv.UnixMicro(),
-		FirstContentUs: -1,
-		EndUs:          -1,
-		Status:         http.StatusOK,
-		Outcome:        "cancelled",
+		BenchID:           benchID,
+		EndpointAlias:     endpointAlias,
+		AttemptSeq:        attemptSeq,
+		Model:             model,
+		Stream:            req.Stream,
+		IsProbe:           isProbe,
+		RidPresent:        ridPresent,
+		Rid:               strings.TrimSpace(req.Rid),
+		ToolChoicePresent: toolChoicePresent,
+		RequestPath:       r.URL.Path,
+		RequestBytes:      len(body),
+		ToolsCount:        len(req.Tools),
+		Tools:             summarizeMockTools(req.Tools),
+		ResponsePlan:      planTag,
+		ReceivedUnixUs:    tRecv.UnixMicro(),
+		FirstContentUs:    -1,
+		EndUs:             -1,
+		Status:            http.StatusOK,
+		Outcome:           "cancelled",
 	}
 	if hasPlanOverride {
 		ev.TargetTTFTMs = round3(float64(ttft) / float64(time.Millisecond))
@@ -740,10 +1469,25 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		if ev.EndUs < 0 {
 			ev.EndUs = time.Since(tRecv).Microseconds()
 		}
+		switch ev.Outcome {
+		case "ok":
+			epRT.completed.Add(1)
+		case "http_error":
+			epRT.errors.Add(1)
+		default:
+			epRT.cancelled.Add(1)
+		}
 		m.recordAttempt(ev)
 	}()
 
 	ctx := r.Context()
+	// Scripted per-endpoint faults (business traffic only, never corrupting active probes).
+	if !isProbe && epRT.spec.FailStatus >= 400 && epRT.spec.FailEvery > 0 && ((int(epBizSeq)-1)%epRT.spec.FailEvery == 0) {
+		ev.Status = epRT.spec.FailStatus
+		ev.Outcome = "http_error"
+		http.Error(w, "synthetic endpoint fault", epRT.spec.FailStatus)
+		return
+	}
 	// Reserved synthetic IDs used only by the request correctness suite.
 	switch {
 	case strings.HasPrefix(benchID, "fault-down") || (strings.HasPrefix(benchID, "fault-fallback") && model == "bench-primary"):
@@ -806,6 +1550,32 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		ev.Outcome = "cancelled"
 		return
 	}
+	modeTag := extractBracketTag(body, []byte("[mode:"))
+	faultTag := extractBracketTag(body, []byte("[fault:"))
+	roleDelayMs := 0.0
+	if parsed, err := strconv.ParseFloat(extractBracketTag(body, []byte("[role_delay_ms:")), 64); err == nil && parsed > 0 && parsed <= 5000 {
+		roleDelayMs = parsed
+	}
+	splitFrames := extractBracketTag(body, []byte("[split_frames:")) == "1"
+	reasoningFrames := 0
+	if parsed, err := strconv.Atoi(extractBracketTag(body, []byte("[reasoning_frames:"))); err == nil && parsed > 0 && parsed <= 64 {
+		reasoningFrames = parsed
+	}
+	if modeTag == "reasoning" && reasoningFrames == 0 {
+		reasoningFrames = 3
+	}
+	truncateAfter := -1
+	if strings.HasPrefix(faultTag, "truncate_after:") {
+		if parsed, err := strconv.Atoi(strings.TrimPrefix(faultTag, "truncate_after:")); err == nil && parsed >= 0 {
+			truncateAfter = parsed
+		}
+	}
+	frameContent := func(idx int) string {
+		if epRT.spec.FrameSourceTag != "" {
+			return fmt.Sprintf("{src:%s}[%06d]", epRT.spec.FrameSourceTag, idx)
+		}
+		return fmt.Sprintf("[%06d]", idx)
+	}
 	if !req.Stream {
 		firstUs := time.Since(tRecv).Microseconds()
 		m.recordTiming(benchID, firstUs)
@@ -817,7 +1587,12 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		ev.UsageReported = true
 		ev.Outcome = "ok"
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-bench","object":"chat.completion","created":0,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"[000000]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":1,"total_tokens":17}}`, model)
+		if modeTag == "tool_call" {
+			ev.CompletionTokens = 3
+			_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-bench","object":"chat.completion","created":0,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_bench_0","type":"function","function":{"name":"bench_lookup","arguments":"{\"path\":\"/tmp/bench.txt\",\"lines\":42}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":16,"completion_tokens":3,"total_tokens":19}}`, model)
+		} else {
+			_, _ = fmt.Fprintf(w, `{"id":"chatcmpl-bench","object":"chat.completion","created":0,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":1,"total_tokens":17}}`, model, frameContent(0))
+		}
 		m.completed.Add(1)
 		return
 	}
@@ -830,7 +1605,11 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 	}
 
 	m.active.Add(1)
-	defer m.active.Add(-1)
+	epRT.activeStreams.Add(1)
+	defer func() {
+		epRT.activeStreams.Add(-1)
+		m.active.Add(-1)
+	}()
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
@@ -848,19 +1627,139 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		return true
 	}
 
-	buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n" +
-		prefix + `{"content":"[000000]"},"finish_reason":null}]}` + "\n\n")
-	// Capture tFirst immediately before flushing frame 0 so mock upstream TTFT is causally
-	// bounded above by the client's receipt timestamp even under loopback preemption.
-	tFirst := time.Now()
-	firstUs := tFirst.Sub(tRecv).Microseconds()
-	if !writeFlush() {
-		ev.Outcome = "cancelled"
+	// Tool-call streaming modes (complete fragmented args vs half-truncated fault).
+	if modeTag == "tool_call" || modeTag == "tool_call_truncated" {
+		buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n")
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+		if roleDelayMs > 0 && !sleepCtx(ctx, time.Duration(roleDelayMs*float64(time.Millisecond))) {
+			m.disconnects.Add(1)
+			ev.Outcome = "cancelled"
+			return
+		}
+		frags := []string{`{"path":`, `"/tmp/bench.txt",`, `"lines":42}`}
+		if modeTag == "tool_call_truncated" {
+			frags = []string{`{"path":`, `"/tmp/bench.txt","lines":`}
+		}
+		tFirst := time.Now()
+		firstUs := tFirst.Sub(tRecv).Microseconds()
+		m.recordTiming(benchID, firstUs)
+		ev.FirstContentUs = firstUs
+		for idx, frag := range frags {
+			if idx > 0 && interval > 0 && !sleepCtx(ctx, interval) {
+				m.disconnects.Add(1)
+				ev.Outcome = "cancelled"
+				return
+			}
+			fragJSON, _ := json.Marshal(frag)
+			buf.Reset()
+			if idx == 0 {
+				fmt.Fprintf(&buf, `%s{"tool_calls":[{"index":0,"id":"call_bench_0","type":"function","function":{"name":"bench_lookup","arguments":%s}}]},"finish_reason":null}]}`+"\n\n", prefix, string(fragJSON))
+			} else {
+				fmt.Fprintf(&buf, `%s{"tool_calls":[{"index":0,"function":{"arguments":%s}}]},"finish_reason":null}]}`+"\n\n", prefix, string(fragJSON))
+			}
+			if !writeFlush() {
+				ev.Outcome = "cancelled"
+				return
+			}
+			ev.FramesSent = idx + 1
+		}
+		buf.Reset()
+		buf.WriteString(prefix + `{},"finish_reason":"tool_calls"}]}` + "\n\n")
+		if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+			fmt.Fprintf(&buf, `data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","created":0,"model":%s,"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", string(modelJSON), len(frags), 16+len(frags))
+			ev.PromptTokens = 16
+			ev.CompletionTokens = len(frags)
+			ev.UsageReported = true
+		}
+		buf.WriteString("data: [DONE]\n\n")
+		endUs := time.Since(tRecv).Microseconds()
+		if writeFlush() {
+			ev.EndUs = endUs
+			ev.Outcome = "ok"
+			m.completed.Add(1)
+		}
 		return
 	}
-	m.recordTiming(benchID, firstUs)
-	ev.FirstContentUs = firstUs
-	ev.FramesSent = 1
+
+	if roleDelayMs > 0 || reasoningFrames > 0 || splitFrames {
+		buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n")
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+		if roleDelayMs > 0 && !sleepCtx(ctx, time.Duration(roleDelayMs*float64(time.Millisecond))) {
+			m.disconnects.Add(1)
+			ev.Outcome = "cancelled"
+			return
+		}
+		for rIdx := 0; rIdx < reasoningFrames; rIdx++ {
+			if rIdx > 0 && interval > 0 && !sleepCtx(ctx, interval) {
+				m.disconnects.Add(1)
+				ev.Outcome = "cancelled"
+				return
+			}
+			buf.Reset()
+			fmt.Fprintf(&buf, `%s{"reasoning_content":"[R%06d]"},"finish_reason":null}]}`+"\n\n", prefix, rIdx)
+			if !writeFlush() {
+				ev.Outcome = "cancelled"
+				return
+			}
+		}
+		if reasoningFrames > 0 && interval > 0 && !sleepCtx(ctx, interval) {
+			m.disconnects.Add(1)
+			ev.Outcome = "cancelled"
+			return
+		}
+	}
+
+	var tFirst time.Time
+	if splitFrames {
+		// Split frame 0 (e.g. "[000" + "000]") across two SSE chunks to test reassembly.
+		fc0 := frameContent(0)
+		splitAt := len(fc0) - 4
+		buf.Reset()
+		fmt.Fprintf(&buf, `%s{"content":%q},"finish_reason":null}]}`+"\n\n", prefix, fc0[:splitAt])
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+		buf.Reset()
+		fmt.Fprintf(&buf, `%s{"content":%q},"finish_reason":null}]}`+"\n\n", prefix, fc0[splitAt:])
+		tFirst = time.Now()
+		firstUs := tFirst.Sub(tRecv).Microseconds()
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+		m.recordTiming(benchID, firstUs)
+		ev.FirstContentUs = firstUs
+		ev.FramesSent = 1
+	} else {
+		buf.Reset()
+		if roleDelayMs == 0 && reasoningFrames == 0 {
+			buf.WriteString(prefix + `{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n")
+		}
+		fmt.Fprintf(&buf, `%s{"content":%q},"finish_reason":null}]}`+"\n\n", prefix, frameContent(0))
+		// Capture tFirst immediately before flushing frame 0 so mock upstream TTFT is causally
+		// bounded above by the client's receipt timestamp even under loopback preemption.
+		tFirst = time.Now()
+		firstUs := tFirst.Sub(tRecv).Microseconds()
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+		m.recordTiming(benchID, firstUs)
+		ev.FirstContentUs = firstUs
+		ev.FramesSent = 1
+	}
+	if truncateAfter == 1 {
+		ev.EndUs = time.Since(tRecv).Microseconds()
+		ev.Outcome = "truncated"
+		return
+	}
 	if stallFrame == 0 && stallDur > 0 {
 		if !sleepCtx(ctx, stallDur) {
 			m.disconnects.Add(1)
@@ -874,9 +1773,22 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		timer = time.NewTimer(interval)
 		defer timer.Stop()
 	}
+	// The first content event has its own flush. Keep the final token deadline
+	// unchanged. Explicit fault injections retain their per-frame boundaries.
+	ev.ContentFlushes = 1
+	group := max(1, m.framesPerFlush)
+	if splitFrames || truncateAfter >= 0 || stallFrame >= 0 {
+		group = 1
+	}
 	for i := 1; i < nFrames; i++ {
+		end := min(i+group-1, nFrames-1)
+		if truncateAfter > 0 && ev.FramesSent >= truncateAfter {
+			ev.EndUs = time.Since(tRecv).Microseconds()
+			ev.Outcome = "truncated"
+			return
+		}
 		if interval > 0 {
-			if wait := time.Until(tFirst.Add(time.Duration(i) * interval)); wait > 0 {
+			if wait := time.Until(tFirst.Add(time.Duration(end) * interval)); wait > 0 {
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -902,12 +1814,27 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 			return
 		}
 		buf.Reset()
-		fmt.Fprintf(&buf, `%s{"content":"[%06d]"},"finish_reason":null}]}`+"\n\n", prefix, i)
-		if !writeFlush() {
-			ev.Outcome = "cancelled"
-			return
+		if splitFrames && i == 1 && i+1 < nFrames {
+			// Merge two numbered markers into one SSE chunk to verify logical frame counting.
+			fmt.Fprintf(&buf, `%s{"content":%q},"finish_reason":null}]}`+"\n\n", prefix, frameContent(i)+frameContent(i+1))
+			if !writeFlush() {
+				ev.Outcome = "cancelled"
+				return
+			}
+			ev.FramesSent = i + 2
+			i++
+		} else {
+			for j := i; j <= end; j++ {
+				fmt.Fprintf(&buf, `%s{"content":%q},"finish_reason":null}]}`+"\n\n", prefix, frameContent(j))
+			}
+			i = end
+			if !writeFlush() {
+				ev.Outcome = "cancelled"
+				return
+			}
+			ev.FramesSent = i + 1
 		}
-		ev.FramesSent = i + 1
+		ev.ContentFlushes++
 		if stallFrame == i && stallDur > 0 {
 			if !sleepCtx(ctx, stallDur) {
 				m.disconnects.Add(1)
@@ -917,15 +1844,35 @@ func (m *mockServer) handleCompletionsWithAlias(w http.ResponseWriter, r *http.R
 		}
 	}
 
+	if faultTag == "trailing_fulltext" {
+		var dupBuf strings.Builder
+		for i := 0; i < nFrames; i++ {
+			fmt.Fprintf(&dupBuf, "[%06d]", i)
+		}
+		dupJSON, _ := json.Marshal(dupBuf.String())
+		buf.Reset()
+		fmt.Fprintf(&buf, `%s{"content":%s},"finish_reason":null}]}`+"\n\n", prefix, string(dupJSON))
+		if !writeFlush() {
+			ev.Outcome = "cancelled"
+			return
+		}
+	}
+
 	buf.Reset()
 	buf.WriteString(prefix + `{},"finish_reason":"stop"}]}` + "\n\n")
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
-		fmt.Fprintf(&buf, `data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","created":0,"model":%s,"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", string(modelJSON), nFrames, 16+nFrames)
+		compTokens := nFrames + reasoningFrames
+		fmt.Fprintf(&buf, `data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","created":0,"model":%s,"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":%d,"total_tokens":%d}}`+"\n\n", string(modelJSON), compTokens, 16+compTokens)
 		ev.PromptTokens = 16
-		ev.CompletionTokens = nFrames
+		ev.CompletionTokens = compTokens
 		ev.UsageReported = true
 	}
-	buf.WriteString("data: [DONE]\n\n")
+	if faultTag != "omit_done" {
+		buf.WriteString("data: [DONE]\n\n")
+	}
+	if faultTag == "trailing_after_done" {
+		buf.WriteString(prefix + `{"content":"[999999]"},"finish_reason":null}]}` + "\n\n")
+	}
 	endUs := time.Since(tRecv).Microseconds()
 	if writeFlush() {
 		ev.EndUs = endUs
@@ -940,22 +1887,31 @@ func runMock(args []string) error {
 	addrFile := fs.String("addr-file", "", "bound host:port output file")
 	secondaryAddr := fs.String("secondary-addr", "", "optional second loopback listen address for distinct fallback endpoint_id")
 	secondaryAddrFile := fs.String("secondary-addr-file", "", "optional bound secondary host:port output file")
+	endpointsFile := fs.String("endpoints-file", "", "optional JSON array of multi-endpoint mock specs (alias, addr, ttft/fault overrides)")
+	endpointsOut := fs.String("endpoints-out", "", "optional JSON output file mapping endpoint alias -> bound http://127.0.0.1:<port>")
 	ttftMs := fs.Float64("ttft-ms", 200.0, "simulated TTFT ms")
 	intervalMs := fs.Float64("frame-interval-ms", 25.0, "frame interval ms")
 	frames := fs.Int("frames", 400, "frames per stream")
+	framesPerFlush := fs.Int("frames-per-flush", 1, "SSE content events per flush after the first token")
 	expectedModel := fs.String("expected-model", "bench-upstream", "model id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *framesPerFlush < 1 || *framesPerFlush > 64 {
+		return fmt.Errorf("frames-per-flush must be in 1..64")
+	}
 	m := &mockServer{
 		defaultTTFT:     time.Duration(*ttftMs * float64(time.Millisecond)),
 		defaultInterval: time.Duration(*intervalMs * float64(time.Millisecond)),
 		defaultFrames:   *frames,
+		framesPerFlush:  *framesPerFlush,
 		expectedModel:   *expectedModel,
 		timings:         make(map[string]int64, 4096),
 		attemptCounts:   make(map[string]int, 4096),
 		events:          make([]mockAttemptEvent, 0, 4096),
+		endpoints:       make(map[string]*mockEndpointRuntime),
+		endpointURLs:    make(map[string]string),
 	}
 	writeJSON := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -973,7 +1929,26 @@ func runMock(args []string) error {
 	mux.HandleFunc("/secondary/v1/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/chat/completions", m.handleCompletions)
 	mux.HandleFunc("/__mock__/stats", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, mockStats{m.active.Load(), m.total.Load(), m.completed.Load(), m.disconnects.Load(), m.inFlight.Load(), m.peakInFlight.Load()})
+		writeJSON(w, mockStats{
+			ActiveStreams:     m.active.Load(),
+			TotalRequests:     m.total.Load(),
+			BusinessRequests:  m.businessTotal.Load(),
+			ProbeRequests:     m.probeTotal.Load(),
+			CompletedStreams:  m.completed.Load(),
+			ClientDisconnects: m.disconnects.Load(),
+			InFlight:          m.inFlight.Load(),
+			PeakInFlight:      m.peakInFlight.Load(),
+			PerEndpoint:       m.snapshotPerEndpoint(),
+		})
+	})
+	mux.HandleFunc("/__mock__/endpoints", func(w http.ResponseWriter, _ *http.Request) {
+		m.endpointsMu.Lock()
+		cp := make(map[string]string, len(m.endpointURLs))
+		for k, v := range m.endpointURLs {
+			cp[k] = v
+		}
+		m.endpointsMu.Unlock()
+		writeJSON(w, cp)
 	})
 	mux.HandleFunc("/__mock__/reset", func(w http.ResponseWriter, _ *http.Request) {
 		m.resetAll()
@@ -1049,6 +2024,79 @@ func runMock(args []string) error {
 			_ = secSrv.Serve(secLn)
 		}()
 	}
+	var extraSrvs []*http.Server
+	if *endpointsFile != "" {
+		rawSpecs, err := os.ReadFile(*endpointsFile)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("read endpoints-file %s: %w", *endpointsFile, err)
+		}
+		var specs []mockEndpointSpec
+		if err := json.Unmarshal(rawSpecs, &specs); err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("parse endpoints-file %s: %w", *endpointsFile, err)
+		}
+		boundURLs := make(map[string]string, len(specs))
+		for _, sp := range specs {
+			alias := strings.TrimSpace(sp.Alias)
+			if alias == "" {
+				_ = ln.Close()
+				return fmt.Errorf("endpoints-file entry missing non-empty alias")
+			}
+			bindAddr := sp.Addr
+			if bindAddr == "" {
+				bindAddr = "127.0.0.1:0"
+			}
+			epLn, err := net.Listen("tcp", bindAddr)
+			if err != nil {
+				_ = ln.Close()
+				return fmt.Errorf("listen endpoint %s (%s): %w", alias, bindAddr, err)
+			}
+			sp.Alias = alias
+			epRT := &mockEndpointRuntime{spec: sp}
+			m.endpointsMu.Lock()
+			m.endpoints[alias] = epRT
+			epURL := "http://" + epLn.Addr().String()
+			m.endpointURLs[alias] = epURL
+			m.endpointsMu.Unlock()
+			boundURLs[alias] = epURL
+
+			epMux := http.NewServeMux()
+			epMux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+				writeJSON(w, map[string]string{"status": "ok", "alias": alias})
+			})
+			epMux.HandleFunc("/v1/models", modelsHandler)
+			epMux.HandleFunc("/models", modelsHandler)
+			capturedAlias := alias
+			capturedRT := epRT
+			epHandler := func(w http.ResponseWriter, r *http.Request) {
+				m.handleCompletionsWithEndpoint(w, r, capturedAlias, capturedRT)
+			}
+			epMux.HandleFunc("/v1/chat/completions", epHandler)
+			epMux.HandleFunc("/chat/completions", epHandler)
+			epSrv := &http.Server{Handler: epMux, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+			extraSrvs = append(extraSrvs, epSrv)
+			go func(s *http.Server, l net.Listener) {
+				_ = s.Serve(l)
+			}(epSrv, epLn)
+		}
+		if *endpointsOut != "" {
+			rawOut, err := json.MarshalIndent(boundURLs, "", "  ")
+			if err != nil {
+				_ = ln.Close()
+				return err
+			}
+			tmpOut := *endpointsOut + ".tmp"
+			if err := os.WriteFile(tmpOut, append(rawOut, '\n'), 0o600); err != nil {
+				_ = ln.Close()
+				return err
+			}
+			if err := os.Rename(tmpOut, *endpointsOut); err != nil {
+				_ = ln.Close()
+				return err
+			}
+		}
+	}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -1058,6 +2106,9 @@ func runMock(args []string) error {
 		_ = srv.Shutdown(ctx)
 		if secSrv != nil {
 			_ = secSrv.Shutdown(ctx)
+		}
+		for _, es := range extraSrvs {
+			_ = es.Shutdown(ctx)
 		}
 	}()
 	if err = srv.Serve(ln); errors.Is(err, http.ErrServerClosed) {
@@ -1190,28 +2241,36 @@ func (p *ttftPairer) recordAddedLocked(deltaUs int64, reqInWin bool) {
 }
 
 type streamRecord struct {
-	ID              string `json:"id"`
-	Account         int    `json:"account"`
-	WorkerIndex     int    `json:"worker_index"`
-	Phase           string `json:"phase"`
-	InWindowStart   bool   `json:"in_window_start"`
-	StartUs         int64  `json:"start_us"`
-	FirstUs         int64  `json:"first_us"`
-	EndUs           int64  `json:"end_us"`
-	FinishUnixUs    int64  `json:"finish_unix_us"`
-	ClientTTFTUs    int64  `json:"client_ttft_us"`
-	Status          int    `json:"status"`
-	Result          string `json:"result"`
-	ErrorReason     string `json:"error_reason,omitempty"`
-	FramesSeen      int    `json:"frames_seen"`
-	ExpectedFrames  int    `json:"expected_frames"`
-	SawDone         bool   `json:"saw_done"`
-	SawUsage        bool   `json:"saw_usage"`
-	UsagePrompt     int    `json:"usage_prompt"`
-	UsageCompletion int    `json:"usage_completion"`
-	MissingFrames   int64  `json:"missing_frames"`
-	DupFrames       int64  `json:"dup_frames"`
-	OOOFrames       int64  `json:"ooo_frames"`
+	ID                  string   `json:"id"`
+	Account             int      `json:"account"`
+	WorkerIndex         int      `json:"worker_index"`
+	Phase               string   `json:"phase"`
+	InWindowStart       bool     `json:"in_window_start"`
+	StartUs             int64    `json:"start_us"`
+	FirstUs             int64    `json:"first_us"`
+	EndUs               int64    `json:"end_us"`
+	FinishUnixUs        int64    `json:"finish_unix_us"`
+	ClientTTFTUs        int64    `json:"client_ttft_us"`
+	Status              int      `json:"status"`
+	Result              string   `json:"result"`
+	ErrorReason         string   `json:"error_reason,omitempty"`
+	FramesSeen          int      `json:"frames_seen"`
+	ExpectedFrames      int      `json:"expected_frames"`
+	SawDone             bool     `json:"saw_done"`
+	SawUsage            bool     `json:"saw_usage"`
+	UsagePrompt         int      `json:"usage_prompt"`
+	UsageCompletion     int      `json:"usage_completion"`
+	MissingFrames       int64    `json:"missing_frames"`
+	DupFrames           int64    `json:"dup_frames"`
+	OOOFrames           int64    `json:"ooo_frames"`
+	WireSSEEvents       int64    `json:"wire_sse_events,omitempty"`
+	WireBytes           int64    `json:"wire_bytes,omitempty"`
+	RequestBytes        int64    `json:"request_bytes,omitempty"`
+	StopReason          string   `json:"stop_reason,omitempty"`
+	BlockProtocolErrors int64    `json:"block_protocol_errors,omitempty"`
+	WinnerSource        string   `json:"winner_source,omitempty"`
+	SourceTags          []string `json:"source_tags,omitempty"`
+	Spliced             bool     `json:"spliced,omitempty"`
 }
 
 type loadTimelinePoint struct {
@@ -1225,14 +2284,17 @@ type loadTimelinePoint struct {
 }
 
 type integrityReport struct {
-	MissingFrames            int64 `json:"missing_frames"`
-	DuplicateFrames          int64 `json:"duplicate_frames"`
-	OutOfOrderFrames         int64 `json:"out_of_order_frames"`
-	TruncatedStreams         int64 `json:"truncated_streams"`
-	StreamReadErrors         int64 `json:"stream_read_errors"`
-	MissingUsageStreams      int64 `json:"missing_usage_streams"`
-	UsageMismatchStreams     int64 `json:"usage_mismatch_streams"`
-	TrailingAfterDoneStreams int64 `json:"trailing_after_done_streams"`
+	MissingFrames             int64 `json:"missing_frames"`
+	DuplicateFrames           int64 `json:"duplicate_frames"`
+	OutOfOrderFrames          int64 `json:"out_of_order_frames"`
+	TruncatedStreams          int64 `json:"truncated_streams"`
+	StreamReadErrors          int64 `json:"stream_read_errors"`
+	MissingUsageStreams       int64 `json:"missing_usage_streams"`
+	UsageMismatchStreams      int64 `json:"usage_mismatch_streams"`
+	TrailingAfterDoneStreams  int64 `json:"trailing_after_done_streams"`
+	BlockProtocolErrors       int64 `json:"block_protocol_errors"`
+	StopReasonMismatchStreams int64 `json:"stop_reason_mismatch_streams"`
+	SplicedStreams            int64 `json:"spliced_streams,omitempty"`
 }
 
 type workerLoadSummary struct {
@@ -1278,6 +2340,11 @@ type loadReport struct {
 	PeakWaitingTTFT            int64                         `json:"peak_waiting_ttft"`
 	WindowFrames               int64                         `json:"window_frames"`
 	DeliveredFramesPerSec      float64                       `json:"delivered_frames_per_sec"`
+	WireSSEEvents              int64                         `json:"wire_sse_events"`
+	WireBytes                  int64                         `json:"wire_bytes"`
+	RequestBytesAvg            float64                       `json:"request_bytes_avg"`
+	RequestBytesMax            int64                         `json:"request_bytes_max"`
+	Protocol                   string                        `json:"protocol,omitempty"`
 	ClientTTFTMs               percentileSummary             `json:"client_ttft_ms"`
 	AddedTTFTMs                percentileSummary             `json:"added_ttft_ms"`
 	WarmupAddedTTFTMs          percentileSummary             `json:"warmup_added_ttft_ms"`
@@ -1411,7 +2478,7 @@ func buildPromptPadding(targetBytes int) string {
 }
 
 func runDisconnectCheck(
-	client *http.Client, targetURLs []string, mockURL, model string, keys []string, count, frames int, intervalMs float64,
+	client *http.Client, targetURLs []string, mockURL, model, protocol, padding string, payloadTemplate []byte, keys []string, count, frames int, intervalMs float64,
 ) error {
 	mockBase := strings.TrimRight(mockURL, "/")
 	if mockBase != "" {
@@ -1419,12 +2486,14 @@ func runDisconnectCheck(
 			return fmt.Errorf("pre-drain mock: %w", err)
 		}
 	}
+	epPath := endpointPathForProtocol(protocol)
 	endpoints := make([]string, len(targetURLs))
 	for i, u := range targetURLs {
-		endpoints[i] = strings.TrimRight(u, "/") + "/v1/chat/completions"
+		endpoints[i] = strings.TrimRight(u, "/") + epPath
 	}
 	var wg sync.WaitGroup
 	var cancelled atomic.Int64
+	var reqBytesSum, reqBytesCount, reqBytesMax atomic.Int64
 	var errMu sync.Mutex
 	var errs []string
 	addErr := func(msg string) { errMu.Lock(); errs = append(errs, msg); errMu.Unlock() }
@@ -1446,10 +2515,18 @@ func runDisconnectCheck(
 				accountIdx = idx % len(keys)
 				key = keys[accountIdx]
 			}
-			req, err := newStreamRequest(ctx, endpoints[targetIdx], key, model, fmt.Sprintf("disc-w%d-%d", targetIdx, idx), frames, intervalMs, "cancel check")
+			req, reqBytes, err := newProtocolStreamRequest(ctx, endpoints[targetIdx], protocol, key, model, fmt.Sprintf("disc-w%d-%d", targetIdx, idx), frames, intervalMs, padding, payloadTemplate)
 			if err != nil {
 				addErr(err.Error())
 				return
+			}
+			reqBytesSum.Add(reqBytes)
+			reqBytesCount.Add(1)
+			for {
+				cur := reqBytesMax.Load()
+				if reqBytes <= cur || reqBytesMax.CompareAndSwap(cur, reqBytes) {
+					break
+				}
 			}
 			resp, err := client.Do(req)
 			if err != nil {
@@ -1461,21 +2538,43 @@ func runDisconnectCheck(
 				addErr(fmt.Sprintf("w%d:status=%d", targetIdx, resp.StatusCode))
 				return
 			}
-			seen := 0
-			_, _ = forEachSSEFrame(resp.Body, func(_ int) bool {
-				if seen++; seen >= 3 {
-					cancelled.Add(1)
-					reacquireMu.Lock()
-					if _, exists := reacquireTargets[targetIdx]; !exists {
-						reacquireTargets[targetIdx] = accountIdx
-					}
-					reacquireMu.Unlock()
+			expectedNext := 0
+			didCancel := false
+			prefixErr := ""
+			out := consumeProtocolSSE(resp.Body, protocol, 0, func(idx int) bool {
+				if idx != expectedNext {
+					prefixErr = fmt.Sprintf("w%d:prefix_frame_order:got=%d,expected=%d", targetIdx, idx, expectedNext)
+					cancel()
+					_ = resp.Body.Close()
+					return false
+				}
+				expectedNext++
+				if expectedNext >= 3 {
+					didCancel = true
 					cancel()
 					_ = resp.Body.Close()
 					return false
 				}
 				return true
 			})
+			if prefixErr != "" {
+				addErr(prefixErr)
+				return
+			}
+			if out.BlockProtocolErrors > 0 {
+				addErr(fmt.Sprintf("w%d:prefix_protocol_errors=%d", targetIdx, out.BlockProtocolErrors))
+				return
+			}
+			if !didCancel {
+				addErr(fmt.Sprintf("w%d:incomplete_prefix:frames=%d", targetIdx, expectedNext))
+				return
+			}
+			cancelled.Add(1)
+			reacquireMu.Lock()
+			if _, exists := reacquireTargets[targetIdx]; !exists {
+				reacquireTargets[targetIdx] = accountIdx
+			}
+			reacquireMu.Unlock()
 		}(i)
 	}
 	wg.Wait()
@@ -1513,7 +2612,7 @@ func runDisconnectCheck(
 			key = keys[accountIdx]
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		req, err := newStreamRequest(ctx, endpoints[targetIdx], key, model, fmt.Sprintf("reacq-w%d-a%d", targetIdx, accountIdx), 1, 1.0, "reacquire check")
+		req, _, err := newProtocolStreamRequest(ctx, endpoints[targetIdx], protocol, key, model, fmt.Sprintf("reacq-w%d-a%d", targetIdx, accountIdx), 1, 1.0, padding, payloadTemplate)
 		entry := map[string]any{
 			"worker_index": targetIdx,
 			"account":      accountIdx,
@@ -1530,14 +2629,22 @@ func runDisconnectCheck(
 				reacquireAllOK = false
 			} else {
 				entry["status"] = resp.StatusCode
-				sawDone, readErr := forEachSSEFrame(resp.Body, func(_ int) bool { return true })
+				reacqExpected := 0
+				reacqOrderOK := true
+				out := consumeProtocolSSE(resp.Body, protocol, 0, func(idx int) bool {
+					if idx != reacqExpected {
+						reacqOrderOK = false
+					}
+					reacqExpected++
+					return true
+				})
 				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK && sawDone && readErr == nil {
+				if resp.StatusCode == http.StatusOK && reacqOrderOK && reacqExpected == 1 && out.SawDone && out.ReadErr == nil && out.BlockProtocolErrors == 0 && out.StopReason == expectedStopReason(protocol) {
 					entry["ok"] = true
 				} else {
 					reacquireAllOK = false
-					if readErr != nil {
-						entry["error"] = readErr.Error()
+					if out.ReadErr != nil {
+						entry["error"] = out.ReadErr.Error()
 					}
 				}
 			}
@@ -1546,10 +2653,18 @@ func runDisconnectCheck(
 		reacquireChecks = append(reacquireChecks, entry)
 	}
 
+	var reqBytesAvg float64
+	if cnt := reqBytesCount.Load(); cnt > 0 {
+		reqBytesAvg = round3(float64(reqBytesSum.Load()) / float64(cnt))
+	}
+
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"protocol":                protocol,
 		"requested":               count,
 		"cancelled_after_frame_2": int(cancelled.Load()),
 		"drain_elapsed_ms":        drainElapsedMs,
+		"request_bytes_avg":       reqBytesAvg,
+		"request_bytes_max":       reqBytesMax.Load(),
 		"upstream_released":       stats.ActiveStreams == 0 && int(cancelled.Load()) == count && stats.ClientDisconnects >= int64(count) && reacquireAllOK,
 		"reacquire_all_ok":        reacquireAllOK,
 		"reacquire_checks":        reacquireChecks,
@@ -1561,6 +2676,9 @@ func runDisconnectCheck(
 type loadState struct {
 	client                     *http.Client
 	endpoints                  []string
+	protocol                   string
+	payloadTemplate            []byte
+	slowReadMs                 float64
 	model, padding             string
 	idPrefix                   string
 	concurrency, frames        int
@@ -1571,12 +2689,14 @@ type loadState struct {
 	captureRecords             bool
 	requireUsage               bool
 
-	started, completed, withFirst, httpErrs, netErrs, corrupt, drainTO, errCnt atomic.Int64
-	winStarted, winCompleted, winErrCnt                                        atomic.Int64
-	active, waiting, winFrames, miss, dup, ooo, trunc, readErrs                atomic.Int64
-	missingUsage, usageMismatch, trailingAfterDone                             atomic.Int64
-	activeStreamNs                                                             atomic.Int64
-	maxStallUs                                                                 atomic.Int64
+	started, completed, withFirst, httpErrs, netErrs, corrupt, drainTO, errCnt         atomic.Int64
+	winStarted, winCompleted, winErrCnt                                                atomic.Int64
+	active, waiting, winFrames, miss, dup, ooo, trunc, readErrs                        atomic.Int64
+	missingUsage, usageMismatch, trailingAfterDone, blockProtoErrs, stopReasonMismatch atomic.Int64
+	wireSSEEvents, wireBytes                                                           atomic.Int64
+	reqBytesSum, reqBytesCount, reqBytesMax                                            atomic.Int64
+	activeStreamNs                                                                     atomic.Int64
+	maxStallUs                                                                         atomic.Int64
 
 	mapMu             sync.Mutex
 	statusCounts      map[string]int64
@@ -1697,13 +2817,22 @@ func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, a
 		s.winStarted.Add(1)
 	}
 
-	req, err := newStreamRequest(s.drainCtx, s.endpoints[targetIdx], apiKey, s.model, benchID, s.frames, s.intervalMs, s.padding)
+	req, reqBytes, err := newProtocolStreamRequest(s.drainCtx, s.endpoints[targetIdx], s.protocol, apiKey, s.model, benchID, s.frames, s.intervalMs, s.padding, s.payloadTemplate)
 	if err != nil {
 		reason := "build_err:" + compactString(err.Error(), 120)
 		rec.Result = "build_err"
 		rec.ErrorReason = reason
 		s.recordErr(&s.netErrs, reqInWin, "build_err", reason)
 		return !sleepCtx(s.stopNewCtx, 25*time.Millisecond)
+	}
+	rec.RequestBytes = reqBytes
+	s.reqBytesSum.Add(reqBytes)
+	s.reqBytesCount.Add(1)
+	for {
+		cur := s.reqBytesMax.Load()
+		if reqBytes <= cur || s.reqBytesMax.CompareAndSwap(cur, reqBytes) {
+			break
+		}
 	}
 	s.waiting.Add(1)
 	resp, err := s.client.Do(req)
@@ -1754,10 +2883,27 @@ func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, a
 	sawFirst, expectedNext, framesSeen := false, 0, 0
 	var sMiss, sDup, sOOO int64
 	var firstContentTime, prevTime time.Time
-	sawDone, sawUsage, trailingAfterDone, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+	sseOut := consumeProtocolSSE(resp.Body, s.protocol, s.slowReadMs, func(idx int) bool {
 		now := time.Now()
 		inWin := !now.Before(s.tMeasureStart) && now.Before(s.tMeasureEnd)
-		framesSeen++
+		isValidNewFrame := false
+		switch {
+		case idx == expectedNext:
+			expectedNext++
+			isValidNewFrame = true
+		case idx > expectedNext:
+			d := int64(idx - expectedNext)
+			s.miss.Add(d)
+			sMiss += d
+			expectedNext = idx + 1
+			isValidNewFrame = true
+		case idx == expectedNext-1:
+			s.dup.Add(1)
+			sDup++
+		default:
+			s.ooo.Add(1)
+			sOOO++
+		}
 		if !sawFirst {
 			sawFirst = true
 			firstContentTime = now
@@ -1768,33 +2914,28 @@ func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, a
 			rec.FirstUs = now.Sub(s.tMeasureStart).Microseconds()
 			rec.ClientTTFTUs = ttftUs
 			s.pairer.RecordClient(benchID, ttftUs, reqInWin)
-		} else if inWin {
+		} else if inWin && isValidNewFrame {
 			gapUs := now.Sub(prevTime).Microseconds()
 			s.itlHist.Record(float64(gapUs) / 1000.0)
 			s.updateMaxStall(gapUs)
 		}
-		if inWin {
-			s.winFrames.Add(1)
-			streamWinFrames++
-		}
-		prevTime = now
-		switch {
-		case idx == expectedNext:
-			expectedNext++
-		case idx > expectedNext:
-			d := int64(idx - expectedNext)
-			s.miss.Add(d)
-			sMiss += d
-			expectedNext = idx + 1
-		case idx == expectedNext-1:
-			s.dup.Add(1)
-			sDup++
-		default:
-			s.ooo.Add(1)
-			sOOO++
+		if isValidNewFrame {
+			framesSeen++
+			if inWin {
+				s.winFrames.Add(1)
+				streamWinFrames++
+			}
+			prevTime = now
 		}
 		return true
 	})
+	sawDone, sawUsage, trailingAfterDone := sseOut.SawDone, sseOut.SawUsage, sseOut.TrailingAfterDone
+	promptTok, compTok, readErr := sseOut.PromptTokens, sseOut.CompletionTokens, sseOut.ReadErr
+	s.wireSSEEvents.Add(sseOut.WireEvents)
+	s.wireBytes.Add(sseOut.WireBytes)
+	if sseOut.BlockProtocolErrors > 0 {
+		s.blockProtoErrs.Add(sseOut.BlockProtocolErrors)
+	}
 	streamEndTime := time.Now()
 	_ = resp.Body.Close()
 	if sawFirst {
@@ -1827,6 +2968,10 @@ func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, a
 	rec.MissingFrames = sMiss
 	rec.DupFrames = sDup
 	rec.OOOFrames = sOOO
+	rec.WireSSEEvents = sseOut.WireEvents
+	rec.WireBytes = sseOut.WireBytes
+	rec.StopReason = sseOut.StopReason
+	rec.BlockProtocolErrors = sseOut.BlockProtocolErrors
 
 	switch {
 	case s.drainCtx.Err() != nil && (readErr != nil || !sawDone || expectedNext != s.frames):
@@ -1851,11 +2996,22 @@ func (s *loadState) executeOneStream(workerID, targetIdx, seq, accountIdx int, a
 		rec.Result = "corrupt"
 		rec.ErrorReason = reason
 		s.recordErr(&s.corrupt, reqInWin, "", reason)
+	case sseOut.BlockProtocolErrors > 0:
+		reason := fmt.Sprintf("protocol_block_error:count=%d", sseOut.BlockProtocolErrors)
+		rec.Result = "corrupt"
+		rec.ErrorReason = reason
+		s.recordErr(&s.corrupt, reqInWin, "protocol_block_error", reason)
 	case trailingAfterDone:
 		rec.Result = "corrupt"
 		rec.ErrorReason = "trailing_data_after_done"
 		s.trailingAfterDone.Add(1)
 		s.recordErr(&s.corrupt, reqInWin, "trailing_after_done", "trailing_data_after_done")
+	case sseOut.StopReason != expectedStopReason(s.protocol):
+		reason := fmt.Sprintf("stop_reason_mismatch:got=%q,expected=%q", sseOut.StopReason, expectedStopReason(s.protocol))
+		rec.Result = "stop_reason_mismatch"
+		rec.ErrorReason = reason
+		s.stopReasonMismatch.Add(1)
+		s.recordErr(&s.corrupt, reqInWin, "stop_reason_mismatch", reason)
 	case s.requireUsage && !sawUsage:
 		rec.Result = "missing_usage"
 		rec.ErrorReason = "missing_usage"
@@ -1898,9 +3054,23 @@ func runLoad(args []string) error {
 	durationSec := fs.Float64("duration-sec", 12.0, "steady-state measurement seconds")
 	drainTimeoutSec := fs.Float64("drain-timeout-sec", 0.0, "max graceful drain seconds (0=auto)")
 	promptBytes := fs.Int("prompt-bytes", 256, "approximate prompt bytes")
+	protocolRaw := fs.String("protocol", "chat", "client protocol: chat or messages")
+	payloadTemplatePath := fs.String("payload-template", "", "optional pre-built JSON payload template containing __BENCH_TAG__")
+	slowReadMs := fs.Float64("slow-read-ms", 0.0, "optional per-SSE-event client read delay in ms")
 	disconnectCount := fs.Int("disconnect-count", 0, "if >0, run disconnect check instead of load")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	proto, err := normalizeProtocol(*protocolRaw)
+	if err != nil {
+		return err
+	}
+	payloadTmpl, err := loadPayloadTemplate(*payloadTemplatePath)
+	if err != nil {
+		return err
+	}
+	if *slowReadMs < 0 {
+		return errors.New("--slow-read-ms must be >= 0")
 	}
 	targetBases := parseTargetList(*targetURL, *targetURLsCSV)
 	if len(targetBases) == 0 {
@@ -1924,7 +3094,11 @@ func runLoad(args []string) error {
 	}
 	defer client.CloseIdleConnections()
 	if *disconnectCount > 0 {
-		return runDisconnectCheck(client, targetBases, *mockURL, *model, keys, *disconnectCount, *frames, *intervalMs)
+		discPadding := buildPromptPadding(*promptBytes)
+		if discPadding == "" {
+			discPadding = "cancel check"
+		}
+		return runDisconnectCheck(client, targetBases, *mockURL, *model, proto, discPadding, payloadTmpl, keys, *disconnectCount, *frames, *intervalMs)
 	}
 
 	mockBase := strings.TrimRight(*mockURL, "/")
@@ -2039,14 +3213,18 @@ func runLoad(args []string) error {
 		idPrefix = fmt.Sprintf("s%s-c%d", runTag, *concurrency)
 	}
 
+	epPath := endpointPathForProtocol(proto)
 	endpoints := make([]string, len(targetBases))
 	for i, base := range targetBases {
-		endpoints[i] = base + "/v1/chat/completions"
+		endpoints[i] = base + epPath
 	}
 
 	st := &loadState{
 		client:               client,
 		endpoints:            endpoints,
+		protocol:             proto,
+		payloadTemplate:      payloadTmpl,
+		slowReadMs:           *slowReadMs,
 		model:                *model,
 		padding:              buildPromptPadding(*promptBytes),
 		idPrefix:             idPrefix,
@@ -2341,6 +3519,11 @@ func runLoad(args []string) error {
 		targetFPS = round3(float64(*concurrency) * (1000.0 / *intervalMs))
 	}
 
+	var reqBytesAvg float64
+	if cnt := st.reqBytesCount.Load(); cnt > 0 {
+		reqBytesAvg = round3(float64(st.reqBytesSum.Load()) / float64(cnt))
+	}
+
 	return json.NewEncoder(os.Stdout).Encode(loadReport{
 		Concurrency: *concurrency, TargetFramesPerSec: targetFPS,
 		DurationSec: *durationSec, MeasuredWindowSec: measuredWinSec,
@@ -2356,11 +3539,25 @@ func runLoad(args []string) error {
 		AvgActiveStreams: avgActive, ExactAvgActiveStreams: exactAvgActive, ActiveStreamSeconds: activeStreamSec,
 		PeakActiveStreams: peakActive, AvgWaitingTTFT: avgWait, PeakWaitingTTFT: peakWaiting,
 		WindowFrames: st.winFrames.Load(), DeliveredFramesPerSec: deliveredFPS,
+		WireSSEEvents: st.wireSSEEvents.Load(), WireBytes: st.wireBytes.Load(),
+		RequestBytesAvg: reqBytesAvg, RequestBytesMax: st.reqBytesMax.Load(), Protocol: proto,
 		ClientTTFTMs: clientTTFT, AddedTTFTMs: addedTTFT, WarmupAddedTTFTMs: st.pairer.warmup.Summary(),
 		AddedTTFTInWindowOnly: true, NegativeAddedTTFTCount: negAdded, MinAddedTTFTMs: minAddedMs,
 		MultiAttemptCount: multiAttempt, UpstreamAttemptsTotal: upstreamTotal,
 		ITLMs: st.itlHist.Summary(), MaxStallMs: round3(float64(st.maxStallUs.Load()) / 1000.0),
-		Integrity:          integrityReport{st.miss.Load(), st.dup.Load(), st.ooo.Load(), st.trunc.Load(), st.readErrs.Load(), st.missingUsage.Load(), st.usageMismatch.Load(), st.trailingAfterDone.Load()},
+		Integrity: integrityReport{
+			MissingFrames:             st.miss.Load(),
+			DuplicateFrames:           st.dup.Load(),
+			OutOfOrderFrames:          st.ooo.Load(),
+			TruncatedStreams:          st.trunc.Load(),
+			StreamReadErrors:          st.readErrs.Load(),
+			MissingUsageStreams:       st.missingUsage.Load(),
+			UsageMismatchStreams:      st.usageMismatch.Load(),
+			TrailingAfterDoneStreams:  st.trailingAfterDone.Load(),
+			BlockProtocolErrors:       st.blockProtoErrs.Load(),
+			StopReasonMismatchStreams: st.stopReasonMismatch.Load(),
+			SplicedStreams:            0,
+		},
 		MockDroppedTimings: droppedTimings, MockDroppedEvents: droppedEvents,
 		MockAfterDrain: mockAfter, Timeline: timelinePoints,
 		WindowTelemetry: windowTel, PostDrainTelemetry: postDrainTel,
@@ -2421,11 +3618,18 @@ type arrival struct {
 	Status                    int
 	Result                    string
 	Active                    int
-	FramesSeen                int  `json:"FramesSeen,omitempty"`
-	SawDone                   bool `json:"SawDone,omitempty"`
-	SawUsage                  bool `json:"SawUsage,omitempty"`
-	UsagePrompt               int  `json:"UsagePrompt,omitempty"`
-	UsageCompletion           int  `json:"UsageCompletion,omitempty"`
+	FramesSeen                int      `json:"FramesSeen,omitempty"`
+	SawDone                   bool     `json:"SawDone,omitempty"`
+	SawUsage                  bool     `json:"SawUsage,omitempty"`
+	UsagePrompt               int      `json:"UsagePrompt,omitempty"`
+	UsageCompletion           int      `json:"UsageCompletion,omitempty"`
+	RequestBytes              int64    `json:"RequestBytes,omitempty"`
+	WireSSEEvents             int64    `json:"WireSSEEvents,omitempty"`
+	WireBytes                 int64    `json:"WireBytes,omitempty"`
+	StopReason                string   `json:"StopReason,omitempty"`
+	WinnerSource              string   `json:"WinnerSource,omitempty"`
+	SourceTags                []string `json:"SourceTags,omitempty"`
+	Spliced                   bool     `json:"Spliced,omitempty"`
 }
 
 type requestsMeta struct {
@@ -2440,6 +3644,10 @@ type requestsMeta struct {
 	SentInWindow        int            `json:"sent_in_window"`
 	CompletedInWindow   int            `json:"completed_in_window"`
 	LateSentCount       int            `json:"late_sent_count"`
+	WireSSEEvents       int64          `json:"wire_sse_events"`
+	WireBytes           int64          `json:"wire_bytes"`
+	RequestBytesAvg     float64        `json:"request_bytes_avg"`
+	RequestBytesMax     int64          `json:"request_bytes_max"`
 	PerWorkerCounts     map[string]int `json:"per_worker_counts,omitempty"`
 }
 
@@ -2457,8 +3665,18 @@ func runRequests(args []string) error {
 	maxActive := fs.Int("limit", 1024, "drop arrivals at this in-flight bound")
 	frames := fs.Int("frames", 0, "numbered content frames, zero selects JSON")
 	size := fs.Int("size", 1024, "prompt bytes")
+	protocolRaw := fs.String("protocol", "chat", "client protocol: chat or messages")
+	payloadTemplatePath := fs.String("payload-template", "", "optional pre-built JSON payload template containing __BENCH_TAG__")
 	timeout := fs.Int("timeout-ms", 15000, "client timeout")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	proto, err := normalizeProtocol(*protocolRaw)
+	if err != nil {
+		return err
+	}
+	payloadTmpl, err := loadPayloadTemplate(*payloadTemplatePath)
+	if err != nil {
 		return err
 	}
 	if *rate <= 0 || *rate > 100000 || *seconds <= 0 || *seconds > 3600 || *rate**seconds > 2000000 || *maxActive < 1 || *size < 64 || *size > 1048576 || *frames < 0 || *frames > 4 || *timeout <= 0 || !isValidBenchID(*prefix) || len(*prefix) > 32 {
@@ -2509,22 +3727,27 @@ func runRequests(args []string) error {
 			defer active.Add(-1)
 			a.Dispatch = time.Since(start).Microseconds()
 			tag := "[bench_id:" + a.ID + "]"
-			body := map[string]any{"model": *model, "stream": *frames > 0, "max_tokens": 8, "messages": []map[string]string{{"role": "user", "content": tag + padding[:*size-len(tag)]}}}
-			if *frames > 0 {
-				body["stream_options"] = map[string]bool{"include_usage": true}
+			var raw []byte
+			if len(payloadTmpl) > 0 {
+				raw = bytes.Replace(payloadTmpl, []byte(payloadTagPlaceholder), []byte(tag), 1)
+			} else {
+				padLen := *size - len(tag)
+				if padLen < 0 {
+					padLen = 0
+				}
+				maxTok := 8
+				if proto == "messages" {
+					maxTok = 64
+				}
+				raw = marshalProtocolBody(proto, *model, tag+padding[:padLen], *frames > 0, maxTok)
 			}
-			raw, _ := json.Marshal(body)
-			req, err := http.NewRequest("POST", originBase+"/v1/chat/completions", bytes.NewReader(raw))
+			a.RequestBytes = int64(len(raw))
+			req, err := http.NewRequest("POST", originBase+endpointPathForProtocol(proto), bytes.NewReader(raw))
 			if err != nil {
 				a.Result = "invalid_request"
 				return
 			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("User-Agent", a.ID)
-			req.Header.Set("X-Request-ID", a.ID)
-			if key := keys[a.Account]; key != "" {
-				req.Header.Set("Authorization", "Bearer "+key)
-			}
+			applyProtocolHeaders(req, proto, keys[a.Account], a.ID)
 			var sent atomic.Int64
 			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 				if info.Err == nil {
@@ -2573,18 +3796,19 @@ func runRequests(args []string) error {
 				framesSeen := 0
 				var sMiss, sDup, sOOO int64
 				sawFirst := false
-				done, sawUsage, trailingAfterDone, pTok, cTok, err := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+				sseOut := consumeProtocolSSE(resp.Body, proto, 0, func(idx int) bool {
 					if !sawFirst {
 						sawFirst = true
 						a.FirstContent = time.Since(start).Microseconds()
 					}
-					framesSeen++
 					switch {
 					case idx == expectedNext:
 						expectedNext++
+						framesSeen++
 					case idx > expectedNext:
 						sMiss += int64(idx - expectedNext)
 						expectedNext = idx + 1
+						framesSeen++
 					case idx == expectedNext-1:
 						sDup++
 					default:
@@ -2593,20 +3817,23 @@ func runRequests(args []string) error {
 					return true
 				})
 				a.FramesSeen = framesSeen
-				a.SawDone = done
-				a.SawUsage = sawUsage
-				if sawUsage {
-					a.UsagePrompt = pTok
-					a.UsageCompletion = cTok
+				a.SawDone = sseOut.SawDone
+				a.SawUsage = sseOut.SawUsage
+				a.WireSSEEvents = sseOut.WireEvents
+				a.WireBytes = sseOut.WireBytes
+				a.StopReason = sseOut.StopReason
+				if sseOut.SawUsage {
+					a.UsagePrompt = sseOut.PromptTokens
+					a.UsageCompletion = sseOut.CompletionTokens
 				}
-				if err != nil {
+				if sseOut.ReadErr != nil {
 					a.Result = "read"
 					return
 				}
-				if !done || trailingAfterDone || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
+				if !sseOut.SawDone || sseOut.TrailingAfterDone || sseOut.BlockProtocolErrors > 0 || sseOut.StopReason != expectedStopReason(proto) || framesSeen != *frames || expectedNext != *frames || sMiss > 0 || sDup > 0 || sOOO > 0 {
 					return
 				}
-				if *requireUsage && (!sawUsage || pTok != 16 || cTok != *frames) {
+				if *requireUsage && (!sseOut.SawUsage || sseOut.PromptTokens != 16 || sseOut.CompletionTokens != *frames) {
 					return
 				}
 			} else {
@@ -2615,26 +3842,15 @@ func runRequests(args []string) error {
 					a.Result = "read"
 					return
 				}
+				a.WireBytes = int64(len(data))
 				a.FirstContent = time.Since(start).Microseconds()
-				var reply struct {
-					Usage *struct {
-						Prompt     int `json:"prompt_tokens"`
-						Completion int `json:"completion_tokens"`
-					} `json:"usage"`
-					Choices []struct{ Message struct{ Content string } }
-				}
-				if json.Unmarshal(data, &reply) != nil {
-					return
-				}
-				if reply.Usage != nil {
+				okBody, sawUsage, pTok, cTok, _ := parseNonStreamProtocolResponse(data, proto, *requireUsage, 16, false)
+				if sawUsage {
 					a.SawUsage = true
-					a.UsagePrompt = reply.Usage.Prompt
-					a.UsageCompletion = reply.Usage.Completion
+					a.UsagePrompt = pTok
+					a.UsageCompletion = cTok
 				}
-				if len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
-					return
-				}
-				if *requireUsage && (reply.Usage == nil || reply.Usage.Prompt != 16 || reply.Usage.Completion != 1) {
+				if !okBody {
 					return
 				}
 			}
@@ -2649,11 +3865,21 @@ func runRequests(args []string) error {
 	if *metaFile != "" {
 		winUs := measuredWinDur.Microseconds()
 		sentInWin, compInWin, lateSent := 0, 0, 0
+		var wireEventsSum, wireBytesSum, reqBytesSum, reqBytesCnt, reqBytesMax int64
 		perWorkerCounts := make(map[string]int, len(targetOrigins))
 		for i := range targetOrigins {
 			perWorkerCounts[fmt.Sprintf("w%d", i)] = 0
 		}
 		for i := range rows {
+			wireEventsSum += rows[i].WireSSEEvents
+			wireBytesSum += rows[i].WireBytes
+			if rows[i].RequestBytes > 0 {
+				reqBytesSum += rows[i].RequestBytes
+				reqBytesCnt++
+				if rows[i].RequestBytes > reqBytesMax {
+					reqBytesMax = rows[i].RequestBytes
+				}
+			}
 			if rows[i].Sent > 0 {
 				perWorkerCounts[fmt.Sprintf("w%d", rows[i].WorkerIndex)]++
 				if rows[i].Sent < winUs {
@@ -2665,6 +3891,10 @@ func runRequests(args []string) error {
 					compInWin++
 				}
 			}
+		}
+		var reqBytesAvg float64
+		if reqBytesCnt > 0 {
+			reqBytesAvg = round3(float64(reqBytesSum) / float64(reqBytesCnt))
 		}
 		meta := requestsMeta{
 			WindowStartUnixUs:   start.UnixMicro(),
@@ -2678,6 +3908,10 @@ func runRequests(args []string) error {
 			SentInWindow:        sentInWin,
 			CompletedInWindow:   compInWin,
 			LateSentCount:       lateSent,
+			WireSSEEvents:       wireEventsSum,
+			WireBytes:           wireBytesSum,
+			RequestBytesAvg:     reqBytesAvg,
+			RequestBytesMax:     reqBytesMax,
 			PerWorkerCounts:     perWorkerCounts,
 		}
 		rawMeta, err := json.Marshal(meta)
@@ -2891,6 +4125,10 @@ type mixedLongSummary struct {
 	PeakWaitingTTFT           int64                         `json:"peak_waiting_ttft"`
 	WindowFrames              int64                         `json:"window_frames"`
 	DeliveredFramesPerSec     float64                       `json:"delivered_frames_per_sec"`
+	WireSSEEvents             int64                         `json:"wire_sse_events"`
+	WireBytes                 int64                         `json:"wire_bytes"`
+	RequestBytesAvg           float64                       `json:"request_bytes_avg"`
+	RequestBytesMax           int64                         `json:"request_bytes_max"`
 	ClientTTFTMs              percentileSummary             `json:"client_ttft_ms"`
 	AddedTTFTMs               percentileSummary             `json:"added_ttft_ms"`
 	WarmupAddedTTFTMs         percentileSummary             `json:"warmup_added_ttft_ms"`
@@ -2966,6 +4204,10 @@ type mixedShortSummary struct {
 	CohortRPS              float64                  `json:"cohort_rps"`
 	Goodput                float64                  `json:"goodput"`
 	PeakInFlight           int                      `json:"peak_in_flight"`
+	WireSSEEvents          int64                    `json:"wire_sse_events"`
+	WireBytes              int64                    `json:"wire_bytes"`
+	RequestBytesAvg        float64                  `json:"request_bytes_avg"`
+	RequestBytesMax        int64                    `json:"request_bytes_max"`
 	Outcomes               map[string]int           `json:"outcomes"`
 	SchedulerMs            distSummaryMs            `json:"scheduler_ms"`
 	ClientQueueMs          distSummaryMs            `json:"client_queue_ms"`
@@ -3025,80 +4267,72 @@ type mixedReport struct {
 
 func newMixedLongRequest(
 	ctx context.Context,
-	endpoint, apiKey, model, benchID string,
+	endpoint, protocol, apiKey, model, benchID string,
 	frames int,
 	ttftMs, intervalMs float64,
 	padding, stallSpec string,
-) (*http.Request, error) {
+	payloadTemplate []byte,
+) (*http.Request, int64, error) {
 	stallTag := ""
 	if stallSpec != "" {
 		stallTag = fmt.Sprintf("[stall_after_frame:%s]", stallSpec)
 	}
-	content := fmt.Sprintf(
-		"[bench_id:%s][plan:long][ttft_ms:%.3f][frames:%d][interval_ms:%.3f]%s %s",
-		benchID, ttftMs, frames, intervalMs, stallTag, padding,
+	tag := fmt.Sprintf(
+		"[bench_id:%s][plan:long][ttft_ms:%.3f][frames:%d][interval_ms:%.3f]%s",
+		benchID, ttftMs, frames, intervalMs, stallTag,
 	)
-	body, _ := json.Marshal(map[string]any{
-		"model":          model,
-		"stream":         true,
-		"stream_options": map[string]any{"include_usage": true},
-		"messages":       []map[string]string{{"role": "user", "content": content}},
-	})
+	var body []byte
+	if len(payloadTemplate) > 0 {
+		body = bytes.Replace(payloadTemplate, []byte(payloadTagPlaceholder), []byte(tag), 1)
+	} else {
+		body = marshalProtocolBody(protocol, model, tag+" "+padding, true, max(64, frames*4))
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Request-ID", benchID)
-	req.Header.Set("User-Agent", benchID)
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	return req, nil
+	applyProtocolHeaders(req, protocol, apiKey, benchID)
+	return req, int64(len(body)), nil
 }
 
 func newMixedShortRequest(
 	ctx context.Context,
-	endpoint, apiKey, model, benchID string,
+	endpoint, protocol, apiKey, model, benchID string,
 	frames int,
 	ttftMs, intervalMs float64,
 	promptBytes int,
 	padding string,
-) (*http.Request, error) {
+	payloadTemplate []byte,
+) (*http.Request, int64, error) {
 	var tag string
 	if frames > 0 {
 		tag = fmt.Sprintf("[bench_id:%s][plan:short][ttft_ms:%.3f][frames:%d][interval_ms:%.3f]", benchID, ttftMs, frames, intervalMs)
 	} else {
 		tag = fmt.Sprintf("[bench_id:%s][plan:short][ttft_ms:%.3f]", benchID, ttftMs)
 	}
-	padLen := promptBytes - len(tag)
-	if padLen < 0 {
-		padLen = 0
+	var raw []byte
+	if len(payloadTemplate) > 0 {
+		raw = bytes.Replace(payloadTemplate, []byte(payloadTagPlaceholder), []byte(tag), 1)
+	} else {
+		padLen := promptBytes - len(tag)
+		if padLen < 0 {
+			padLen = 0
+		}
+		if padLen > len(padding) {
+			padLen = len(padding)
+		}
+		maxTok := 8
+		if protocol == "messages" {
+			maxTok = 64
+		}
+		raw = marshalProtocolBody(protocol, model, tag+padding[:padLen], frames > 0, maxTok)
 	}
-	if padLen > len(padding) {
-		padLen = len(padding)
-	}
-	body := map[string]any{
-		"model":      model,
-		"stream":     frames > 0,
-		"max_tokens": 8,
-		"messages":   []map[string]string{{"role": "user", "content": tag + padding[:padLen]}},
-	}
-	if frames > 0 {
-		body["stream_options"] = map[string]bool{"include_usage": true}
-	}
-	raw, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", benchID)
-	req.Header.Set("X-Request-ID", benchID)
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	return req, nil
+	applyProtocolHeaders(req, protocol, apiKey, benchID)
+	return req, int64(len(raw)), nil
 }
 
 func runMixed(args []string) error {
@@ -3120,6 +4354,9 @@ func runMixed(args []string) error {
 	mockEventsFile := fs.String("mock-events-file", "", "optional path to write mock attempt events JSON")
 	requireUsage := fs.Bool("require-usage", true, "require final usage matching expected tokens")
 	expectedPromptTokens := fs.Int("expected-prompt-tokens", 16, "expected prompt_tokens in usage")
+	protocolRaw := fs.String("protocol", "chat", "client protocol: chat or messages")
+	longPayloadTemplatePath := fs.String("long-payload-template", "", "optional JSON payload template for long streams")
+	shortPayloadTemplatePath := fs.String("short-payload-template", "", "optional JSON payload template for short requests")
 
 	rampSec := fs.Float64("ramp-sec", 5.0, "ramp-up seconds before steady window T0")
 	durationSec := fs.Float64("duration-sec", 12.0, "steady-state measurement seconds [T0, T1)")
@@ -3143,8 +4380,21 @@ func runMixed(args []string) error {
 	shortSLOMs := fs.Int("short-slo-ms", 250, "goodput SLO budget in ms")
 	shortTimeoutMs := fs.Int("short-timeout-ms", 15000, "client timeout ms for short requests")
 	shortWarmSec := fs.Float64("short-warm-sec", 0.0, "optional short request warm-up seconds before T0")
+	allowShortUpstreamStream := fs.Bool("allow-short-upstream-stream", false, "allow upstream stream=true on short JSON requests (used by Nimbus admission)")
 
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	proto, err := normalizeProtocol(*protocolRaw)
+	if err != nil {
+		return err
+	}
+	longPayloadTmpl, err := loadPayloadTemplate(*longPayloadTemplatePath)
+	if err != nil {
+		return err
+	}
+	shortPayloadTmpl, err := loadPayloadTemplate(*shortPayloadTemplatePath)
+	if err != nil {
 		return err
 	}
 	targetBases := parseTargetList(*targetURL, *targetURLsCSV)
@@ -3315,9 +4565,10 @@ func runMixed(args []string) error {
 	drainCtx, drainCancel := context.WithDeadline(context.Background(), tMeasureEnd.Add(drainDur))
 	defer drainCancel()
 
+	epPath := endpointPathForProtocol(proto)
 	endpoints := make([]string, len(targetBases))
 	for i, base := range targetBases {
-		endpoints[i] = base + "/v1/chat/completions"
+		endpoints[i] = base + epPath
 	}
 
 	// Independent long-stream state
@@ -3329,7 +4580,8 @@ func runMixed(args []string) error {
 	var longWinStarted, longWinCompleted, longWinCompletionsInWin, longWinErrCnt atomic.Int64
 	var longPolicyRejects, longResourceErrs atomic.Int64
 	var longActive, longWaiting, longWinFrames, longMiss, longDup, longOOO, longTrunc, longReadErrs atomic.Int64
-	var longMissingUsage, longUsageMismatch, longTrailingAfterDone atomic.Int64
+	var longMissingUsage, longUsageMismatch, longTrailingAfterDone, longBlockProtoErrs, longStopReasonMismatch, longSpliced atomic.Int64
+	var longWireSSEEvents, longWireBytes, longReqBytesSum, longReqBytesCount, longReqBytesMax atomic.Int64
 	var longActiveStreamNs, longMaxStallUs, longMaxSilenceUs atomic.Int64
 	var longMapMu sync.Mutex
 	longStatusCounts := make(map[string]int64)
@@ -3678,9 +4930,9 @@ func runMixed(args []string) error {
 			longWinStarted.Add(1)
 		}
 
-		req, err := newMixedLongRequest(
-			drainCtx, endpoints[targetIdx], apiKey, *model, benchID,
-			*longFrames, *longTTFTMs, *longIntervalMs, longPadding, *longStallSpec,
+		req, longReqBytes, err := newMixedLongRequest(
+			drainCtx, endpoints[targetIdx], proto, apiKey, *model, benchID,
+			*longFrames, *longTTFTMs, *longIntervalMs, longPadding, *longStallSpec, longPayloadTmpl,
 		)
 		if err != nil {
 			reason := "build_err:" + compactString(err.Error(), 120)
@@ -3690,6 +4942,10 @@ func runMixed(args []string) error {
 			recordLongErr(&longNetErrs, reqInWin, "build_err", reason)
 			return !sleepCtx(stopNewCtx, 25*time.Millisecond)
 		}
+		rec.RequestBytes = longReqBytes
+		longReqBytesSum.Add(longReqBytes)
+		longReqBytesCount.Add(1)
+		updateMaxAtomic(&longReqBytesMax, longReqBytes)
 		longWaiting.Add(1)
 		resp, err := longClient.Do(req)
 		if err != nil {
@@ -3749,10 +5005,34 @@ func runMixed(args []string) error {
 		var sMiss, sDup, sOOO int64
 		var firstContentTime, prevTime time.Time
 		var streamMaxGapUs int64
-		sawDone, sawUsage, trailingAfterDone, promptTok, compTok, readErr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+		sourceSet := make(map[string]struct{}, 2)
+		sawUntagged := false
+		sseOut := readProtocolSSE(resp.Body, proto, 0, true, func(idx int, src string) bool {
+			if src != "" {
+				sourceSet[src] = struct{}{}
+			} else {
+				sawUntagged = true
+			}
 			now := time.Now()
 			inWin := !now.Before(tMeasureStart) && now.Before(tMeasureEnd)
-			framesSeen++
+			isValidNewFrame := false
+			switch {
+			case idx == expectedNext:
+				expectedNext++
+				isValidNewFrame = true
+			case idx > expectedNext:
+				d := int64(idx - expectedNext)
+				longMiss.Add(d)
+				sMiss += d
+				expectedNext = idx + 1
+				isValidNewFrame = true
+			case idx == expectedNext-1:
+				longDup.Add(1)
+				sDup++
+			default:
+				longOOO.Add(1)
+				sOOO++
+			}
 			if !sawFirst {
 				sawFirst = true
 				firstContentTime = now
@@ -3765,7 +5045,7 @@ func runMixed(args []string) error {
 				rec.FirstUs = now.Sub(tMeasureStart).Microseconds()
 				rec.ClientTTFTUs = ttftUs
 				longPairer.RecordClient(benchID, ttftUs, reqInWin)
-			} else {
+			} else if isValidNewFrame {
 				tracker.lastFrameUnixNs.Store(now.UnixNano())
 				if inWin {
 					gapUs := now.Sub(prevTime).Microseconds()
@@ -3795,28 +5075,23 @@ func runMixed(args []string) error {
 					}
 				}
 			}
-			if inWin {
-				longWinFrames.Add(1)
-				streamWinFrames++
-			}
-			prevTime = now
-			switch {
-			case idx == expectedNext:
-				expectedNext++
-			case idx > expectedNext:
-				d := int64(idx - expectedNext)
-				longMiss.Add(d)
-				sMiss += d
-				expectedNext = idx + 1
-			case idx == expectedNext-1:
-				longDup.Add(1)
-				sDup++
-			default:
-				longOOO.Add(1)
-				sOOO++
+			if isValidNewFrame {
+				framesSeen++
+				if inWin {
+					longWinFrames.Add(1)
+					streamWinFrames++
+				}
+				prevTime = now
 			}
 			return true
 		})
+		sawDone, sawUsage, trailingAfterDone := sseOut.SawDone, sseOut.SawUsage, sseOut.TrailingAfterDone
+		promptTok, compTok, readErr := sseOut.PromptTokens, sseOut.CompletionTokens, sseOut.ReadErr
+		longWireSSEEvents.Add(sseOut.WireEvents)
+		longWireBytes.Add(sseOut.WireBytes)
+		if sseOut.BlockProtocolErrors > 0 {
+			longBlockProtoErrs.Add(sseOut.BlockProtocolErrors)
+		}
 		streamEndTime := time.Now()
 		tracker.active.Store(false)
 		_ = resp.Body.Close()
@@ -3873,6 +5148,23 @@ func runMixed(args []string) error {
 		rec.MissingFrames = sMiss
 		rec.DupFrames = sDup
 		rec.OOOFrames = sOOO
+		rec.WireSSEEvents = sseOut.WireEvents
+		rec.WireBytes = sseOut.WireBytes
+		rec.StopReason = sseOut.StopReason
+		rec.BlockProtocolErrors = sseOut.BlockProtocolErrors
+		if len(sourceSet) > 0 {
+			tags := make([]string, 0, len(sourceSet))
+			for k := range sourceSet {
+				tags = append(tags, k)
+			}
+			sort.Strings(tags)
+			rec.SourceTags = tags
+			if len(tags) == 1 && !sawUntagged {
+				rec.WinnerSource = tags[0]
+			} else {
+				rec.Spliced = true
+			}
+		}
 
 		switch {
 		case drainCtx.Err() != nil && (readErr != nil || !sawDone || expectedNext != *longFrames):
@@ -3888,6 +5180,13 @@ func runMixed(args []string) error {
 			longReadErrs.Add(1)
 			longResourceErrs.Add(1)
 			recordLongErr(&longCorrupt, reqInWin, "stream_err", reason)
+		case rec.Spliced:
+			reason := "spliced_stream:sources=" + strings.Join(rec.SourceTags, ",")
+			rec.Result = "corrupt"
+			rec.ErrorReason = reason
+			longSpliced.Add(1)
+			longResourceErrs.Add(1)
+			recordLongErr(&longCorrupt, reqInWin, "spliced_stream", reason)
 		case !sawDone || expectedNext != *longFrames:
 			reason := fmt.Sprintf("truncated:saw_done=%t,frames=%d/%d", sawDone, expectedNext, *longFrames)
 			rec.Result = "truncated"
@@ -3901,12 +5200,25 @@ func runMixed(args []string) error {
 			rec.ErrorReason = reason
 			longResourceErrs.Add(1)
 			recordLongErr(&longCorrupt, reqInWin, "", reason)
+		case sseOut.BlockProtocolErrors > 0:
+			reason := fmt.Sprintf("protocol_block_error:count=%d", sseOut.BlockProtocolErrors)
+			rec.Result = "corrupt"
+			rec.ErrorReason = reason
+			longResourceErrs.Add(1)
+			recordLongErr(&longCorrupt, reqInWin, "protocol_block_error", reason)
 		case trailingAfterDone:
 			rec.Result = "corrupt"
 			rec.ErrorReason = "trailing_data_after_done"
 			longTrailingAfterDone.Add(1)
 			longResourceErrs.Add(1)
 			recordLongErr(&longCorrupt, reqInWin, "trailing_after_done", "trailing_data_after_done")
+		case sseOut.StopReason != expectedStopReason(proto):
+			reason := fmt.Sprintf("stop_reason_mismatch:got=%q,expected=%q", sseOut.StopReason, expectedStopReason(proto))
+			rec.Result = "stop_reason_mismatch"
+			rec.ErrorReason = reason
+			longStopReasonMismatch.Add(1)
+			longResourceErrs.Add(1)
+			recordLongErr(&longCorrupt, reqInWin, "stop_reason_mismatch", reason)
 		case *requireUsage && !sawUsage:
 			rec.Result = "missing_usage"
 			rec.ErrorReason = "missing_usage"
@@ -3940,9 +5252,9 @@ func runMixed(args []string) error {
 		a.Dispatch = dispUs
 		reqCtx, reqCancel := context.WithTimeout(drainCtx, time.Duration(*shortTimeoutMs)*time.Millisecond)
 		defer reqCancel()
-		req, err := newMixedShortRequest(
-			reqCtx, originBase+"/v1/chat/completions", apiKey, *model, a.ID,
-			*shortFrames, *shortTTFTMs, *shortIntervalMs, *shortPromptBytes, shortPadding,
+		req, shortReqBytes, err := newMixedShortRequest(
+			reqCtx, originBase+epPath, proto, apiKey, *model, a.ID,
+			*shortFrames, *shortTTFTMs, *shortIntervalMs, *shortPromptBytes, shortPadding, shortPayloadTmpl,
 		)
 		if err != nil {
 			a.Result = "invalid_request"
@@ -3952,6 +5264,7 @@ func runMixed(args []string) error {
 			}
 			return
 		}
+		a.RequestBytes = shortReqBytes
 		var sent atomic.Int64
 		trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
@@ -4035,18 +5348,26 @@ func runMixed(args []string) error {
 			framesSeen := 0
 			var sMiss, sDup, sOOO int64
 			sawFirst := false
-			done, sawUsage, trailingAfterDone, pTok, cTok, rerr := forEachSSEFrameWithUsage(resp.Body, func(idx int) bool {
+			sourceSet := make(map[string]struct{}, 2)
+			sawUntagged := false
+			sseOut := readProtocolSSE(resp.Body, proto, 0, true, func(idx int, src string) bool {
+				if src != "" {
+					sourceSet[src] = struct{}{}
+				} else {
+					sawUntagged = true
+				}
 				if !sawFirst {
 					sawFirst = true
 					a.FirstContent = time.Since(tMeasureStart).Microseconds()
 				}
-				framesSeen++
 				switch {
 				case idx == expectedNext:
 					expectedNext++
+					framesSeen++
 				case idx > expectedNext:
 					sMiss += int64(idx - expectedNext)
 					expectedNext = idx + 1
+					framesSeen++
 				case idx == expectedNext-1:
 					sDup++
 				default:
@@ -4054,12 +5375,30 @@ func runMixed(args []string) error {
 				}
 				return true
 			})
+			done, sawUsage, trailingAfterDone := sseOut.SawDone, sseOut.SawUsage, sseOut.TrailingAfterDone
+			pTok, cTok, rerr := sseOut.PromptTokens, sseOut.CompletionTokens, sseOut.ReadErr
 			a.FramesSeen = framesSeen
 			a.SawDone = done
 			a.SawUsage = sawUsage
+			a.WireSSEEvents = sseOut.WireEvents
+			a.WireBytes = sseOut.WireBytes
+			a.StopReason = sseOut.StopReason
 			if sawUsage {
 				a.UsagePrompt = pTok
 				a.UsageCompletion = cTok
+			}
+			if len(sourceSet) > 0 {
+				tags := make([]string, 0, len(sourceSet))
+				for k := range sourceSet {
+					tags = append(tags, k)
+				}
+				sort.Strings(tags)
+				a.SourceTags = tags
+				if len(tags) == 1 && !sawUntagged {
+					a.WinnerSource = tags[0]
+				} else {
+					a.Spliced = true
+				}
 			}
 			if rerr != nil || (drainCtx.Err() != nil && (!done || framesSeen != *shortFrames || expectedNext != *shortFrames)) {
 				if drainCtx.Err() != nil {
@@ -4081,7 +5420,15 @@ func runMixed(args []string) error {
 				}
 				return
 			}
-			if !done || trailingAfterDone || framesSeen != *shortFrames || expectedNext != *shortFrames || sMiss > 0 || sDup > 0 || sOOO > 0 {
+			if a.Spliced {
+				a.Result = "corrupt"
+				if isSteady {
+					shortErrCnt.Add(1)
+					shortResErrCnt.Add(1)
+				}
+				return
+			}
+			if !done || trailingAfterDone || sseOut.BlockProtocolErrors > 0 || sseOut.StopReason != expectedStopReason(proto) || framesSeen != *shortFrames || expectedNext != *shortFrames || sMiss > 0 || sDup > 0 || sOOO > 0 {
 				if isSteady {
 					shortErrCnt.Add(1)
 					shortResErrCnt.Add(1)
@@ -4117,34 +5464,19 @@ func runMixed(args []string) error {
 				}
 				return
 			}
+			a.WireBytes = int64(len(data))
 			a.FirstContent = time.Since(tMeasureStart).Microseconds()
-			var reply struct {
-				Usage *struct {
-					Prompt     int `json:"prompt_tokens"`
-					Completion int `json:"completion_tokens"`
-				} `json:"usage"`
-				Choices []struct{ Message struct{ Content string } }
-			}
-			if json.Unmarshal(data, &reply) != nil {
-				if isSteady {
-					shortErrCnt.Add(1)
-					shortResErrCnt.Add(1)
-				}
-				return
-			}
-			if reply.Usage != nil {
+			okBody, sawUsage, pTok, cTok, frameSrc := parseNonStreamProtocolResponse(data, proto, *requireUsage, *expectedPromptTokens, true)
+			if sawUsage {
 				a.SawUsage = true
-				a.UsagePrompt = reply.Usage.Prompt
-				a.UsageCompletion = reply.Usage.Completion
+				a.UsagePrompt = pTok
+				a.UsageCompletion = cTok
 			}
-			if len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "[000000]" {
-				if isSteady {
-					shortErrCnt.Add(1)
-					shortResErrCnt.Add(1)
-				}
-				return
+			if frameSrc != "" {
+				a.WinnerSource = frameSrc
+				a.SourceTags = []string{frameSrc}
 			}
-			if *requireUsage && (reply.Usage == nil || reply.Usage.Prompt != *expectedPromptTokens || reply.Usage.Completion != 1) {
+			if !okBody {
 				if isSteady {
 					shortErrCnt.Add(1)
 					shortResErrCnt.Add(1)
@@ -4426,6 +5758,9 @@ func runMixed(args []string) error {
 	}
 	var longUpTTFTs, shortUpTTFTs []int64
 	for _, ev := range collectedMockEvents {
+		if ev.IsProbe || ev.BenchID == "" {
+			continue
+		}
 		mockEventsByID[ev.BenchID] = append(mockEventsByID[ev.BenchID], ev)
 		planKey := ev.ResponsePlan
 		if planKey == "" {
@@ -4447,7 +5782,7 @@ func runMixed(args []string) error {
 			if ev.FirstContentUs >= 0 {
 				shortUpTTFTs = append(shortUpTTFTs, ev.FirstContentUs)
 			}
-			if ev.ResponsePlan != "short" || ev.Stream != (*shortFrames > 0) {
+			if ev.ResponsePlan != "short" || (ev.Stream != (*shortFrames > 0) && !ev.RidPresent && !*allowShortUpstreamStream) {
 				planAudit.PlanMismatches++
 			}
 		}
@@ -4505,6 +5840,11 @@ func runMixed(args []string) error {
 	}
 	longMapMu.Unlock()
 
+	var longReqBytesAvg float64
+	if cnt := longReqBytesCount.Load(); cnt > 0 {
+		longReqBytesAvg = round3(float64(longReqBytesSum.Load()) / float64(cnt))
+	}
+
 	longSummary := mixedLongSummary{
 		Active:                    *longConc > 0,
 		Concurrency:               *longConc,
@@ -4541,6 +5881,10 @@ func runMixed(args []string) error {
 		PeakWaitingTTFT:           peakWaiting,
 		WindowFrames:              longWinFrames.Load(),
 		DeliveredFramesPerSec:     deliveredFPS,
+		WireSSEEvents:             longWireSSEEvents.Load(),
+		WireBytes:                 longWireBytes.Load(),
+		RequestBytesAvg:           longReqBytesAvg,
+		RequestBytesMax:           longReqBytesMax.Load(),
 		ClientTTFTMs:              lClientTTFT,
 		AddedTTFTMs:               lAddedTTFT,
 		WarmupAddedTTFTMs:         longPairer.warmup.Summary(),
@@ -4553,8 +5897,17 @@ func runMixed(args []string) error {
 		MaxStallMs:                round3(float64(longMaxStallUs.Load()) / 1000.0),
 		MaxSilenceMs:              round3(float64(longMaxSilenceUs.Load()) / 1000.0),
 		Integrity: integrityReport{
-			longMiss.Load(), longDup.Load(), longOOO.Load(), longTrunc.Load(),
-			longReadErrs.Load(), longMissingUsage.Load(), longUsageMismatch.Load(), longTrailingAfterDone.Load(),
+			MissingFrames:             longMiss.Load(),
+			DuplicateFrames:           longDup.Load(),
+			OutOfOrderFrames:          longOOO.Load(),
+			TruncatedStreams:          longTrunc.Load(),
+			StreamReadErrors:          longReadErrs.Load(),
+			MissingUsageStreams:       longMissingUsage.Load(),
+			UsageMismatchStreams:      longUsageMismatch.Load(),
+			TrailingAfterDoneStreams:  longTrailingAfterDone.Load(),
+			BlockProtocolErrors:       longBlockProtoErrs.Load(),
+			StopReasonMismatchStreams: longStopReasonMismatch.Load(),
+			SplicedStreams:            longSpliced.Load(),
 		},
 		PerWorker: longPerWorkerOut,
 	}
@@ -4684,10 +6037,21 @@ func runMixed(args []string) error {
 	var sMinNegTTFTUs, sMinNegE2EUs int64
 	hasNegTTFT, hasNegE2E := false, false
 
+	var sWireEvents, sWireBytes, sReqBytesSum, sReqBytesCnt, sReqBytesMax int64
+
 	rowsByStage := make(map[string][]arrival, len(stages))
 	for _, r := range shortRows {
 		rowsByStage[r.Stage] = append(rowsByStage[r.Stage], r)
 		shortOutcomes[fmt.Sprintf("%d/%s", r.Status, r.Result)]++
+		sWireEvents += r.WireSSEEvents
+		sWireBytes += r.WireBytes
+		if r.RequestBytes > 0 {
+			sReqBytesSum += r.RequestBytes
+			sReqBytesCnt++
+			if r.RequestBytes > sReqBytesMax {
+				sReqBytesMax = r.RequestBytes
+			}
+		}
 		if r.Result == "dropped" {
 			sDropped++
 			continue
@@ -4895,6 +6259,10 @@ func runMixed(args []string) error {
 			warmSentCnt++
 		}
 	}
+	var sReqBytesAvg float64
+	if sReqBytesCnt > 0 {
+		sReqBytesAvg = round3(float64(sReqBytesSum) / float64(sReqBytesCnt))
+	}
 	shortSummary := mixedShortSummary{
 		Active:                 totalShortPlanned > 0,
 		ConfiguredRate:         *shortRate,
@@ -4924,6 +6292,10 @@ func runMixed(args []string) error {
 		CohortRPS:              round4(float64(sOK) / measuredWinSec),
 		Goodput:                round4(float64(sGoodputCnt) / measuredWinSec),
 		PeakInFlight:           sPeak,
+		WireSSEEvents:          sWireEvents,
+		WireBytes:              sWireBytes,
+		RequestBytesAvg:        sReqBytesAvg,
+		RequestBytesMax:        sReqBytesMax,
 		Outcomes:               shortOutcomes,
 		SchedulerMs:            computeDistMs(sSchedVals),
 		ClientQueueMs:          computeDistMs(sQueueVals),

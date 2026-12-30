@@ -47,6 +47,7 @@ PASSWORD = "correct-admin-password"
 #: or the other here, deliberately.
 GUARDED = {
     "user_auth_enabled",
+    "playground_min_role",
     "signup_enabled",
     "signup_require_email_verification",
     "signup_admin_notify_enabled",
@@ -104,6 +105,9 @@ def op_store() -> MagicMock:
     async def get_setting(key):
         return rows.get(key)
 
+    async def list_settings():
+        return list(rows.values())
+
     async def set_setting(key, value, value_type, updated_by):
         rows[key] = {"key": key, "value": value, "value_type": value_type}
 
@@ -115,7 +119,7 @@ def op_store() -> MagicMock:
     store.get_setting = AsyncMock(side_effect=get_setting)
     store.set_setting = AsyncMock(side_effect=set_setting)
     store.set_settings = AsyncMock(side_effect=set_settings)
-    store.list_settings = AsyncMock(return_value=[])
+    store.list_settings = AsyncMock(side_effect=list_settings)
     store.list_signup_allowed_domains = AsyncMock(return_value=[])
     store.list_user_identities = AsyncMock(return_value=[])
     store.consume_sso_reauth_proof = AsyncMock(return_value=False)
@@ -479,7 +483,11 @@ async def test_a_batch_stores_quotas_given_in_the_ledger_currency_in_usd(
 async def test_a_quota_that_does_not_read_is_listed_without_an_amount(
     client, op_store, console_admin, cny_ledger, stored
 ):
-    op_store.rows["user_daily_quota_free"] = {"value": stored, "value_type": "float"}
+    op_store.rows["user_daily_quota_free"] = {
+        "key": "user_daily_quota_free",
+        "value": stored,
+        "value_type": "float",
+    }
 
     response = await client.get("/admin/settings")
 

@@ -15,16 +15,28 @@ import base64
 import json
 import time
 from contextlib import suppress
+from io import StringIO
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 from serving.http import mask_sent_keys
+from serving.protocols.structured_output import (
+    has_instruction,
+    instruction_text,
+    requested_format,
+)
 from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
+from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_text_tokens
 
 from .anthropic_translator import _normalize_tool_input
-from .base import ModelConfig, UsageInfo, converts_client_body
+from .base import (
+    ModelConfig,
+    UsageInfo,
+    converts_client_body,
+    estimate_request_prompt_tokens,
+)
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_usage
 
 if TYPE_CHECKING:
@@ -246,6 +258,14 @@ def chat_fields(
         "max_tokens": validated.get("max_tokens", config.max_output_length),
     }
     system = params.get("system") or extract_system(messages)
+    # Not forwarded, so the model is told the shape in the prompt instead.
+    wanted = requested_format(params)
+    if wanted is not None and not has_instruction(messages, wanted):
+        instruction = instruction_text(wanted)
+        if isinstance(system, list):
+            system = [*system, {"type": "text", "text": instruction}]
+        else:
+            system = f"{system}\n\n{instruction}" if system else instruction
     if system:
         fields["system"] = system
     for key in ("temperature", "top_p"):
@@ -342,11 +362,17 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "is_error": False,
             }
             if isinstance(content, str):
-                tool_result_block["content"] = [{"type": "text", "text": content}]
+                result_blocks = [{"type": "text", "text": content}]
             elif isinstance(content, list):
-                tool_result_block["content"] = [convert_content_block(item) for item in content]
+                result_blocks = [convert_content_block(item) for item in content]
             else:
-                tool_result_block["content"] = [{"type": "text", "text": json.dumps(content or "")}]
+                result_blocks = [{"type": "text", "text": json.dumps(content or "")}]
+            # Anthropic rejects a blank text block, and a result may have no content.
+            result_blocks = [
+                b for b in result_blocks if b["type"] != "text" or str(b["text"] or "").strip()
+            ]
+            if result_blocks:
+                tool_result_block["content"] = result_blocks
 
             raw_converted.append(
                 {
@@ -526,6 +552,34 @@ def parse_usage(usage_data: dict[str, Any] | None) -> UsageInfo:
     )
 
 
+def estimate_usage(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, output: str
+) -> UsageInfo:
+    """Estimate the usage of an answer whose upstream reported none."""
+    prompt_tokens = estimate_request_prompt_tokens(messages, tools)
+    completion_tokens = estimate_text_tokens(output)
+    return UsageInfo(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+
+
+def reply_usage(
+    reply: dict[str, Any], messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> UsageInfo:
+    """Return a whole reply's usage: what it reports, or an estimate if that is nothing."""
+    if reply.get("usage"):
+        return parse_usage(reply["usage"])
+    output = "".join(
+        (block.get("name") or "") + json.dumps(block.get("input") or {})
+        if block.get("type") == "tool_use"
+        else block.get("text") or block.get("thinking") or ""
+        for block in reply.get("content") or []
+    )
+    return estimate_usage(messages, tools, output)
+
+
 def map_stop_reason(claude_stop_reason: str) -> str:
     """Map Claude stop_reason to OpenAI finish_reason."""
     mapping = {
@@ -631,15 +685,15 @@ def _event_usage(usage: Any) -> dict[str, Any]:
 
     ``message_start`` and ``message_delta`` are read alike: the counts in a
     delta are cumulative, and some Anthropic-compatible servers know the
-    prompt's size only by then. A count not reported is 0, which the adapters
-    never let replace an earlier one.
+    prompt's size only by then. Keep a missing input or output count distinct
+    from an explicit zero.
     """
     if not isinstance(usage, dict):
         return {}
     cache_read = optional_token_count(usage.get("cache_read_input_tokens"))
     return {
-        "input_tokens": optional_token_count(usage.get("input_tokens")) or 0,
-        "output_tokens": optional_token_count(usage.get("output_tokens")) or 0,
+        "input_tokens": optional_token_count(usage.get("input_tokens")),
+        "output_tokens": optional_token_count(usage.get("output_tokens")),
         "cache_read_tokens": cache_read or 0,
         "cache_write_tokens": optional_token_count(usage.get("cache_creation_input_tokens")) or 0,
         "cache_read_reported": cache_read is not None,
@@ -774,8 +828,8 @@ class StreamEventResult:
         self,
         *,
         text_delta: str | None = None,
-        input_tokens: int = 0,
-        output_tokens: int = 0,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
         cache_read_reported: bool = False,
@@ -833,7 +887,7 @@ def report_usage_so_far(event: dict[str, Any], usage: dict[str, Any]) -> None:
     """
     if not usage["prompt_tokens"]:
         return  # A server that knows the prompt's size only at the end.
-    if not _event_usage(event.get("usage")).get("output_tokens"):
+    if _event_usage(event.get("usage")).get("output_tokens") is None:
         usage = {
             key: count
             for key, count in usage.items()
@@ -856,6 +910,25 @@ class ClaudeChatStreamState:
         self.finish_reason = "stop"
         self.saw_output = False
         self.saw_end = False
+        self._input_reported = False
+        self._output_reported = False
+        self._pending_output = StringIO()
+        self._estimated_output = 0
+
+    def _remember_output(self, text: str) -> None:
+        """Keep at most one window of output pending the final count.
+
+        Count full windows as needed, not individual deltas: a token can span
+        several deltas. A short stream that reports usage needs no tokenization.
+        """
+        offset = 0
+        while offset < len(text):
+            if self._pending_output.tell() == INLINE_ESTIMATE_MAX_CHARS:
+                self._estimated_output += estimate_text_tokens(self._pending_output.getvalue())
+                self._pending_output = StringIO()
+            end = offset + INLINE_ESTIMATE_MAX_CHARS - self._pending_output.tell()
+            self._pending_output.write(text[offset:end])
+            offset = end
 
     def usage_so_far(self) -> dict[str, Any]:
         """Return the OpenAI-shape usage dict accumulated so far."""
@@ -889,10 +962,14 @@ class ClaudeChatStreamState:
 
         if result.hidden_reasoning:
             report_hidden_reasoning(self.output_cap)
-        if result.input_tokens:
-            self.input_tokens = result.input_tokens
-        if result.output_tokens:
+        if result.input_tokens is not None:
+            self._input_reported = True
+            self.input_tokens = result.input_tokens or self.input_tokens
+        # The opening output count (often 0 or 1) is only a placeholder.
+        if event.get("type") == "message_delta" and result.output_tokens is not None:
+            self._output_reported = True
             self.output_tokens = result.output_tokens
+            self._pending_output.close()
         if result.cache_read_tokens:
             self.cache_read_input_tokens = result.cache_read_tokens
         if result.cache_read_reported:
@@ -901,6 +978,11 @@ class ClaudeChatStreamState:
             self.cache_creation_input_tokens = result.cache_write_tokens
         if event.get("type") in USAGE_EVENTS:
             report_usage_so_far(event, self.usage_so_far())
+        elif not self._output_reported and is_output_event(event):
+            part = event.get("delta") or event.get("content_block") or {}
+            for key in ("name", "text", "thinking", "partial_json"):
+                if isinstance(part.get(key), str):
+                    self._remember_output(part[key])
 
         if result.finish_reason:
             self.finish_reason = result.finish_reason
@@ -920,9 +1002,15 @@ class ClaudeChatStreamState:
         adapter: Any,
         *,
         completion_id: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
         routing: dict[str, Any] | None = None,
     ) -> list[StreamChunk]:
-        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel."""
+        """Return the trailing tool-call chunk (if any), usage chunk, and ``[DONE]`` sentinel.
+
+        *messages* and *tools* are what the prompt is estimated from if the
+        upstream counted neither the input nor a cached prompt.
+        """
         chunks: list[StreamChunk] = []
         finish_reason = self.finish_reason
         completed_tools = self.accumulator.get_completed(finish_reason)
@@ -939,13 +1027,23 @@ class ClaudeChatStreamState:
             if finish_reason in (None, "", "stop"):
                 finish_reason = "tool_calls"
 
+        # Only the final chunk fills in missing counts. The dispatch record
+        # must keep just the upstream's measurements, not these estimates.
+        usage = self.usage_so_far()
+        if not self._input_reported and not usage["prompt_tokens"]:
+            usage["prompt_tokens"] = estimate_request_prompt_tokens(messages, tools)
+        if not self._output_reported:
+            usage["completion_tokens"] = self._estimated_output + estimate_text_tokens(
+                self._pending_output.getvalue()
+            )
+        usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
         final_chunk: dict[str, Any] = {
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": int(time.time()),
             "model": adapter.config.id,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": self.usage_so_far(),
+            "usage": usage,
         }
         if routing is not None:
             final_chunk["_routing"] = routing

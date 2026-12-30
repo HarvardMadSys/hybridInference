@@ -78,8 +78,7 @@ def test_optional_missing_path_env_skips_only_its_route(tmp_path, monkeypatch, c
     assert _PATH_ENV in caplog.text
 
 
-@pytest.mark.parametrize("explicit_routes", [True, False])
-@pytest.mark.parametrize("path_value", ["/embeddings", None])
+@pytest.mark.parametrize(("explicit_routes", "path_value"), [(True, "/embeddings"), (False, None)])
 def test_model_level_path_is_rejected_including_shorthand(tmp_path, explicit_routes, path_value):
     model = _model("/embeddings")
     model["embeddings_path"] = path_value
@@ -104,11 +103,10 @@ def test_invalid_literal_path_is_not_an_optional_missing_value(tmp_path, raw_pat
     assert "route 1" in message
 
 
-@pytest.mark.parametrize("missing_field", ["api_key", "base_url"])
-def test_optional_missing_env_does_not_hide_invalid_path(tmp_path, monkeypatch, missing_field):
+def test_optional_missing_env_does_not_hide_invalid_path(tmp_path, monkeypatch):
     monkeypatch.delenv("TEST_EMBEDDINGS_OTHER_MISSING_ENV", raising=False)
     model = _model(123, optional=True)
-    model["route"][0][missing_field] = "${TEST_EMBEDDINGS_OTHER_MISSING_ENV}"
+    model["route"][0]["api_key"] = "${TEST_EMBEDDINGS_OTHER_MISSING_ENV}"
     path = _write_models(tmp_path, [model])
 
     with pytest.raises(ValueError, match="embeddings_path must be a string or null"):

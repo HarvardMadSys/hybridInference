@@ -43,8 +43,6 @@ def cny(monkeypatch: pytest.MonkeyPatch) -> AccountingPolicy:
 class _AtomicStore:
     """A store that applies batches atomically, and waits at a gate when given one."""
 
-    atomic_cost_increments = True
-
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
         self.gate: asyncio.Event | None = None

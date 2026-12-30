@@ -18,7 +18,6 @@ import pytest
 
 from benchmark.common.cluster import EngineInfo
 from benchmark.common.config import preset_run_spec, validate_run_spec
-from benchmark.common.harness import compile_go_engine
 from benchmark.common.reconcile import UsageContract, reconcile_trial
 from benchmark.common.report import (
     build_manifest,
@@ -26,6 +25,7 @@ from benchmark.common.report import (
     build_throughput_trial_record,
     write_run_bundle,
 )
+from tests.fixtures.go_engine import go_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -179,7 +179,7 @@ def _fake_engine_info() -> EngineInfo:
 @pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
 def test_go_engine_mock_per_attempt_events_and_non_destructive_cursor(tmp_path: Path) -> None:
     """Mock tracks every upstream attempt independently and exposes non-destructive cursor reads."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=0, frames=2) as mock_url:
         _http_json(f"{mock_url}/__mock__/reset", method="POST")
 
@@ -227,7 +227,7 @@ def test_go_engine_mock_per_attempt_events_and_non_destructive_cursor(tmp_path: 
 @pytest.mark.skipif(shutil.which("go") is None, reason="Go toolchain required")
 def test_go_engine_load_unified_id_headers_records_and_cross_t0_window(tmp_path: Path) -> None:
     """Go load sends X-Request-ID/User-Agent, writes per-request records, and tracks cross-T0."""
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
     records_file = tmp_path / "records.json"
     mock_events_file = tmp_path / "mock-events.json"
 
@@ -321,7 +321,7 @@ def test_go_engine_load_unified_id_headers_records_and_cross_t0_window(tmp_path:
             self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderCapture)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
         subprocess.check_output(
             [
@@ -1381,7 +1381,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
         return after_ok, [log_ok], 0
 
-    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+    monkeypatch.setattr(streaming_run, "snapshot_post_trial", _fake_post_snap)
 
     # 3a. Streaming entrypoint: leaked upstream_http.acquired=2 -> accounted=False.
     monkeypatch.setattr(
@@ -1746,7 +1746,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
     """Findings 4, 5, 8, 9 + SSE coalesced/split marker reassembly against live HTTP servers."""
     from benchmark.throughput.run import load_stats
 
-    binary = compile_go_engine(tmp_path)
+    binary = go_engine()
 
     # 1. Finding 4 & 9: 4-frame x 25ms short streaming separates FirstContent TTFT from E2E & emits Go meta.
     with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=25, frames=4) as mock_url:
@@ -1820,6 +1820,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":4}}\n\n',
                     b"data: [DONE]\n\n",
                 ]
@@ -1829,6 +1830,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b"data: [DONE]\n\n",
                 ]
             else:  # wrong_usage
@@ -1837,6 +1839,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                     b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                    b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                     b'data: {"choices":[],"usage":{"prompt_tokens":16,"completion_tokens":99}}\n\n',
                     b"data: [DONE]\n\n",
                 ]
@@ -1845,7 +1848,7 @@ def test_go_engine_sse_reassembly_missing_usage_504_timeout_and_short_stream_tim
                 self.wfile.flush()
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _CustomHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     base_url = f"http://127.0.0.1:{srv.server_address[1]}"
     try:
         # 2a. Coalesced + split marker SSE reassembly succeeds on BOTH load and requests!
@@ -2643,7 +2646,7 @@ def test_midnight_attribution_per_request_swap_and_incremental_review_edges(
 
     # --- Incremental Edge D: Real Go mock /__mock__/drain emits explicit `"events": []` on 0 attempts ---
     if shutil.which("go") is not None:
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         with _running_mock(binary, tmp_path, ttft_ms=5, interval_ms=5, frames=2) as mock_url:
             drained_zero = _http_json(f"{mock_url}/__mock__/drain")
             assert "events" in drained_zero and drained_zero["events"] == []
@@ -3786,7 +3789,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
 
     # --- Item 5: Early [DONE] followed by frame+usage AND wrong prompt_tokens (17/4 vs 16/4) fail Go engine ---
     if shutil.which("go") is not None:
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         srv_mode = {"kind": "early_done"}
 
         class _ProtoFaultHandler(BaseHTTPRequestHandler):
@@ -3814,6 +3817,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000001]"}}]}\n\n',
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000002]"}}]}\n\n',
                         b'data: {"choices":[{"index":0,"delta":{"content":"[000003]"}}]}\n\n',
+                        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
                         b'data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":4}}\n\n',
                         b"data: [DONE]\n\n",
                     ]
@@ -3822,7 +3826,9 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
                     self.wfile.flush()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProtoFaultHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         base_url = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
             ld_early = json.loads(
@@ -4198,7 +4204,7 @@ def test_focused_review_items_1_to_7_precision_backlog_cancel_cols_done_midnight
     if shutil.which("go") is not None:
         from serving.servers.registry import _make_provider_id
 
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         p_addr = tmp_path / "m_pri.addr"
         s_addr = tmp_path / "m_sec.addr"
         m_proc = subprocess.Popen(
@@ -4426,7 +4432,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
     ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
         return after_2, [log1, log2], 0
 
-    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+    monkeypatch.setattr(streaming_run, "snapshot_post_trial", _fake_post_snap)
     monkeypatch.setattr(
         streaming_run,
         "_wait_backend_drain",
@@ -4543,7 +4549,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
 
     # 3. Go runLoad pollMockOnce treats dropped_events as a cumulative high-water mark.
     if shutil.which("go"):
-        binary = compile_go_engine(tmp_path)
+        binary = go_engine()
         events_polls = 0
         lock = threading.Lock()
         recorded: list[dict[str, Any]] = []
@@ -4642,7 +4648,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
                 self.end_headers()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         t.start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}"

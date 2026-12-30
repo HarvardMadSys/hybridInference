@@ -21,6 +21,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _NAME = b"x-content-type-options"
@@ -39,12 +41,18 @@ class NoSniffMiddleware:
             await self.app(scope, receive, send)
             return
 
-        async def send_with_header(message: Message) -> None:
+        def send_with_header(message: Message) -> Awaitable[None]:
             if message["type"] == "http.response.start":
-                headers = list(message.get("headers", []))
+                headers = message.get("headers") or ()
+                materialized = not isinstance(headers, list | tuple)
+                if materialized:
+                    headers = list(headers)
                 if not any(name.lower() == _NAME for name, _ in headers):
-                    headers.append((_NAME, _VALUE))
+                    updated = list(headers)
+                    updated.append((_NAME, _VALUE))
+                    message = {**message, "headers": updated}
+                elif materialized:
                     message = {**message, "headers": headers}
-            await send(message)
+            return send(message)
 
         await self.app(scope, receive, send_with_header)

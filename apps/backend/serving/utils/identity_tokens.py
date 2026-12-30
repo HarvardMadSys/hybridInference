@@ -55,6 +55,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import jwt
 
@@ -73,6 +74,14 @@ if TYPE_CHECKING:
 
 #: The cloud agent's client id, and the ``aud`` of its tokens.
 CLOUD_AGENT_CLIENT_ID = "cloud-agent"
+
+#: The scope by which an account's owner lets the application they sign in to have
+#: an API key on the account (:mod:`serving.utils.application_accounts`).
+KEY_SCOPE = "api_key"
+
+#: The claim naming the application a :data:`KEY_SCOPE` was allowed to, by the
+#: host of its callback, with and without the port.
+KEY_APPLICATION_CLAIM = "key_application"
 
 #: Long enough to survive a redirect, short enough that a leaked code from a
 #: proxy log or browser history is almost certainly already dead.
@@ -289,8 +298,55 @@ def expires_at(*, seconds: int) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
 
 
+def _applications_at(redirect: str) -> tuple[str, ...]:
+    """The names of the application a callback belongs to: its host, with and without the port."""
+    parts = urlsplit(redirect)
+    return tuple(dict.fromkeys(name for name in (parts.netloc.lower(), parts.hostname) if name))
+
+
+def client_of(application: str) -> str | None:
+    """The identity client whose configured callback is on *application*'s host, if any.
+
+    An application is named by the host of its callbacks, with or without a port.
+    """
+    for client_id, setting in IDENTITY_CLIENTS.items():
+        for redirect in _configured_redirects(setting):
+            if application in _applications_at(redirect):
+                return client_id
+    return None
+
+
+def account_allowing_keys(token: str, *, client_id: str, application: str) -> str | None:
+    """The account whose owner let *application* have a key on it, as *token* proves.
+
+    The token is one this gateway signed for that client moments ago, at a
+    sign-in whose page asked for :data:`KEY_SCOPE` and that went back to a
+    callback of *application*: several applications can share one client, and a
+    permission given to one is not another's. ``None`` for any other token.
+    """
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key().public_key(),
+            algorithms=[ALGORITHM],
+            audience=client_id,
+            issuer=issuer(),
+            options={"require": ["iss", "aud", "sub", "iat", "exp"]},
+        )
+    except jwt.InvalidTokenError:
+        return None
+    if claims.get("scope") != KEY_SCOPE:
+        return None
+    return claims["sub"] if application in claims.get(KEY_APPLICATION_CLAIM, ()) else None
+
+
 def mint_identity_token(
-    *, user_id: str, client_id: str = CLOUD_AGENT_CLIENT_ID, email: str | None = None
+    *,
+    user_id: str,
+    client_id: str = CLOUD_AGENT_CLIENT_ID,
+    email: str | None = None,
+    scope: str | None = None,
+    redirect_uri: str | None = None,
 ) -> str:
     """Mint the identity token handed to the consuming service.
 
@@ -301,6 +357,9 @@ def mint_identity_token(
         email: The account's email, if it is verified. Carried as ``email``
             only for a client in :data:`EMAIL_CLIENTS`; any other client's token
             never carries it.
+        scope: What the account's owner allowed beside the sign-in, if anything.
+        redirect_uri: The callback the sign-in went back to, whose application
+            is the one *scope* was allowed to.
 
     Returns:
         A signed RS256 JWT.
@@ -322,6 +381,9 @@ def mint_identity_token(
     }
     if email and client_id in EMAIL_CLIENTS:
         claims["email"] = email
+    if scope:
+        claims["scope"] = scope
+        claims[KEY_APPLICATION_CLAIM] = list(_applications_at(redirect_uri or ""))
     return jwt.encode(
         claims,
         signing_key(),

@@ -8,12 +8,17 @@ import functools
 import inspect
 import json
 import logging
+import math
+import secrets
 import time
-import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.exceptions import ResponseValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from routing.endpoint_health import http_status_of
@@ -50,13 +55,25 @@ from serving.config.batch_routes import (
 from serving.config.provider_names import current_provider_name
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
-from serving.experiments.edge import capture_for
+from serving.experiments.edge import (
+    _ERROR_ANSWER_STATE as _EXPERIMENT_ERROR_ANSWER_STATE,
+    _answered as _experiment_answered,
+    _failed as _experiment_failed,
+    _runner as _experiment_runner,
+    _take as _experiment_take,
+    capture_for,
+)
 from serving.grant_auth import ledger_attribution
 from serving.model_access import ModelAccessDenial, route_canonical_model_id
 from serving.pricing import require_route_pricing, require_source_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.protocols.reasoning import InvalidReasoning, ReasoningIntent, parse_reasoning
-from serving.protocols.request_limits import TooManyValues, chat_limit_problem
+from serving.protocols.request_limits import (
+    MAX_EFFORT_CHARS,
+    MAX_STOP_CHARS,
+    TooManyValues,
+    chat_limit_problem,
+)
 from serving.protocols.structured_output import conform_reply, requested_format
 from serving.protocols.text_completions import (
     SURFACE as TEXT_COMPLETION_SURFACE,
@@ -72,15 +89,21 @@ from serving.protocols.text_completions import (
 from serving.reserved_models import is_model_reserved_for
 from serving.routing_runtime.checkout import BoundRequestExecution, checkout_model
 from serving.routing_runtime.reasoning import ReasoningRefusal, policy_for, unavailable
+from serving.routing_runtime.view import resolve_active_live_routing_table
 from serving.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
     block_modality,
+    file_reference_index,
     required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency, estimated_as
+from serving.servers.concurrency import (
+    admit_interactive_request,
+    enforce_user_concurrency,
+    estimated_as,
+)
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -128,6 +151,7 @@ from serving.stream import (
     ReusableTimeout,
     StreamChunk,
     StreamQueue,
+    format_sse_bytes,
     format_sse_frame,
     pump_stream,
 )
@@ -154,7 +178,433 @@ if TYPE_CHECKING:
     from serving.servers.routers.completions_logging import CompletionsLogger
 
 logger = get_logger(__name__)
-router = APIRouter()
+
+_SERVICES_MISSING = object()
+_FAST_CHAT_ROLES = frozenset({"system", "user", "assistant", "tool"})
+_FAST_ROUTE_CONTEXT_GETTER = None
+try:
+    from fastapi.routing import _get_scope_effective_route_context as _FAST_ROUTE_CONTEXT_GETTER
+except ImportError:  # pragma: no cover - defensive across FastAPI versions
+    _FAST_ROUTE_CONTEXT_GETTER = None
+
+
+@dataclass(slots=True)
+class _FastChatRequest:
+    """Validated view of a plain chat completion request without Pydantic model overhead."""
+
+    model: str
+    stream: bool | None = False
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+    min_p: float | None = None
+    max_tokens: int | None = None
+    max_completion_tokens: int | None = None
+    stop: str | list[str] | None = None
+    seed: int | None = None
+    frequency_penalty: float | None = None
+    presence_penalty: float | None = None
+    logprobs: bool | None = None
+    top_logprobs: int | None = None
+    logprob_token_ids: None = None
+    reasoning_effort: str | None = None
+    thinking: None = None
+    tools: None = None
+    tool_choice: None = None
+    parallel_tool_calls: bool | None = None
+    response_format: None = None
+
+
+def _to_finite_float(value: Any) -> float | None:
+    """Convert a JSON int/float to a finite ``float``, or ``None`` on bool/non-number/overflow."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _fast_parse_chat_request(
+    body: Any,
+) -> tuple[_FastChatRequest, list[dict[str, Any]]] | None:
+    """Validate a common plain chat request dict without Pydantic roundtrip overhead.
+
+    Returns ``(request_view, dumped_messages)`` matching
+    ``ChatCompletionRequest.model_validate(body)`` and
+    ``payload.model_dump(include={"messages"})["messages"]`` exactly. Returns
+    ``None`` on any complex field (``tools``, ``tool_choice``, ``thinking``,
+    ``response_format``, ``logprob_token_ids``, ``developer`` role, ``tool_calls``,
+    a file named by ``file_id``)
+    or any type/range mismatch so Pydantic handles coercion and 400 error details.
+    """
+    if not isinstance(body, dict):
+        return None
+    model = body.get("model")
+    raw_messages = body.get("messages")
+    if not isinstance(model, str) or not isinstance(raw_messages, list):
+        return None
+    # Complex/validator-heavy fields delegate straight to Pydantic.
+    if (
+        body.get("tools") is not None
+        or body.get("tool_choice") is not None
+        or body.get("thinking") is not None
+        or body.get("response_format") is not None
+        or body.get("logprob_token_ids") is not None
+    ):
+        return None
+
+    stream = body.get("stream", False)
+    if stream is not None and not isinstance(stream, bool):
+        return None
+
+    temperature = body.get("temperature")
+    if temperature is not None:
+        temperature = _to_finite_float(temperature)
+        if temperature is None or temperature < 0.0 or temperature > 2.0:
+            return None
+
+    top_p = body.get("top_p")
+    if top_p is not None:
+        top_p = _to_finite_float(top_p)
+        if top_p is None or top_p < 0.0 or top_p > 1.0:
+            return None
+
+    top_k = body.get("top_k")
+    if top_k is not None and (type(top_k) is not int or top_k < 0):
+        return None
+
+    min_p = body.get("min_p")
+    if min_p is not None:
+        min_p = _to_finite_float(min_p)
+        if min_p is None or min_p < 0.0 or min_p > 1.0:
+            return None
+
+    max_tokens = body.get("max_tokens")
+    if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+        return None
+
+    max_completion_tokens = body.get("max_completion_tokens")
+    if max_completion_tokens is not None and (
+        type(max_completion_tokens) is not int or max_completion_tokens < 1
+    ):
+        return None
+    effective_max_tokens = max_tokens
+    if max_completion_tokens is not None and (
+        effective_max_tokens is None or max_completion_tokens < effective_max_tokens
+    ):
+        effective_max_tokens = max_completion_tokens
+
+    stop = body.get("stop")
+    if stop is not None:
+        if isinstance(stop, str):
+            if len(stop) > MAX_STOP_CHARS:
+                return None
+        elif isinstance(stop, list):
+            for item in stop:
+                if not isinstance(item, str) or len(item) > MAX_STOP_CHARS:
+                    return None
+        else:
+            return None
+
+    seed = body.get("seed")
+    if seed is not None and type(seed) is not int:
+        return None
+
+    frequency_penalty = body.get("frequency_penalty")
+    if frequency_penalty is not None:
+        frequency_penalty = _to_finite_float(frequency_penalty)
+        if frequency_penalty is None:
+            return None
+
+    presence_penalty = body.get("presence_penalty")
+    if presence_penalty is not None:
+        presence_penalty = _to_finite_float(presence_penalty)
+        if presence_penalty is None:
+            return None
+
+    logprobs = body.get("logprobs")
+    if logprobs is not None and not isinstance(logprobs, bool):
+        return None
+
+    top_logprobs = body.get("top_logprobs")
+    if top_logprobs is not None and (
+        type(top_logprobs) is not int or top_logprobs < 0 or top_logprobs > 20
+    ):
+        return None
+
+    reasoning_effort = body.get("reasoning_effort")
+    if reasoning_effort is not None and (
+        not isinstance(reasoning_effort, str) or len(reasoning_effort) > MAX_EFFORT_CHARS
+    ):
+        return None
+
+    parallel_tool_calls = body.get("parallel_tool_calls")
+    if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+        return None
+
+    messages: list[dict[str, Any]] = []
+    for raw_msg in raw_messages:
+        if not isinstance(raw_msg, dict):
+            return None
+        role = raw_msg.get("role")
+        if not isinstance(role, str) or role not in _FAST_CHAT_ROLES:
+            return None
+        tool_calls = raw_msg.get("tool_calls")
+        if tool_calls is not None:
+            return None
+        tool_call_id = raw_msg.get("tool_call_id")
+        if tool_call_id is not None and not isinstance(tool_call_id, str):
+            return None
+        name = raw_msg.get("name")
+        if name is not None and not isinstance(name, str):
+            return None
+        reasoning_content = raw_msg.get("reasoning_content")
+        if reasoning_content is not None and not isinstance(reasoning_content, str):
+            return None
+        content = raw_msg.get("content")
+        if file_reference_index(content) is not None:
+            return None
+        messages.append(
+            {
+                "role": role,
+                "content": content,
+                "tool_call_id": tool_call_id,
+                "name": name,
+                "reasoning_content": reasoning_content,
+                "tool_calls": None,
+            }
+        )
+
+    return (
+        _FastChatRequest(
+            model=model,
+            stream=stream,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            min_p=min_p,
+            max_tokens=effective_max_tokens,
+            max_completion_tokens=max_completion_tokens,
+            stop=stop,
+            seed=seed,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            logprobs=logprobs,
+            top_logprobs=top_logprobs,
+            reasoning_effort=reasoning_effort,
+            parallel_tool_calls=parallel_tool_calls,
+        ),
+        messages,
+    )
+
+
+class _FastChatRoute(APIRoute):
+    """Bypass FastAPI's per-request dependency solver on ``POST /v1/chat/completions``.
+
+    Preserves the full declared ``route.dependant`` tree (for OpenAPI,
+    route-inspection tests, and ``app.dependency_overrides``) while avoiding
+    recursive ``solve_dependencies`` / ``request_params_to_args`` /
+    per-request ``get_route_handler()`` overhead in production when no
+    dependency overrides or extra router-level dependencies are present.
+    """
+
+    def get_route_handler(self) -> Any:
+        """Normalize bodyless statuses and custom ``Content-Type`` on FastAPI's native path."""
+        orig_handler = super().get_route_handler()
+
+        async def _normalized_handler(request: Request) -> Response:
+            response = await orig_handler(request)
+            if (
+                self.endpoint is chat_completions
+                and isinstance(response, Response)
+                and not isinstance(response, StreamingResponse)
+            ):
+                if _is_bodyless_status(response.status_code):
+                    response.body = b""
+                    response.raw_headers[:] = [
+                        (k, v)
+                        for k, v in response.raw_headers
+                        if k.lower() not in (b"content-length", b"content-type")
+                    ]
+                else:
+                    ct_indices = [
+                        idx
+                        for idx, (k, _v) in enumerate(response.raw_headers)
+                        if k.lower() == b"content-type"
+                    ]
+                    if len(ct_indices) > 1:
+                        keep_idx = ct_indices[-1]
+                        response.raw_headers[:] = [
+                            hdr
+                            for idx, hdr in enumerate(response.raw_headers)
+                            if idx == keep_idx or hdr[0].lower() != b"content-type"
+                        ]
+            return response
+
+        return _normalized_handler
+
+    async def handle(self, scope: Any, receive: Any, send: Any) -> None:
+        if self.endpoint is not chat_completions or scope.get("method") != "POST":
+            await super().handle(scope, receive, send)
+            return
+        app = scope.get("app")
+        if app is None or getattr(app, "dependency_overrides", None):
+            await super().handle(scope, receive, send)
+            return
+        services = getattr(getattr(app, "state", None), "services", None)
+        if (
+            services is None
+            or getattr(services, "operational_store", _SERVICES_MISSING) is _SERVICES_MISSING
+        ):
+            await super().handle(scope, receive, send)
+            return
+        if _FAST_ROUTE_CONTEXT_GETTER is not None:
+            effective_context = _FAST_ROUTE_CONTEXT_GETTER(scope)
+            if (
+                effective_context is not None
+                and effective_context.original_route is self
+                and len(effective_context.dependant.dependencies)
+                != len(self.dependant.dependencies)
+            ):
+                await super().handle(scope, receive, send)
+                return
+
+        scope["route"] = self
+        request = Request(scope, receive, send)
+        authorization: str | None = None
+        x_api_key: str | None = None
+        x_on_behalf_of: str | None = None
+        for raw_name, raw_val in scope.get("headers") or ():
+            if raw_name == b"authorization":
+                if authorization is None:
+                    authorization = raw_val.decode("latin-1")
+            elif raw_name == b"x-api-key":
+                if x_api_key is None:
+                    x_api_key = raw_val.decode("latin-1")
+            elif raw_name == b"x-on-behalf-of" and x_on_behalf_of is None:
+                x_on_behalf_of = raw_val.decode("latin-1")
+
+        user_ctx = await verify_api_key(
+            request=request,
+            authorization=authorization,
+            x_api_key=x_api_key,
+            x_on_behalf_of=x_on_behalf_of,
+            op_store=services.operational_store,
+            log_store=getattr(services, "log_store", None),
+        )
+        router_obj = getattr(services, "router", None)
+        embedding_adapters = (
+            {}
+            if resolve_active_live_routing_table(services, router_obj) is not None
+            else (getattr(services, "embedding_adapters", None) or {})
+        )
+        async with admit_interactive_request(
+            request,
+            user_ctx,
+            limiter=getattr(services, "user_concurrency_limiter", None),
+            router=router_obj,
+            concurrency_resolver=getattr(services, "model_concurrency_resolver", None),
+            embedding_adapters=embedding_adapters,
+        ) as admission:
+            streams: list[ChatStream] = []
+            try:
+                runner = _experiment_runner(services)
+                fork = None
+                started = 0.0
+                if runner is not None:
+                    started = time.monotonic()
+                    fork = await _experiment_take(runner, request, user_ctx, "chat")
+                try:
+                    http_response = Response()
+                    # Starlette seeds ``Response()`` with ``content-length: 0``; FastAPI's
+                    # ``solve_dependencies`` strips it so the rendered body sets the true length.
+                    http_response.raw_headers.clear()
+                    completions_logger = (
+                        services.completions_logger
+                        if getattr(services, "completions_logger", None) is not None
+                        else await get_completions_logger(services)
+                    )
+                    pricing_lookup = (
+                        services.pricing_lookup
+                        if getattr(services, "pricing_lookup", None) is not None
+                        else await get_pricing_lookup(services)
+                    )
+                    cost_tracker = (
+                        services.cost_tracker
+                        if getattr(services, "cost_tracker", None) is not None
+                        else await get_cost_tracker(services)
+                    )
+                    scope["_fast_chat_route"] = True
+                    result = await chat_completions(
+                        request,
+                        http_response,
+                        authorization=authorization,
+                        user_ctx=user_ctx,
+                        router_exec=router_obj,
+                        log_store=getattr(services, "log_store", None),
+                        model_router_registry=getattr(services, "model_router_registry", None),
+                        model_visibility_resolver=getattr(
+                            services, "model_visibility_resolver", None
+                        ),
+                        runtime_settings=getattr(services, "runtime_settings", None),
+                        completions_logger=completions_logger,
+                        pricing_lookup=pricing_lookup,
+                        cost_tracker=cost_tracker,
+                        _concurrency_slot=admission,
+                        _streams=streams,
+                        _experiment=None,
+                    )
+                    if isinstance(result, Response):
+                        response = result
+                    else:
+                        try:
+                            validated = ChatCompletionResponse.model_validate(result)
+                        except ValidationError as exc:
+                            raise ResponseValidationError(errors=exc.errors(), body=result) from exc
+                        status_code = http_response.status_code or 200
+                        if _is_bodyless_status(status_code):
+                            response = _make_bodyless_response(http_response, status_code)
+                        else:
+                            response = JSONResponse(
+                                content=validated.model_dump(exclude_none=True, mode="json"),
+                                status_code=status_code,
+                            )
+                            has_custom_ct = _has_content_type_header(http_response)
+                            if has_custom_ct:
+                                response.raw_headers[:] = [
+                                    (k, v)
+                                    for k, v in response.raw_headers
+                                    if k.lower() != b"content-type"
+                                ]
+                            _copy_http_response_headers(
+                                http_response, response, drop_content_headers=not has_custom_ct
+                            )
+                    await response(scope, receive, send)
+                except Exception as exc:
+                    if fork is not None and runner is not None:
+                        runner.primary_ended(fork, arm=_experiment_failed(exc, started))
+                    raise
+                except BaseException:
+                    if fork is not None and runner is not None:
+                        runner.primary_ended(fork)
+                    raise
+                else:
+                    if fork is not None and runner is not None:
+                        answered = getattr(request.state, _EXPERIMENT_ERROR_ANSWER_STATE, None)
+                        runner.primary_ended(
+                            fork,
+                            arm=None
+                            if answered is None
+                            else _experiment_answered(answered, started),
+                        )
+            finally:
+                for stream in streams:
+                    await stream.close_if_unstarted()
+
+
+router = APIRouter(route_class=_FastChatRoute)
 
 
 def unreadable_body_detail(exc: Exception) -> str:
@@ -895,11 +1345,17 @@ class ChatStream:
         """The first item already read, then the rest serialized as SSE; closed when done."""
         return self._frames(serialize=True)
 
+    def frames_bytes(self) -> AsyncIterator[bytes]:
+        """The first item already read, then the rest serialized as UTF-8 SSE bytes."""
+        return self._frames(serialize=True, as_bytes=True)
+
     def chunks(self) -> AsyncIterator[Any]:
         """The first structured item already read, then the rest unserialized; closed when done."""
         return self._frames(serialize=False)
 
-    async def _frames(self, *, serialize: bool = True) -> AsyncIterator[Any]:
+    async def _frames(
+        self, *, serialize: bool = True, as_bytes: bool = False
+    ) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
@@ -908,17 +1364,18 @@ class ChatStream:
         if callable(bind_task):
             bind_task()
         shape = self.frame_shape
+        formatter = format_sse_bytes if as_bytes else format_sse_frame
         try:
             if self._head is not None:
                 head = shape(self._head) if shape is not None else self._head
                 if head is not None:
-                    yield format_sse_frame(head) if serialize else head
+                    yield formatter(head) if serialize else head
             async for data in self._tail:
                 if shape is not None:
                     data = shape(data)
                     if data is None:
                         continue
-                yield format_sse_frame(data) if serialize else data
+                yield formatter(data) if serialize else data
         finally:
             try:
                 await _close_stream_quietly(self._tail)
@@ -989,7 +1446,234 @@ async def release_unstarted_chat_streams() -> AsyncIterator[list[ChatStream]]:
 ChatOutcome = ChatResponse | ChatStream
 
 
-async def render_chat_http(outcome: ChatOutcome, request: Request, http_response: Response) -> Any:
+_VALID_QUOTA_SCOPES = frozenset({"key", "project", "account"})
+_VALID_QUOTA_WINDOWS = frozenset({"day", "month"})
+from typing import get_args as _get_type_args
+
+from serving.accounting import Currency as _AccountingCurrency
+
+_VALID_CURRENCIES = frozenset(_get_type_args(_AccountingCurrency))
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
+def _shape_usage_quota(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    scope = raw.get("scope")
+    window = raw.get("window")
+    reset_at = raw.get("reset_at")
+    if (
+        scope not in _VALID_QUOTA_SCOPES
+        or window not in _VALID_QUOTA_WINDOWS
+        or not isinstance(reset_at, str)
+    ):
+        return None
+    quota_usd = _finite_float(raw.get("quota_usd"))
+    spent_usd = _finite_float(raw.get("spent_usd"))
+    remaining_usd = _finite_float(raw.get("remaining_usd"))
+    if quota_usd is None or spent_usd is None or remaining_usd is None:
+        return None
+    shaped: dict[str, Any] = {
+        "scope": scope,
+        "window": window,
+        "quota_usd": quota_usd,
+        "spent_usd": spent_usd,
+        "remaining_usd": remaining_usd,
+        "reset_at": reset_at,
+    }
+    for name in ("quota", "spent", "remaining"):
+        val = raw.get(name)
+        if val is not None:
+            fval = _finite_float(val)
+            if fval is None:
+                return None
+            shaped[name] = fval
+    currency = raw.get("currency")
+    if currency is not None:
+        if currency not in _VALID_CURRENCIES:
+            return None
+        shaped["currency"] = currency
+    return shaped
+
+
+def _shape_usage(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    prompt_tokens = raw.get("prompt_tokens")
+    completion_tokens = raw.get("completion_tokens")
+    total_tokens = raw.get("total_tokens")
+    if (
+        type(prompt_tokens) is not int
+        or type(completion_tokens) is not int
+        or type(total_tokens) is not int
+    ):
+        return None
+    # Match BillingUsage._billing_shape: token counts first, then non-None money fields
+    # in BILLING_USAGE_FIELDS order (cost_usd, cost, currency, quota).
+    shaped: dict[str, Any] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+    for name in ("reasoning_tokens", "cache_read_tokens", "cache_write_tokens"):
+        val = raw.get(name)
+        if val is not None:
+            if type(val) is not int:
+                return None
+            shaped[name] = val
+    for name in ("cost_usd", "cost"):
+        val = raw.get(name)
+        if val is not None:
+            fval = _finite_float(val)
+            if fval is None:
+                return None
+            shaped[name] = fval
+    currency = raw.get("currency")
+    if currency is not None:
+        if currency not in _VALID_CURRENCIES:
+            return None
+        shaped["currency"] = currency
+    quota_raw = raw.get("quota")
+    if quota_raw is not None:
+        quota_shaped = _shape_usage_quota(quota_raw)
+        if quota_shaped is None:
+            return None
+        shaped["quota"] = quota_shaped
+    return shaped
+
+
+def _fast_encode_chat_completion(body: Any) -> bytes | None:
+    """Serialize a valid ``ChatCompletionResponse`` dict via ``msgspec.json``.
+
+    Mirrors ``ChatCompletionResponse.model_validate(body).model_dump(exclude_none=True)``
+    with strict allowlist field filtering, defaults, and ``BillingUsage._billing_shape``
+    key ordering. Returns ``None`` on any shape/type deviation so FastAPI's standard
+    Pydantic response validation handles coercion or error reporting identically.
+    """
+    if not isinstance(body, dict):
+        return None
+    resp_id = body.get("id")
+    obj = body.get("object", "chat.completion")
+    created = body.get("created")
+    model = body.get("model")
+    raw_choices = body.get("choices")
+    if (
+        not isinstance(resp_id, str)
+        or obj != "chat.completion"
+        or type(created) is not int
+        or not isinstance(model, str)
+        or not isinstance(raw_choices, list)
+    ):
+        return None
+    choices: list[dict[str, Any]] = []
+    for raw_choice in raw_choices:
+        if not isinstance(raw_choice, dict):
+            return None
+        idx = raw_choice.get("index")
+        raw_msg = raw_choice.get("message")
+        if type(idx) is not int or not isinstance(raw_msg, dict):
+            return None
+        role = raw_msg.get("role", "assistant")
+        if role != "assistant":
+            return None
+        msg: dict[str, Any] = {"role": "assistant"}
+        if "content" not in raw_msg:
+            msg["content"] = ""
+        else:
+            content = raw_msg["content"]
+            if content is not None:
+                if not isinstance(content, str):
+                    return None
+                msg["content"] = content
+        rc = raw_msg.get("reasoning_content")
+        if rc is not None:
+            if not isinstance(rc, str):
+                return None
+            msg["reasoning_content"] = rc
+        tc = raw_msg.get("tool_calls")
+        if tc is not None:
+            if not isinstance(tc, list) or not all(isinstance(item, dict) for item in tc):
+                return None
+            msg["tool_calls"] = tc
+        choice: dict[str, Any] = {"index": idx, "message": msg}
+        fr = raw_choice.get("finish_reason")
+        if fr is not None:
+            if not isinstance(fr, str):
+                return None
+            choice["finish_reason"] = fr
+        lp = raw_choice.get("logprobs")
+        if lp is not None:
+            if not isinstance(lp, dict):
+                return None
+            choice["logprobs"] = lp
+        choices.append(choice)
+    shaped: dict[str, Any] = {
+        "id": resp_id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": choices,
+    }
+    raw_usage = body.get("usage")
+    if raw_usage is not None:
+        shaped_usage = _shape_usage(raw_usage)
+        if shaped_usage is None:
+            return None
+        shaped["usage"] = shaped_usage
+    try:
+        return msgspec.json.encode(shaped)
+    except (TypeError, ValueError):
+        # ValueError includes UnicodeEncodeError (e.g. lone UTF-16 surrogates).
+        return None
+
+
+def _is_bodyless_status(status_code: int) -> bool:
+    """Return True for HTTP status codes that forbid a response body (1xx, 204, 205, 304)."""
+    return status_code in (204, 205, 304) or 100 <= status_code < 200
+
+
+def _has_content_type_header(response: Response) -> bool:
+    """Return True when *response* explicitly declares a ``Content-Type`` header."""
+    return any(raw_name.lower() == b"content-type" for raw_name, _ in response.raw_headers)
+
+
+def _copy_http_response_headers(
+    src: Response,
+    dst: Response,
+    *,
+    drop_content_headers: bool,
+) -> None:
+    """Copy raw headers from *src* to *dst*, preserving repeated headers (e.g. ``Set-Cookie``)."""
+    skip = (b"content-length", b"content-type") if drop_content_headers else (b"content-length",)
+    for raw_name, raw_value in src.raw_headers:
+        if raw_name.lower() in skip:
+            continue
+        dst.raw_headers.append((raw_name, raw_value))
+
+
+def _make_bodyless_response(src: Response, status_code: int) -> Response:
+    """Build a 0-byte response for 1xx/204/205/304 with no Content-Type/Content-Length."""
+    resp = Response(status_code=status_code)
+    resp.raw_headers[:] = [
+        (k, v) for k, v in resp.raw_headers if k.lower() not in (b"content-length", b"content-type")
+    ]
+    _copy_http_response_headers(src, resp, drop_content_headers=True)
+    return resp
+
+
+async def render_chat_http(
+    outcome: ChatOutcome,
+    request: Request,
+    http_response: Response,
+    *,
+    fast_chat_response: bool = False,
+) -> Any:
     """Return what the Chat route answers *outcome* with.
 
     A streaming outcome is primed before the response starts (an uncommitted
@@ -999,6 +1683,22 @@ async def render_chat_http(outcome: ChatOutcome, request: Request, http_response
     if isinstance(outcome, ChatResponse):
         if outcome.provider_header is not None:
             http_response.headers["X-Provider"] = outcome.provider_header
+        if fast_chat_response:
+            encoded = _fast_encode_chat_completion(outcome.body)
+            if encoded is not None:
+                status_code = http_response.status_code or 200
+                if _is_bodyless_status(status_code):
+                    return _make_bodyless_response(http_response, status_code)
+                has_custom_ct = _has_content_type_header(http_response)
+                resp = Response(
+                    content=encoded,
+                    status_code=status_code,
+                    media_type=None if has_custom_ct else "application/json",
+                )
+                _copy_http_response_headers(
+                    http_response, resp, drop_content_headers=not has_custom_ct
+                )
+                return resp
         return outcome.body
     return await _render_chat_stream(outcome, request, http_response)
 
@@ -1086,7 +1786,7 @@ async def _render_chat_stream(
     if stream.provider_header:
         response_headers["X-Provider"] = stream.provider_header
     return ClosingStreamingResponse(
-        stream.frames(),
+        stream.frames_bytes(),
         media_type="text/event-stream",
         headers=response_headers,
     )
@@ -1154,6 +1854,7 @@ async def chat_completions(
             app_services=getattr(request.app.state, "services", None),
         ),
         runtime_settings=runtime_settings,
+        fast_chat_response=bool(request.scope.get("_fast_chat_route")),
     )
     # The body is the call's now, and the call lets it go once it has built
     # what it serves the request from (execute_chat): this frame keeps none of
@@ -1175,6 +1876,7 @@ async def serve_chat_http(
     services: ChatServices,
     runtime_settings: RuntimeSettings | None,
     options: ChatOptions | None = None,
+    fast_chat_response: bool = False,
 ) -> Any:
     """Serve a decoded chat request for an HTTP route and render the answer.
 
@@ -1198,14 +1900,19 @@ async def serve_chat_http(
     )
     # As in chat_completions: the call holds the body, and this frame does not.
     del body
-    outcome = await executing
+    try:
+        outcome = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     if isinstance(outcome, ChatStream):
         try:
             streams.append(outcome)
         except BaseException:
             await outcome.aclose()
             raise
-    return await render_chat_http(outcome, request, http_response)
+    return await render_chat_http(
+        outcome, request, http_response, fast_chat_response=fast_chat_response
+    )
 
 
 def _reasoning_error(exc: ReasoningRefusal) -> HTTPException:
@@ -1248,10 +1955,17 @@ async def execute_chat(
         raise HTTPException(413, too_large_detail(limit_problem))
     if limit_problem is not None:
         raise HTTPException(400, limit_problem)
-    try:
-        payload = ChatCompletionRequest.model_validate(body)
-    except Exception as e:
-        raise HTTPException(400, invalid_body_detail(body, e)) from e
+    fast_parsed = _fast_parse_chat_request(body)
+    payload: ChatCompletionRequest | _FastChatRequest
+    fast_messages: list[dict[str, Any]] | None
+    if fast_parsed is not None:
+        payload, fast_messages = fast_parsed
+    else:
+        try:
+            payload = ChatCompletionRequest.model_validate(body)
+        except Exception as e:
+            raise HTTPException(400, invalid_body_detail(body, e)) from e
+        fast_messages = None
 
     intent = options.reasoning_intent
     if intent is None:
@@ -1294,7 +2008,11 @@ async def execute_chat(
     model = payload.model
     # One dump of the whole list: the same dicts as dumping each message, in a
     # third of the time (50,000 messages: 41 ms against 122 ms).
-    messages = payload.model_dump(include={"messages"})["messages"]
+    messages = (
+        fast_messages
+        if fast_messages is not None
+        else payload.model_dump(include={"messages"})["messages"]
+    )
 
     # Debug-only: log inbound message roles to verify client behavior. Built
     # only when debug logging is on: the list is as long as the conversation.
@@ -1310,7 +2028,7 @@ async def execute_chat(
 
     # A shadow keeps the id it was sampled under, so its row and routing
     # observations are named as its experiment result is.
-    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{uuid.uuid4().hex}"
+    request_id = ctx.shadow.request_id if ctx.shadow is not None else f"req_{secrets.token_hex(16)}"
     start_time = time.time()
     is_authenticated = bool(user_ctx.get("authenticated"))
     # Whatever session the client declared, in whichever idiom it uses: the
@@ -1357,7 +2075,8 @@ async def execute_chat(
     # Present only when the batch worker runs the request for a batch
     # (serving/batch/dispatch.py); lands in api_logs.batch_job_id, the batch's
     # cost and usage attribution, with the item and attempt in the metadata.
-    metadata.update(ctx.batch_log_metadata())
+    # Or, for a turn of the console Playground, the word that it is one.
+    metadata.update(ctx.source_log_metadata())
     metadata.update(ledger_attribution(user_ctx, started_at=start_time))
 
     early_params: dict[str, Any] = {"stream": effective_stream}
@@ -1732,51 +2451,51 @@ async def _execute_chat_bound(
         config = getattr(adapter, "config", None)
         return getattr(config, "provider", None)
 
+    # Non-text modalities this request needs; computed once for both the
+    # pre-flight capability check and modality-aware routing below.
+    required_modalities = _required_modalities(messages)
+
     # Pre-flight: reject media content when the model does not support it.
     # This check is placed before routing so both streaming and non-streaming
     # paths get a clean 400 instead of silently stripping image/audio blocks.
     route_config = effective_router_exec.routes.get(model)
-    # A model "supports" a modality if ANY of its routes declares it (the union
-    # across routes). The modality-aware router then dispatches media only to
-    # the routes that actually accept it, so this 400 fires only when no route
-    # can handle the modality at all. A lab route serves batch work only, so
-    # what it accepts counts for a batch item alone: an interactive request
-    # that only a lab route could take would pass here and fail as a 503.
-    supported_modalities: set[str] = set()
-    if route_config and route_config.adapters:
-        for _route_adapter, _ in route_config.adapters:
-            if ctx.batch is None and is_lab_route(_route_adapter):
-                continue
-            supported_modalities.update(_route_adapter.config.input_modalities or ["text"])
-    unsupported_modality = _find_unsupported_modality(messages, sorted(supported_modalities))
-    if unsupported_modality:
-        error_message = f"Model '{model}' does not support {unsupported_modality} input"
-        if log_store and not suppress_synthetic_logging:
-            completions_logger.schedule_log(
-                request_id,
-                {
-                    "request_id": request_id,
-                    "model_id": model,
-                    "served_model_id": served_model_id,
-                    "provider": "router",
-                    "prompt": messages,
-                    "response": None,
-                    "usage": None,
-                    "latency_ms": int((time.time() - start_time) * 1000),
-                    "status_code": 400,
-                    "error": error_message,
-                    "params": early_params,
-                    "metadata": metadata,
-                    "pricing": None,
-                    "request_payload": body,
-                },
-            )
-        raise HTTPException(status_code=400, detail=error_message)
-
-    # Non-text modalities this request needs; passed to the active router so it
-    # dispatches media only to routes that declare the modality (a capable
-    # model may have text-only fallbacks that must not receive the media).
-    required_modalities = _required_modalities(messages)
+    if required_modalities:
+        # A model "supports" a modality if ANY of its routes declares it (the union
+        # across routes). The modality-aware router then dispatches media only to
+        # the routes that actually accept it, so this 400 fires only when no route
+        # can handle the modality at all. A lab route serves batch work only, so
+        # what it accepts counts for a batch item alone: an interactive request
+        # that only a lab route could take would pass here and fail as a 503.
+        supported_modalities: set[str] = set()
+        if route_config and route_config.adapters:
+            for _route_adapter, _ in route_config.adapters:
+                if ctx.batch is None and is_lab_route(_route_adapter):
+                    continue
+                supported_modalities.update(_route_adapter.config.input_modalities or ["text"])
+        unsupported_modality = _find_unsupported_modality(messages, sorted(supported_modalities))
+        if unsupported_modality:
+            error_message = f"Model '{model}' does not support {unsupported_modality} input"
+            if log_store and not suppress_synthetic_logging:
+                completions_logger.schedule_log(
+                    request_id,
+                    {
+                        "request_id": request_id,
+                        "model_id": model,
+                        "served_model_id": served_model_id,
+                        "provider": "router",
+                        "prompt": messages,
+                        "response": None,
+                        "usage": None,
+                        "latency_ms": int((time.time() - start_time) * 1000),
+                        "status_code": 400,
+                        "error": error_message,
+                        "params": early_params,
+                        "metadata": metadata,
+                        "pricing": None,
+                        "request_payload": body,
+                    },
+                )
+            raise HTTPException(status_code=400, detail=error_message)
 
     # Pre-flight: validate pin_provider before routing.  For streaming this is
     # critical (HTTP 200 is already committed once StreamingResponse starts),
@@ -2238,8 +2957,11 @@ async def _execute_chat_bound(
 
         # Record routing observation for online learning (RouteWise)
         if not is_synthetic_probe:
-            raw_usage = response.get("usage", {}) if isinstance(response, dict) else {}
-            ns_usage = normalize_usage(raw_usage) or {}
+            if not set_aside:
+                ns_usage = billed_usage or {}
+            else:
+                raw_usage = response.get("usage", {}) if isinstance(response, dict) else {}
+                ns_usage = normalize_usage(raw_usage) or {}
             # Authoritative observed cache usage from the provider, through the
             # canonical helper so this path shares one validation rule with
             # cost and persistence. None means "provider did not report" (NOT

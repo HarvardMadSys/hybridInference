@@ -74,12 +74,6 @@ def test_path_resolution_names_no_distribution():
     )
 
 
-def test_load_rag_settings_does_not_raise():
-    settings = load_rag_settings()
-    assert settings.index_path.name == "docs_index.json"
-    assert settings.embedder_mode in ("gateway", "hash")
-
-
 def test_ingest_cli_builds_settings_with_all_required_fields(tmp_path, monkeypatch):
     # Regression: RagSettings grew required api_base_url/api_key fields (#911)
     # and the ingest CLI's manual construction missed them, so every

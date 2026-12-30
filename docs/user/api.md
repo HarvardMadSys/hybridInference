@@ -87,6 +87,10 @@ print(response.choices[0].message.content)
 `tools` takes `function` and `custom` tools, which your client runs. A tool of
 any other type, such as a provider's own web search, gets a `400`.
 
+A content part that names a file by `file_id` gets a `400`: files uploaded to
+`/v1/files` are for [batches](batches.md) only. Send the content inline, to a
+model that accepts it.
+
 A prompt-cache marker (`cache_control`) can leave out `ttl` or set it to `5m`.
 The gateway prices cache writes for five minutes only, so a marker with any
 other `ttl` gets a `400` if it would reach the provider.
@@ -175,6 +179,10 @@ vectors = [item.embedding for item in result.data]
 response = client.responses.create(model="<model-id>", input="Say hello.")
 print(response.output_text)
 ```
+
+An `input_file` or `input_image` part that references a `file_id` returns
+`400` (`unsupported_file_reference`), including in a tool result. Send the
+document's text or use `image_url` for an image.
 
 On a gateway that keeps request content (off by default), the response is
 stored unless you send `"store": false`: pass its `id` as

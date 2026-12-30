@@ -23,15 +23,18 @@ import json
 import sys
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from serving import accounting
 from serving.accounting import AccountingPolicy
 from serving.adapters.base import UsageInfo
+from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.batch import dispatch
 from serving.batch.dispatch import dispatch_item
+from serving.exceptions import UpstreamRequestTimedOut, mark_lost_answer
 from tests.fixtures.batch_targets import (
     _BODIES,
     EMBED,
@@ -45,6 +48,7 @@ from tests.fixtures.batch_targets import (
     _setup,
     _Upstream,
 )
+from tests.fixtures.cost_increments import written_costs
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -98,8 +102,6 @@ async def test_each_target_is_billed_once_and_the_attempt_sees_that_charge(targe
 
 def _model_queued_answer(retry_after: float) -> BaseException:
     """The upstream's "model queued" 503, as ``serving.http`` raises it."""
-    from unittest.mock import MagicMock
-
     from serving.exceptions import UpstreamModelQueued
 
     error = UpstreamModelQueued(
@@ -148,6 +150,117 @@ async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_tar
     assert len(upstream.calls) == 1
     assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
     assert result.retryable is True
+    # A refusal the provider answered: nothing ran, so nothing may have been charged.
+    assert result.cost_status == "not_billed"
+
+
+def _answer(status: int) -> BaseException:
+    """A provider's error answer, as ``serving.http`` raises it."""
+    return aiohttp.ClientResponseError(
+        request_info=MagicMock(), history=(), status=status, message="no"
+    )
+
+
+def _fail_over(services: AppServices, upstream: _Upstream, errors: list[BaseException]) -> None:
+    """Give the chat model a route per error; the attempts fail with them in order."""
+    routes = [upstream, *(_Upstream() for _ in errors[1:])]
+    remaining = iter(errors)
+
+    async def fail(messages: list[dict[str, Any]], **params: Any) -> dict:
+        upstream.calls.append({"messages": messages, "params": params})
+        raise next(remaining)
+
+    for index, route in enumerate(routes):
+        route.config.endpoint_id = f"route-{index}"
+        route.chat_completion = fail  # type: ignore[method-assign]
+    services.router.register_route(upstream.config.id, [(route, 1.0) for route in routes])
+
+
+async def _dispatch_failing_over(target: str, errors: list[BaseException]) -> Any:
+    app, services, upstream, _ = _setup()
+    _fail_over(services, upstream, errors)
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-fallback",
+        target=target,
+    )
+    assert len(upstream.calls) == len(errors)
+    return result
+
+
+@pytest.mark.parametrize("first", ["refused-account", "model-queued"])
+@pytest.mark.parametrize("target", ["chat", "responses"])
+async def test_a_fallbacks_refusal_of_the_request_is_not_read_as_the_primarys_failure(
+    target, first
+):
+    # The router reports the fallback's 400, which no retry changes. Python
+    # chains the primary's failure to it as context; that attempt is over.
+    primary = _answer(401) if first == "refused-account" else _model_queued_answer(600.0)
+
+    result = await _dispatch_failing_over(target, [primary, _answer(400)])
+
+    assert (result.status_code, result.error["code"]) == (400, "invalid_request"), result.error
+    assert result.retryable is False
+    assert result.requeue_after is None
+    assert result.cost_status == "not_billed"
+
+
+@pytest.mark.parametrize("target", ["chat", "responses"])
+async def test_a_final_request_refusal_does_not_hide_a_lost_attempt(target):
+    # The final provider tells us not to retry. It cannot tell us whether
+    # the provider whose answer was lost charged for its attempt.
+    result = await _dispatch_failing_over(target, [_answer(401), _answer(504), _answer(400)])
+
+    assert (result.status_code, result.retryable) == (400, False)
+    assert result.cost_status == "unknown"
+    assert result.cost_usd is None
+
+
+@pytest.mark.parametrize(
+    ("first", "cost"),
+    [
+        (UpstreamSaturated(), "not_billed"),
+        (EngineDeclined("declined_at_cutoff"), "not_billed"),
+        (aiohttp.ConnectionTimeoutError(), "not_billed"),
+        (UpstreamRequestTimedOut(request_info=MagicMock(), history=(), status=504), "unknown"),
+    ],
+    ids=["no-slot", "declined", "connect-timeout", "generation-timeout"],
+)
+async def test_only_a_timeout_after_dispatch_can_cost_money_before_a_refusal(first, cost):
+    result = await _dispatch_failing_over("chat", [first, _answer(400)])
+
+    assert (result.status_code, result.retryable, result.cost_status) == (400, False, cost)
+
+
+@pytest.mark.parametrize(
+    "connect_error",
+    [
+        aiohttp.ClientConnectorDNSError(MagicMock(), OSError("DNS failure")),
+        aiohttp.ClientConnectorCertificateError(MagicMock(), ValueError("certificate rejected")),
+    ],
+    ids=["dns", "certificate"],
+)
+async def test_a_failed_connection_cannot_cost_money_before_a_refusal(connect_error):
+    # The router serializes failed attempts. Key rotation sees the exception itself.
+    fallback = await _dispatch_failing_over("chat", [connect_error, _answer(400)])
+    assert (fallback.status_code, fallback.cost_status) == (400, "not_billed")
+
+    refusal = _answer(400)
+    mark_lost_answer(refusal, [connect_error])
+    rotated = await _dispatch_failing_over("chat", [refusal])
+    assert (rotated.status_code, rotated.cost_status) == (400, "not_billed")
+
+
+async def test_an_account_refusal_after_a_lost_attempt_keeps_its_cost_unknown():
+    # The primary's 401 is what the item reports, but the fallback's timeout
+    # may have been charged.
+    result = await _dispatch_failing_over("chat", [_answer(401), _answer(504)])
+
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.cost_status == "unknown"
 
 
 @pytest.mark.parametrize("target", ["messages", "responses"])
@@ -210,6 +323,99 @@ async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(st
     assert len(embedder.calls) == 1
     assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
     assert result.retryable is True
+    assert result.cost_status == "not_billed"
+
+
+def _two_key_route(upstream: _Upstream, errors: list[BaseException]) -> Any:
+    """A route that tries a second key when the first one fails, with *errors* in order."""
+    from dataclasses import replace
+
+    from serving.adapters.openai_compat import OpenAICompatAdapter
+
+    route = OpenAICompatAdapter(
+        replace(upstream.config, api_keys=["first-key", "second-key"], endpoint_id="two-keys")
+    )
+    route.http = AsyncMock()
+    route.http.json_post.side_effect = errors
+    return route
+
+
+@pytest.mark.parametrize("target", ["chat", "messages"])
+@pytest.mark.parametrize(
+    ("first", "cost_status"),
+    [
+        (lambda: _answer(504), "unknown"),
+        (TimeoutError, "unknown"),
+        (lambda: _answer(401), "not_billed"),
+    ],
+    ids=["504", "timeout", "401"],
+)
+async def test_a_key_lost_before_the_account_refusal_keeps_the_cost_unknown(
+    target, first, cost_status
+):
+    # Only the last key's 401 is raised, but the first key's call may have been charged.
+    app, services, upstream, _ = _setup()
+    route = _two_key_route(upstream, [first(), _answer(401)])
+    services.router.register_route(upstream.config.id, [(route, 1.0)])
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-keys",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert route.http.json_post.await_count == 2
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.cost_status == cost_status
+
+
+@pytest.mark.parametrize("two_keys_first", [True, False])
+async def test_a_key_lost_on_another_route_keeps_the_cost_unknown(two_keys_first):
+    # Both routes end on a 401, whichever is tried first and reported.
+    app, services, upstream, _ = _setup()
+    route = _two_key_route(upstream, [_answer(504), _answer(401)])
+    upstream.chat_completion = AsyncMock(side_effect=_answer(401))  # type: ignore[method-assign]
+    first, second = (route, upstream) if two_keys_first else (upstream, route)
+    services.router.register_route(upstream.config.id, [(first, 1.0), (second, 1e-9)])
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES["chat"],
+        batch_id="batch-keys",
+        target="chat",
+    )
+
+    assert (route.http.json_post.await_count, upstream.chat_completion.await_count) == (2, 1)
+    assert result.error["code"] == "upstream_error", result.error
+    assert result.cost_status == "unknown"
+
+
+async def test_an_embedding_refusal_after_a_lost_attempt_keeps_its_cost_unknown():
+    from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
+
+    app, services, _, _ = _setup()
+    backends = [_Embedder(), _Embedder()]
+    for backend, error in zip(backends, [TimeoutError(), _answer(401)], strict=True):
+        backend.embeddings = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    services.embedding_adapters[EMBED] = FallbackEmbeddingAdapter(backends)
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES["embeddings"],
+        batch_id="batch-auth",
+        target="embeddings",
+    )
+
+    assert (result.status_code, result.error["code"]) == (502, "upstream_error"), result.error
+    assert result.cost_status == "unknown"
 
 
 @pytest.mark.parametrize("target", ["chat", "messages", "responses", "embeddings"])
@@ -478,9 +684,8 @@ async def test_admission_admits_an_allowed_embedding_model_under_its_canonical_i
         pytest.param(None, None, {}, id="missing-gate"),
     ],
 )
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
 async def test_admission_refuses_an_embedding_model_the_owner_may_not_use(
-    embed_role, visibility, owner, model
+    embed_role, visibility, owner
 ):
     # Refused at upload exactly like an unknown model, as chat items are, so a
     # batch neither queues work that cannot run nor reveals the model exists.
@@ -488,13 +693,13 @@ async def test_admission_refuses_an_embedding_model_the_owner_may_not_use(
         embed_role=embed_role, visibility_resolver=visibility
     )
 
-    canonical, problem = await _admit_embedding(services, model=model, **owner)
+    canonical, problem = await _admit_embedding(services, model=EMBED_ALIAS, **owner)
 
     assert canonical is None
     assert (problem.code, problem.status, problem.param) == ("model_not_found", 404, "model")
     unknown_canonical, unknown = await _admit_embedding(services, model="no-such-embedding")
     assert unknown is not None and unknown_canonical is None
-    assert problem.message == unknown.message.replace("no-such-embedding", model)
+    assert problem.message == unknown.message.replace("no-such-embedding", EMBED_ALIAS)
 
 
 async def test_a_messages_item_never_reaches_an_adapter_that_would_drop_a_parameter():
@@ -509,32 +714,6 @@ async def test_a_messages_item_never_reaches_an_adapter_that_would_drop_a_parame
     assert (result.status_code, result.retryable) == (400, False)
     assert result.cost_status == "not_billed"
     assert await _increments(services) == []
-
-
-async def test_a_native_error_response_is_read_by_its_status(monkeypatch):
-    from serving.servers.routers import anthropic_messages
-
-    app, services, _upstream, _embedder = _setup()
-    monkeypatch.setattr(
-        anthropic_messages,
-        "execute_messages",
-        AsyncMock(
-            return_value=anthropic_messages.MessagesError(
-                status=529, message="busy", error_type="overloaded_error"
-            )
-        ),
-    )
-    result = await dispatch_item(
-        app=app,
-        services=services,
-        user_ctx=_owner(),
-        body=_BODIES["messages"],
-        batch_id="b",
-        target="messages",
-    )
-    assert (result.status_code, result.retryable) == (529, True)
-    assert result.error["anthropic"] == {"type": "overloaded_error", "message": "busy"}
-    assert result.response is None
 
 
 async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatch):
@@ -648,7 +827,7 @@ def cny_policy():
 _BILLING_MODULES = (
     "serving.servers.routers.completions_cost",
     "serving.servers.routers.embeddings",
-    "serving.servers.routers.anthropic_messages",
+    "serving.surfaces.messages.settlement",
 )
 
 
@@ -695,15 +874,15 @@ def observed_charges(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
 
 async def _native_increments(services: AppServices) -> list[Any]:
     """Settle background billing, then return the native ledger charges."""
-    ledger = services.operational_store.increment_user_cost_amount
+    store = services.operational_store
     for _ in range(50):
-        if ledger.await_count:
+        if store.increment_user_costs.await_count:
             break
         await asyncio.sleep(0.001)
     # Give a hypothetical second increment time to land before asserting.
     for _ in range(20):
         await asyncio.sleep(0.001)
-    charges = [call.args[1] for call in ledger.await_args_list]
+    charges = [cost.cost_amount for cost in written_costs(store)]
     # The spend ledger writes each charge as the exact amount the native
     # counters store (twelve places), never a binary float.
     assert all(isinstance(charge, Decimal) for charge in charges), charges
@@ -746,8 +925,6 @@ async def test_cny_dispatch_charges_native_once_and_reports_the_usd_equivalent(
     # it is not the USD amount itself.
     assert native[0] == pytest.approx(expected_usd * float(CNY_RATE))
     assert native[0] != pytest.approx(expected_usd)
-    # The USD-only ledger function must never be used on a CNY deployment.
-    services.operational_store.increment_user_cost.assert_not_awaited()
     # The billing point handed the observer the USD equivalent of exactly the
     # native charge above -- once, not the native amount, not a re-priced value.
     assert observed_charges == [pytest.approx(expected_usd)]
@@ -793,20 +970,20 @@ async def test_cny_zero_or_unknown_pricing_never_charges(
 
     assert result.error is None, result
     assert await _native_increments(services) == []
-    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.operational_store.increment_user_costs.assert_not_awaited()
     assert observed_charges == [charge]
     assert (result.cost_status, result.cost_usd) == cost
 
 
 async def test_cny_message_error_answer_is_not_billed(monkeypatch, cny_policy, observed_charges):
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import execution as messages_execution
 
     app, services, _upstream, _embedder = _setup()
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_execution,
         "execute_messages",
         AsyncMock(
-            return_value=anthropic_messages.MessagesError(
+            return_value=messages_execution.MessagesError(
                 status=529, message="busy", error_type="overloaded_error"
             )
         ),
@@ -823,7 +1000,7 @@ async def test_cny_message_error_answer_is_not_billed(monkeypatch, cny_policy, o
     assert (result.status_code, result.retryable) == (529, True)
     assert result.cost_status == "not_billed"
     assert await _native_increments(services) == []
-    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.operational_store.increment_user_costs.assert_not_awaited()
     # Error answers are never billed: the billing point is never reached.
     assert observed_charges == []
 
@@ -911,8 +1088,6 @@ async def test_cny_online_route_and_batch_item_charge_the_same_native_amount(
 
     expected_usd = EMBED_COST if target == "embeddings" else CHAT_COST
     assert online == batch == [pytest.approx(expected_usd * float(CNY_RATE))]
-    services.operational_store.increment_user_cost.assert_not_awaited()
-    batch_services.operational_store.increment_user_cost.assert_not_awaited()
     # The online billing point reports too (nothing listens outside a batch);
     # both reports are the USD equivalent of the identical native charge.
     assert observed_charges == [pytest.approx(expected_usd)] * 2

@@ -244,7 +244,7 @@ async def test_canonical_id_priority_over_alias_collision(
             "model-a",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "model-a"
     )
@@ -291,7 +291,7 @@ async def test_canonical_id_priority_over_alias_collision(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=snapshot,
+        model_view_lookup=snapshot.resolve_model,
     )
     assert cost_via_lookup == pytest.approx(cost_a_expected)
     assert cost_via_snapshot == pytest.approx(cost_a_expected)
@@ -357,6 +357,9 @@ async def test_canonical_id_priority_over_alias_collision(
     class _FakeStore:
         async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
             return {"id": user_id, "role": "free", "status": "active", "email": "u@test"}
+
+        async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+            return []
 
     app = FastAPI()
     app.state.services = services
@@ -436,7 +439,9 @@ async def test_spend_reservation_refreshes_across_async_wait(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
 
     # Compute V2's expected cost by projecting V2 directly on a temporary snapshot? Or compute after swap.
@@ -514,7 +519,9 @@ async def test_spend_reservation_refreshes_across_async_wait(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
     assert v2_cost > v1_cost * 10
     proceed.set()
@@ -1165,6 +1172,9 @@ async def test_retired_canonical_not_resurrected_by_republishing_colliding_alias
         async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
             return {"id": user_id, "role": "free", "status": "active", "email": "u@test"}
 
+        async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+            return []
+
     app = FastAPI()
     app.state.services = services
     app.include_router(internal_lookups.router)
@@ -1323,7 +1333,9 @@ async def test_concurrency_revalidates_slot_ownership_when_canonical_publishes_d
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+            model_view_lookup=resolve_readonly_routing_snapshot(
+                services, services.router
+            ).resolve_model,
         )
         release_b_exempt.set()
         outcome = await task
@@ -1986,7 +1998,9 @@ async def test_shared_spend_reserve_await_realigns_slot_load_and_reservation(
         surface="chat",
         router=services.router,
         embedding_adapters={},
-        routing_snapshot=resolve_readonly_routing_snapshot(services, services.router),
+        model_view_lookup=resolve_readonly_routing_snapshot(
+            services, services.router
+        ).resolve_model,
     )
     release_first_reserve.set()
     await task
@@ -2831,6 +2845,7 @@ async def test_shared_catalog_alias_follows_live_owner_for_reconcile_checkout_an
     amb_app.dependency_overrides[get_router] = lambda: amb_services.router
     amb_app.dependency_overrides[get_operational_store] = lambda: amb_op
     amb_app.dependency_overrides[get_model_visibility_resolver] = lambda: None
+    amb_op.get_quota_context_for_user = lambda _uid: asyncio.sleep(0, result=[])
     amb_op.get_user_by_id = lambda _uid: asyncio.sleep(
         0, result={"id": "u-amb", "role": "free", "status": "active", "is_active": True}
     )
@@ -2971,7 +2986,7 @@ async def test_auto_candidate_changes_during_shared_reserve_revise_in_place(
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None
@@ -3223,7 +3238,7 @@ async def test_anthropic_alias_raw_name_price_increase_revises_shared_reservatio
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None
@@ -3411,7 +3426,7 @@ async def test_auto_earlier_expensive_candidate_published_during_reachable_visib
             surface="chat",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot_after,
+            model_view_lookup=snapshot_after.resolve_model,
         )
         active_res = req_ctx.get().get(req_ctx.SPEND_RESERVATION)
         assert active_res is not None

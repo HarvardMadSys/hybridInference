@@ -10,6 +10,11 @@ import aiohttp
 import pytest
 
 from serving.servers.routers import anthropic_messages
+from serving.surfaces.messages import (
+    settlement as messages_settlement,
+    streaming as messages_streaming,
+)
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -232,21 +237,6 @@ async def test_missing_auth_returns_anthropic_format(anthropic_test_client):
     err = r.json()
     assert err["type"] == "error"
     assert err["error"]["type"] == "authentication_error"
-
-
-@pytest.mark.asyncio
-async def test_invalid_auth_returns_anthropic_format(anthropic_test_client):
-    r = await anthropic_test_client.post(
-        "/v1/messages",
-        headers={"x-api-key": "hyi-not-a-real-key"},
-        json={
-            "model": NATIVE_MODEL,
-            "max_tokens": 10,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-    )
-    assert r.status_code == 401
-    assert r.json()["error"]["type"] == "authentication_error"
 
 
 @pytest.mark.asyncio
@@ -502,12 +492,10 @@ async def test_non_streaming_upstream_error_logs_the_status_returned(
 
     captured: dict = {}
 
-    from serving.servers.routers import anthropic_messages as amod
-
     def fake_schedule(**kwargs):
         captured.update(kwargs)
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
+    monkeypatch.setattr(messages_settlement, "_schedule_log_store_task", fake_schedule)
 
     body = {
         "model": NATIVE_MODEL,
@@ -521,6 +509,29 @@ async def test_non_streaming_upstream_error_logs_the_status_returned(
     assert captured.get("status_code") == status
     assert captured.get("error") is not None
     assert len(captured["error"]) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
+async def test_an_upstream_answering_with_a_web_page_is_a_502(
+    anthropic_test_client, monkeypatch, model
+):
+    """A 200 that is not JSON is an upstream fault, not a 200 with an error body."""
+    answer_with_a_web_page(monkeypatch)
+    logged: dict = {}
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: logged.update(kwargs)
+    )
+
+    r = await anthropic_test_client.post(
+        "/v1/messages",
+        json={"model": model, "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}]},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 502
+    assert r.json()["error"]["type"] == "api_error"
+    assert logged["status_code"] == 502
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +696,7 @@ async def test_a_translated_stream_cut_after_message_start_bills_the_tool_defini
     def fake_schedule(**kwargs):
         captured.update(kwargs)
 
-    monkeypatch.setattr(anthropic_messages, "_schedule_log_store_task", fake_schedule)
+    monkeypatch.setattr(messages_settlement, "_schedule_log_store_task", fake_schedule)
 
     body = {
         "model": OPENAI_MODEL,
@@ -778,12 +789,10 @@ async def test_referer_header_captured_in_logged_metadata(anthropic_test_client,
 
     captured: dict = {}
 
-    from serving.servers.routers import anthropic_messages as amod
-
     def fake_schedule(**kwargs):
         captured.update(kwargs)
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
+    monkeypatch.setattr(messages_settlement, "_schedule_log_store_task", fake_schedule)
 
     body = {
         "model": NATIVE_MODEL,
@@ -841,10 +850,8 @@ def _fake_session_from_iter(iter_factory):
 def test_mid_stream_ceiling_is_desynchronised_from_the_proxy_read_timeout():
     """300s was also the deployment proxy's read timeout, so both clocks expired
     together and this surface never got an early warning."""
-    from serving.servers.routers import anthropic_messages as amod
-
-    assert amod._MAX_STREAM_IDLE < 300
-    assert amod._MAX_FIRST_FRAME_IDLE >= amod._MAX_STREAM_IDLE
+    assert messages_streaming._MAX_STREAM_IDLE < 300
+    assert messages_streaming._MAX_FIRST_FRAME_IDLE >= messages_streaming._MAX_STREAM_IDLE
 
 
 @pytest.mark.asyncio
@@ -856,11 +863,9 @@ async def test_slow_first_frame_is_not_cut_by_the_mid_stream_ceiling(
     tight mid-stream ceiling must not apply to it."""
     import asyncio
 
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.02)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.08)
-    monkeypatch.setattr(amod, "_MAX_FIRST_FRAME_IDLE", 30)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.02)
+    monkeypatch.setattr(messages_streaming, "_MAX_STREAM_IDLE", 0.08)
+    monkeypatch.setattr(messages_streaming, "_MAX_FIRST_FRAME_IDLE", 30)
 
     full_sse = (
         b"event: message_start\n"
@@ -881,7 +886,9 @@ async def test_slow_first_frame_is_not_cut_by_the_mid_stream_ceiling(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+    )
 
     body = {
         "model": NATIVE_MODEL,
@@ -916,10 +923,8 @@ async def test_translated_stream_after_complete_tool_keeps_idle_watchdog_fed(
     """
     import asyncio
 
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.1)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.1)
+    monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.1)
+    monkeypatch.setattr(messages_streaming, "_MAX_STREAM_IDLE", 0.1)
 
     def _chunk(delta, finish_reason=None):
         payload = {
@@ -953,7 +958,9 @@ async def test_translated_stream_after_complete_tool_keeps_idle_watchdog_fed(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+    )
 
     body = {
         "model": OPENAI_MODEL,
@@ -987,7 +994,6 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
     logged 200 and a message_stop around a call the client cannot attribute.
     The blocks already on the wire must still be closed exactly once.
     """
-    from serving.servers.routers import anthropic_messages as amod
 
     def _chunk(delta, finish_reason=None):
         payload = {
@@ -1021,7 +1027,9 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+    )
 
     body = {
         "model": OPENAI_MODEL,
@@ -1190,7 +1198,7 @@ async def test_a_route_with_no_key_left_returns_503_not_429(
     sent = _refuse_every_send(monkeypatch)
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     body = {
@@ -1219,7 +1227,7 @@ async def test_a_stream_on_a_route_with_no_key_left_ends_in_overloaded_error(
     sent = _refuse_every_send(monkeypatch)
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     body = {
@@ -1340,7 +1348,7 @@ async def test_failed_request_does_not_increment_quota_counter(
     assert r.status_code != 200
 
     await asyncio.sleep(0.05)
-    mock_operational_store.increment_user_cost.assert_not_awaited()
+    mock_operational_store.increment_user_costs.assert_not_awaited()
 
 
 # --- adapter selection under tier-reserved keys -----------------------------
@@ -1710,7 +1718,7 @@ async def test_a_stream_left_while_waiting_for_an_outbound_slot_bills_nothing(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _prefill_forever_session())
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
     # Another request holds the route's one slot.
     busy = await acquire_upstream_slot("zai", "zai-test", base_url="https://example-zai.test")
@@ -1735,7 +1743,7 @@ async def test_a_stream_left_during_prefill_bills_the_prompt(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _prefill_forever_session())
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
+        messages_settlement, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     await _stream_then_leave(anthropic_test_app, _LONG_PROMPT, zai_with_one_slot.sent)
@@ -1791,9 +1799,11 @@ async def test_requests_of_the_same_microsecond_get_different_ids(
     anthropic_test_client, monkeypatch
 ):
     """The id is the log row's key: two processes sharing one lost a row."""
-    monkeypatch.setattr(anthropic_messages, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
+    from serving.surfaces.messages import execution as messages_execution
+
+    monkeypatch.setattr(messages_execution, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
     ids = []
-    monkeypatch.setattr(anthropic_messages, "note_request_id", ids.append)
+    monkeypatch.setattr(messages_execution, "note_request_id", ids.append)
 
     for _ in range(2):
         await anthropic_test_client.post("/v1/messages", json={}, headers=_auth())

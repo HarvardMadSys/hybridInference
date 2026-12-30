@@ -26,6 +26,7 @@ import pytest_asyncio
 from fastapi import Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.audit import AuditActor
 from serving.config.settings import get_settings
 from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
@@ -425,6 +426,50 @@ async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway:
     assert status == 201 and key is not None
     assert await _serves(gateway, key)
     assert await _serves(gateway, account.first_key)
+
+
+@pytest.mark.parametrize("by", ["organization", "administrator"])
+async def test_a_suspended_account_comes_back_with_its_keys_still_suspended(
+    gateway: Gateway, by: str
+):
+    """An organization administrator must not lift what a platform administrator did."""
+    user, headers = await _signed_in(gateway, f"restrict-return-{by}@signuptest.dev")
+    created = await gateway.client.post("/user/api-keys", headers=headers, json={"name": "one"})
+    assert created.status_code == 201, created.text
+    await _restrict(gateway, user["id"], status="suspended")
+
+    if by == "organization":
+        actor = AuditActor.user("u-restrict-org-admin", "192.0.2.20")
+        organization = f"o-restrict-{secrets.token_hex(4)}"
+        await gateway.store.create_organization(
+            organization_id=organization, name=organization, actor=actor
+        )
+        try:
+            await gateway.pool.execute(
+                "INSERT INTO org_memberships (organization_id, user_id) VALUES ($1, $2)",
+                organization,
+                user["id"],
+            )
+            for change in (
+                gateway.store.remove_organization_member,
+                gateway.store.restore_organization_member,
+            ):
+                assert await change(organization, user["id"], actor=actor) == "updated"
+        finally:
+            await gateway.pool.execute("DELETE FROM orgs WHERE id = $1", organization)
+    else:
+        for status in ("suspended", "active"):
+            changed = await gateway.client.patch(
+                f"/admin/users/{user['id']}", headers=ADMIN, json={"status": status}
+            )
+            assert changed.status_code == 200, changed.text
+
+    headers = await login_and_get_auth_headers(
+        gateway.client, email=user["email"], password=user["password"]
+    )
+    refused = await gateway.client.post("/user/api-keys", headers=headers, json={"name": "two"})
+    assert refused.status_code == 409, refused.text
+    assert _message(refused) == AccountKeysSuspendedError.MESSAGE
 
 
 async def test_archiving_its_project_does_not_lift_a_key_suspension(gateway: Gateway):

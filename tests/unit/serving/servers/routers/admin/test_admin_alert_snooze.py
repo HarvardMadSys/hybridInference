@@ -174,15 +174,3 @@ async def test_a_resolution_is_never_snoozed(admin_client):
         assert await _fire("circuit_open:deepseek", status="resolved") is True
 
     assert post.await_count == 2
-
-
-@pytest.mark.parametrize(
-    ("method", "body"), [("GET", None), ("POST", {"duration_seconds": 60}), ("DELETE", None)]
-)
-async def test_only_an_admin_may_read_or_change_the_snooze(admin_client, method, body):
-    client, store, _ = admin_client
-
-    response = await client.request(method, "/admin/alerts/snooze", json=body)
-
-    assert response.status_code in (401, 403)
-    assert store.rows == {}

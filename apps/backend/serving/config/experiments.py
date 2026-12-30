@@ -548,8 +548,9 @@ class Experiment:
     ``priority`` ``lowest`` sends the shadow upstream at the lowest priority;
     ``faithful`` at the user's. ``store_text`` asks for the prompt and both
     answers to be kept, which happens only where the deployment stores full
-    content. ``allow_shared_capacity`` lets the shadow share a provider key or
-    an engine with production traffic, which it can then slow.
+    content, and not for a declined sample. ``allow_shared_capacity`` lets the
+    shadow share a provider key or an engine with production traffic, which it
+    can then slow.
     """
 
     experiment_id: str
@@ -627,7 +628,7 @@ class Experiment:
 
     @property
     def effective_max_in_flight(self) -> int:
-        """The per-process in-flight cap the experiment runs with."""
+        """The experiment's own per-process in-flight cap, before the global one."""
         if self.allow_shared_capacity:
             return min(self.caps.max_in_flight, SHARED_CAPACITY_MAX_IN_FLIGHT)
         return self.caps.max_in_flight
@@ -939,8 +940,7 @@ class ExperimentRecord:
 class ExperimentResolver:
     """Hold every experiment for synchronous reads on the request path.
 
-    Local writes and reloads are fenced by one generation counter, as
-    :class:`~serving.config.offload_routes.OffloadRouteResolver` does: a reload
+    Local writes and reloads are fenced by one generation counter: a reload
     publishes its result only if no admin write and no newer reload happened
     while its query was in flight, so a slow read can never bring back an experiment
     that was just stopped. A fenced reload is dropped; the next one picks up

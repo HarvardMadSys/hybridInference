@@ -33,7 +33,10 @@ _CONFIGURED_CONSTANTS = {
 def test_no_backend_module_imports_a_configured_constant_by_name() -> None:
     offenders = []
     for path in sorted(_BACKEND.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        if not any(name in source for name in _CONFIGURED_CONSTANTS):
+            continue
+        tree = ast.parse(source)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:

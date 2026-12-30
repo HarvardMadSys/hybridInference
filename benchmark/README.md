@@ -6,7 +6,7 @@ Run these commands from the repository root on Linux with uv, Go (or a verified
 prebuilt Go engine binary) and Docker available. Each benchmark starts a local
 gateway worker and a local mock upstream. The Go load generator, mock, gateway
 runner, frozen run configuration, database isolation, and versioned reporting
-live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 15.
+live in `common/`. The scenarios use synthetic accounts and local PostgreSQL 16.
 Keep reports outside the checkout and review machine metadata before sharing.
 
 ## Unified entrypoint (`make bench`)
@@ -20,11 +20,11 @@ report bundles (`manifest.json`, `trial.json`, `timeline.ndjson`,
 # Dry-run plan (validates RunSpec, CPU plan, and resource budgets without starting services)
 make bench ARGS="--suite smoke --plan-only"
 
-# Single-worker streaming smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker streaming smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/smoke
 make bench ARGS="--suite smoke --output $out"
 
-# Single-worker throughput smoke with private PostgreSQL 15 and unified report bundle
+# Single-worker throughput smoke with private PostgreSQL 16 and unified report bundle
 out=$(mktemp -d)/throughput-smoke
 make bench ARGS="--suite throughput-smoke --output $out"
 
@@ -32,6 +32,13 @@ make bench ARGS="--suite throughput-smoke --output $out"
 out=$(mktemp -d)/mixed-smoke
 make bench ARGS="--suite mixed-smoke --output $out"
 
+# Protocol parity, 3 input profiles, tool/reasoning, and anomaly/fault smoke (Chat & Messages)
+out=$(mktemp -d)/protocol-smoke
+make bench ARGS="--suite protocol-smoke --output $out"
+
+# Full HTTP routing smoke across Fixed, Composable Hybrid, RouteWise (probes + hedge), and Nimbus UDS x W=1,2
+out=$(mktemp -d)/routes
+make bench ARGS="--suite routing-smoke --workers 1,2 --output $out"
 # Compare two versioned report directories (rejects mismatched configs by default)
 uv run python -m benchmark.compare "$out_base" "$out_candidate"
 ```
@@ -80,6 +87,13 @@ Each run directory contains:
 - `histograms.json` — histogram bucket specification and summaries.
 - `summary.md` — human-readable summary table, reconciliation audit totals,
   disconnect-check status, and failure reasons linked to each trial.
+
+`python -m benchmark` exits with `1` when a run writes no bundle, or its verdict
+has `valid` other than `true` or `accounted=false`. `accounted=null` also fails
+the run unless `--request-probe` is `light` or `no-log`, which collect too
+little evidence to reconcile. For streaming, throughput and mixed runs,
+`delivery_pass` and `target_pass` do not change the exit code. `--protocol-checks`
+and routing runs have stricter gates, described below.
 
 ### Request tracing, Mock attempts, pricing, and reconciliation
 
@@ -135,6 +149,9 @@ uv run python -m benchmark.common.contention --workers 2 --accounting shared --o
   count, independent of order. Only that run's reproduction command includes it.
   With the light probe, dispatch counts remain available, but per-worker
   execution counts are unknown.
+- For a mixed run, `scaling.fixed_workload_throughput_ratios` gives a ratio for
+  each active side (`short_complete_rps`, `long_delivered_frames_per_sec`);
+  `throughput_metric` names the one in `fixed_workload_throughput_ratio_by_key`.
 - Scaling comparisons require bounded queue evidence during the measurement
   window. A missing or failing `steady_queue_pass` or a failed disconnect check
   limits the comparison to fixed workloads.
@@ -228,6 +245,216 @@ make bench ARGS="--scenario mixed --workers 2 --topology ports --cpu-plan $CPU_P
   recovery breakdowns. Every active side requires an explicit applicable budget
   before `target_pass=true`; unbudgeted runs emit `target_pass=null`.
 
+### Protocols, input profiles, and anomaly/fault checks (`--protocol`, `--input-profile`, `--protocol-checks`)
+
+Select client wire protocol (`--protocol chat|messages`; `responses` is deferred
+to a follow-up PR and rejected during preflight) and representative input
+profiles (`--input-profile custom|short_en_1k|zh_multi_turn_100k|long_tools_300k`)
+across `streaming`, `throughput`, and `mixed` workloads, or run the dedicated
+end-to-end protocol parity and anomaly/fault verification suite:
+
+```sh
+# Dry-run plan for protocol-smoke
+make bench ARGS="--suite protocol-smoke --plan-only"
+
+# Unified Messages streaming run + full Chat/Messages parity, 3 input profiles, tool/reasoning & fault checks
+# (exits non-zero unless both protocol_checks and the main Messages trial pass delivery & per-request reconciliation)
+out=$(mktemp -d)/protocol-smoke
+make bench ARGS="--suite protocol-smoke --db private-tmpfs --compare-full-content --cpu-plan $CPU_PLAN --output $out"
+
+# Standalone protocol parity + 3 input profiles + metadata vs full-content + anomaly/fault matrix
+out=$(mktemp -d)/protocol-suite
+uv run python -m benchmark.common.protocol_suite --db private-tmpfs --accounting local --compare-full-content --cpu-plan "$CPU_PLAN" --output "$out/protocol_checks.json"
+
+# Direct Chat vs Messages streaming comparison on identical synthetic input profiles
+make bench ARGS="--scenario streaming --protocol chat --input-profile zh_multi_turn_100k --concurrencies 4 --frames 40 --ttft-ms 50 --frame-interval-ms 20 --ramp-sec 2 --duration-sec 8 --cpu-plan $CPU_PLAN --output $out/chat-100k"
+make bench ARGS="--scenario streaming --protocol messages --input-profile zh_multi_turn_100k --concurrencies 4 --frames 40 --ttft-ms 50 --frame-interval-ms 20 --ramp-sec 2 --duration-sec 8 --cpu-plan $CPU_PLAN --output $out/messages-100k"
+uv run python -m benchmark.compare "$out/chat-100k" "$out/messages-100k" --allow-diff git.commit,protocol
+```
+
+- **Real Messages -> OpenAI translation path**: The loopback Go Mock serves only
+  `/v1/chat/completions` (returning `404` on `/v1/messages`). Messages traffic
+  always traverses `/v1/messages` -> `anthropic_translator` -> `openai_compat`,
+  verified by both Mock `request_path == "/v1/chat/completions"` and
+  `api_logs.metadata->>'surface' == "anthropic_messages"`. Direct baseline
+  calibration uses the equivalent OpenAI `chat` upstream request rather than
+  sending `/v1/messages` to a Chat-only server.
+- **Go engine real-time measurement & stream integrity**: Excludes empty
+  `role` frames, `message_start`, and `content_block_start` from TTFT; tracks
+  `wire_sse_events`, `wire_bytes`, and post-replacement
+  `request_bytes_avg`/`request_bytes_max` across long and short workloads;
+  enforces numbered frame ordering/deduplication (without double-counting
+  duplicate markers into logical frames), exact Chat/Messages terminal stop
+  markers and stop reasons (`stop`/`end_turn`), Anthropic block lifecycle
+  ordering, clean disconnect-prefix stops, and rejects mid-stream error or
+  corrupt SSE frames.
+- **Python controlled smoke suite (`benchmark/common/protocol_suite.py`)**:
+  Verifies real-gateway Chat vs Messages stream and JSON parity (including
+  translation path evidence), Mock-received tool definition SHA-256 schemas,
+  separate tool first-delta and reasoning first-delta latencies, tool-call
+  argument JSON completeness (and truncated-argument rejection plus rejecting
+  unexpected text when `expected_frames=0`), reasoning-before-text event
+  ordering, exact upstream truncation and trailing-fulltext fault sequences,
+  clean HTTP transport completion (rejecting chunk/timeout errors), and
+  controlled mid-stream disconnect estimation/re-acquire. Deep translator and
+  SSE parser edge cases live in `tests/unit/serving/`.
+- **Per-request reconciliation & ID separation**: All protocol suite cases and
+  main benchmark trials reconcile per-request `api_logs` (rejecting duplicates),
+  in-process ledger charges, `request_id_map`/`writes`, identity (`user_id`,
+  `api_key_id`, `project_id`), and all 4 PostgreSQL counter scopes per entity.
+  Messages transport IDs (`X-Request-ID`) and server log IDs (`amsg_*`) are
+  verified separately via per-request scope linking without relaxing Chat
+  `req_*` mismatch detection. Mid-stream disconnects reconcile `499` logs,
+  estimated prompt/output usage across protocol templates, ledger charges, and
+  zero leftover reservations.
+- **Isolated single-gateway protocol suite scope & flag guards**:
+  `--protocol-checks` (and `--suite protocol-smoke`) runs
+  `benchmark/common/protocol_suite.py` against an isolated single-worker gateway
+  and private PostgreSQL instance, writing `protocol_checks.json` with an
+  explicit `execution_scope` (`topology="single_gateway_isolated"`, `workers=1`,
+  `shared_with_main_trial=false`). `--compare-full-content` requires
+  `--protocol-checks` (or `--suite protocol-smoke`), and `--protocol-checks`
+  cannot be combined with `--skip-direct` (non-protocol workloads keep their
+  existing `--skip-direct` behavior). Its pass/fail status is reported
+  separately from every main trial's `trial.json` verdict (never folded into a
+  multi-worker bundle's verdict), while the CLI still enforces strict
+  calibration, per-request accounting, non-aborted runtime, and exit-code gating
+  across every worker-sweep bundle and the protocol suite alike. Python SSE
+  framing in the smoke checker reuses `serving.servers.sse.SSEParser` (failing
+  closed on truncated/unterminated EOF frames), while deep translator/SSE
+  edge-case semantics live in `tests/unit/serving/`.
+- **Three representative input profiles & smoke-sample boundaries**:
+  `short_en_1k` (~1 KiB English), `zh_multi_turn_100k` (~100 KiB Chinese
+  multi-turn), and `long_tools_300k` (~300 KiB long context with 12 tool
+  definitions). Requests are transmitted as exact compact UTF-8 JSON matching
+  `serialized_request_bytes` alongside `content_utf8_bytes`, `estimated_tokens`,
+  and Go's post-replacement observed request bytes. `--compare-full-content`
+  runs a targeted single-sample smoke pass (`sample_count_per_cell=1`,
+  `scope="smoke_sample_not_overhead_benchmark"`) over the 3 input profiles with
+  `--store-full-content` enabled to verify reconciled `has_content` flags and
+  basic latency visibility; treat those single-sample numbers as smoke
+  observations rather than statistical overhead conclusions.
+
+### Routing evaluation (`--suite routing-smoke` / `--router fixed|hybrid|routewise|nimbus`)
+
+Evaluate real HTTP end-to-end routing paths over mixed Chat or Messages traffic using
+multi-endpoint alias-tagged Go Mocks (`--endpoints-file`), real `LiveRoutingTable`
+runtime introspection (`--routing-probe` -> `/__bench__/routing`), per-endpoint
+billing reconciliation, and an independent-process Nimbus UDS lease simulator
+(`benchmark/routing/nimbus_sim.py` speaking `llm_nimbus.server.leases`):
+
+```sh
+# Dry-run plan for routing-smoke across W=1,2 (no DB or services started)
+make bench ARGS="--suite routing-smoke --workers 1,2 --plan-only"
+
+# Real Linux HTTP routing-smoke: Fixed, paired Composable Hybrid, RouteWise (probes + fallback + hedge),
+# and Nimbus UDS (100% admit, deterministic ~50% EngineDeclined -> cloud, forced tool_choice bypass) x W=1,2
+out=$(mktemp -d)/routes
+make bench ARGS="--suite routing-smoke --workers 1,2 --cpu-plan $CPU_PLAN --db private-tmpfs --output $out"
+
+# Single-strategy RouteWise scale-up (8 or 16 candidates, hedge disabled or enabled)
+out=$(mktemp -d)/rw-16
+make bench ARGS="--scenario mixed --router routewise --routewise-candidates 16 --routing-profile differentiated --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+
+out=$(mktemp -d)/rw-hedge
+make bench ARGS="--scenario mixed --router routewise --routewise-candidates 2 --routewise-hedge --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+
+# Paired Fixed vs Composable Hybrid comparison on identical self_hosted + provider_api endpoints
+out=$(mktemp -d)/pair
+make bench ARGS="--scenario mixed --router fixed --routing-profile equalized --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out/fixed"
+make bench ARGS="--scenario mixed --router hybrid --routing-profile equalized --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out/hybrid"
+
+# Standalone Nimbus UDS path checks (admit_all | decline_50 | tool_bypass)
+out=$(mktemp -d)/nimbus
+make bench ARGS="--scenario mixed --router nimbus --nimbus-mode decline_50 --workers 2 --topology ports --streams 2 --rates 6 --long-frames 20 --ramp-sec 1 --duration-sec 3 --cpu-plan $CPU_PLAN --output $out"
+```
+
+- **Environment dependencies (Linux)**: `uv` + synced Python `.venv` (includes
+  `llm-nimbus[client]` and `llm-routewise`), Go toolchain (or matching
+  `--engine-bin` / `BENCH_ENGINE_BIN`), Docker for `private-tmpfs`/`private-disk`
+  PostgreSQL 16, `taskset` when using a pinned `--cpu-plan` (which must include a
+  dedicated `"nimbus"` CPU entry whenever Nimbus or `routing-smoke` runs), and a
+  writable temp directory whose path fits Unix domain socket limits (`< 108` bytes).
+- **Suite scope (`routing-smoke`)**: Runs 11 non-duplicated cases per worker
+  count — 5 equalized overhead baselines (`fixed_single_equalized`,
+  `fixed_paired_equalized`, `hybrid_paired_equalized`, `routewise_c*_equalized`,
+  `nimbus_admit_all_equalized`) plus 6 differentiated behavioral cases
+  (`fixed_paired_differentiated`, `hybrid_paired_differentiated`,
+  `routewise_c*_fallback`, `routewise_c*_hedge`, `nimbus_decline_50_differentiated`,
+  `nimbus_tool_bypass_differentiated`). Passing `--routing-profile equalized`
+  runs only the 5 equalized cases; conflicting flags (e.g., `--routewise-hedge`
+  with `--routing-profile equalized` or `--suite routing-smoke`) are rejected at
+  preflight.
+- **Evidence-only assertions & billing**: Every worker binds `(worker_id, pid,
+  generation)`, exact `(endpoint_id, deployment_type)` candidate sets,
+  per-alias normalized weights (Fixed/Hybrid), and expected `local_scope` /
+  `cloud_scope` alias sets (Hybrid/Nimbus) from `LiveRoutingTable` to verify the
+  actual router class (`FixedRouter`, `HybridRouter`, `RouteWiseRouter`, or
+  `NimbusRouter`). Missing evidence yields `verified=null` (`missing_evidence`),
+  blocks `delivery_pass`, paired comparability, and `compare_runs`, and causes
+  the CLI to exit non-zero (`1`). Mock endpoints tag frames with
+  `{src:<alias>}[%06d]` so Go, `reconcile_trial`, and `evaluate_routing_case`
+  detect frame splicing, missing or invalid/overwritten leg timings (`0 <=
+  first_content_us <= end_us` on every multi-attempt `200/ok` leg, valid `0`
+  preserved, `received_unix_us` and `end_us` on every multi-attempt leg,
+  cross-leg ordering, non-hedge retry timing integrity), per-`bench_id`
+  `failed_attempts` (`endpoint_id`/`status_code`) attribution against actual
+  Mock upstream errors, price independently from the actual winning leg (using
+  exact integer USD/1M synthetic prices to avoid binary-float half-micro-USD
+  quantization drift against PostgreSQL `round()`), and enforce terminal-attempt
+  `200/ok` on non-hedge routing. When all long streams are multi-attempt
+  (`added_ttft_ms.count == 0`), reports and `compare_runs` mark Added TTFT as
+  `unpaired` (`null`).
+- **Probes, hedging, per-worker attribution & Nimbus**: RouteWise active probes
+  (`is_probe=true`) are excluded from business amplification; pre-window
+  `run_probe_once` results are validated per worker and endpoint separately from
+  post-window coverage (`probe_coverage.pre_window` vs `probe_coverage.post_window`).
+  Per-worker RouteWise commits must cover that worker's `worker_index`-attributed
+  Mock business legs (`commits >= business_attempts`), and hedged runs verify
+  per-`bench_id` 2-leg overlap, provider/winner alignment, zero splicing,
+  per-alias cancellation counts (`endpoint_cancel_hits`) with cancelled-only
+  loser cancel latency (`loser_cancel_ms_avg`), and commit/terminal-release
+  parity. Nimbus verifies 1-to-1 per-`bench_id`
+  `lease_id`/`rid` uniqueness, `Complete` release on succeeded requests,
+  `Acquire == 0` on forced `tool_choice` bypass, and explicit
+  `disconnected_leaked_leases` detection.
+- **Known boundaries**:
+  - `HybridRouter` and shared `FixedRouter` still differ in affinity updates,
+    primary-claim re-selection, and fallback circuit timing (`AGENTS.md` §6.2);
+    benchmark results do not authorize changing routing defaults.
+  - `benchmark/routing/nimbus_sim.py` uses a synthetic character tokenizer
+    (`tokenizer_mode="chars"`, `tokenizer_capacity_valid=false`)
+    and deterministic `bench_id`-based `decline_50`; do not use it for real
+    tokenizer capacity claims.
+  - The matrix and forced tool bypass use Chat. Single Nimbus admission
+    trials also support Messages with OpenAI-compatible upstreams.
+
+#### Messages through Nimbus and cloud RouteWise
+
+Run the same workload per worker count against a private PostgreSQL instance.
+The simulator declines alternating IDs. Each declined request must have a cloud
+attempt, an offload reason and a RouteWise decision matching its logged endpoint.
+Each worker must release all reservations. This fixture exercises translated
+Messages traffic. Native Anthropic endpoints are outside its scope.
+
+```sh
+out=$(mktemp -d)
+args="--suite mixed-smoke --router nimbus --nimbus-mode decline_50 --nimbus-cloud routewise --protocol messages --workers 1,2"
+make bench ARGS="$args --output $out/baseline"
+make bench ARGS="$args --frames-per-flush 4 --output $out/grouped"
+make bench ARGS="$args --frames-per-flush 4 --profile-cpu --output $out/diagnostic"
+```
+
+The default mock flushes every SSE event. A group size of 2–64 keeps the first
+token separate and sends each following group at its last event's deadline.
+The final partial group is flushed too. See `routing.sse_writes` for content
+events and application flushes. TCP and HTTP may split or combine writes.
+
+Use `--profile-cpu` only for diagnosis. Each worker records event-loop thread
+CPU and the top 20 cProfile functions by elapsed self time from routing reset
+through drain in `routing.cpu_profile_by_worker`. Self time can include waits.
+Run performance comparisons with profiling off.
+
 ## Streaming capacity (legacy entrypoint)
 
 Run `make bench-streaming` to see the options. All existing flags, defaults,
@@ -245,7 +472,7 @@ By default (`--db-mode shared-local`), the streaming runner uses
 `ops/dev/test-db-local.sh` and resets data in a dedicated worktree-specific
 benchmark database. Only use `--db-name` for a disposable database containing
 `_test_` in its name. Pass `--db-mode private-tmpfs` or `--db-mode private-disk`
-to run against an isolated disposable PostgreSQL 15 container.
+to run against an isolated disposable PostgreSQL 16 container.
 
 ## Request throughput (legacy entrypoint)
 

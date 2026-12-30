@@ -153,7 +153,7 @@ the body and keeps none of it.
 | `/auth/:path*` | `src/app/auth/[[...path]]/route.ts` | authentication routes |
 | `/user/:path*` | `src/app/user/[[...path]]/route.ts` | the user dashboard API, batch input file uploads and downloads included |
 | `/admin/:path*` | `src/app/admin/[[...path]]/route.ts` | the admin API |
-| `/internal/playground/:path*` | `src/app/internal/playground/[[...path]]/route.ts` | the admin-only model playground the console's dashboard calls |
+| `/internal/playground/:path*` | `src/app/internal/playground/[[...path]]/route.ts` | the model playground the console's dashboard calls |
 | `/internal/verify-admin` | `src/app/internal/verify-admin/route.ts` | cookie-session admin check (used by the pgAdmin handler) |
 | `/internal/model-catalog` | `src/app/internal/model-catalog/route.ts` | model catalog read |
 | `/internal/users/:userId/status` | `src/app/internal/users/[userId]/status/route.ts` | single-user status read |

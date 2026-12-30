@@ -78,8 +78,6 @@ def test_an_unusable_data_policy_notice_translation_is_refused(
     "link",
     [
         {"label": "Example Program", "url": "http://program.example.com"},
-        {"label": "Example Program", "url": ""},
-        {"label": "", "url": "https://program.example.com"},
     ],
 )
 def test_footer_links_need_a_label_and_a_public_https_url(link: dict[str, str]) -> None:

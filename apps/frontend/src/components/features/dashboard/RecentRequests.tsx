@@ -12,6 +12,7 @@ import { useT, type Translate } from '@/components/providers/useT';
 import { useFormatter, type Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { Select } from '@/components/ui/Select';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { adapterLabel } from '@/lib/utils/adapterLabel';
 
 const PAGE_SIZE = 20;
@@ -97,13 +98,9 @@ function CopyButton({ value, label }: { value: string; label: string }): JSX.Ele
   const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // No clipboard on a plain-http console: the id is still selectable.
-    }
+    if (!(await copyToClipboard(value))) return; // The id is still selectable.
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
   };
   const shownLabel = copied ? t('dashboard.requests.copied', 'Copied') : label;
   return (

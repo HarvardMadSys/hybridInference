@@ -19,7 +19,7 @@ from serving.adapters import dynamic_keys
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
-from .errors import RoutingConflictError
+from .errors import RoutingBuildRacedError
 from .fence import RoutingSecurityGate, stricter_role
 from .reasoning import compile_policy
 from .snapshot import freeze_value
@@ -1100,13 +1100,9 @@ class LiveRoutingTable:
                 return True
         return self.security_gate.is_model_retired(model_or_alias)
 
-    def readonly_snapshot(
-        self,
-        *,
-        catalog_seeds: Mapping[str, Any] | None = None,
-    ) -> ReadOnlyRoutingSnapshot:
+    def readonly_snapshot(self) -> ReadOnlyRoutingSnapshot:
         """Capture an immutable, adapter-free read-only snapshot of this table."""
-        return build_readonly_routing_snapshot(self, catalog_seeds=catalog_seeds)
+        return build_readonly_routing_snapshot(self)
 
     def _bump_model_generation_locked(self, canonical_model_id: str) -> int:
         self._generation_seq += 1
@@ -1168,17 +1164,6 @@ class LiveRoutingTable:
             if (
                 candidate_bundle.router is target_router
                 or routewise_router_for(candidate_bundle.router) is target_router
-            ):
-                return True
-        return False
-
-    def _is_router_referenced_by_active_bundles_locked(self, target_router: Any) -> bool:
-        from serving.servers.routewise_compat import routewise_router_for
-
-        for active_bundle in self._bundles.values():
-            if (
-                active_bundle.router is target_router
-                or routewise_router_for(active_bundle.router) is target_router
             ):
                 return True
         return False
@@ -1603,7 +1588,7 @@ class LiveRoutingTable:
                 expected_generation is not None
                 and self._model_generations.get(bundle.model_id, 0) != expected_generation
             ):
-                raise RoutingConflictError(
+                raise RoutingBuildRacedError(
                     f"Routing generation for model {bundle.model_id!r} changed concurrently"
                 )
 
@@ -1613,11 +1598,11 @@ class LiveRoutingTable:
             if self.is_router_retired(bundle.router) or (
                 rw_router is not None and self.is_router_retired(rw_router)
             ):
-                raise RoutingConflictError(
+                raise RoutingBuildRacedError(
                     f"Cannot publish model {bundle.model_id!r} with a retired router instance"
                 )
             if self.bundle_has_closed_adapter(bundle):
-                raise RoutingConflictError(
+                raise RoutingBuildRacedError(
                     f"Cannot publish model {bundle.model_id!r} with an already-closed adapter"
                 )
 

@@ -20,7 +20,6 @@ from serving.config.settings import get_settings
 from serving.model_access import ModelAccessDenial, model_view_access_denial
 from serving.model_catalog import (
     agent_model_reasoning,
-    agent_model_reasoning_efforts,
     agent_visible_models,
 )
 from serving.routing_runtime.bundle import PublishedModelBundle
@@ -77,6 +76,9 @@ class _FakeInternalUserStore:
 
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
+
+    async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+        return []
 
     async def get_organization(self, _org_id: str) -> dict[str, Any] | None:
         return None
@@ -393,10 +395,6 @@ async def test_same_version_dual_read_parity_across_listings_catalog_and_admissi
         "claude-sonnet-4.6": ["low", "high"],
     }
     assert defaults == {"strict-think": "max"}
-    assert (
-        agent_model_reasoning_efforts(services.router, visible_pro, app_services=services)
-        == efforts
-    )
 
 
 @pytest.mark.asyncio
@@ -656,7 +654,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "claude-3-5-sonnet-latest",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "claude-sonnet-4.6"
     )
@@ -665,7 +663,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "claude-sonnet-4-6[1m]",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "claude-sonnet-4.6"
     )
@@ -674,7 +672,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "strict-alias",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "strict-think"
     )
@@ -683,7 +681,7 @@ async def test_concurrency_and_spend_admission_use_readonly_snapshot(
             "embed-alias",
             router=services.router,
             embedding_adapters={},
-            routing_snapshot=snapshot,
+            model_view_lookup=snapshot.resolve_model,
         )
         == "embed-v1"
     )
@@ -843,7 +841,7 @@ async def test_deleted_models_stay_hidden_even_with_stale_mirror_ghosts_and_empt
             "strict-think",
             router=services.router,
             embedding_adapters=services.embedding_adapters,
-            routing_snapshot=snap,
+            model_view_lookup=snap.resolve_model,
         )
         is None
     )
@@ -852,7 +850,7 @@ async def test_deleted_models_stay_hidden_even_with_stale_mirror_ghosts_and_empt
             "ghost-embed",
             router=services.router,
             embedding_adapters=services.embedding_adapters,
-            routing_snapshot=snap,
+            model_view_lookup=snap.resolve_model,
         )
         is None
     )

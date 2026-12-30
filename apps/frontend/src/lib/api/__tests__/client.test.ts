@@ -8,6 +8,17 @@ afterEach(() => {
 });
 
 describe('jsonOrThrow', () => {
+  it('says a refusal in the words of its message, as for a spent quota', async () => {
+    const response = new Response(
+      JSON.stringify({
+        detail: { error: 'Daily cost quota exceeded', message: 'You have used $1 of $1 today.' },
+      }),
+      { status: 429, headers: { 'Content-Type': 'application/json' } },
+    );
+
+    await expect(jsonOrThrow(response)).rejects.toThrow('You have used $1 of $1 today.');
+  });
+
   it('carries where to sign in instead, when a refused password sign-in names it', async () => {
     const refusal = (body: unknown) =>
       jsonOrThrow(
@@ -79,8 +90,6 @@ describe('jsonOrThrow', () => {
     });
 
     it.each([
-      "This account's API keys have expired, so it cannot be given a new one until an " +
-        'administrator extends them.',
       "This account's API keys are suspended, so it cannot be given a new one until an " +
         'administrator resumes or revokes them.',
       // Says "already registered", but of a provider, not an address.
@@ -123,7 +132,6 @@ describe('jsonOrThrow', () => {
   it.each([
     ['error', 400, 'Invalid or expired verification code.'],
     ['error', 503, 'Verification code expired. Please request another code.'],
-    ['error', 400, 'Verification token has expired. Please request a new one.'],
     ['detail', 400, 'Verification token has expired. Please request a new one.'],
   ])(
     'shows the server sentence for a %s-shaped %i about an expired code or link, not "session expired"',

@@ -85,6 +85,16 @@ def test_an_arm_is_read_from_its_logged_row():
     assert outcome.error is None
 
 
+def test_a_fallback_keeps_the_entry_and_serving_attempt_clocks_separate():
+    row = _row(latency_ms=12_100, ttft_ms=100, metadata={"ttft_from_entry_ms": 10_100})
+    primary, _ = row_outcome(row)
+    shadow, _ = shadow_outcome(row)
+
+    for arm in (primary, shadow):
+        assert (arm.latency_ms, arm.ttft_ms) == (12_100, 100)
+        assert arm.ttft_from_entry_ms == 10_100
+
+
 def _chat(**message) -> dict:
     """A chat reply, as a chat row logs its response."""
     return {

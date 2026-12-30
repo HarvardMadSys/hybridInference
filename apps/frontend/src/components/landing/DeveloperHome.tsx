@@ -5,11 +5,12 @@ import { useEffect, useId, useRef, useState } from 'react';
 
 import { buildCurlExample, pickExampleModel } from '@/components/landing/curlExample';
 import { useAuth } from '@/components/providers';
-import { hasRole } from '@/components/providers/AuthProvider';
+import { mayUsePlayground } from '@/components/providers/AuthProvider';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { config } from '@/config/env';
 import { fetchWithAuth } from '@/lib/api/client';
 import { useT, type Translate } from '@/components/providers/useT';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 import { sortModelsById } from '@/lib/utils/modelOrder';
 
@@ -154,7 +155,7 @@ function homeLinks(
   const links: HomeLink[] = [
     { href: '/dashboard', label: t('chrome.header.dashboard', 'Dashboard'), primary: true },
   ];
-  if (hasRole(auth.user?.role, 'internal')) {
+  if (mayUsePlayground(auth.user)) {
     links.push({
       href: '/dashboard/playground',
       label: t('landing.home.playground', 'Playground'),
@@ -259,14 +260,10 @@ export function DeveloperHome({
   });
 
   async function handleCopy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(curlExample);
-      setCopied(true);
-      window.clearTimeout(copiedTimer.current);
-      copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // The command remains selectable when the Clipboard API is unavailable.
-    }
+    if (!(await copyToClipboard(curlExample))) return; // The command is still selectable.
+    setCopied(true);
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(false), 2000);
   }
 
   return (

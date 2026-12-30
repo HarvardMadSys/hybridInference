@@ -12,7 +12,7 @@ from serving.protocols.request_limits import (
     MAX_STOP_CHARS,
     json_chars_over,
 )
-from serving.schemas import ChatCompletionRequest, ChatCompletionResponse
+from serving.schemas import ChatCompletionRequest, ChatCompletionResponse, file_reference_index
 from serving.schemas_admin import UpdateUserRequest
 from serving.utils.errors import summarize_validation_error
 
@@ -37,19 +37,18 @@ def test_developer_message_after_a_turn_is_hoisted_to_the_front():
 
 
 @pytest.mark.unit
-def test_chat_completion_request_rejects_unknown_role():
-    with pytest.raises(ValidationError):
-        ChatCompletionRequest.model_validate(
-            {"model": "m", "messages": [{"role": "moderator", "content": "u"}]}
-        )
+def test_file_reference_index_reports_the_first_outer_part_without_recursion():
+    image = {"type": "input_image", "file_id": "file-abc"}
+    nested: dict[str, Any] = image
+    for _ in range(2_000):
+        nested = {"type": "tool_result", "content": [nested]}
+
+    assert file_reference_index([{"type": "text", "text": "Read"}, nested, image]) == 1
+    assert file_reference_index(nested) == 0
 
 
 @pytest.mark.unit
-def test_chat_completion_request_invalid_ranges():
-    with pytest.raises(ValidationError):
-        ChatCompletionRequest.model_validate(
-            {"model": "m", "messages": [{"role": "user", "content": "u"}], "temperature": 5}
-        )
+def test_chat_completion_request_refuses_top_p_over_one():
     with pytest.raises(ValidationError):
         ChatCompletionRequest.model_validate(
             {"model": "m", "messages": [{"role": "user", "content": "u"}], "top_p": 2}

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
@@ -41,7 +41,12 @@ from serving.servers.deps import (
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter, rejects_the_input
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.servers.usage_billing import spent_now, with_billing, without_billing
 from serving.spend_ledger import charge, spend_check_of
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -148,7 +153,7 @@ async def create_embeddings(
     # to the body limit before its 401. Read after authentication instead, and
     # after admission, where a declared body was validated too.
     request: EmbeddingRequest = Depends(_embeddings_body),
-) -> dict[str, Any]:
+) -> dict[str, Any] | Response:
     """Create embeddings for the given input text(s).
 
     Routes to the appropriate embedding adapter based on the requested model.
@@ -187,7 +192,10 @@ async def create_embeddings(
         ),
     )
     del raw_body, request
-    return await executing
+    try:
+        return await await_while_connected(http_request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
 
 
 async def execute_embeddings(
@@ -254,8 +262,10 @@ async def execute_embeddings(
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": derive_affinity_key(auth_key_hash, ip_info),
             # Whose request it is, as the chat surface publishes it: the key pool
-            # tells callers apart by account, not by key (``req_ctx.caller``).
+            # and the outbound limiter's fair queue tell callers apart by
+            # account, not by key (``req_ctx.caller``).
             "user_id": user_ctx.get("user_id") or "anonymous",
+            "user_name": user_ctx.get("user_name"),
             # Trusted-probe verdict for downstream readers that never see
             # user_ctx: RequestLogMiddleware demotes probe request lines to
             # DEBUG from this, mirroring the chat-completions publish.
@@ -283,7 +293,7 @@ async def execute_embeddings(
         metadata["project_id"] = user_ctx["project_id"]
     metadata.update(ledger_attribution(user_ctx, started_at=start_time))
     # Batch attribution (serving/batch/dispatch.py); nothing for other traffic.
-    metadata.update(ctx.batch_log_metadata())
+    metadata.update(ctx.source_log_metadata())
     if is_synthetic_probe:
         metadata["synthetic_probe"] = True
     if declared_session is not None:

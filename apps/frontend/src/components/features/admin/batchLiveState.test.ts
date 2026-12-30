@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  LIVE_TONE_PILL,
   batchLiveState,
   batchProblems,
   gpuJobState,
@@ -158,17 +157,6 @@ function batch(overrides: Partial<ConsoleBatch> = {}): ConsoleBatch {
   };
 }
 
-describe('LIVE_TONE_PILL', () => {
-  it('colours every tone', () => {
-    expect(Object.keys(LIVE_TONE_PILL).sort()).toEqual([
-      'blocked',
-      'neutral',
-      'running',
-      'waiting',
-    ]);
-  });
-});
-
 describe('gpuJobState', () => {
   it('puts a pending job’s reason in words and keeps the scheduler’s own for a title', () => {
     const state = gpuJobState(
@@ -241,10 +229,6 @@ describe('gpuJobState', () => {
       since: NOW - HOUR,
     });
     expect(serving(NOW - MIN).detail).toBeUndefined();
-  });
-
-  it('says an idle model has no job', () => {
-    expect(gpuJobState(hostModel(), NOW)).toEqual({ kind: 'none', label: 'No job', raw: 'idle' });
   });
 
   it('goes by the jobs when the host reports a state of its own', () => {

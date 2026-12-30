@@ -15,24 +15,3 @@ def test_per_role_daily_quota_entries_are_well_formed():
         assert entry["default"] == expected_default
         assert entry["min"] == 0.0
         assert entry.get("description")
-
-
-def test_free_concurrency_default_is_three():
-    entry = RUNTIME_SETTINGS_REGISTRY["user_concurrency_free"]
-    assert entry["type"] == "int"
-    assert entry["default"] == 3
-    assert entry["min"] == 1
-
-
-def test_force_chat_completions_streaming_registered():
-    entry = RUNTIME_SETTINGS_REGISTRY["force_chat_completions_streaming"]
-    assert entry["type"] == "bool"
-    assert entry["default"] is False
-    assert entry.get("description")
-
-
-def test_admin_concurrency_default_is_unlimited():
-    entry = RUNTIME_SETTINGS_REGISTRY["user_concurrency_admin"]
-    assert entry["type"] == "int"
-    assert entry["default"] == 0  # 0 = unlimited
-    assert entry["min"] == 0

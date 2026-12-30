@@ -10,7 +10,7 @@ target             execution
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
 ``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
-``messages``       ``anthropic_messages.execute_messages``
+``messages``       ``surfaces.messages.execution.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
 =================  ==========================================================
 
@@ -72,7 +72,12 @@ from serving.config.batch_routes import (
     BATCH_ROUTE_PAUSED,
     BatchRoutesPaused,
 )
-from serving.exceptions import model_queued_cause, safe_detail_text, scrub_error_for_user
+from serving.exceptions import (
+    model_queued_cause,
+    safe_detail_text,
+    scrub_error_for_user,
+    upstreams_only_refused,
+)
 from serving.experiments.edge import batch_copy
 from serving.pricing import get_pricing_snapshot
 from serving.schemas import ChatCompletionResponse, EmbeddingRequest
@@ -94,6 +99,14 @@ from serving.surfaces.context import (
     ClientOrigin,
     ExecutionContext,
     read_only,
+)
+from serving.surfaces.messages import execution as messages_execution
+from serving.surfaces.messages.execution import (
+    MessagesConstraints,
+    MessagesError,
+    MessagesResponse,
+    MessagesServices,
+    MessagesStream,
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -306,6 +319,9 @@ async def _dispatch(
     # The upstream may have run, and charged, without its billing point reporting it:
     # an attempt abandoned at its deadline, or one that crashed.
     uncertain = False
+    # For an upstream 4xx, the final refusal decides retryability. Only the
+    # entire attempt history can tell us that nothing may have been billed.
+    only_refused: bool | None = None
     deadline = anyio.move_on_after(timeout_s)
     with observing() as observer:
         try:
@@ -348,16 +364,19 @@ async def _dispatch(
                 outcome = _paused(_detail_message(exc.detail, exc.status_code))
             elif (queued := model_queued_cause(exc)) is not None:
                 outcome = _model_queued(queued, _detail_message(exc.detail, exc.status_code))
-            elif (refused := _upstream_refused_account(exc)) is not None:
-                # The model's provider refused the operator's account (a
-                # revoked provider key, no credit): never the owner's key,
-                # which authenticated. Retried, so a batch outlives the account
-                # being fixed rather than failing whole at once, beyond
-                # retry-failed's reach.
-                outcome = _failure(
-                    502,
-                    f"The model's provider refused this gateway's account (HTTP {refused}).",
-                )
+            elif (refused := _upstream_client_error(exc)) is not None:
+                only_refused = upstreams_only_refused(refused)
+                if refused.status in _PROVIDER_ACCOUNT_STATUSES:
+                    # Retry a refusal of the operator's account, not the owner's
+                    # request: a batch can outlive the account being fixed.
+                    outcome = _failure(
+                        502,
+                        f"The model's provider refused this gateway's account (HTTP {refused.status}).",
+                    )
+                else:
+                    outcome = _failure(
+                        exc.status_code, _detail_message(exc.detail, exc.status_code)
+                    )
             elif _caused_by_timeout(exc):
                 # The surface answers its upstream call's own timeout with the
                 # status it finds on the exception, 500 when there is none, and
@@ -385,6 +404,8 @@ async def _dispatch(
             else:
                 try:
                     outcome = _completed(target, result)
+                    if target == TARGET_MESSAGES:
+                        only_refused = _messages_only_refused(result)
                 except Exception as exc:
                     # Inference already returned (and may have been billed).
                     # Leaving this claim to its lease would run it again; the
@@ -408,6 +429,8 @@ async def _dispatch(
         if observer.billed:
             cost_status = "billed" if observer.cost_known else "unknown"
             cost_usd = observer.cost_usd
+        elif only_refused is not None:
+            cost_status = "not_billed" if only_refused else "unknown"
         elif uncertain or outcome.error is None or outcome.status_code in _UNCERTAIN_STATUSES:
             # Served (or perhaps served) but never priced by its billing point:
             # unknown, never zero. A gateway timeout or a broken connection
@@ -533,14 +556,7 @@ async def _run_embeddings(
 async def _run_messages(
     services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
 ) -> Any:
-    from serving.servers.routers.anthropic_messages import (
-        MessagesConstraints,
-        MessagesServices,
-        MessagesStream,
-        execute_messages,
-    )
-
-    outcome = await execute_messages(
+    outcome = await messages_execution.execute_messages(
         body,
         ctx,
         MessagesServices(
@@ -657,23 +673,19 @@ def _error_code(status_code: int) -> str:
     return "upstream_error" if status_code >= 500 else "invalid_request"
 
 
-def _upstream_refused_account(exc: BaseException) -> int | None:
-    """The status of the upstream's refusal of the operator's account behind *exc*, if any.
+def _upstream_client_error(exc: BaseException) -> aiohttp.ClientResponseError | None:
+    """The upstream 4xx behind *exc*, if any.
 
-    One of ``_PROVIDER_ACCOUNT_STATUSES`` the provider answered (an
-    ``aiohttp.ClientResponseError`` the route raised its ``HTTPException``
-    from), as opposed to a refusal the gateway answers itself.
+    Follow only ``__cause__``: the ``__context__`` of a fallback's error is
+    the failure of the route tried before it.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if (
-            isinstance(current, aiohttp.ClientResponseError)
-            and current.status in _PROVIDER_ACCOUNT_STATUSES
-        ):
-            return current.status
+        if isinstance(current, aiohttp.ClientResponseError) and 400 <= current.status < 500:
+            return current
         seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        current = current.__cause__
     return None
 
 
@@ -788,19 +800,25 @@ def _no_route_message(body: dict[str, Any]) -> str:
     return "No provider is currently available for this model"
 
 
+def _messages_only_refused(result: Any) -> bool | None:
+    """The same attempt history check for Messages, which returns rather than raises a 4xx."""
+    if (
+        isinstance(result, MessagesError)
+        and result.upstream_status is not None
+        and 400 <= result.upstream_status < 500
+    ):
+        return result.upstreams_only_refused
+    return None
+
+
 def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
     """``(status, body)`` of a Messages outcome, as the route would have sent it.
 
     The body goes through the JSON encoding the route's response applies, so
     the result stored is the one an online caller receives; a body that cannot
-    be encoded raises, as rendering it would have.
+    be encoded raises. That includes one with a lone surrogate, which the route
+    answers with its JSON escape but which PostgreSQL does not store.
     """
-    from serving.servers.routers.anthropic_messages import (
-        MessagesError,
-        MessagesResponse,
-        MessagesStream,
-    )
-
     if isinstance(result, MessagesError):
         if result.queued is not None:
             # The model waits for capacity upstream, as the other targets'

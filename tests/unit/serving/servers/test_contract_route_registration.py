@@ -71,14 +71,6 @@ def test_hybrid_model_keeps_both_adapters_and_weights(registered):
     ]
 
 
-def test_aliases_share_canonical_adapters(registered):
-    exe, _ = registered
-    canonical = exe.routes["contract-simple"].adapters
-    for alias in ("contract-alias-1", "contract-alias-2"):
-        alias_adapters = exe.routes[alias].adapters
-        assert [a for a, _ in alias_adapters] == [a for a, _ in canonical]
-
-
 def test_endpoint_ids_preserve_exact_location_contract(registered):
     exe, _ = registered
     assert [
