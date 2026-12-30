@@ -1,7 +1,7 @@
 """Permanent counterexample & differential parity tests for msgspec streaming JSON.
 
-Compares the stdlib ``json`` baseline (``HI_STREAM_MSGSPEC_JSON=0``) against
-``msgspec`` (``HI_STREAM_MSGSPEC_JSON=1``) on the real ``OpenAICompatAdapter``,
+Compares the stdlib ``json`` reference path against the unconditional
+``msgspec`` streaming JSON codec on the real ``OpenAICompatAdapter``,
 ``StreamSession``, ``ChatStream.frames_bytes()``, ``_response_events``, and
 ``OpenAIToAnthropicStreamTranslator`` pipelines.
 """
@@ -30,6 +30,7 @@ from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import AsyncHTTPClient
+from serving.protocols import json_codec as json_codec_mod
 from serving.servers.routers.completions import ChatStream
 from serving.servers.routers.responses import _response_events
 from serving.servers.sse import SSEParser
@@ -139,9 +140,15 @@ async def _loopback_server(
 
 
 def _set_msgspec_env(monkeypatch: pytest.MonkeyPatch, enabled: bool) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "1" if enabled else "0")
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
+    """Run either the untouched msgspec path (True) or stdlib json reference (False)."""
+    orig_loads = json_codec_mod._STDLIB_LOADS
+    orig_dumps = json_codec_mod._STDLIB_DUMPS
+    if enabled:
+        monkeypatch.setattr(json, "loads", orig_loads)
+        monkeypatch.setattr(json, "dumps", orig_dumps)
+    else:
+        monkeypatch.setattr(json, "loads", lambda *args, **kwargs: orig_loads(*args, **kwargs))
+        monkeypatch.setattr(json, "dumps", lambda *args, **kwargs: orig_dumps(*args, **kwargs))
 
 
 def _normalize_chat_events(wire: bytes) -> list[Any]:
@@ -1230,7 +1237,7 @@ def _assert_scenario_corpus_coverage(scenarios: list[_AdversarialScenario]) -> N
 async def test_differential_adversarial_chat_stream_110_scenarios(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """110 seeded adversarial ChatStream scenarios: HI_STREAM_MSGSPEC_JSON=0 vs 1 exact parity."""
+    """110 seeded adversarial ChatStream scenarios: stdlib json vs msgspec exact parity."""
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "5")
     scenarios = [_build_adversarial_scenario(10_000 + i) for i in range(110)]
     _assert_scenario_corpus_coverage(scenarios)
@@ -1371,7 +1378,7 @@ async def test_differential_adversarial_chat_stream_110_scenarios(
 async def test_differential_adversarial_messages_stream_110_scenarios(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """110 seeded adversarial /v1/messages scenarios: HI_STREAM_MSGSPEC_JSON=0 vs 1 exact parity."""
+    """110 seeded adversarial /v1/messages scenarios: stdlib json vs msgspec exact parity."""
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", "5")
     scenarios = [_build_adversarial_scenario(20_000 + i) for i in range(110)]
     _assert_scenario_corpus_coverage(scenarios)

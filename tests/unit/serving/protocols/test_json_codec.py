@@ -10,12 +10,12 @@ import pytest
 
 from routing.streaming import has_non_empty_content
 from serving.adapters.anthropic_translator import OpenAIToAnthropicStreamTranslator
+from serving.protocols import json_codec as json_codec_mod
 from serving.protocols.json_codec import (
     JSON_DECODE_ERRORS,
     dumps_json_bytes,
     dumps_json_str,
     format_sse_data_bytes,
-    is_stream_msgspec_enabled,
     loads_json,
 )
 from serving.servers.sse import SSEParser
@@ -29,48 +29,20 @@ from serving.stream import (
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize(
-    ("env_updates", "expected"),
-    [
-        ({}, True),
-        ({"HI_STREAM_MSGSPEC_JSON": "1"}, True),
-        ({"HI_STREAM_MSGSPEC_JSON": "true"}, True),
-        ({"HI_STREAM_MSGSPEC_JSON": "0"}, False),
-        ({"HI_STREAM_MSGSPEC_JSON": "false"}, False),
-        ({"HI_STREAM_MSGSPEC_JSON": " NO "}, False),
-        ({"HI_STREAM_MSGSPEC_JSON": "OFF"}, False),
-        ({"HI_STREAM_BATCH_CODEC": "0"}, False),
-        ({"HI_STREAM_BATCH_CODEC": "false"}, False),
-        ({"HI_STREAM_BATCH_CODEC": "off"}, False),
-        ({"HI_STREAM_BATCH_CODEC": "1"}, True),
-        ({"HI_STREAM_CODEC_BACKEND": "python"}, False),
-        ({"HI_STREAM_CODEC_BACKEND": "STDLIB"}, False),
-        ({"HI_STREAM_CODEC_BACKEND": "msgspec"}, True),
-        ({"HI_STREAM_MSGSPEC_JSON": "1", "HI_STREAM_BATCH_CODEC": "0"}, False),
-        ({"HI_STREAM_MSGSPEC_JSON": "1", "HI_STREAM_CODEC_BACKEND": "python"}, False),
-    ],
-)
-def test_is_stream_msgspec_enabled_env_toggles(
+def test_unconditional_msgspec_has_no_dynamic_env_switches(
     monkeypatch: pytest.MonkeyPatch,
-    env_updates: dict[str, str],
-    expected: bool,
 ) -> None:
-    for var in ("HI_STREAM_MSGSPEC_JSON", "HI_STREAM_BATCH_CODEC", "HI_STREAM_CODEC_BACKEND"):
-        monkeypatch.delenv(var, raising=False)
-    for key, val in env_updates.items():
-        monkeypatch.setenv(key, val)
-    assert is_stream_msgspec_enabled() is expected
+    """Streaming JSON uses msgspec unconditionally without runtime env-var polling."""
+    assert not hasattr(json_codec_mod, "is_stream_msgspec_enabled")
+    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "0")
+    monkeypatch.setenv("HI_STREAM_BATCH_CODEC", "0")
+    monkeypatch.setenv("HI_STREAM_CODEC_BACKEND", "stdlib")
+
+    raw = dumps_json_bytes({"id": "chatcmpl-1", "text": "中文"})
+    assert raw == b'{"id":"chatcmpl-1","text":"\xe4\xb8\xad\xe6\x96\x87"}'
 
 
-@pytest.mark.parametrize("enabled", ["1", "0"])
-def test_loads_and_dumps_roundtrip_and_formatting(
-    monkeypatch: pytest.MonkeyPatch,
-    enabled: str,
-) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", enabled)
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
+def test_loads_and_dumps_roundtrip_and_formatting() -> None:
     payload: dict[str, Any] = {
         "id": "chatcmpl-1",
         "choices": [{"index": 0, "delta": {"content": 'hello 中文 🚀 \n\t"\\'}}],
@@ -81,11 +53,8 @@ def test_loads_and_dumps_roundtrip_and_formatting(
     assert isinstance(raw_bytes, bytes)
     assert isinstance(raw_str, str)
     assert raw_bytes.decode("utf-8") == raw_str
-    if enabled == "1":
-        assert b'{"id":"chatcmpl-1"' in raw_bytes
-        assert "中文".encode() in raw_bytes
-    else:
-        assert b'{"id": "chatcmpl-1"' in raw_bytes
+    assert b'{"id":"chatcmpl-1"' in raw_bytes
+    assert "中文".encode() in raw_bytes
     assert loads_json(raw_bytes) == payload
     assert loads_json(raw_str) == payload
 
@@ -94,11 +63,7 @@ def test_loads_and_dumps_roundtrip_and_formatting(
     assert loads_json(sse[6:-2]) == payload
 
 
-def test_loads_json_surrogates_nan_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "1")
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
+def test_loads_json_surrogates_nan_and_errors() -> None:
     # Lone UTF-16 surrogates (escaped and raw) and NaN fall back cleanly to stdlib json.
     assert loads_json('{"s":"\\ud800"}') == {"s": "\ud800"}
     assert loads_json('{"s":"\ud800"}') == {"s": "\ud800"}
@@ -114,11 +79,7 @@ def test_loads_json_surrogates_nan_and_errors(monkeypatch: pytest.MonkeyPatch) -
         loads_json("[" * 2000)
 
 
-def test_dumps_json_surrogates_and_unserializable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "1")
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
+def test_dumps_json_surrogates_and_unserializable() -> None:
     lone_surrogate = {"text": "\ud800"}
     encoded_bytes = dumps_json_bytes(lone_surrogate)
     encoded_str = dumps_json_str(lone_surrogate)
@@ -135,10 +96,6 @@ def test_dumps_json_surrogates_and_unserializable(monkeypatch: pytest.MonkeyPatc
 
 
 def test_json_monkeypatch_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "1")
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
     calls = {"loads": 0, "dumps": 0}
     real_loads = json.loads
     real_dumps = json.dumps
@@ -161,11 +118,7 @@ def test_json_monkeypatch_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == {"loads": 1, "dumps": 3}
 
 
-def test_format_sse_bytes_and_annotated_sse_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", "1")
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
+def test_format_sse_bytes_and_annotated_sse_bytes() -> None:
     chunk = {"id": "c1", "choices": [{"delta": {"content": "hi"}}]}
     assert (
         format_sse_bytes(chunk) == b'data: {"id":"c1","choices":[{"delta":{"content":"hi"}}]}\n\n'
@@ -185,18 +138,11 @@ def test_format_sse_bytes_and_annotated_sse_bytes(monkeypatch: pytest.MonkeyPatc
     assert has_non_empty_content(framing_frame) is False
 
 
-@pytest.mark.parametrize("enabled", ["1", "0"])
 @pytest.mark.parametrize("marker", ["\u2028", "\u2029", "\u0085", "界"])
 def test_line_separators_escaped_for_httpx_iter_lines_and_sse_parser(
-    monkeypatch: pytest.MonkeyPatch,
-    enabled: str,
     marker: str,
 ) -> None:
     """U+2028, U+2029, and U+0085 stay JSON-escaped while normal Unicode stays raw UTF-8."""
-    monkeypatch.setenv("HI_STREAM_MSGSPEC_JSON", enabled)
-    monkeypatch.delenv("HI_STREAM_BATCH_CODEC", raising=False)
-    monkeypatch.delenv("HI_STREAM_CODEC_BACKEND", raising=False)
-
     chunk = {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": {"content": f"a{marker}b"}, "finish_reason": None}],
@@ -209,7 +155,7 @@ def test_line_separators_escaped_for_httpx_iter_lines_and_sse_parser(
         assert b"\xe2\x80\xa8" not in raw
         assert b"\xe2\x80\xa9" not in raw
         assert b"\xc2\x85" not in raw
-        if enabled == "1" and marker == "界":
+        if marker == "界":
             assert marker.encode("utf-8") in raw
 
     for protocol, raw in (("chat", chat_raw), ("messages", msg_raw)):
