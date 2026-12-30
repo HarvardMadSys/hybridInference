@@ -479,6 +479,12 @@ async def _run_dual(
     return fast_resp, native_resp
 
 
+def _normalized_stream(content: bytes) -> bytes:
+    """An SSE body without what two streams never share: the id and the second they began in."""
+    content = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", content)
+    return re.sub(rb'"created": ?[0-9]{10}', b'"created":<now>', content)
+
+
 def _assert_equivalent(fast_resp: httpx.Response, native_resp: httpx.Response) -> None:
     """Assert identical status, comparable headers, X-Request-ID presence, and body."""
     assert fast_resp.status_code == native_resp.status_code, (
@@ -494,9 +500,7 @@ def _assert_equivalent(fast_resp: httpx.Response, native_resp: httpx.Response) -
         if "content-length" in fast_resp.headers:
             assert int(fast_resp.headers["content-length"]) == len(fast_resp.content)
     elif fast_resp.headers.get("content-type", "").startswith("text/event-stream"):
-        norm_fast = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", fast_resp.content)
-        norm_native = re.sub(rb"chatcmpl-[0-9a-f]{24}", b"chatcmpl-<id>", native_resp.content)
-        assert norm_fast == norm_native
+        assert _normalized_stream(fast_resp.content) == _normalized_stream(native_resp.content)
     else:
         assert fast_resp.content == native_resp.content
 
