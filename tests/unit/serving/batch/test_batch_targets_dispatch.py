@@ -23,15 +23,18 @@ import json
 import sys
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 
 from serving import accounting
 from serving.accounting import AccountingPolicy
 from serving.adapters.base import UsageInfo
+from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.batch import dispatch
 from serving.batch.dispatch import dispatch_item
+from serving.exceptions import UpstreamRequestTimedOut
 from tests.fixtures.batch_targets import (
     _BODIES,
     EMBED,
@@ -99,8 +102,6 @@ async def test_each_target_is_billed_once_and_the_attempt_sees_that_charge(targe
 
 def _model_queued_answer(retry_after: float) -> BaseException:
     """The upstream's "model queued" 503, as ``serving.http`` raises it."""
-    from unittest.mock import MagicMock
-
     from serving.exceptions import UpstreamModelQueued
 
     error = UpstreamModelQueued(
@@ -155,10 +156,6 @@ async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_tar
 
 def _answer(status: int) -> BaseException:
     """A provider's error answer, as ``serving.http`` raises it."""
-    from unittest.mock import MagicMock
-
-    import aiohttp
-
     return aiohttp.ClientResponseError(
         request_info=MagicMock(), history=(), status=status, message="no"
     )
@@ -208,6 +205,34 @@ async def test_a_fallbacks_refusal_of_the_request_is_not_read_as_the_primarys_fa
     assert (result.status_code, result.error["code"]) == (400, "invalid_request"), result.error
     assert result.retryable is False
     assert result.requeue_after is None
+    assert result.cost_status == "not_billed"
+
+
+@pytest.mark.parametrize("target", ["chat", "responses"])
+async def test_a_final_request_refusal_does_not_hide_a_lost_attempt(target):
+    # The final provider tells us not to retry. It cannot tell us whether
+    # the provider whose answer was lost charged for its attempt.
+    result = await _dispatch_failing_over(target, [_answer(401), _answer(504), _answer(400)])
+
+    assert (result.status_code, result.retryable) == (400, False)
+    assert result.cost_status == "unknown"
+    assert result.cost_usd is None
+
+
+@pytest.mark.parametrize(
+    ("first", "cost"),
+    [
+        (UpstreamSaturated(), "not_billed"),
+        (EngineDeclined("declined_at_cutoff"), "not_billed"),
+        (aiohttp.ConnectionTimeoutError(), "not_billed"),
+        (UpstreamRequestTimedOut(request_info=MagicMock(), history=(), status=504), "unknown"),
+    ],
+    ids=["no-slot", "declined", "connect-timeout", "generation-timeout"],
+)
+async def test_only_a_timeout_after_dispatch_can_cost_money_before_a_refusal(first, cost):
+    result = await _dispatch_failing_over("chat", [first, _answer(400)])
+
+    assert (result.status_code, result.retryable, result.cost_status) == (400, False, cost)
 
 
 async def test_an_account_refusal_after_a_lost_attempt_keeps_its_cost_unknown():
