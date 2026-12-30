@@ -22,6 +22,7 @@ from serving.exceptions import (
     AccountKeysExpiredError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
+    ApplicationAccountUnboundError,
     KeyOwnerSuspendedError,
 )
 from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
@@ -258,7 +259,9 @@ class FakeStore:
     def active(self, user_id: str) -> list[dict[str, Any]]:
         return [k for k in self.keys if k["user_id"] == user_id and k["status"] == "active"]
 
-    async def create_key(self, **kwargs: Any) -> dict[str, Any]:
+    async def create_key(self, *, bound_to: Any = None, **kwargs: Any) -> dict[str, Any]:
+        if bound_to is not None and self.bindings.get(bound_to) != kwargs["user_id"]:
+            raise ApplicationAccountUnboundError
         if len(self.active(kwargs["user_id"])) >= kwargs["max_active_keys"]:
             raise APIKeyLimitReachedError(kwargs["max_active_keys"])
         row = {**kwargs, "id": len(self.keys) + 1, "status": "active"}
@@ -375,6 +378,25 @@ def test_the_same_handle_comes_back_to_its_account_holding_only_the_newest_key(
     assert [k["status"] for k in store.keys] == ["revoked", "active"]
     assert store.audit_rows[1]["details"]["account_made"] is False
     assert store.audit_rows[1]["details"]["keys_revoked"] == 1
+
+
+def test_an_account_disconnected_meanwhile_gets_no_key(client, store, monkeypatch) -> None:
+    """Its owner disconnects the application after the request found the account."""
+    assert _ask(client).status_code == 200
+    lookup = store.get_default_project
+
+    async def disconnected(account_id: str) -> dict[str, Any] | None:
+        store.bindings.clear()
+        return await lookup(account_id)
+
+    monkeypatch.setattr(store, "get_default_project", disconnected)
+
+    response = _ask(client)
+
+    assert response.status_code == 409
+    assert response.json()["error"] == "no_account"
+    assert len(store.keys) == 1, "no second key"
+    assert len(store.audit_rows) == 1
 
 
 def test_each_handle_is_its_own_account_and_never_an_existing_one(client, store) -> None:

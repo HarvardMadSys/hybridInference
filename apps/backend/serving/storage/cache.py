@@ -709,6 +709,7 @@ class CachedOperationalStore(OperationalStore):
         name: str | None = None,
         max_active_keys: int | None = None,
         project_id: str | None = None,
+        bound_to: tuple[str, str] | None = None,
     ) -> Row:
         """Delegate, then invalidate auth caches when the account quota may have moved.
 
@@ -734,6 +735,7 @@ class CachedOperationalStore(OperationalStore):
             name=name,
             max_active_keys=max_active_keys,
             project_id=project_id,
+            bound_to=bound_to,
         )
         if not inherit_account_quota:
             await self.invalidate_user_auth_caches(user_id)
@@ -1298,7 +1300,15 @@ class CachedOperationalStore(OperationalStore):
     unopened_application_account = _forward(OperationalStore.unopened_application_account)
     link_application_account = _forward(OperationalStore.link_application_account)
     unlink_application_account = _forward(OperationalStore.unlink_application_account)
-    disconnect_application_account = _forward(OperationalStore.disconnect_application_account)
+
+    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
+        """Delegate then invalidate auth caches: the application's keys must stop at once."""
+        undone = await self._store.disconnect_application_account(
+            user_id=user_id, key_prefix=key_prefix
+        )
+        if undone:
+            await self.invalidate_user_auth_caches(user_id)
+        return undone
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int

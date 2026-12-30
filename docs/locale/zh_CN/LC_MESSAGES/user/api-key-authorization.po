@@ -240,6 +240,14 @@ msgid "The account already has as many active API keys as it may"
 msgstr "该账号的有效 API key 已达上限"
 
 #: ../user/api-key-authorization.md
+msgid "`no_account`"
+msgstr ""
+
+#: ../user/api-key-authorization.md
+msgid "The user disconnected the account during the request. Ask again"
+msgstr "用户在请求期间断开了该账号。请重新请求"
+
+#: ../user/api-key-authorization.md
 msgid "429"
 msgstr ""
 
@@ -374,12 +382,13 @@ msgid ""
 "of your application at a time. When your user unlinks their account, add "
 "`\"unlink\": true` to the next key request, and the handle goes back to the "
 "account made for it. A user who revokes your application's key in the console"
-" also disconnects their account: your next request gets another account."
+" also disconnects their account, which revokes any other key your application"
+" has on it: your next request gets another account."
 msgstr ""
 "`200` 返回 `{\"linked\": true}`。此后再为该 handle 请求 key，得到的就是这个账号上的 key。要把 handle "
 "换到另一个账号，让用户重新走一遍同样的步骤即可；同一个账号同时只对应你的应用的一个 handle。用户解除关联后，在下一次请求 key 时加上 "
 "`\"unlink\": true`，handle 就会回到为它创建的账号。用户在控制台吊销你的应用的 "
-"key，也会断开其账号：你的下一次请求会得到另一个账号。"
+"key，也会断开其账号，并吊销你的应用在该账号上的其他 key：你的下一次请求会得到另一个账号。"
 
 #: ../user/api-key-authorization.md:151
 msgid ""

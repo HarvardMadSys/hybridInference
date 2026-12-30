@@ -1322,6 +1322,7 @@ class OperationalStore(ABC):
         name: str | None = None,
         max_active_keys: int | None = None,
         project_id: str | None = None,
+        bound_to: tuple[str, str] | None = None,
     ) -> Row:
         """Insert a new API key. Returns the inserted row (at least ``id``, ``created_at``).
 
@@ -1350,7 +1351,14 @@ class OperationalStore(ABC):
         new key expires no later than that, whatever ``expires_at`` asked. The
         returned row carries the ``expires_at`` the key got.
 
+        ``bound_to`` names an application and the hash of its handle: the key
+        is made only while :meth:`application_account_user` answers this
+        account for them, checked atomically with the insert, so none is made
+        once :meth:`disconnect_application_account` undid the binding.
+
         Raises:
+            ApplicationAccountUnboundError: The handle of ``bound_to`` stands for
+                another account, or for none.
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
@@ -2280,7 +2288,10 @@ class OperationalStore(ABC):
 
         For a key of the account's an application received; any other undoes
         nothing. The application's handle then stands for no account here, so it
-        gets no further key on this one. Whether a binding was undone.
+        gets no further key on this one, and with the binding go the
+        application's remaining active keys on the account, the ones
+        :meth:`revoke_older_application_keys` means: a request under way may
+        just have made one. Whether a binding was undone.
         """
 
     @abstractmethod

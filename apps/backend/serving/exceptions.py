@@ -178,6 +178,13 @@ class ApplicationAccountLimitReachedError(UserFacingError):
         super().__init__(f"An application may make at most {limit} accounts an hour")
 
 
+class ApplicationAccountUnboundError(UserFacingError):
+    """The application's handle no longer stands for the account a key was asked for."""
+
+    def __init__(self) -> None:
+        super().__init__("The application is no longer connected to this account")
+
+
 class KeyOwnerSuspendedError(UserFacingError):
     """The account is suspended, so it gets no new API key."""
 

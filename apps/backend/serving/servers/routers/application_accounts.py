@@ -35,6 +35,7 @@ from serving.exceptions import (
     AccountKeysExpiredError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
+    ApplicationAccountUnboundError,
     KeyOwnerSuspendedError,
     ProjectNotFoundError,
 )
@@ -80,6 +81,7 @@ _INVALID_GRANT = "The identity token does not allow a key for this application, 
 _INVALID_REQUEST = "Send a handle of 32 to 128 URL-safe characters."
 _ALREADY_OPEN = "The user of this account signs in to it already."
 _NO_ACCOUNT = "This handle has no account yet. Ask for a key first."
+_DISCONNECTED = "This handle was disconnected from its account meanwhile. Ask again."
 _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
@@ -216,9 +218,10 @@ async def application_account_key(
         HTTPException: 400 ``invalid_request`` for a malformed handle; 401
             ``invalid_client`` for an application not allowed here or a wrong
             secret; 403 ``access_denied`` for an account that may not create
-            keys; 404 ``not_configured``; 409 ``key_limit_reached``; 429
-            ``rate_limited`` or ``account_limit_reached``; 503 while first-run
-            setup is pending, as sign-up answers.
+            keys; 404 ``not_configured``; 409 ``key_limit_reached``, or
+            ``no_account`` when the handle stopped standing for the account
+            meanwhile; 429 ``rate_limited`` or ``account_limit_reached``; 503
+            while first-run setup is pending, as sign-up answers.
     """
     application, digest = await _authenticated(body, request, store)
     if body.unlink:
@@ -253,7 +256,10 @@ async def application_account_key(
             name=application[:API_KEY_NAME_MAX_LENGTH],
             notes=key_notes(application),
             metadata=application_key_metadata(application),
+            bound_to=(application, digest),
         )
+    except ApplicationAccountUnboundError as exc:
+        raise _error(status.HTTP_409_CONFLICT, "no_account", _DISCONNECTED) from exc
     except APIKeyLimitReachedError as exc:
         raise _error(
             status.HTTP_409_CONFLICT,

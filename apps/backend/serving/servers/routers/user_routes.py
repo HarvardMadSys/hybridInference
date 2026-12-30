@@ -570,6 +570,7 @@ async def issue_account_key(
     project_id: str | None = None,
     notes: str | None = None,
     metadata: dict[str, Any] | None = None,
+    bound_to: tuple[str, str] | None = None,
 ) -> IssuedKey:
     """Create an ordinary API key on an account, the way ``POST /user/api-keys`` does.
 
@@ -579,9 +580,12 @@ async def issue_account_key(
     :data:`MAX_ACTIVE_API_KEYS_PER_ACCOUNT`, and is kept encrypted so its owner
     can reveal it later. API key authorization creates its keys here too, so a
     key an application receives is the same kind of key as one its owner made
-    by hand. Callers check who may create a key.
+    by hand. Callers check who may create a key. With *bound_to*, an
+    application and the hash of its handle, the key is made only while the
+    handle stands for the account.
 
     Raises:
+        ApplicationAccountUnboundError: The handle of *bound_to* no longer does.
         ProjectNotFoundError: The project is not an active one of the account's.
         APIKeyLimitReachedError: The account already holds the most active keys it may.
         KeyOwnerSuspendedError: The account was suspended, also while the key waited
@@ -619,6 +623,7 @@ async def issue_account_key(
         project_id=project["id"],
         notes=notes,
         metadata=json.dumps(metadata) if metadata is not None else None,
+        bound_to=bound_to,
     )
     created_at = row.get("created_at") if isinstance(row, dict) else None
     return IssuedKey(
