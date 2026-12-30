@@ -61,7 +61,8 @@ its limit takes a sibling key's free slot instead, when one has one
 may use is full does it queue, on the key it would have used.
 
 **At the limit a request waits, then fails over.** Waiting is FIFO through a
-future queue, bounded by ``acquire_timeout``. On timeout the caller gets
+future queue, bounded by ``acquire_timeout``, which a pooled request spends
+once across all its keys. On timeout the caller gets
 :class:`UpstreamSaturated`, which callers turn into an upstream failure so the
 router's existing fallback chain tries another endpoint. It is deliberately not
 a 429 and carries no HTTP status: the provider never saw the request, so
@@ -823,7 +824,8 @@ class UpstreamConcurrencyLimiter:
             UpstreamQueueWaitExpired: The dispatch's own queue-wait deadline
                 passed first (see :meth:`_queue_wait`), or passed while it was
                 held for its local engine (see :meth:`_admit_to_engine`).
-            UpstreamSaturated: No slot came free within the acquire timeout.
+            UpstreamSaturated: No slot came free within the acquire timeout, or
+                what a pooled request's earlier keys left of it.
         """
         if is_local_endpoint(base_url, deployment_type=deployment_type):
             return await self._admit_to_engine(base_url)
@@ -847,6 +849,9 @@ class UpstreamConcurrencyLimiter:
             # out the first one. Joining the queue only to leave it again would
             # take a place in line from nobody, so leave straight away.
             raise self._queue_wait_expired(bucket)
+        if wait <= 0:
+            # The keys this request tried before used up its wait.
+            raise self._saturated(bucket)
 
         report_queued()
         waiter: asyncio.Future[None] = loop.create_future()
@@ -857,22 +862,7 @@ class UpstreamConcurrencyLimiter:
             bucket.abandon(waiter)
             if deadline_bound:
                 raise self._queue_wait_expired(bucket) from None
-            logger.warning(
-                "upstream_concurrency_saturated",
-                extra={
-                    "event": "upstream_concurrency_saturated",
-                    "provider": bucket.provider,
-                    "key_fingerprint": bucket.fingerprint,
-                    "limit": bucket.limit,
-                    "in_flight": bucket.in_flight,
-                    "waiting": len(bucket.waiters),
-                    "timeout_sec": self._acquire_timeout,
-                },
-            )
-            raise UpstreamSaturated(
-                f"No outbound slot for provider {bucket.provider!r} "
-                f"(limit={bucket.limit}) within {self._acquire_timeout:g}s"
-            ) from None
+            raise self._saturated(bucket) from None
         except BaseException:
             # Cancellation (client disconnect, router timeout) unwinds the same
             # way, but surfaces as itself rather than as saturation.
@@ -1029,10 +1019,11 @@ class UpstreamConcurrencyLimiter:
     def _queue_wait(self) -> tuple[float, bool]:
         """Return how long this dispatch may queue, and whether its deadline binds.
 
-        The acquire timeout is the ceiling. A dispatch's deadline can only bring
-        the end of the wait forward: one further out than the timeout is ignored,
-        and the wait then ends as plain saturation, exactly as it would without
-        a deadline. A dispatch that may not wait (``req_ctx.UPSTREAM_NO_WAIT``)
+        The acquire timeout is the ceiling, counted once for all the keys a
+        pooled request tries (``req_ctx.UPSTREAM_SLOT_WAIT_UNTIL``) unless the
+        dispatch carries its own deadline. That deadline can only bring the end
+        of a key's wait forward: one further out than the timeout is ignored, and
+        the wait then ends as plain saturation. A dispatch that may not wait (``req_ctx.UPSTREAM_NO_WAIT``)
         gets no wait at all, whatever deadline a router pushed around it.
         """
         context = req_ctx.get()
@@ -1043,11 +1034,33 @@ class UpstreamConcurrencyLimiter:
             lambda: context.get(req_ctx.UPSTREAM_QUEUE_DEADLINE),
         )
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
-            return self._acquire_timeout, False
+            until = context.get(req_ctx.UPSTREAM_SLOT_WAIT_UNTIL)
+            if until is None:
+                return self._acquire_timeout, False
+            return min(self._acquire_timeout, until - time.monotonic()), False
         remaining = float(deadline) - time.monotonic()
         if remaining < self._acquire_timeout:
             return remaining, True
         return self._acquire_timeout, False
+
+    def _saturated(self, bucket: _Bucket) -> UpstreamSaturated:
+        """Log a wait that ran out with nowhere better to go, and build its error."""
+        logger.warning(
+            "upstream_concurrency_saturated",
+            extra={
+                "event": "upstream_concurrency_saturated",
+                "provider": bucket.provider,
+                "key_fingerprint": bucket.fingerprint,
+                "limit": bucket.limit,
+                "in_flight": bucket.in_flight,
+                "waiting": len(bucket.waiters),
+                "timeout_sec": self._acquire_timeout,
+            },
+        )
+        return UpstreamSaturated(
+            f"No outbound slot for provider {bucket.provider!r} "
+            f"(limit={bucket.limit}) within {self._acquire_timeout:g}s"
+        )
 
     @staticmethod
     def _queue_wait_expired(bucket: _Bucket) -> UpstreamQueueWaitExpired:

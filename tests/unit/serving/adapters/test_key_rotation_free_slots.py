@@ -9,6 +9,7 @@ from 1 to 8 at one request at a time.
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from serving.adapters.key_pool import KeyPool
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
+    UpstreamSaturated,
     key_fingerprint,
     reset_upstream_limiter,
 )
@@ -130,6 +132,53 @@ async def test_a_bound_caller_borrows_a_sibling_and_keeps_its_own_key(limiter):
     await asyncio.gather(busy, borrowed)
 
     assert pool._affinity["caller-1"].key_index == 0  # still key A
+
+
+@pytest.fixture
+def queue_waits(monkeypatch):
+    """The time each queued request was given to wait for a slot, in order."""
+    waits: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def wait_for(waiter: Any, timeout: float | None) -> Any:
+        if isinstance(waiter, asyncio.Future) and timeout is not None:
+            waits.append(timeout)
+        return await real_wait_for(waiter, timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    return waits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize("deadline", [None, 60.0], ids=["no-deadline", "queue-deadline"])
+async def test_with_every_key_full_a_request_waits_the_timeout_once_not_per_key(
+    queue_waits, stream, deadline
+):
+    """All keys share one wait; a dispatch with its own queue deadline is bounded by that."""
+    timeout = 0.02
+    reset_upstream_limiter(
+        UpstreamConcurrencyLimiter(initial_limit=1, max_limit=1, acquire_timeout=timeout)
+    )
+    try:
+        adapter, http = _adapter(["key-A", "key-B", "key-C"])
+        running = [asyncio.create_task(_call(adapter, False, f"caller-{n}")) for n in range(3)]
+        await _until(lambda: sorted(http.keys) == ["A", "B", "C"])
+
+        until = None if deadline is None else time.monotonic() + deadline
+        with (
+            req_ctx.push(**{req_ctx.UPSTREAM_QUEUE_DEADLINE: until}),
+            pytest.raises(UpstreamSaturated),
+        ):
+            await _call(adapter, stream, "caller-x")
+
+        waits = 1 if deadline is None else 3
+        assert sum(queue_waits) == pytest.approx(waits * timeout, abs=timeout / 4)
+        assert sorted(http.keys) == ["A", "B", "C"]
+        http.finish.set()
+        await asyncio.gather(*running)
+    finally:
+        reset_upstream_limiter(None)
 
 
 # ---------------------------------------------------------------- the key pool
