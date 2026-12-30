@@ -118,6 +118,12 @@ export const DECLINE_REASON_LABELS: Record<string, string> = {
   prompt_not_editable: 'No place for the prompt change',
 };
 
+/** What to change about a decline reason whose label does not say it. */
+export const DECLINE_REASON_HINTS: Record<string, string> = {
+  global_cap:
+    'All experiments together reached the limit. Change it in Experiments, under All experiments: "Shadows at once, per process".',
+};
+
 /** How a shadow ended. */
 export const SHADOW_STATUS_LABELS: Record<string, string> = {
   ok: 'OK',
