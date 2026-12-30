@@ -881,12 +881,17 @@ class OperationalStore(ABC):
     async def update_user_fields(
         self,
         user_id: str,
+        *,
+        from_status: str | None = None,
         **fields: Any,
-    ) -> None:
+    ) -> bool:
         """Update one or more columns on the users table for *user_id*.
 
         Accepted keyword arguments map directly to column names, e.g.
         ``update_user_fields(uid, role="admin", status="active")``.
+
+        With *from_status*, nothing is written unless the account still has
+        that status. Returns whether an account was updated.
         """
 
     @abstractmethod
@@ -916,7 +921,9 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Suspend *user_id*: status, *fields*, keys and sessions in one transaction.
 
         Sets ``status='suspended'`` together with any other users-table
@@ -925,6 +932,9 @@ class OperationalStore(ABC):
         suspension that committed its status but not the revocations could not
         be retried (suspended -> suspended is not a transition) and would leave
         the old sessions to come back on resume.
+
+        With *from_status*, nothing is written unless the account still has
+        that status, and the answer is then False.
         """
 
     @abstractmethod

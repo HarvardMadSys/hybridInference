@@ -1824,10 +1824,12 @@ class PostgresOperationalStore(
                 raise LoginNameTakenError(login_name.lower()) from exc
             raise
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
-        """Update one or more columns on the users table for *user_id*."""
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
+        """Update columns of *user_id*'s row, only while its status is *from_status* if given."""
         if not fields:
-            return
+            return False
         from .base import USERS_MUTABLE_COLUMNS
 
         invalid = set(fields) - USERS_MUTABLE_COLUMNS.keys()
@@ -1840,8 +1842,11 @@ class PostgresOperationalStore(
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
         sql = f"UPDATE users SET {', '.join(set_parts)} WHERE id = $1"
+        if from_status is not None:
+            params.append(from_status)
+            sql += f" AND status = ${len(params)}"
         async with self._pool.acquire() as conn:
-            await conn.execute(sql, *params)
+            return await conn.execute(sql, *params) == "UPDATE 1"
 
     async def promote_listed_account(
         self,
@@ -1869,7 +1874,9 @@ class PostgresOperationalStore(
             await _audit_promotion(conn, row["id"], row["email"], trigger)
         return True
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Suspend *user_id* and revoke its keys and sessions atomically.
 
         A suspension made here is the platform's. If an organization removed
@@ -1877,12 +1884,21 @@ class PostgresOperationalStore(
         organization cannot undo this suspension as its own.
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            if from_status is not None:
+                # In the order a deletion takes its locks: the keys, then the row.
+                await _lock_account_keys(conn, user_id)
+                status = await conn.fetchval(
+                    "SELECT status FROM users WHERE id = $1 FOR UPDATE", user_id
+                )
+                if status != from_status:
+                    return False
             await self._suspend_user_on(conn, user_id, **fields)
             await conn.execute(
                 "UPDATE org_memberships SET removed_at = NULL, removed_by = NULL "
                 "WHERE user_id = $1 AND removed_at IS NOT NULL",
                 user_id,
             )
+        return True
 
     async def _lock_account_on(self, conn: asyncpg.Connection, user_id: str) -> None:
         """Take the lock every write to *user_id*'s keys takes first."""
