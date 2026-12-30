@@ -728,20 +728,32 @@ msgstr "被拒绝的请求（499 以外的 4xx）每个部分最多 64 Ki 个字
 msgid "`metadata.payload_truncated` marks a row that was cut."
 msgstr "`metadata.payload_truncated` 标记被截断的行。"
 
-#: ../operator/database.md:156
+#: ../operator/database.md:175
 msgid ""
 "An image, audio clip or file sent inline is stored once, in the row of "
 "the turn that sent it. Clients send it again with every later turn; those"
 " rows keep a marker instead, such as `data:image/png;base64,[omitted: "
 "183204 chars, …]`, and `metadata.media_omitted` counts them. No row holds"
 " the media of an earlier turn that this gateway never served, refused or "
-"did not log, or whose row was deleted since. To compare a message across "
-"rows, or to look for the original of a marker, use `media_marker` in "
-"`serving/storage/repeated_media.py`."
+"did not log, or whose row was deleted since."
 msgstr ""
 "以内联方式发送的图片、音频或文件只存储一次，保存在发送它的那一轮请求的行中。客户端在之后的每一轮都会重新发送它；那些行只保留一个标记，例如 "
 "`data:image/png;base64,[omitted: 183204 chars, …]`，并由 "
-"`metadata.media_omitted` 记录数量。如果较早的一轮从未经过本网关、被拒绝或未记录，或者其行后来已被删除，则没有任何行保存那一轮的媒体。要跨行比较同一条消息，或根据标记查找原件，请使用 `serving/storage/repeated_media.py` 中的 `media_marker`。"
+"`metadata.media_omitted` 记录数量。如果较早的一轮从未经过本网关、被拒绝或未记录，或者其行后来已被删除，则没有任何行保存那一轮的媒体。"
+
+#: ../operator/database.md:182
+msgid ""
+"To compare media across rows, use `media_marker(a) == media_marker(b)` with "
+"`media_marker` from `serving/storage/repeated_media.py`. Pass the corresponding "
+"media strings (for example, the two `image_url.url` values), not whole messages. "
+"The helper turns a `data:` URL or bare base64 into a marker and leaves existing "
+"markers unchanged. A match helps locate the original but isn't proof: the "
+"fingerprint samples the data."
+msgstr ""
+"跨行比较媒体时，判断 `media_marker(a) == media_marker(b)` 是否成立。`media_marker` 位于 "
+"`serving/storage/repeated_media.py`。传入两行中对应的媒体字符串（例如各自的 `image_url.url` 值），"
+"不要传入整条消息。该函数将 `data:` URL 或裸 base64 字符串转换为标记，对已有标记则原样返回。"
+"指纹只根据采样数据计算，因此标记相同有助于查找原件，但不能证明媒体内容相同。"
 
 #: ../operator/database.md:156
 msgid "Which session a request belongs to"

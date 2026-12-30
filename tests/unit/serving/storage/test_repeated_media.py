@@ -171,6 +171,40 @@ def test_media_in_a_tool_result_is_left_out() -> None:
     assert {part["source"]["data"] for part in result["content"]} == {media_marker(BASE64)}
 
 
+@pytest.mark.parametrize(
+    ("raw", "marker"),
+    [
+        pytest.param(BASE64, "[omitted: 20011 chars, 27fb4ae733f42ee8]", id="bare"),
+        pytest.param(
+            PNG, "data:image/png;base64,[omitted: 20033 chars, bf9e028017b65c17]", id="data-url"
+        ),
+        pytest.param(
+            "data:" + BASE64, "data:[omitted: 20016 chars, 7d8ca40227a1d8d4]", id="no-comma"
+        ),
+        pytest.param("", "[omitted: 0 chars, e3b0c44298fc1c14]", id="empty"),
+    ],
+)
+def test_original_and_stored_marker_compare_alike(raw: str, marker: str) -> None:
+    assert media_marker(raw) == marker
+    assert media_marker(marker) == marker
+
+
+def test_only_a_complete_marker_is_left_alone() -> None:
+    marker = "[omitted: 8192 chars, 0123456789abcdef]"
+    for value in (
+        "x" + marker,
+        "data:image/png;base64," + marker + "\n",
+        "data:image/png;base64,more," + marker,
+        "data:" + "x" * 251 + "," + marker,  # Comma beyond the prefix limit.
+        marker.replace("8192", "08192"),
+        marker.replace("8192", "٨١٩٢"),
+        marker.replace("8192", "9" * MIN_OMITTED_CHARS),
+        marker.replace("abcdef", "abcde"),
+        marker.replace("abcdef", "ABCDEF"),
+    ):
+        assert media_marker(value) != value
+
+
 def test_a_marker_tells_different_media_apart() -> None:
     assert media_marker(PNG) == media_marker("".join(list(PNG)))
     # A lone surrogate is a character JSON can carry and UTF-8 cannot.

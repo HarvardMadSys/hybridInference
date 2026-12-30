@@ -18,14 +18,14 @@ no earlier request need have carried it.
 The data of older media is in no row when the earlier turn has none: it never
 went through this gateway (an imported history, or examples written as earlier
 turns), its request was refused or not logged, or its row was deleted since, by
-age or by hand. The same message also reads differently in the row that holds
-its media and in later ones; to compare them, pass both through
-:func:`media_marker`.
+age or by hand. To compare media across rows, pass the corresponding media
+string from each row to :func:`media_marker`, not the whole message.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from serving.utils.messages import MEDIA_PART_TYPES
@@ -49,24 +49,33 @@ _DATA_KEYS = ("data", "file_data")
 #: How far a data URL's media type may reach before its comma.
 _MAX_PREFIX_CHARS = 256
 
+# len() has at most 19 decimal digits. Match at an offset without copying or
+# scanning the rest of a potentially large media string.
+_MARKER = re.compile(r"\[omitted: (?:0|[1-9][0-9]{0,18}) chars, [0-9a-f]{16}\]")
+
 #: How deep a part is followed for its data (``source.content[0].source.data``),
 #: and a tool result for its parts. No client nests deeper.
 _MAX_DEPTH = 6
 
 
 def media_marker(data: str) -> str:
-    """What a row stores instead of *data*, a ``data:`` URL or bare base64.
+    """Return the marker for a ``data:`` URL or bare base64, leaving a marker unchanged.
 
     ``data:image/png;base64,[omitted: 183204 chars, 3f2a9c…]``: the start of a
     data URL up to its comma, the length, and 16 hex digits of a SHA-256 over
-    samples of the data. The same data always has the same marker, so the marker
-    of a stored original is this function of it. Different data of the same length
-    that is alike at every sampled place has the same marker too: a match is not
-    proof.
+    samples of the data. Compare the results for the corresponding media strings
+    in each row. Different data of the same length that is alike at every
+    sampled place has the same marker too: a match is not proof.
     """
     prefix = ""
     if data.startswith("data:"):
+        # If the original comma was missing or too far away, only "data:" was
+        # kept. The first comma is then inside the marker, not the URL prefix.
+        if _MARKER.fullmatch(data, len("data:")):
+            return data
         prefix = data[: data.find(",", 0, _MAX_PREFIX_CHARS) + 1] or "data:"
+    if _MARKER.fullmatch(data, len(prefix)):
+        return data
     last = max(0, len(data) - _FINGERPRINT_SPAN)
     starts = (last * place // (_FINGERPRINT_PLACES - 1) for place in range(_FINGERPRINT_PLACES))
     sample = "".join(data[start : start + _FINGERPRINT_SPAN] for start in starts)

@@ -177,8 +177,14 @@ that sent it. Clients send it again with every later turn; those rows keep a
 marker instead, such as `data:image/png;base64,[omitted: 183204 chars, …]`, and
 `metadata.media_omitted` counts them. No row holds the media of an earlier turn
 that this gateway never served, refused or did not log, or whose row was deleted
-since. To compare a message across rows, or to look for the original of a
-marker, use `media_marker` in `serving/storage/repeated_media.py`.
+since.
+
+To compare media across rows, use `media_marker(a) == media_marker(b)` with
+`media_marker` from `serving/storage/repeated_media.py`. Pass the corresponding
+media strings (for example, the two `image_url.url` values), not whole messages.
+The helper turns a `data:` URL or bare base64 into a marker and leaves existing
+markers unchanged. A match helps locate the original but isn't proof: the
+fingerprint samples the data.
 
 ### Which session a request belongs to
 
