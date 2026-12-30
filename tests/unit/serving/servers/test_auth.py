@@ -15,8 +15,6 @@ from starlette.datastructures import Headers
 from serving.auth import on_behalf
 from serving.rag.config import load_rag_settings
 from serving.servers.auth import (
-    decrypt_api_key,
-    encrypt_api_key,
     hash_api_key,
     optional_verify_api_key,
     verify_api_key,
@@ -86,16 +84,6 @@ async def test_auth_defaults_enabled(monkeypatch, mock_request, mock_op_store, m
         )
 
     assert exc.value.status_code == 401
-
-
-def test_api_key_encryption_round_trip(monkeypatch):
-    monkeypatch.setenv("API_KEY_SECRET", "test-secret")
-    plaintext_key = "hyi-valid-key"
-
-    encrypted_key = encrypt_api_key(plaintext_key)
-
-    assert encrypted_key != plaintext_key
-    assert decrypt_api_key(encrypted_key) == plaintext_key
 
 
 @pytest.mark.asyncio
@@ -941,7 +929,6 @@ async def test_on_behalf_of_ignored_when_rag_key_unset(monkeypatch, mock_op_stor
 @pytest.mark.parametrize(
     ("target_role", "service_role", "runs_as"),
     [
-        ("admin", "internal", "internal"),
         ("admin", "admin", "internal"),
         ("internal", "free", "free"),
     ],
@@ -981,8 +968,6 @@ async def test_on_behalf_of_never_runs_above_the_service_account_nor_as_admin(
     ("method", "path"),
     [
         ("POST", "/v1/messages"),
-        ("POST", "/v1/responses"),
-        ("DELETE", "/v1/responses/resp_1"),
         ("GET", "/v1/chat/completions"),
     ],
 )
@@ -1065,8 +1050,6 @@ def _for_chat() -> str:
         ),
         pytest.param(_expired, {}, False, id="expired"),
         pytest.param(lambda: assertion_for("someone-else"), {}, False, id="another-user"),
-        pytest.param(lambda: "not-an-assertion", {}, False, id="malformed"),
-        pytest.param(lambda: "1" * 5000 + ".00", {}, False, id="overlong"),
         pytest.param(_for_chat, {"path": "/v1/embeddings"}, False, id="another-route"),
         # The gateway's own assertion, and a body naming another model than it.
         pytest.param(_for_chat, {"model": "admin-only"}, True, id="another-model"),

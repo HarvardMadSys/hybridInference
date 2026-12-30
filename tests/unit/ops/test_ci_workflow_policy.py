@@ -170,8 +170,8 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     """Release images carry sha-<sha>.
 
-    The dev-<sha> name belonged to per-dev-push candidates and survives only
-    on images published before releases became the sole trigger.
+    The dev-<sha> name belonged to per-dev-push candidates, before releases
+    became the sole trigger.
     """
     jobs = _workflow("ci.yml")["jobs"]
     stitch = next(step for step in jobs[f"publish-{image}"]["steps"] if step.get("id") == "stitch")

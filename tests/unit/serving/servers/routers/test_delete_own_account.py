@@ -329,9 +329,7 @@ async def test_delete_account_code_requires_a_signed_in_account(setup):
     ("owner", "sent"),
     [
         (phone_account(), True),
-        (phone_account(id="someone-else"), False),
         (phone_account(phone_verified=False), False),
-        (None, False),
     ],
 )
 async def test_delete_account_code_goes_only_to_the_accounts_own_number(

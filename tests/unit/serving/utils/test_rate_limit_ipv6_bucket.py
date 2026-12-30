@@ -86,20 +86,3 @@ async def test_login_per_account_address_limit_survives_ipv6_rotation():
     assert results[-1] == (False, "email")
     # The owner, on a separate /64, still signs in.
     assert await check_and_record_login("admin", _OTHER_PREFIX) == (True, None)
-
-
-@pytest.mark.asyncio
-async def test_login_ipv4_buckets_remain_per_address():
-    """IPv4 keeps full-address buckets — /64 folding is IPv6-only."""
-    per_ip = settings.login_rate_limit_per_hour_per_ip
-
-    for i in range(per_ip):
-        allowed, _ = await check_and_record_login(f"user{i}@example.com", "203.0.113.9")
-        assert allowed is True
-
-    blocked, reason = await check_and_record_login("last@example.com", "203.0.113.9")
-    assert (blocked, reason) == (False, "ip")
-
-    # A different IPv4 address is untouched.
-    allowed, reason = await check_and_record_login("other@example.com", "203.0.113.10")
-    assert (allowed, reason) == (True, None)

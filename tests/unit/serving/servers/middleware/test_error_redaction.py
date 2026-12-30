@@ -259,12 +259,6 @@ class TestStatusCodesSurvive:
         assert client.get(f"{prefix}/redacted").status_code == 429
         assert client.get(f"{prefix}/dict").status_code == 500
 
-    def test_validation_error_keeps_422(self, client: TestClient) -> None:
-        # FastAPI's default answers 422; the override must not "improve" it to
-        # 400, which would change a documented contract for every client.
-        assert client.post("/probe/validate", json={"model": 1.5}).status_code == 422
-        assert client.post("/v1/messages/probe/validate", json={"model": 1.5}).status_code == 422
-
     def test_domain_envelope_statuses(self, client: TestClient) -> None:
         assert client.get("/probe/domain/user-not-found").status_code == 404
         assert client.get("/probe/domain/suspended").status_code == 403

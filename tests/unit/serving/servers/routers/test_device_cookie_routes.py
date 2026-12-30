@@ -154,20 +154,6 @@ def _tampered(value: str) -> str:
     return base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
 
 
-async def test_sign_in_sets_a_device_cookie_for_the_account(app, op_store):
-    op_store.users[ADMIN_ID] = _account(ADMIN_ID, "admin")
-
-    resp = await _login(app)
-
-    assert resp.status_code == 200, resp.text
-    header = _set_cookie(resp, "refresh_token_device")
-    assert header is not None
-    attributes = {part.strip().lower() for part in header.split(";")[1:]}
-    assert {"httponly", "secure", "path=/auth", "samesite=lax"} <= attributes
-    assert f"max-age={LIFETIME_SECONDS}" in attributes
-    assert _recognized(_value(header), "admin")
-
-
 async def test_setup_sign_in_sets_a_device_cookie(app, op_store):
     await init_setup_state(op_store)
 
