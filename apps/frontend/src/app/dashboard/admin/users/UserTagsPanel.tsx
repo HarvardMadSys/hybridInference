@@ -116,6 +116,22 @@ export function draftError(
 
 const amountOrNull = (raw: string) => (raw.trim() === '' ? null : Number(raw));
 
+function draftEdits(draft: TagDraft, saved: TagDraft | null): Partial<TagDraft> {
+  if (!saved) return draft;
+  // Both controls edit allowed_models. Keep them together across refetches,
+  // and release both when the limit is restored (hidden choices don't count).
+  const sameModels =
+    draft.restrictModels === saved.restrictModels &&
+    (!draft.restrictModels ||
+      JSON.stringify(draft.allowedModels) === JSON.stringify(saved.allowedModels));
+  const edits: Partial<TagDraft> = { ...draft };
+  for (const key of Object.keys(edits) as (keyof TagDraft)[]) {
+    const modelField = key === 'restrictModels' || key === 'allowedModels';
+    if (modelField ? sameModels : draft[key] === saved[key]) delete edits[key];
+  }
+  return edits;
+}
+
 /**
  * The write a draft makes: every field when creating, only the changed ones when
  * editing. `bothQuotas` sends the two amounts together once either changed.
@@ -127,8 +143,8 @@ export function draftWrite(
   bothQuotas = false,
 ): UserTagWrite {
   const write: UserTagWrite = {};
-  const changed = (key: keyof TagDraft) =>
-    saved === null || JSON.stringify(draft[key]) !== JSON.stringify(saved[key]);
+  const edits = draftEdits(draft, saved);
+  const changed = (key: keyof TagDraft) => key in edits;
   if (changed('description')) write.description = draft.description.trim();
   const both = bothQuotas && (changed('quotaDaily') || changed('quotaMonthly'));
   if (both || changed('quotaDaily')) write.quota_daily_cost = amountOrNull(draft.quotaDaily);
@@ -137,7 +153,7 @@ export function draftWrite(
     write.currency = currency;
   }
   if (changed('maxConcurrent')) write.max_concurrent_requests = amountOrNull(draft.maxConcurrent);
-  if (changed('restrictModels') || changed('allowedModels')) {
+  if (changed('allowedModels')) {
     write.allowed_models = draft.restrictModels ? [...draft.allowedModels].sort() : null;
   }
   if (changed('autoEnabled')) write.auto_enabled = draft.autoEnabled;
@@ -184,10 +200,11 @@ function TagEditor({
   const money = useMoney();
   const toast = useAccountToast();
   const queryClient = useQueryClient();
-  const saved = tag ? draftOf(tag) : null;
+  const base = draftOf(tag);
+  const saved = tag ? base : null;
   // Only the fields the administrator has changed; the others follow the saved tag.
   const [edits, setEdits] = useState<Partial<TagDraft>>({});
-  const draft: TagDraft = { ...draftOf(tag), ...edits };
+  const draft: TagDraft = { ...base, ...edits };
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<UserTagPreview | null>(null);
@@ -208,14 +225,7 @@ function TagEditor({
 
   const change = (patch: Partial<TagDraft>) => {
     setError(null);
-    setEdits((prev) => {
-      const next = { ...prev, ...patch };
-      // A field set back to its saved value is no edit.
-      for (const key of Object.keys(next) as (keyof TagDraft)[]) {
-        if (saved && JSON.stringify(next[key]) === JSON.stringify(saved[key])) delete next[key];
-      }
-      return next;
-    });
+    setEdits((prev) => draftEdits({ ...base, ...prev, ...patch }, saved));
     if ('windowHours' in patch || 'minActiveHours' in patch) setPreview(null);
   };
 
