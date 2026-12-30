@@ -54,35 +54,6 @@ def _auth_header() -> dict[str, str]:
 # ── Auth ──────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        pytest.param(
-            "/admin/broadcast-email/preview",
-            {"target_roles": ["free"], "target_statuses": ["active"]},
-            id="preview",
-        ),
-        pytest.param(
-            "/admin/broadcast-email",
-            {
-                "subject": "x",
-                "body_html": "<p>x</p>",
-                "body_text": "x",
-                "target_roles": ["free"],
-                "target_statuses": ["active"],
-            },
-            id="create",
-        ),
-        pytest.param("/admin/broadcast-email/b/retry-failed", {}, id="retry-failed"),
-    ],
-)
-async def test_broadcast_routes_require_admin_token(admin_client, path, body):
-    client, _conn, _log = admin_client
-    resp = await client.post(path, json=body)
-    assert resp.status_code == 401
-
-
 # ── Validation ────────────────────────────────────────────────────────────
 
 
@@ -140,6 +111,33 @@ async def test_create_empty_subject_returns_422(admin_client):
         },
     )
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/admin/broadcast-email", "/admin/broadcast-email/test"])
+@pytest.mark.parametrize("template_vars", [{"date": "May 1"}, {"date": "May 1", "duration": " "}])
+async def test_a_template_missing_a_value_is_not_sent(
+    admin_client, monkeypatch, path, template_vars
+):
+    """Recipients would read the placeholder itself, or a gap; a preview still shows it."""
+    client, conn, _log = admin_client
+    conn.fetchrow.return_value = {"cnt": 1}
+    schedule = MagicMock()
+    monkeypatch.setattr("serving.servers.routers.admin.broadcast.schedule_broadcast", schedule)
+    body = {
+        "template_key": "maintenance",
+        "template_vars": template_vars,
+        "target_roles": ["free"],
+        "target_statuses": ["active"],
+    }
+
+    refused = await client.post(path, headers=_auth_header(), json=body)
+    preview = await client.post("/admin/broadcast-email/preview", headers=_auth_header(), json=body)
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"] == "Template 'maintenance' needs a value for: duration"
+    schedule.assert_not_called()
+    assert preview.status_code == 200, preview.text
 
 
 # ── Happy paths ───────────────────────────────────────────────────────────

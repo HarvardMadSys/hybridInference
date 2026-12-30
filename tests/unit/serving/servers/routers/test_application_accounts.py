@@ -224,7 +224,7 @@ class FakeStore:
         return previous
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
         revoked = 0
         for key in self.keys:
@@ -232,7 +232,7 @@ class FakeStore:
             if (
                 key["user_id"] == user_id
                 and key["status"] == "active"
-                and key["id"] < newer_than
+                and oldest <= key["id"] < newer_than
                 and metadata.get("created_by") == "api_key_authorization"
                 and metadata.get("callback_host") == application
             ):
@@ -429,11 +429,10 @@ def test_an_application_not_allowed_or_a_wrong_secret_gets_one_answer(client, st
     assert store.keys == []
 
 
-@pytest.mark.parametrize("handle", [None, "a" * 31])
-def test_a_malformed_handle_is_refused_after_the_secret(client, store, monkeypatch, handle) -> None:
+def test_a_malformed_handle_is_refused_after_the_secret(client, store, monkeypatch) -> None:
     monkeypatch.setattr(key_exchange_rate_limit, "FAILURES_PER_HOUR", 1)
     _from(monkeypatch, "203.0.113.7")
-    response = _ask(client, handle=handle)
+    response = _ask(client, handle="a" * 31)
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_request"
     assert store.bindings == {}
@@ -513,6 +512,30 @@ def test_an_account_whose_keys_have_expired_gets_none_and_keeps_its_key(client, 
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
     assert store.keys == before
+
+
+def test_a_key_made_while_the_owner_disconnects_the_application_does_not_stay(
+    client, store, monkeypatch
+) -> None:
+    _ask(client)
+    owner = _bound(store)
+    create_key = store.create_key
+
+    async def disconnected_meanwhile(**kwargs: Any) -> dict[str, Any]:
+        # Linked to another handle, which got its key first.
+        store.bindings = {(APP, handle_hash(OTHER_HANDLE)): owner}
+        for key in store.active(owner):
+            key["status"] = "revoked"
+        await create_key(**{**kwargs, "name": "the other handle's"})
+        return await create_key(**kwargs)
+
+    monkeypatch.setattr(store, "create_key", disconnected_meanwhile)
+    response = _ask(client)
+
+    assert response.status_code == 409
+    assert response.json()["error"] == "account_changed"
+    assert [key["name"] for key in store.active(owner)] == ["the other handle's"]
+    assert store.audit_rows[-1]["details"]["account_changed"] is True
 
 
 def test_the_key_ceiling_applies(client, store, monkeypatch) -> None:
@@ -620,8 +643,12 @@ def signs_in(monkeypatch) -> None:
     identity_keys.reset_cache()
 
 
-def _token(user_id: str = MEMBER["id"], scope: str | None = "api_key") -> str:
-    return identity_tokens.mint_identity_token(user_id=user_id, scope=scope)
+def _token(
+    user_id: str = MEMBER["id"], scope: str | None = "api_key", application: str = APP
+) -> str:
+    return identity_tokens.mint_identity_token(
+        user_id=user_id, scope=scope, redirect_uri=f"https://{application}/sign-in/provider"
+    )
 
 
 def _link(
@@ -676,7 +703,9 @@ def test_only_a_request_that_says_so_forgets_the_linked_account(client, store, s
 def test_a_link_needs_the_owners_permission_and_the_applications_secret(
     client, store, signs_in
 ) -> None:
-    for token in (None, "", "not-a-token", _token(scope=None)):
+    # Another application's callback may be listed for the same identity client.
+    others = _token(application="other.example.org")
+    for token in (None, "", "not-a-token", _token(scope=None), others):
         refused = _link(client, token)
         assert refused.status_code == 400
         assert refused.json()["error"] == "invalid_grant"

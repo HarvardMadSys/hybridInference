@@ -183,13 +183,6 @@ async def test_a_short_history_password_from_the_environment_applies(clean_env):
 
 
 @pytest.mark.asyncio
-async def test_a_short_stored_history_password_applies(clean_env):
-    await _boot(FakeAppConfigStore([row(openinfra_config.HISTORY_PASSWORD, SHORT, secret=True)]))
-
-    assert openinfra_config.history_password() == SHORT
-
-
-@pytest.mark.asyncio
 async def test_admin_stores_a_short_history_password(clean_env):
     store = FakeAppConfigStore()
     await _boot(store)

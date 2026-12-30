@@ -7,7 +7,7 @@
 import { durationText } from '@/components/features/admin/batchUsage';
 
 /** An attempt's outcome as the gateway records it; null while it runs. */
-export const OUTCOME_TEXT: Record<string, { label: string; help: string; tone: string }> = {
+const OUTCOME_TEXT: Record<string, { label: string; help: string; tone: string }> = {
   succeeded: {
     label: 'succeeded',
     help: 'Answered successfully.',
@@ -47,7 +47,7 @@ export function outcomeText(outcome: string | null): { label: string; help: stri
 }
 
 /** Why the batches of an owner are paused (`paused_reason`), for administrators. */
-export const PAUSE_REASON_TEXT: Record<string, string> = {
+const PAUSE_REASON_TEXT: Record<string, string> = {
   quota: 'Daily quota spent',
   monthly_quota: 'Monthly quota spent',
   key_budget: 'API key budget spent',
@@ -88,7 +88,7 @@ export function agoText(epoch: number, now: number): string {
 }
 
 /** "in 40 s" ahead of `now`, "3 min ago" behind it. */
-export function relativeText(epoch: number, now: number): string {
+function relativeText(epoch: number, now: number): string {
   const delta = epoch - now;
   return delta >= 0 ? `in ${spanText(delta)}` : `${spanText(-delta)} ago`;
 }

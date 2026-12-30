@@ -30,18 +30,18 @@ class _NoneExempt:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_first", [False, True], ids=["slot-first", "model-first"])
 @pytest.mark.parametrize(
-    ("path", "payload"),
+    ("path", "payload", "model_first"),
     [
-        ("/internal/playground/chat", {"model": "open-model", "messages": _HI}),
-        ("/internal/playground/responses", {"model": "open-model", "input": _HI}),
+        ("/internal/playground/chat", {"model": "open-model", "messages": _HI}, True),
+        ("/internal/playground/responses", {"model": "open-model", "input": _HI}, False),
         (
             "/internal/playground/messages",
             {"model": "open-model", "max_tokens": 64, "messages": _HI},
+            True,
         ),
     ],
-    ids=["chat", "responses", "messages"],
+    ids=["chat-model-first", "responses-slot-first", "messages-model-first"],
 )
 async def test_a_body_of_too_many_values_is_refused_before_it_is_decoded(
     monkeypatch: pytest.MonkeyPatch, path: str, payload: dict[str, Any], model_first: bool

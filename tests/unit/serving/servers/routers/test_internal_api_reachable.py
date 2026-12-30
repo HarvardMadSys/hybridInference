@@ -172,11 +172,12 @@ def test_every_internal_route_carries_the_dispatch_token() -> None:
 def test_every_research_route_carries_the_research_credential() -> None:
     """The research API is forwarded whole, so its router must guard every route.
 
-    Its credential is the research platform's own, not the dispatch token: the
+    Experiments are opt-in, so the feature gate runs before the research
+    platform's own credential check; neither is the dispatch token, so the
     one cannot reach the other's routes.
     """
     names = [dependency.dependency.__name__ for dependency in research_router.dependencies]
-    assert names == ["require_research_platform"], (
-        f"{research_router.prefix} no longer guards every route with the research "
-        "credential at the router level, but its paths are forwarded from the public origin"
+    assert names == ["require_feature_enabled", "require_research_platform"], (
+        f"{research_router.prefix} no longer guards every route with the feature gate and "
+        "research credential at the router level, but its paths are forwarded from the public origin"
     )

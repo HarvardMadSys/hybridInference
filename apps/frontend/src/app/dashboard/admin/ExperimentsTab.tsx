@@ -73,7 +73,7 @@ import { ExperimentEditor, type ExperimentSaveHooks } from './ExperimentEditor';
  * The id prefix of the experiments the research platform proposes.
  * An administrator starts them here, and every save keeps the research policy.
  */
-export const RESEARCH_ID_PREFIX = 'oe-';
+const RESEARCH_ID_PREFIX = 'oe-';
 
 function researchNote(source?: string | null): string {
   const platform = source ? `the research platform (${source})` : 'the research platform';
@@ -121,7 +121,7 @@ function PromptChangeList({ changes, research }: { changes: PromptChange[]; rese
 }
 
 /** The gateway's own sentence: the shared mapping reads any 409 as a sign-up conflict. */
-export function experimentErrorMessage(err: unknown): string {
+function experimentErrorMessage(err: unknown): string {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
@@ -607,6 +607,7 @@ export function ExperimentsTab() {
           initial={editing.experiment}
           startRunning={editing.startRunning ?? false}
           limits={data.limits}
+          globalMaxInFlight={data.settings.max_in_flight}
           routes={routes}
           routesError={routesError}
           visibility={visibility}

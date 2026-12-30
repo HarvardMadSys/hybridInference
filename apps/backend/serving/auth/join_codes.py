@@ -16,11 +16,36 @@ from __future__ import annotations
 import hashlib
 import secrets
 
+from fastapi import HTTPException
+
+from serving.config import app_config
+from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.utils.domain_names import ascii_domain
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I
 _GROUPS = 3
 _GROUP_CHARS = 4
+
+# A stale worker must not keep admitting accounts through a disabled code.
+_MAX_POLICY_AGE_SECONDS = 60.0
+
+
+def join_codes_enabled() -> bool:
+    """Preserve existing sites unless disabled. Fail closed on an unreadable policy."""
+    age = app_config.seconds_since_read()
+    if age is not None and age > _MAX_POLICY_AGE_SECONDS:
+        return False
+    try:
+        site = get_active_distribution_config()
+    except DistributionConfigError:
+        return False
+    return site is None or site.features.join_codes is not False
+
+
+def check_join_code_submission(raw: str | None) -> None:
+    """Refuse a supplied code before either sign-up path can create an account."""
+    if raw and raw.strip() and not join_codes_enabled():
+        raise HTTPException(status_code=400, detail="Join codes are disabled on this deployment.")
 
 
 def generate_join_code() -> str:

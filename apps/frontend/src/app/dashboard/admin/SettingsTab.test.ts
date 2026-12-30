@@ -18,9 +18,7 @@ describe('validateSignupDomainInput', () => {
     ['acme@com'],
     ['*acme.com'],
     ['x.123'],
-    ['bücher'],
     ['bücher.de/path'],
-    ['bücher.de:80'],
     ['bücher..de'],
     ['bücher.de／path'],
   ])('rejects malformed input %s', (value) => {

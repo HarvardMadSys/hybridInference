@@ -181,14 +181,6 @@ describe('a link the page refuses by itself', () => {
 });
 
 describe('the gateway’s check of the request', () => {
-  it('sends exactly the request the link carries', async () => {
-    validQuery();
-    render(<KeyAuthorizePage />);
-
-    await consentShown();
-    expect(checkMock).toHaveBeenCalledWith(REQUEST);
-  });
-
   it('a callback the gateway refuses gets an error, and nothing leads to it', async () => {
     authState = { loading: false, isAuthenticated: false, user: null };
     checkMock.mockRejectedValue(refusal(400, 'invalid_request'));
@@ -285,6 +277,7 @@ describe('the consent step', () => {
     fireEvent.click(await consentShown());
 
     await waitFor(() => expect(navigateToMock).toHaveBeenCalledTimes(1));
+    expect(checkMock).toHaveBeenCalledWith(REQUEST);
     expect(createCodeMock).toHaveBeenCalledWith(REQUEST);
     expect(navigateToMock).toHaveBeenCalledWith(REDIRECT_URL);
     // Still busy while the page unloads: no second code.

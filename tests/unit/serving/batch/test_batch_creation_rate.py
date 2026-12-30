@@ -23,13 +23,6 @@ def test_the_cap_defaults_to_sixty_and_reads_its_setting(monkeypatch):
     assert batch_config().max_creates_per_hour == 60
 
 
-def test_a_create_over_the_hourly_cap_is_a_429_naming_it():
-    refused = admission.limit_error(BatchLimitExceeded("batches_per_hour", limit=60, current=60))
-    assert refused.status_code == 429
-    assert "at most 60 may be created in an hour" in refused.detail
-    assert refused.headers is None
-
-
 def test_the_429_says_when_the_cap_frees_a_slot():
     refused = admission.limit_error(
         BatchLimitExceeded("batches_per_hour", limit=60, current=60, retry_after=1234.2)

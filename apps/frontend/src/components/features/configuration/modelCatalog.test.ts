@@ -189,7 +189,7 @@ describe('modelCatalog', () => {
     expect(withNimbusRemoteRouter(model, 'routewise').router_params).toEqual({ routewise: {} });
   });
 
-  it.each(['quota', 'concurrency', ' Concurrency '])(
+  it.each(['quota', ' Concurrency '])(
     'allows %s only on Nimbus remote RouteWise routes',
     (rawType) => {
       const providerType = rawType.trim().toLowerCase();

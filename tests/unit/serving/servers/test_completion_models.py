@@ -22,7 +22,6 @@ from serving.protocols.text_completions import (
     chat_refusal,
     text_completion_refusal,
 )
-from serving.servers.routers import anthropic_messages
 from tests.fixtures import auto_mode_gateway
 from tests.fixtures.auto_mode_gateway import (
     MID,
@@ -92,10 +91,9 @@ def _openai_refusal(endpoint: str) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/completion"])
-async def test_a_chat_request_is_refused_with_openais_answer(gateway, engine, path, stream):
-    response = await gateway.post(path, _chat(BASE, stream=stream))
+async def test_a_chat_request_is_refused_with_openais_answer(gateway, engine, path):
+    response = await gateway.post(path, _chat(BASE, stream=True))
 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/json")
@@ -104,10 +102,9 @@ async def test_a_chat_request_is_refused_with_openais_answer(gateway, engine, pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
-async def test_a_responses_request_is_refused_naming_its_endpoint(gateway, engine, stream):
+async def test_a_responses_request_is_refused_naming_its_endpoint(gateway, engine):
     response = await gateway.post(
-        "/v1/responses", {"model": BASE, "input": "hi", "stream": stream, "store": False}
+        "/v1/responses", {"model": BASE, "input": "hi", "stream": True, "store": False}
     )
 
     assert response.status_code == 400
@@ -116,9 +113,8 @@ async def test_a_responses_request_is_refused_naming_its_endpoint(gateway, engin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
-async def test_a_messages_request_is_refused_in_anthropics_shape(gateway, engine, stream):
-    response = await gateway.post("/v1/messages", _anthropic(BASE, stream=stream))
+async def test_a_messages_request_is_refused_in_anthropics_shape(gateway, engine):
+    response = await gateway.post("/v1/messages", _anthropic(BASE, stream=True))
 
     assert response.status_code == 400
     assert response.headers["content-type"].startswith("application/json")
@@ -152,9 +148,11 @@ async def test_the_refusal_is_logged_as_a_400_with_its_message(gateway, engine):
 
 @pytest.mark.asyncio
 async def test_a_messages_refusal_is_logged_under_its_own_code(gateway, engine, monkeypatch):
+    from serving.surfaces.messages import execution as messages_execution
+
     rows: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
+        messages_execution, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
     )
 
     await gateway.post("/v1/messages", _anthropic(BASE))

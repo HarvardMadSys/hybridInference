@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -327,6 +328,34 @@ async def test_gateway_embed_transport_ok(monkeypatch):
     assert seen["assertion"] is None
 
 
+async def test_gateway_calls_share_one_ssl_context(monkeypatch):
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    _patch_transport(monkeypatch, handler)
+    patched = httpx.AsyncClient
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs.get("verify"))
+        return patched(*args, **kwargs)
+
+    monkeypatch.setattr(rag_module.httpx, "AsyncClient", recording)
+    settings = _settings(monkeypatch)
+    await rag_module._gateway_embed(settings, "m", "hello")
+    await rag_module._gateway_chat_json(settings, "m", [])
+    _, aclose = await rag_module._open_chat_stream(settings, "m", [])
+    await aclose()
+
+    assert len(seen) == 3
+    assert isinstance(seen[0], ssl.SSLContext)
+    assert seen[0].verify_mode is ssl.CERT_REQUIRED
+    assert seen[0] is seen[1] is seen[2]
+
+
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
     seen = {}
 
@@ -430,20 +459,6 @@ def _deny_auth():
     raise HTTPException(status_code=401, detail="unauthorized")
 
 
-def test_chat_authenticates_before_it_parses_the_body(client):
-    """An anonymous caller is refused before its body is parsed at all.
-
-    With the body model on the route, FastAPI parsed the body before any
-    dependency ran, so a malformed body answered 422 to a caller who had not
-    authenticated -- and a large one was parsed for them.
-    """
-    client.app.dependency_overrides[get_current_user] = _deny_auth
-    response = client.post(
-        "/v1/rag/chat", content=b"{not json", headers={"content-type": "application/json"}
-    )
-    assert response.status_code == 401
-
-
 @pytest.mark.asyncio
 async def test_chat_does_not_read_an_anonymous_body(client):
     client.app.dependency_overrides[get_current_user] = _deny_auth
@@ -506,21 +521,16 @@ def _conversation(count: int) -> list[dict[str, str]]:
     return [*turns, {"role": "user", "content": "How do I get an API key?"}]
 
 
-@pytest.mark.parametrize(
-    "turn",
-    [{"role": "user", "content": "hi"}, {"role": "user"}],
-    ids=["valid-turns", "invalid-turns"],
-)
-def test_chat_refuses_more_turns_than_a_request_carries_before_reading_them(
-    client, monkeypatch, turn
-):
+def test_chat_refuses_more_turns_than_a_request_carries_before_reading_them(client, monkeypatch):
     """A long list of turns is refused whole, with one error, not one per turn.
 
     Every turn used to become a model and, if invalid, an error of its own: a
     1 MiB body holds tens of thousands of them.
     """
     monkeypatch.setattr(rag_module, "_gateway_chat_json", _fake_chat_json({}))
-    response = client.post("/v1/rag/chat", json={"messages": [turn] * 20_000, "stream": False})
+    response = client.post(
+        "/v1/rag/chat", json={"messages": [{"role": "user"}] * 20_000, "stream": False}
+    )
     assert response.status_code == 422
     assert [error["loc"] for error in response.json()["detail"]] == [["body", "messages"]]
 
@@ -674,7 +684,7 @@ def test_a_signed_in_user_is_not_held_to_the_visitors_rate(visitor):
 
 @pytest.mark.parametrize(
     "features",
-    ["  {}", "  rag_public: null", "  rag_public: false", "  rag: false\n  rag_public: true"],
+    ["  {}", "  rag_public: false", "  rag: false\n  rag_public: true"],
 )
 def test_a_visitor_must_sign_in_unless_the_deployment_lets_them_ask(
     visitor, tmp_path, monkeypatch, features

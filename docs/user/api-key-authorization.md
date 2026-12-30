@@ -173,6 +173,7 @@ returns 503, as sign-up does. Other errors, in OAuth's shape:
 | 401 | `invalid_client` | The application is not listed, or the secret is wrong |
 | 403 | `access_denied` | The account may not create keys, for example because it was suspended |
 | 404 | `not_configured` | No application is listed |
+| 409 | `account_changed` | The user disconnected or relinked the account during the request. Ask again |
 | 409 | `key_limit_reached` | The account already has as many active API keys as it may |
 | 429 | `account_limit_reached` | The application made as many accounts this hour as it may |
 | 429 | `rate_limited` | Too many failed requests came from this address. Wait as long as `Retry-After` says |

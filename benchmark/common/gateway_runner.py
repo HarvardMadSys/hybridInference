@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import contextlib
 import gc
+import importlib
 import math
 import os
 import resource
@@ -32,6 +33,103 @@ _LOOP_SAMPLE_INTERVAL_S = 0.01
 # Three piecewise linear bands covering 0..60,000 ms (~62 KiB fixed RAM):
 # [0,100) @ 0.1ms (1,000), [100,1000) @ 1ms (900), [1000,60000] @ 10ms (5,900).
 _B0_END, _B1_END, _HIST_LEN = 1000, 1900, 7800
+
+
+def _resolve_msgspec_json_enabled() -> bool | None:
+    """Return whether ``serving.protocols.json_codec`` is active when available."""
+    try:
+        jc_mod = importlib.import_module("serving.protocols.json_codec")
+    except ImportError:
+        return None
+    fn = getattr(jc_mod, "is_stream_msgspec_enabled", None)
+    if callable(fn):
+        return bool(fn())
+    if callable(getattr(jc_mod, "loads_json", None)):
+        return True
+    return None
+
+
+def resolve_stream_codec_runtime() -> dict[str, Any]:
+    """Return actual resolved stream codec toggles and backend in effect.
+
+    Reports ``batch_codec_enabled`` (bool), ``active_stream_codec_backend``
+    (``"stdlib" | "msgspec" | "rust" | "unknown" | "unknown:<name>"``), and
+    ``msgspec_json_enabled`` (``bool | None``). Probes actual loaded functions
+    on ``serving.protocols.stream_codec`` and ``serving.protocols.json_codec``
+    without falling back to raw environment variables or silently coercing
+    unrecognized backend names to ``"stdlib"``.
+    """
+    msgspec_json = _resolve_msgspec_json_enabled()
+    try:
+        sc_mod = importlib.import_module("serving.protocols.stream_codec")
+    except ImportError:
+        return {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec" if msgspec_json is True else "stdlib",
+            "msgspec_json_enabled": msgspec_json,
+        }
+
+    enabled_fn = getattr(sc_mod, "is_stream_batch_codec_enabled", None)
+    batch_enabled = bool(enabled_fn()) if callable(enabled_fn) else False
+    if not batch_enabled:
+        return {
+            "batch_codec_enabled": False,
+            "active_stream_codec_backend": "msgspec" if msgspec_json is True else "stdlib",
+            "msgspec_json_enabled": msgspec_json,
+        }
+
+    backend_fn = getattr(sc_mod, "get_stream_codec_backend", None)
+    if not callable(backend_fn):
+        backend = "unknown"
+    else:
+        raw_backend = str(backend_fn()).strip().lower()
+        if raw_backend in ("msgspec", "rust", "stdlib"):
+            backend = raw_backend
+        elif raw_backend == "python":
+            backend = "stdlib"
+        elif raw_backend:
+            backend = f"unknown:{raw_backend}"
+        else:
+            backend = "unknown"
+    return {
+        "batch_codec_enabled": True,
+        "active_stream_codec_backend": backend,
+        "msgspec_json_enabled": msgspec_json,
+    }
+
+
+def _parse_optional_pos_int(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val >= 1 else None
+
+
+def _resolve_runtime_repro_config() -> dict[str, Any]:
+    """Capture upstream concurrency limits and GC tuning for manifest reproducibility."""
+    init_lim = _parse_optional_pos_int(os.environ.get("UPSTREAM_CONCURRENCY_INITIAL_LIMIT"))
+    max_lim = _parse_optional_pos_int(os.environ.get("UPSTREAM_CONCURRENCY_MAX_LIMIT"))
+    if init_lim is None or max_lim is None:
+        try:
+            from serving.config.settings import get_settings
+
+            settings = get_settings()
+            if init_lim is None:
+                init_lim = int(settings.upstream_concurrency_initial_limit)
+            if max_lim is None:
+                max_lim = int(settings.upstream_concurrency_max_limit)
+        except Exception:
+            pass
+    return {
+        "upstream_concurrency_initial_limit": init_lim,
+        "upstream_concurrency_max_limit": max_lim,
+        "gc_freeze_env": os.environ.get("HI_GC_FREEZE"),
+        "gc_thresholds_env": os.environ.get("HI_GC_THRESHOLDS"),
+        "gc_thresholds": [int(x) for x in gc.get_threshold()],
+    }
 
 
 class _LatencyHistogram:
@@ -600,6 +698,8 @@ class _BenchTelemetry:
         failed_tot = int(getattr(clogger, "_failed_count", 0)) if clogger else 0
         q_obj = getattr(clogger, "_queue", None) if clogger else None
         conn = getattr(getattr(AsyncHTTPClient._shared, "_session", None), "connector", None)
+        codec_rt = resolve_stream_codec_runtime()
+        repro_rt = _resolve_runtime_repro_config()
         return {
             "worker": self.worker_identity(),
             "runtime": {
@@ -607,6 +707,10 @@ class _BenchTelemetry:
                 "configured_loop": self._configured_loop,
                 "configured_http": self._configured_http,
                 "gc_enabled": gc.isenabled(),
+                "batch_codec_enabled": codec_rt["batch_codec_enabled"],
+                "active_stream_codec_backend": codec_rt["active_stream_codec_backend"],
+                "msgspec_json_enabled": codec_rt["msgspec_json_enabled"],
+                **repro_rt,
             },
             "event_loop_lag_ms": self._lag_hist.summary(),
             "event_loop_lag_histogram": self._lag_hist.sparse_histogram(),
@@ -732,13 +836,14 @@ def main() -> None:
         "--disable-gc", action="store_true", help="Diagnostic ablation only (not for production)"
     )
     p.add_argument("--request-probe", choices=("detail", "light", "no-log"))
+    p.add_argument("--routing-probe", action="store_true")
     p.add_argument("--request-pool", type=int)
     p.add_argument("--worker-id", default="w0")
     p.add_argument("--generation", type=int, default=1)
     p.add_argument("--config-version", default="v1")
     args = p.parse_args()
-    if args.request_probe and args.host != "127.0.0.1":
-        p.error("request probes require loopback")
+    if (args.request_probe or args.routing_probe) and args.host != "127.0.0.1":
+        p.error("request and routing probes require loopback")
     if args.request_pool:
         from serving.storage import pools
 
@@ -760,6 +865,14 @@ def main() -> None:
             app,
             args.request_probe != "light",
             args.request_probe == "no-log",
+            worker_id=args.worker_id,
+            generation=args.generation,
+        )
+    if args.routing_probe:
+        from benchmark.routing.probe import install_routing_probe
+
+        install_routing_probe(
+            app,
             worker_id=args.worker_id,
             generation=args.generation,
         )

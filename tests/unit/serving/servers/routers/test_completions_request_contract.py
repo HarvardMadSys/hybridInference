@@ -10,6 +10,8 @@ Each test is about the gateway's own behaviour, so no provider is contacted:
   request is a 400 before any adapter is called.
 - Tools are the client's to run. Any other type of tool is a 400 before any
   adapter is called.
+- A file named by its ``file_id`` is a 400 before any adapter is called; a file
+  sent inline reaches the adapter as it came.
 - A malformed ``usage`` block from an upstream does not fail a request that
   succeeded: an unreadable count is billed as 0 and logged.
 - When the gateway buffers an upstream stream for a non-streaming caller, an
@@ -81,12 +83,14 @@ class RecordingAdapter(BaseAdapter):
             )
         )
         self.calls: list[dict[str, Any]] = []
+        self.messages: list[list[dict[str, Any]]] = []
         self._usage = usage
         # Items yielded in order; a float sleeps, an exception is raised.
         self._stream_script = stream_script
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         self.calls.append(params)
+        self.messages.append(messages)
         response = self.format_response(content=f"from {self.config.provider}", model=_MODEL)
         if self._usage is not None:
             response["usage"] = self._usage
@@ -96,6 +100,7 @@ class RecordingAdapter(BaseAdapter):
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls.append(params)
+        self.messages.append(messages)
         script = self._stream_script or [
             self.format_stream_chunk(model=_MODEL, content=f"from {self.config.provider}"),
             done_sentinel(),
@@ -268,7 +273,6 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
     assert not set(_PARAMS) - {"temperature"} & set(received)
 
 
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("tool", "named"),
     [
@@ -278,11 +282,11 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
         ({"name": "f"}, "None"),
     ],
 )
-async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named, stream):
+async def test_a_tool_the_client_does_not_run_is_a_400(monkeypatch, tool, named):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha])
 
-    response = await _post(app, stream=stream, tools=[*_PARAMS["tools"], tool])
+    response = await _post(app, stream=True, tools=[*_PARAMS["tools"], tool])
 
     assert response.status_code == 400
     assert f"tools.1: tool type {named} is not supported" in response.json()["error"]["message"]
@@ -304,6 +308,98 @@ async def test_a_custom_tool_or_a_function_without_a_type_reaches_the_adapter(mo
 
     assert response.status_code == 200, response.text
     assert alpha.calls[0]["tools"] == [tool]
+
+
+# --- files -------------------------------------------------------------------
+
+_QUESTION = {"type": "text", "text": "Summarize this."}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("role", ["user", "tool", "developer"])
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param({"type": "file", "file": {"file_id": "file-abc"}}, id="chat"),
+        pytest.param(
+            {"type": "file", "file": {"file_id": "file-abc", "file_data": "data:,x"}},
+            id="beside-inline-data",
+        ),
+        pytest.param({"type": "input_file", "file_id": "file-abc"}, id="responses"),
+        pytest.param({"type": "input_image", "file_id": "file-abc"}, id="responses-image"),
+        pytest.param(
+            {"type": "document", "source": {"type": "file", "file_id": "file-abc"}}, id="messages"
+        ),
+    ],
+)
+async def test_a_file_named_by_id_is_a_400_before_any_adapter(monkeypatch, part, role, stream):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+    message = {"role": role, "content": [_QUESTION, part]}
+
+    response = await _post(app, stream=stream, messages=[*_HI, message])
+
+    assert response.status_code == 400
+    refusal = response.json()["error"]["message"]
+    assert "messages.1.content: part 1 names a file by file_id" in refusal
+    assert "file-abc" not in refusal
+    assert alpha.calls == []
+
+
+async def test_a_file_named_by_id_in_a_bare_part_is_a_400(monkeypatch):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+    part = {"type": "file", "file": {"file_id": "file-abc"}}
+
+    response = await _post(app, messages=[{"role": "user", "content": part}])
+
+    assert response.status_code == 400
+    assert "names a file by file_id" in response.json()["error"]["message"]
+    assert alpha.calls == []
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {
+            "type": "file",
+            "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,"},
+        },
+        {"type": "file", "file": {"file_id": None, "file_data": "data:application/pdf;base64,"}},
+        {"type": "text", "text": '{"file_id": "file-abc"}'},
+    ],
+)
+async def test_an_inline_file_or_text_about_one_reaches_the_adapter(monkeypatch, part):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+    messages = [{"role": "user", "content": [_QUESTION, part]}]
+
+    response = await _post(app, messages=messages)
+
+    assert response.status_code == 200, response.text
+    assert alpha.messages[0][0]["content"] == [_QUESTION, part]
+
+
+@pytest.mark.parametrize(
+    ("role", "content"),
+    [
+        pytest.param(
+            "assistant",
+            [{"type": "tool_use", "id": "t1", "name": "read", "input": {"file_id": "abc"}}],
+            id="a-replayed-calls-argument",
+        ),
+        pytest.param("tool", {"file_id": "abc", "status": "uploaded"}, id="a-tools-result"),
+        pytest.param("tool", {"result": {"file_id": "abc"}}, id="nested-in-a-tools-result"),
+    ],
+)
+async def test_a_file_id_in_the_callers_own_data_reaches_the_adapter(monkeypatch, role, content):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, messages=[*_HI, {"role": role, "content": content}])
+
+    assert response.status_code == 200, response.text
+    assert alpha.messages[0][1]["content"] == content
 
 
 async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkeypatch):
@@ -355,13 +451,16 @@ async def test_logprob_token_ids_a_route_would_drop_are_a_400_before_any_adapter
 
 
 @pytest.mark.parametrize(
-    "make_other",
+    ("make_other", "stream"),
     [
-        pytest.param(lambda: RecordingAdapter("beta", declares=("logprobs",)), id="undeclared"),
-        pytest.param(lambda: _NativeAdapter("beta"), id="declared-on-an-adapter-that-drops-it"),
+        pytest.param(
+            lambda: RecordingAdapter("beta", declares=("logprobs",)), False, id="undeclared"
+        ),
+        pytest.param(
+            lambda: _NativeAdapter("beta"), True, id="declared-on-an-adapter-that-drops-it"
+        ),
     ],
 )
-@pytest.mark.parametrize("stream", [False, True])
 async def test_one_route_that_would_drop_logprob_token_ids_refuses_them(
     monkeypatch, make_other, stream
 ):

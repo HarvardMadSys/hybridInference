@@ -3,7 +3,6 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
   usePathname: () => window.location.pathname,
   useSearchParams: () => new URLSearchParams(window.location.search),
 }));
@@ -62,7 +61,7 @@ describe('opening an account an application made', () => {
 
     expect(await screen.findByText('Confirm your email')).toBeInTheDocument();
     expect(openAccount).toHaveBeenCalledWith('one-time', 'Valid1234');
-    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234');
+    expect(login).toHaveBeenCalledWith('app-1', 'Valid1234', { keepPage: true });
     expect(giveResearchConsent).not.toHaveBeenCalled();
     expect(bindEmail).toHaveBeenCalledWith({ email: 'me@example.org', password: 'Valid1234' });
     expect(window.location.search).toBe('');

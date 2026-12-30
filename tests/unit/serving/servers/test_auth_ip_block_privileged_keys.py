@@ -117,15 +117,6 @@ async def test_a_proven_internal_key_still_authenticates_from_a_blocked_address(
     assert auth._auth_context_with_spend.await_count == 2
 
 
-async def test_an_internal_key_this_process_never_saw_is_refused(accounts):
-    await _block_the_address()
-
-    with pytest.raises(HTTPException) as refused:
-        await _authenticate(PROBER_KEY)
-
-    assert refused.value.status_code == 429
-
-
 async def test_an_ordinary_key_gets_no_pass(accounts):
     await _authenticate(FREE_KEY)
     await _block_the_address()

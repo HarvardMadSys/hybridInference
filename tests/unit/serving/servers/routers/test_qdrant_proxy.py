@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import defaultdict
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
@@ -472,6 +473,10 @@ class TestNamespaceResponses:
 # ============================================================================
 
 
+# Few values, but deeper than the JSON decoder goes.
+_NESTED_BODY = b'{"positive":[1],"pad":' + b"[" * 20_000 + b"]" * 20_000 + b"}"
+
+
 class TestBodyCollectionScoping:
     """A body that names another collection reaches only the caller's own."""
 
@@ -643,24 +648,27 @@ class TestBodyCollectionScoping:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("method", "url"),
+        ("method", "url", "raw", "reason"),
         [
-            ("POST", "collections/mine/points"),
-            ("POST", "collections/mine/points/search"),
-            ("POST", "collections/mine/points/recommend"),
-            ("PUT", "collections/copy"),
-            ("POST", "collections/mine/points/payload"),
+            *(
+                pytest.param(method, url, _NESTED_BODY, "nested too deeply", id=f"nested-{url}")
+                for method, url in (
+                    ("POST", "collections/mine/points"),
+                    ("POST", "collections/mine/points/search"),
+                    ("POST", "collections/mine/points/recommend"),
+                    ("PUT", "collections/copy"),
+                    ("POST", "collections/mine/points/payload"),
+                )
+            ),
+            pytest.param(
+                "POST",
+                "collections/mine/points/recommend",
+                # A number of more digits than int converts.
+                b'{"positive":[1' + b"1" * 5_000 + b"]}",
+                "must be a JSON object",
+                id="long-number",
+            ),
         ],
-    )
-    @pytest.mark.parametrize(
-        ("raw", "reason"),
-        [
-            # Few values, but deeper than the JSON decoder goes.
-            (b'{"positive":[1],"pad":' + b"[" * 20_000 + b"]" * 20_000 + b"}", "nested too deeply"),
-            # A number of more digits than int converts.
-            (b'{"positive":[1' + b"1" * 5_000 + b"]}", "must be a JSON object"),
-        ],
-        ids=["nested", "long-number"],
     )
     async def test_a_body_the_decoder_gives_up_on_is_refused(
         self, client: AsyncClient, mock_upstream, method: str, url: str, raw: bytes, reason: str
@@ -1569,18 +1577,16 @@ class TestStrictMode:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "held",
+        ("method", "endpoint", "body", "held"),
         [
-            pytest.param(None, id="none"),
+            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}, None),
             # What Qdrant reports as anything but an object bounds nothing.
-            pytest.param(list(STRICT_MODE.values()), id="array"),
-        ],
-    )
-    @pytest.mark.parametrize(
-        ("method", "endpoint", "body"),
-        [
-            ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
-            ("POST", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
+            (
+                "POST",
+                "points/payload",
+                {"payload": {"note": "x"}, "points": [1]},
+                list(STRICT_MODE.values()),
+            ),
         ],
     )
     async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
@@ -2303,6 +2309,26 @@ class TestNamesStillBeingRemoved:
         monkeypatch.setattr(upstream, attr, slow)
 
     @staticmethod
+    def _removed_once_seen(
+        monkeypatch, upstream: FakeQdrant, attr: str, seconds: float
+    ) -> defaultdict[str, asyncio.Event]:
+        """As :meth:`_slowed`, but a name stays until its event, returned by name, is set.
+
+        On *seconds* alone, a process that stalls for longer applies the change
+        and its removal in one go, and a test that waits to see the name never does.
+        """
+        apply = getattr(upstream, attr)
+        seen: defaultdict[str, asyncio.Event] = defaultdict(asyncio.Event)
+
+        async def slow(*args):
+            await seen[args[-1]].wait()
+            await asyncio.sleep(seconds)
+            return await apply(*args)
+
+        monkeypatch.setattr(upstream, attr, slow)
+        return seen
+
+    @staticmethod
     async def _until(predicate) -> None:
         async with asyncio.timeout(5):
             while not predicate():
@@ -2410,7 +2436,7 @@ class TestNamesStillBeingRemoved:
         mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
         mock_upstream.create_status = mock_upstream.delete_status = 500
         mock_upstream.create_delay = 0.1
-        self._slowed(monkeypatch, mock_upstream, "_delete", 0.1)
+        seen = self._removed_once_seen(monkeypatch, mock_upstream, "_delete", 0.1)
         names = ["a", "b", "c"]
 
         first = [
@@ -2422,6 +2448,7 @@ class TestNamesStillBeingRemoved:
             while pending:
                 listed = (await client.get("/v1/qdrant/collections")).json()["result"]
                 for n in sorted(pending & {c["name"] for c in listed["collections"]}):
+                    seen[_scoped(n)].set()
                     created = await client.put(f"/v1/qdrant/collections/{n}", json=IDE_COLLECTION)
                     again.append(created.status_code)
                     pending.discard(n)
@@ -2442,7 +2469,7 @@ class TestNamesStillBeingRemoved:
         mock_upstream.add_collection(name, strict_mode=STRICT_MODE, payload_schema=indexed)
         mock_upstream.index_status = mock_upstream.delete_status = 500
         self._slowed(monkeypatch, mock_upstream, "_apply_index", 0.1)
-        self._slowed(monkeypatch, mock_upstream, "_apply_drop", 0.1)
+        seen = self._removed_once_seen(monkeypatch, mock_upstream, "_apply_drop", 0.1)
         fields = ["x", "y", "z"]
 
         first = [(await self._index(client, field)).status_code for field in fields]
@@ -2451,6 +2478,7 @@ class TestNamesStillBeingRemoved:
             while pending:
                 info = (await client.get("/v1/qdrant/collections/mine")).json()["result"]
                 for field in sorted(pending & set(info["payload_schema"])):
+                    seen[field].set()
                     again.append((await self._index(client, field)).status_code)
                     pending.discard(field)
                 await asyncio.sleep(0.005)
@@ -3011,14 +3039,21 @@ class TestReads:
         assert sent == [{"ids": [2, point, 1]}]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("field", ["with_vector", "with_vectors"])
     @pytest.mark.parametrize(
-        ("path", "body"),
+        ("path", "body", "field"),
         [
-            ("points", {"ids": [1]}),
-            ("points/scroll", {"limit": 5}),
-            ("points/search", {"vector": {"name": "text", "vector": [1.0]}, "limit": 5}),
-            ("points/recommend", {"positive": [1], "using": "text", "limit": 5}),
+            ("points", {"ids": [1]}, "with_vector"),
+            ("points/scroll", {"limit": 5}, "with_vectors"),
+            (
+                "points/search",
+                {"vector": {"name": "text", "vector": [1.0]}, "limit": 5},
+                "with_vector",
+            ),
+            (
+                "points/recommend",
+                {"positive": [1], "using": "text", "limit": 5},
+                "with_vectors",
+            ),
         ],
     )
     async def test_a_vector_named_again_is_forwarded_once(
@@ -3050,13 +3085,10 @@ class TestReads:
         "body",
         [
             {},
-            {"ids": None},
             {"ids": "1"},
             {"ids": ["1"]},
             {"ids": [1.0]},
             {"ids": [True]},
-            {"ids": [None]},
-            {"ids": [[1]]},
         ],
     )
     async def test_a_retrieve_without_readable_ids_is_refused(

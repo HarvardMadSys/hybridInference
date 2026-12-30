@@ -58,12 +58,13 @@ async def write(
     pool: asyncpg.Pool,
     name: str,
     definition: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | str,
     computed_at: datetime,
     generation: int,
 ) -> bool:
     """Store *payload* as view *name*'s result if *generation* is still current.
 
+    A large payload comes as JSON text, encoded off the event loop.
     Returns whether the generation was current. A newer stored result (by
     ``computed_at``, under the same definition) is kept: two processes
     computing the view at once must not leave the older result behind.
@@ -86,7 +87,7 @@ async def write(
             """,
             name,
             definition,
-            json.dumps(payload),
+            payload if isinstance(payload, str) else json.dumps(payload),
             computed_at,
             generation,
         )

@@ -28,7 +28,6 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
-from tests.fixtures.router_strategy import publish_strategy
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -175,10 +174,12 @@ def _limiter():
 @pytest.fixture
 def logged(monkeypatch) -> list[dict[str, Any]]:
     """Every log row the surface writes, in order."""
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
     rows: list[dict[str, Any]] = []
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs)
+    )
     return rows
 
 
@@ -298,7 +299,7 @@ async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         request = tasks.create_task(_post(anthropic_test_client, stream=stream))
         await waiting.wait()
-        publish_strategy(registry, MODEL, "fixed")
+        registry._cache[MODEL] = registry._shared_fixed
         assert isinstance(registry.get_router(MODEL), FixedRouter)
         release.set()
 

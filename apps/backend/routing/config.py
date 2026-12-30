@@ -123,7 +123,6 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
             omits its own ``router:`` field.  Defaults to ``"fixed"``.
         timeout: HTTP timeout in seconds for health checks.
         health_check: Health check interval in seconds (0 to disable).
-        logging: Logging configuration dictionary.
         local_deployment: List of local deployment configurations.
         remote_deployment: List of remote deployment configurations.
 

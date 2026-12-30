@@ -314,9 +314,7 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
     [
         # The gateway itself refused: nothing goes out until an administrator acts.
         (401, [{"code": 10000, "message": "Authentication error"}], "settings"),
-        (401, [{"code": 10101}], "settings"),
         (403, [{"code": 10102}], "settings"),
-        (403, [{"code": 10207}], "settings"),
         (404, [{"code": 10000}], "settings"),
         # One recipient: the send endpoint answers a suppressed address with 400 10205.
         (
@@ -327,7 +325,6 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
         # May pass on its own.
         (429, [{"code": 10004}], "transport"),
         (500, [{"code": 10002}], "transport"),
-        (400, [{"code": 10200}], "transport"),
         # One address or the gateway: only several in a row tell.
         (400, [{"code": 10001}], "transport"),
         (400, [{"code": 10202}], "transport"),

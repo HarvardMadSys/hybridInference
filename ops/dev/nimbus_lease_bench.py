@@ -1,6 +1,6 @@
 """Compare direct Fixed routing with Nimbus leases on the same local workload.
 
-    uv run --locked --with 'llm-nimbus[server]==0.3.0' --with psutil \
+    uv run --locked --with 'llm-nimbus[server]>=0.4.0,<0.5' --with psutil \
         python ops/dev/nimbus_lease_bench.py --concurrency 16 --prompt 1024
 
 Both arms send every measured request directly to a paced mock SGLang in a

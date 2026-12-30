@@ -62,7 +62,7 @@ stored value.
 
 ## Model and routing documents in the database
 
-When you upgrade from a release that read YAML files:
+When you upgrade from a release that read YAML files (`20261107.1` was the last):
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves
@@ -234,6 +234,11 @@ catalog-owned providers, and providers with environment keys such as
 `deepseek` for `DEEPSEEK_API_KEY`), so they can't receive the gateway's keys.
 One added under such a name before the rule keeps loading with a startup
 warning; re-add it under another name, move its routes and delete it.
+
+Deleting a built-in provider removes its routes from the model catalog, along
+with any model left without a catalog route and that model's stored settings. The
+delete is refused with 409 while such a model has a route on another provider or
+a Nimbus engine.
 
 ##### Renaming a provider and changing its Base URL
 

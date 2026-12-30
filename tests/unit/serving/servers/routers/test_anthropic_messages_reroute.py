@@ -39,7 +39,7 @@ def _auth():
 
 def _enable_reroute(monkeypatch, enabled: bool = True):
     """Force the admin reroute toggle on/off (it defaults off in the registry)."""
-    from serving.servers.routers import anthropic_messages as am
+    from serving.surfaces.messages import preparation as am
 
     async def _flag() -> bool:
         return enabled
@@ -356,11 +356,12 @@ async def test_the_reroute_target_holds_the_prompt_to_its_offload_routes_max_inp
     [
         {"system": [{"type": "text", "text": None}]},
         {"messages": [{"role": "user", "content": [{"type": "text", "text": None}]}]},
+        {"system": [{"text": 5}]},
     ],
-    ids=["system", "user turn"],
+    ids=["system", "user turn", "untyped"],
 )
-def test_a_null_text_block_is_no_safety_check(field):
-    """The request check lets a null text through, so the scan must read it as empty."""
+def test_a_text_that_is_no_string_is_no_safety_check(field):
+    """The request check lets these through, so the scan must read them as empty."""
     from serving.servers.routers import anthropic_messages
 
     body = {"messages": [{"role": "user", "content": "hi"}], **field}
@@ -397,3 +398,55 @@ async def test_explicit_reasoning_pins_small_request_to_its_model(
     assert captured["json"]["max_tokens"] == 16
     if control == {"thinking": {"type": "disabled"}}:
         assert captured["json"]["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.parametrize("value", ["", "many"])
+def test_an_unreadable_reroute_limit_keeps_its_default(monkeypatch, value):
+    """The module reads them on import, so raising here stopped the gateway from starting."""
+    from serving.surfaces.messages import preparation as am
+
+    for name in ("_SMALL_MAXTOK_REROUTE_TARGET", "_SMALL_MAXTOK_THRESHOLD", "_SMALL_MAXTOK_FLOOR"):
+        monkeypatch.setattr(am, name, None)
+    monkeypatch.setenv("SMALL_MAXTOK_REASONING_THRESHOLD", value)
+    monkeypatch.setenv("SMALL_MAXTOK_REASONING_FLOOR", value)
+
+    am._load_small_call_reroute()
+
+    assert (am._SMALL_MAXTOK_THRESHOLD, am._SMALL_MAXTOK_FLOOR) == (64, 512)
+
+
+@pytest.mark.asyncio
+async def test_a_small_call_with_an_image_stays_off_a_text_only_target(reroute_client, monkeypatch):
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    services = reroute_client._transport.app.state.services
+    reasoner = services.router.routes[REASONING_MODEL].adapters[0][0]
+    reasoner.config.input_modalities = ["text", "image"]
+    image = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": [{"type": "image", "source": image}]}],
+    }
+
+    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 200, r.text
+    assert captured["json"]["model"] == REASONING_MODEL
+
+
+@pytest.mark.asyncio
+async def test_a_small_call_with_an_untyped_system_block_is_no_server_error(
+    reroute_client, monkeypatch
+):
+    _patch_upstream(monkeypatch)
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 16,
+        "system": [{"text": 5}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code in (200, 400), r.text

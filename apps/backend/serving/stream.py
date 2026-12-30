@@ -19,6 +19,7 @@ import uuid
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from serving.protocols.json_codec import format_sse_data_bytes
 from serving.utils.logging import get_logger
 from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 
@@ -33,6 +34,31 @@ StreamChunk = dict[str, Any] | str
 
 _RAW_BYTES_TYPES = (bytes, bytearray)
 _CONTAINER_TYPES = (dict, list, tuple)
+
+
+class AnnotatedSSEBytes(bytes):
+    """Serialized SSE wire bytes carrying precomputed content presence.
+
+    Used when a translator already parsed the upstream chunk and serialized an
+    SSE frame so downstream router first-token checks do not re-parse JSON.
+    """
+
+    __slots__ = ()
+    has_content: bool = False
+
+
+class ContentSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry non-empty generated content."""
+
+    __slots__ = ()
+    has_content: bool = True
+
+
+class FramingSSEBytes(AnnotatedSSEBytes):
+    """Serialized SSE wire bytes known to carry framing or metadata only."""
+
+    __slots__ = ()
+    has_content: bool = False
 
 
 class StreamText:
@@ -154,6 +180,60 @@ class StreamQueue(asyncio.Queue):
         return item
 
 
+_FAST_CHUNK_KEYS = frozenset({"id", "object", "created", "model", "choices", "system_fingerprint"})
+_FAST_CHOICE_KEYS = frozenset({"index", "delta", "finish_reason", "logprobs"})
+_FAST_DELTA_KEYS = frozenset({"role", "content", "reasoning_content", "reasoning", "thinking"})
+
+
+def _fast_chat_chunk_upper_bound(item: dict[str, Any]) -> int | None:
+    """Fast O(1) upper bound for standard 1-choice scalar-delta OpenAI chunks."""
+    if len(item) > 6 or not (item.keys() <= _FAST_CHUNK_KEYS):
+        return None
+    created = item.get("created")
+    if created is not None and (
+        type(created) is not int or created < -1_000_000_000_000 or created > 1_000_000_000_000
+    ):
+        return None
+    choices = item.get("choices")
+    if type(choices) is not list or len(choices) != 1:
+        return None
+    choice = choices[0]
+    if type(choice) is not dict or len(choice) > 4 or not (choice.keys() <= _FAST_CHOICE_KEYS):
+        return None
+    if choice.get("logprobs") is not None:
+        return None
+    idx = choice.get("index")
+    if idx is not None and (type(idx) is not int or idx < 0 or idx > 1_000_000):
+        return None
+    delta = choice.get("delta")
+    if type(delta) is not dict or len(delta) > 5 or not (delta.keys() <= _FAST_DELTA_KEYS):
+        return None
+
+    # Worst-case stdlib json.dumps framing across all 6 top-level keys, all 4
+    # choice keys, and all 5 delta keys when every nullable field is ``None``
+    # ("null" = 4 bytes each, strictly >= empty string "" = 2 bytes), ``created``
+    # is -1_000_000_000_000 (14 bytes), ``index`` is 1_000_000 (7 bytes), plus
+    # SSE "data: ...\n\n" (8 bytes) is 281 bytes; 304 never underestimates.
+    total = 304
+    for s in (
+        item.get("id"),
+        item.get("object"),
+        item.get("model"),
+        item.get("system_fingerprint"),
+        choice.get("finish_reason"),
+    ):
+        if s is not None:
+            if type(s) is not str:
+                return None
+            total += (6 * len(s)) if s.isascii() else (12 * len(s))
+    for s in delta.values():
+        if s is not None:
+            if type(s) is not str:
+                return None
+            total += (6 * len(s)) if s.isascii() else (12 * len(s))
+    return total
+
+
 def _json_scalar_upper_bound(val: object) -> int:
     """Return a guaranteed upper bound on ``len(json.dumps(val))`` for a scalar."""
     if isinstance(val, str):
@@ -177,6 +257,10 @@ def _stream_chunk_upper_bound(item: object) -> int:
     integers beyond ``sys.get_int_max_str_digits()`` cannot raise.
     """
     if isinstance(item, dict):
+        if type(item) is dict:
+            fast = _fast_chat_chunk_upper_bound(item)
+            if fast is not None:
+                return fast
         # 8 bytes for the "data: " prefix and "\n\n" SSE terminator.
         total = 8
         stack: list[object] = [item]
@@ -230,6 +314,19 @@ def format_sse_frame(chunk: Any) -> Any:
     if isinstance(chunk, dict):
         return f"data: {json.dumps(chunk)}\n\n"
     return chunk
+
+
+def format_sse_bytes(chunk: Any) -> bytes:
+    """Serialize a stream chunk directly to UTF-8 SSE wire bytes for HTTP streaming."""
+    if isinstance(chunk, dict):
+        return format_sse_data_bytes(chunk)
+    if isinstance(chunk, bytes):
+        return chunk
+    if isinstance(chunk, bytearray):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    return str(chunk).encode("utf-8")
 
 
 class ReusableTimeout:

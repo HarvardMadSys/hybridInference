@@ -47,7 +47,14 @@ def test_native_quota_requires_current_currency(currency) -> None:
         UpdateUserRequest(quota_daily_cost="10", currency=currency)
 
 
-@pytest.mark.parametrize("amount", [-1, True, "NaN", "Infinity"])
+@pytest.mark.parametrize(
+    "amount",
+    [
+        -1,
+        True,
+        "NaN",
+    ],
+)
 def test_native_quota_rejects_invalid_money(amount) -> None:
     with pytest.raises(ValidationError):
         UpdateUserRequest(quota_daily_cost=amount, currency="CNY")

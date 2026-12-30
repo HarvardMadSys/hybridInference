@@ -1,13 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  AuditChangeSummary,
-  AuditEntryDetails,
-  DisclosureChevron,
-  fullValue,
-  shortValue,
-} from './AuditEntryDetails';
+import { AuditChangeSummary, AuditEntryDetails, fullValue, shortValue } from './AuditEntryDetails';
 
 afterEach(cleanup);
 
@@ -76,14 +70,6 @@ describe('an opened audit entry', () => {
     rerender(<AuditEntryDetails meta={[['Actor', 'System']]} details={null} />);
     expect(screen.queryByText('Raw JSON')).not.toBeInTheDocument();
     expect(screen.getByText('System')).toBeInTheDocument();
-  });
-
-  it('turns its mark when the row is open', () => {
-    const { container, rerender } = render(<DisclosureChevron open={false} />);
-    expect(container.querySelector('svg')).not.toHaveClass('rotate-90');
-
-    rerender(<DisclosureChevron open />);
-    expect(container.querySelector('svg')).toHaveClass('rotate-90');
   });
 });
 

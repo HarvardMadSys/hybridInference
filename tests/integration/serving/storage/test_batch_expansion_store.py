@@ -27,7 +27,7 @@ from serving.storage.batch_store import (
     IdempotencyConflict,
     IdempotencyTombstoned,
 )
-from tests.fixtures import batch_results, postgres
+from tests.fixtures import batch_results, batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -252,21 +252,12 @@ async def test_cancelling_while_validating_ends_cancelled_without_running(store)
     assert sealed["cancelled_at"] is not None
 
 
-async def test_legacy_message_batch_items_refused_at_admission_are_never_claimed(store):
+async def test_legacy_message_batch_items_refused_at_admission_are_never_claimed(pool, store):
     """Batches the retired Message Batches API stored still drain as they were stored."""
     user, model = _user(store), _model()
     items = [
         *_items(model, 2),
-        {
-            "custom_id": "bad",
-            "model_id": "hidden",
-            "request": {"model": "hidden"},
-            "error": {
-                "code": "model_not_found",
-                "message": "Model 'hidden' not found",
-                "status": 404,
-            },
-        },
+        {"custom_id": "bad", "model_id": "hidden", "request": {"model": "hidden"}},
     ]
     batch = await _create(
         store,
@@ -277,29 +268,25 @@ async def test_legacy_message_batch_items_refused_at_admission_are_never_claimed
         protocol_profile="2023-06-01",
         endpoint="/v1/messages",
     )
-    assert (batch["request_count"], batch["failed_count"], batch["phase"]) == (3, 1, "runnable")
+    async with pool.acquire() as conn:
+        # As that API stored a request it refused: already failed.
+        await conn.execute(
+            "UPDATE batch_items SET status = 'failed', status_code = 404, completed_at = now(), "
+            """error = '{"code": "model_not_found", "message": "no", "status": 404}' """
+            "WHERE batch_id = $1 AND custom_id = 'bad'",
+            batch["id"],
+        )
+        await conn.execute("UPDATE batch_jobs SET failed_count = 1 WHERE id = $1", batch["id"])
+    assert await _claim(store, "hidden") == []
     claimed = await _claim(store, model)
     assert sorted(item["custom_id"] for item in claimed) == ["r-0", "r-1"]
     assert all(item["target"] == "messages" for item in claimed)
     assert claimed[0]["protocol_profile"] == "2023-06-01"
-
-
-async def test_a_batch_whose_every_item_failed_admission_has_ended_at_create(store):
-    user = _user(store)
-    items = [
-        {
-            "custom_id": f"bad-{i}",
-            "model_id": "",
-            "request": {},
-            "error": {"code": "invalid_request", "message": "no", "status": 400},
-        }
-        for i in range(2)
-    ]
-    batch = await _create(
-        store, user, items, api_surface="anthropic", target="messages", endpoint="/v1/messages"
-    )
-    assert (batch["phase"], batch["status"]) == ("sealed", "completed")
-    assert (batch["request_count"], batch["failed_count"]) == (2, 2)
+    for item in claimed:
+        assert await _complete(store, item)
+    ended = await store.get_batch(batch["id"])
+    assert (ended["phase"], ended["status"]) == ("sealed", "completed")
+    assert (ended["request_count"], ended["completed_count"], ended["failed_count"]) == (3, 2, 1)
 
 
 async def test_sealing_is_not_changed_by_expiry_or_cancel(pool, store):
@@ -599,11 +586,13 @@ async def test_a_delete_during_a_download_hides_the_batch_until_the_sweep(pool, 
     lease = await store.take_read_lease(batch_id=batch["id"], ttl_seconds=60)
     assert await store.delete_batch(batch["id"], user_id=user)
     assert await store.get_batch(batch["id"]) is None
-    assert await store.batch_exists(batch["id"]), "rows stay while the download reads them"
+    assert await batch_rows.batch_exists(store, batch["id"]), (
+        "rows stay while the download reads them"
+    )
     with pytest.raises(LookupError):
         await store.take_read_lease(batch_id=batch["id"], ttl_seconds=60)
     await store.sweep(retention_days=7)
-    assert await store.batch_exists(batch["id"])
+    assert await batch_rows.batch_exists(store, batch["id"])
     await store.drop_read_lease(lease)
     async with pool.acquire() as conn:
         await conn.execute(
@@ -611,7 +600,7 @@ async def test_a_delete_during_a_download_hides_the_batch_until_the_sweep(pool, 
             batch["id"],
         )
     await store.sweep(retention_days=7)
-    assert not await store.batch_exists(batch["id"])
+    assert not await batch_rows.batch_exists(store, batch["id"])
 
 
 async def test_erasure_removes_everything_and_late_writes_find_nothing(pool, store):
@@ -630,7 +619,7 @@ async def test_erasure_removes_everything_and_late_writes_find_nothing(pool, sto
     assert await _complete(store, item) is False
     assert await files.get_file(file_id, include_deleted=True) is None
     assert await store.find_idempotent(owner_id=user, api_surface="openai_inline", key="e") is None
-    assert not await store.batch_exists(batch["id"])
+    assert not await batch_rows.batch_exists(store, batch["id"])
 
 
 # -- shared interactive load -----------------------------------------------------------

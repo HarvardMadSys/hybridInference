@@ -97,9 +97,9 @@ export function NimbusRemoteSettings({
           Cloud max input tokens
           <input
             className={TEXT_FIELD}
-            type="number"
-            min={1}
-            step={1}
+            // A number field reads a typo as empty, which is no limit.
+            type="text"
+            inputMode="numeric"
             placeholder="No limit"
             value={value.limit}
             onChange={(event) => onChange({ ...value, limit: event.target.value })}

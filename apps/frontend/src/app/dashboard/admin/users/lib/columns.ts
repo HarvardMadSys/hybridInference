@@ -19,12 +19,15 @@ export type ColumnId =
 
 interface ColumnGroup {
   label: string;
+  /** Its figures are amounts, so its heading names the currency. */
+  money?: boolean;
   columns: Array<{ id: ColumnId; label: string }>;
 }
 
 export const COLUMN_GROUPS: ColumnGroup[] = [
   {
-    label: 'Spend (USD)',
+    label: 'Spend',
+    money: true,
     columns: [
       { id: 'today', label: 'Today' },
       { id: 'trend', label: '7-day trend' },
@@ -52,6 +55,11 @@ export const COLUMN_GROUPS: ColumnGroup[] = [
     ],
   },
 ];
+
+/** A group's heading, with the deployment's currency where its columns are amounts. */
+export function columnGroupLabel(group: ColumnGroup, currency: string): string {
+  return group.money ? `${group.label} (${currency})` : group.label;
+}
 
 const ALL_IDS = new Set<string>(COLUMN_GROUPS.flatMap((g) => g.columns.map((c) => c.id)));
 

@@ -359,12 +359,16 @@ class CachedOperationalStore(OperationalStore):
 
     # -- user writes (invalidate user cache) ---------------------------------
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, and its auth entries if a field they carry changed."""
-        await self._store.update_user_fields(user_id, **fields)
+        updated = await self._store.update_user_fields(user_id, from_status=from_status, **fields)
+        # Also when nothing was written: the status the caller read may be a cached one.
         await self._cache.delete(self._user_key(user_id))
         if fields.keys() & {"role", "status", "max_concurrent_requests"}:
             await self.invalidate_user_auth_caches(user_id)
+        return updated
 
     async def promote_listed_account(
         self,
@@ -388,12 +392,15 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return promoted
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Delegate then invalidate the user, its sessions and its keys' auth entries."""
-        await self._store.suspend_user(user_id, **fields)
+        suspended = await self._store.suspend_user(user_id, from_status=from_status, **fields)
         await self._cache.delete(self._user_key(user_id))
         await self._forget_sessions(user_id)
         await self.invalidate_user_auth_caches(user_id)
+        return suspended
 
     async def update_user_last_login(self, user_id: str) -> None:
         """Delegate then invalidate user cache."""
@@ -1298,14 +1305,13 @@ class CachedOperationalStore(OperationalStore):
     unopened_application_account = _forward(OperationalStore.unopened_application_account)
     link_application_account = _forward(OperationalStore.link_application_account)
     unlink_application_account = _forward(OperationalStore.unlink_application_account)
-    disconnect_application_account = _forward(OperationalStore.disconnect_application_account)
 
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
         """Delegate then invalidate auth caches: a revoked key must stop at once."""
         revoked = await self._store.revoke_older_application_keys(
-            user_id=user_id, application=application, newer_than=newer_than
+            user_id=user_id, application=application, newer_than=newer_than, oldest=oldest
         )
         if revoked:
             await self.invalidate_user_auth_caches(user_id)
@@ -1438,10 +1444,8 @@ class CachedOperationalStore(OperationalStore):
 
     # -- cost counters (pass-through) ----------------------------------------
 
-    increment_user_cost_amount = _forward(OperationalStore.increment_user_cost_amount)
     get_user_cost_today_amount = _forward(OperationalStore.get_user_cost_today_amount)
     get_user_cost_month_amount = _forward(OperationalStore.get_user_cost_month_amount)
-    increment_user_cost = _forward(OperationalStore.increment_user_cost)
 
     def shared_spend_root(self) -> Any:
         """The wrapped store's shared spend root, or None when it has none.
@@ -1452,11 +1456,6 @@ class CachedOperationalStore(OperationalStore):
         """
         root_of = getattr(self._store, "shared_spend_root", None)
         return root_of() if callable(root_of) else None
-
-    @property
-    def atomic_cost_increments(self) -> bool:  # type: ignore[override]
-        """Whatever the wrapped store applies its batches as."""
-        return getattr(self._store, "atomic_cost_increments", False) is True
 
     increment_user_costs = _forward(OperationalStore.increment_user_costs)
     get_user_cost_today = _forward(OperationalStore.get_user_cost_today)
@@ -1483,6 +1482,7 @@ class CachedOperationalStore(OperationalStore):
     list_provider_keys_full = _forward(OperationalStore.list_provider_keys_full)
     list_provider_key_values = _forward(OperationalStore.list_provider_key_values)
     list_provider_key_min_roles = _forward(OperationalStore.list_provider_key_min_roles)
+    list_provider_key_states = _forward(OperationalStore.list_provider_key_states)
     get_provider_key_full = _forward(OperationalStore.get_provider_key_full)
     get_provider_key_min_role = _forward(OperationalStore.get_provider_key_min_role)
     set_provider_key_min_role = _forward(OperationalStore.set_provider_key_min_role)

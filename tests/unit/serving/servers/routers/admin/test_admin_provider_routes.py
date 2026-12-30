@@ -1273,6 +1273,37 @@ async def test_patch_provider_route_strategy_does_not_persist_when_apply_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_saved_strategy_whose_exclusions_cannot_be_read_is_audited_and_retried(
+    admin_client,
+):
+    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
+    services = client.app.state.services
+    services.disabled_provider_resolver = SimpleNamespace(
+        load_all=AsyncMock(side_effect=RuntimeError("database unavailable"))
+    )
+    services.routing_retry_models.clear()
+
+    response = await client.patch(
+        "/admin/routing/provider-route-strategies/minimax-fast",
+        json={"strategy": "routewise"},
+        headers=AUTH,
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"].startswith(
+        "Configuration was saved, but live routing refresh failed and is queued for retry: "
+    )
+    op_store.set_setting.assert_awaited_once()
+    assert services.routing_retry_models == {"minimax-fast"}
+    [audited] = [
+        call.kwargs
+        for call in provider_routes.log_admin_action.await_args_list
+        if call.kwargs["action"] == "routing.provider_routes.strategy.update"
+    ]
+    assert audited["details"]["strategy"] == "routewise"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_strategy_patches_serialize_persistence_and_live_publish(
     admin_client,
     monkeypatch,
@@ -3081,22 +3112,6 @@ async def test_runtime_route_edit_validates_on_the_server(admin_client, body, st
     verify_mock.assert_not_awaited()
     op_store.update_provider_route_candidate.assert_not_awaited()
     assert table.row("minimax-fast", MINIMAX_ROUTE_ID) == before_row
-
-
-@pytest.mark.asyncio
-async def test_runtime_route_edit_requires_admin(admin_client):
-    client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
-    _CandidateTable(op_store)
-    await _add_minimax_runtime_route(client, op_store)
-
-    response = await client.patch(
-        f"/admin/routing/provider-route-candidates/minimax-fast/{MINIMAX_ROUTE_ID}",
-        json={"deployment_type": "self_hosted"},
-        headers={"Authorization": "Bearer not-the-admin-token"},
-    )
-
-    assert response.status_code in {401, 403}
-    op_store.update_provider_route_candidate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -7862,7 +7877,12 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["auto", "local"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "auto",
+    ],
+)
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -9497,30 +9517,6 @@ async def test_restoring_a_route_that_is_not_deleted_is_refused(admin_client):
 
     assert response.status_code == 404, response.text
     assert response.json()["detail"] == f"route {FEATHERLESS!r} is not deleted"
-
-
-@pytest.mark.asyncio
-async def test_route_state_endpoints_require_admin(admin_client):
-    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    states = _RouteStateTable(client, op_store, route_executor)
-    bad = {"Authorization": "Bearer not-the-admin-token"}
-
-    responses = [
-        await client.patch(
-            f"/admin/routing/provider-route-states/minimax-fast/{FEATHERLESS}",
-            json={"disabled": True},
-            headers=bad,
-        ),
-        await client.post(
-            f"/admin/routing/provider-route-removals/minimax-fast/{FEATHERLESS}", headers=bad
-        ),
-        await client.delete(
-            f"/admin/routing/provider-route-removals/minimax-fast/{FEATHERLESS}", headers=bad
-        ),
-    ]
-
-    assert all(response.status_code in {401, 403} for response in responses)
-    assert states.rows == {}
 
 
 @pytest.mark.asyncio

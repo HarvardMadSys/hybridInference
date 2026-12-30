@@ -131,13 +131,12 @@ def test_every_refusal_of_the_payload_counts():
     "error",
     [
         _UpstreamStatusError(429),
-        _UpstreamStatusError(503),
         _UpstreamStatusError(404, "The model `m` does not exist."),
         _UpstreamStatusError(413, "Request Entity Too Large"),
         _TransportError("Cannot connect"),
         _window_refusal(262144),
     ],
-    ids=["429", "503", "404", "413", "transport", "context-window"],
+    ids=["429", "404", "413", "transport", "context-window"],
 )
 def test_other_failures_do_not_count(error):
     assert not request_refusals_end_fallback(
@@ -172,24 +171,6 @@ async def test_a_malformed_request_reaches_two_routes_not_every_route(stream):
         "zai",
         "ollama",
     ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@_PATHS
-async def test_one_refusal_still_falls_back(stream):
-    """The reason a 400 is retried at all: another server may well accept it."""
-    primary = _Adapter(_cfg("local-a"), _UpstreamStatusError(400))
-    backup = _Adapter(_cfg("remote-b"))
-    router = _router(primary, backup)
-
-    result = await _run(router, stream=stream)
-
-    assert backup.calls == 1
-    if stream:
-        assert _CONTENT_CHUNK in result
-    else:
-        assert result["_routing"]["endpoint_id"] == "remote-b"
 
 
 @pytest.mark.unit

@@ -227,14 +227,13 @@ async def test_production_client_uses_ca_and_secure_options(env, tls, monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ready", [False, None], ids=["ready-false", "ready-missing"])
 @pytest.mark.parametrize(
-    ("ips", "networks"),
+    ("ips", "networks", "ready"),
     [
-        (("192.0.2.20",), ("192.0.2.20/32",)),
-        (("2001:db8::20",), ("2001:db8::20/128",)),
+        (("192.0.2.20",), ("192.0.2.20/32",), False),
+        (("2001:db8::20",), ("2001:db8::20/128",), None),
     ],
-    ids=["ipv4", "ipv6"],
+    ids=["ipv4-ready-false", "ipv6-ready-missing"],
 )
 async def test_exact_networks_without_ready_requirement(env, ready, ips, networks):
     api = API(pods=pod_list([pod("proxy-a", POD_A, ips, ready=ready)]))

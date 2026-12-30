@@ -19,13 +19,11 @@ class _FlakyResolver:
 
     def __init__(self) -> None:
         self.loads = 0
-        self.reloaded = asyncio.Event()
 
     async def load_all(self) -> bool:
         self.loads += 1
         if self.loads == 1:
             raise RuntimeError("database unavailable")
-        self.reloaded.set()
         return False
 
 
@@ -44,11 +42,15 @@ async def test_the_refresh_loop_survives_a_failed_reload_and_keeps_polling():
     resolver = _FlakyResolver()
 
     task = asyncio.create_task(_refresh_experiment_snapshots(resolver, interval_seconds=0.001))
-    # An experiment stopped while the first read failed is still picked up by a later one.
-    await asyncio.wait_for(resolver.reloaded.wait(), timeout=10)
+    async with asyncio.timeout(10):
+        while resolver.loads < 2:
+            await asyncio.sleep(0.001)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+    # An experiment stopped while the first read failed is still picked up by a later one.
+    assert resolver.loads > 1
 
 
 @pytest.mark.unit

@@ -112,7 +112,7 @@ function fmtDate(s: string): string {
  * targets and list bullets dropped, list items joined with a middle dot. The
  * full Markdown is one click away.
  */
-export function plainExcerpt(markdown: string): string {
+function plainExcerpt(markdown: string): string {
   const lines = markdown
     .replace(/```[\s\S]*?```/g, ' ')
     .split('\n')

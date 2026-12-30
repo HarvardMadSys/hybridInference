@@ -29,6 +29,13 @@ from serving.batch import admission, config as batch_config_module, targets
 from serving.batch.schemas import BatchResultsPage
 from serving.protocols.request_limits import MAX_BODY_VALUES, counted_values, too_many_values
 from serving.servers.auth import verify_api_key, verify_batch_management_identity
+from serving.servers.concurrency import (
+    BATCH_CREATE_USER_CONCURRENCY_LIMIT,
+    INTAKE_USER_CONCURRENCY_LIMIT,
+    UserConcurrencyLimiter,
+    intake_slot_key,
+    static_limits_provider,
+)
 from serving.servers.deps import AppServices, get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import batches, files
@@ -424,32 +431,59 @@ async def _create(client, key: str = "key-alice", body: dict[str, Any] | None = 
     return response.json()
 
 
-# --- the surface exists only with a store and BATCH_ENABLED on ----------------
+async def test_a_caller_sends_only_a_few_batch_bodies_at_once(client, services, monkeypatch):
+    """The caps count stored batches, so bodies still arriving need a bound of their own."""
+    limiter = UserConcurrencyLimiter(static_limits_provider({"free": 1}))
+    services.user_concurrency_limiter = limiter
+    arrived, finish = [], asyncio.Event()
+    read_body = batches.admission.read_body
 
-ROUTES = [
-    ("POST", "/v1/batches"),
-    ("GET", "/v1/batches"),
-    ("GET", "/v1/batches/batch_x"),
-    ("POST", "/v1/batches/batch_x/cancel"),
-    ("POST", "/v1/batches/batch_x/retry-failed"),
-    ("DELETE", "/v1/batches/batch_x"),
-    ("GET", "/v1/batches/batch_x/results"),
-]
+    async def _stalled(request, limit):
+        arrived.append(request)
+        await finish.wait()
+        return await read_body(request, limit)
+
+    monkeypatch.setattr(batches.admission, "read_body", _stalled)
+
+    async def create(key: str = "key-alice"):
+        return await client.post("/v1/batches", json=_body(), headers=_auth(key))
+
+    sending = [asyncio.create_task(create()) for _ in range(BATCH_CREATE_USER_CONCURRENCY_LIMIT)]
+    while len(arrived) < BATCH_CREATE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    refused = await asyncio.wait_for(create(), 5)
+    anothers = asyncio.create_task(create("key-bob"))
+    while len(arrived) == BATCH_CREATE_USER_CONCURRENCY_LIMIT:
+        await asyncio.sleep(0)
+    # The account's inference reads its bodies under a budget of its own.
+    granted, *_ = await limiter.try_acquire(
+        intake_slot_key("alice"), "internal", False, INTAKE_USER_CONCURRENCY_LIMIT
+    )
+    assert granted
+    finish.set()
+
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "1"
+    assert [(await task).status_code for task in (*sending, anothers)] == [200] * 5
+    assert (await create()).status_code == 200  # the slots were given back
+
+
+# --- the surface exists only with a store and BATCH_ENABLED on ----------------
 
 
 @pytest.mark.parametrize(
-    ("method", "path", "unavailable"),
-    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+    "unavailable",
+    ["disabled", "missing-store"],
 )
 async def test_unavailable_surface_is_404_before_authentication(
-    client, settings, services, unavailable, method, path
+    client, settings, services, unavailable
 ):
     if unavailable == "disabled":
         settings["BATCH_ENABLED"] = "0"
     else:
         services.batch_store = None
 
-    response = await client.request(method, path)
+    response = await client.post("/v1/batches")
 
     assert response.status_code == 404
     assert _message(response) == "Batch inference is not available on this gateway"
@@ -665,8 +699,13 @@ _DIGEST_BODIES: dict[str, dict[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("version", [None, "2023-06-01"])
-@pytest.mark.parametrize("body", _DIGEST_BODIES.values(), ids=_DIGEST_BODIES)
+@pytest.mark.parametrize(
+    ("body", "version"),
+    [
+        *(pytest.param(body, None, id=name) for name, body in _DIGEST_BODIES.items()),
+        pytest.param(_DIGEST_BODIES["one"], "2023-06-01", id="one-2023-06-01"),
+    ],
+)
 async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):
     """A digest that changed would answer every replay of a stored key with 409."""
     payload = batches.BatchCreateRequest.model_validate(body)

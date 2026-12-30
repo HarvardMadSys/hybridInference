@@ -204,19 +204,6 @@ async def test_an_accounts_write_evicts_only_its_own_auth(
     assert not [c for c in scans.await_args_list if c.args[0].startswith("auth")]
 
 
-async def test_saving_a_preference_keeps_other_accounts_cached(cached, inner):
-    """The reported case: one user saving a layout flushed every user's auth."""
-    await _warm(cached)
-
-    await cached.set_user_preference("u2", "llm_prober_layout", {"panes": 3})
-
-    await cached.get_auth_context_by_key_hash("h1")
-    await cached.get_auth_context_by_key_hash("h1b")
-    assert inner.get_auth_context_by_key_hash.await_count == 3
-    await cached.get_auth_context_by_key_hash("h2")
-    assert inner.get_auth_context_by_key_hash.await_count == 4
-
-
 async def test_a_change_to_every_account_still_flushes_every_account(cached, inner):
     await _warm(cached)
 

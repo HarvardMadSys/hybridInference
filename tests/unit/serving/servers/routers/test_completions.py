@@ -26,6 +26,7 @@ from routing.routers import (
     UnsupportedInputModalityError,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
@@ -38,6 +39,7 @@ from tests.fixtures.completions import (
     _mk_cfg,
     _wait_for_db_log_kwargs,
 )
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -248,9 +250,8 @@ async def completions_client(completions_app: FastAPI) -> AsyncGenerator[AsyncCl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
-    completions_client, completions_app, monkeypatch, stream
+    completions_client, completions_app, monkeypatch
 ):
     from serving.utils import context as req_ctx
 
@@ -265,7 +266,7 @@ async def test_source_pricing_unavailable_is_503_before_any_upstream_usage(
             json={
                 "model": "gpt-4",
                 "messages": [{"role": "user", "content": "Hi"}],
-                "stream": stream,
+                "stream": True,
             },
         )
     assert response.status_code == 503
@@ -1155,6 +1156,37 @@ def _build_ttft_app(model_id: str, adapter: BaseAdapter, mock_log_store, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_an_upstream_answering_with_a_web_page_is_a_502(monkeypatch, mock_log_store):
+    """A 200 that is not JSON is an upstream fault: to the client, the log and the key pool."""
+    answer_with_a_web_page(monkeypatch)
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="web-page",
+            name="web-page",
+            provider="p",
+            base_url="https://upstream.invalid/v1",
+            api_keys=["k1"],
+        )
+    )
+    app = _build_ttft_app("web-page", adapter, mock_log_store, monkeypatch)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "web-page", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == 502
+    logged = await _wait_for_db_log_kwargs(mock_log_store)
+    assert logged is not None
+    assert logged["status_code"] == 502
+    # Counted against the key, not as a success that clears its failures.
+    assert adapter._key_pool is not None
+    assert adapter._key_pool._keys[0].consecutive_failures == 1
+
+
+@pytest.mark.asyncio
 async def test_keepalive_emitted_without_cancelling_upstream(monkeypatch, mock_log_store):
     """A long gap before the first chunk should emit keepalive comments and still deliver output."""
     app = _build_ttft_app(
@@ -1635,18 +1667,11 @@ async def test_unpinned_custom_strategy_does_not_receive_routing_options(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stream",
+    ("pin", "stream"),
     [
-        pytest.param(False, id="non-stream"),
         # Must be 400, NOT 200 with an SSE error chunk.
-        pytest.param(True, id="stream"),
-    ],
-)
-@pytest.mark.parametrize(
-    "pin",
-    [
-        pytest.param("nonexistent", id="unknown-provider"),
-        pytest.param("featherless", id="zero-weight-provider"),
+        pytest.param("nonexistent", True, id="unknown-provider-stream"),
+        pytest.param("featherless", False, id="zero-weight-provider-non-stream"),
     ],
 )
 async def test_a_pin_to_a_provider_that_cannot_serve_returns_400(
@@ -1793,7 +1818,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
 @pytest.mark.parametrize(
     ("model", "media", "stream"),
     [
-        pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.

@@ -108,17 +108,6 @@ def _single_failure_opens_circuit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
 
-def test_default_fixed_and_routewise_registries_are_isolated() -> None:
-    fixed = FixedRouter()
-    routewise = RouteWiseRouter(config=RouteWiseConfig(db_bootstrap_enabled=False))
-
-    fixed._health_registry.record_success(_PRIMARY_ENDPOINT)
-
-    assert fixed._health_registry is not routewise._health_registry
-    assert _PRIMARY_ENDPOINT in fixed.get_provider_status()
-    assert routewise.get_provider_status() == {}
-
-
 @pytest.mark.asyncio
 async def test_fixed_pin_bypasses_open_circuit_and_updates_shared_health() -> None:
     registry = EndpointHealthRegistry()

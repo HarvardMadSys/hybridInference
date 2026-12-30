@@ -49,6 +49,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     prompt_variant,
     reply,
     running_experiment,
@@ -62,6 +63,7 @@ _MESSAGES = [{"role": "user", "content": "Hi"}]
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 def _capture(

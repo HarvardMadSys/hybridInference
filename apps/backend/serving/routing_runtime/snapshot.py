@@ -574,17 +574,6 @@ class RoutingModelSnapshot:
                 resolved[field_name] = getattr(built_in, field_name)
         return resolved
 
-    async def model_revision(self, conn: Any, *, lock: bool = False) -> tuple[str, int | None]:
-        """Identify the exact committed write a failed publication may undo."""
-        version, _ = (
-            await revisions.lock_version(conn, "routing")
-            if lock
-            else await revisions.read_version(conn, "routing")
-        )
-        if version is None:
-            raise RoutingUnavailableError("Missing routing revision")
-        return version.epoch, (await _read_scope(conn, self.model_id)).get(self.model_id)
-
     async def lock_for_write(self, conn: Any) -> None:
         """Fence all routing triggers, including inserts of previously absent overrides."""
         current, _ = await revisions.lock_version(conn, "routing")

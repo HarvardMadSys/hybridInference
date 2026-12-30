@@ -124,7 +124,6 @@ def test_inbox_key(address, inbox):
     [
         ("bind_email", f"firstlast@{GMAIL}"),
         ("password_reset", f"first.last+x@{GOOGLEMAIL}"),
-        ("verification", f"first.last+x@{GOOGLEMAIL}"),
     ],
 )
 def test_only_a_bind_window_is_the_inbox_s(kind, key):

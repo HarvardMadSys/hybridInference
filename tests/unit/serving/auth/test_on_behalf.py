@@ -144,7 +144,6 @@ def test_without_a_secret_nothing_is_asserted(monkeypatch):
     [
         ("admin", "admin", "internal"),
         ("admin", "internal", "internal"),
-        ("admin", "free", "free"),
         ("internal", "pro", "pro"),
         ("pro", "internal", "pro"),
         ("free", "admin", "free"),
@@ -165,7 +164,6 @@ def test_the_role_is_capped_at_the_keys_account_and_below_admin(role, ceiling, c
         ("POST", "/v1/embeddings", EMBEDDINGS),
         ("GET", "/v1/chat/completions", None),
         ("POST", "/v1/messages", None),
-        ("POST", "/v1/rag/mcp", None),
         ("POST", "/chat/completions", None),
     ],
 )

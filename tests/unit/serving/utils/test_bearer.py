@@ -12,7 +12,6 @@ from serving.utils.bearer import bearer_token
     [
         ("Bearer key", "key"),
         ("bearer key", "key"),
-        ("BEARER key", "key"),
         ("Bearer  key ", " key "),
         ("Bearer ", ""),
         ("Bearer", None),

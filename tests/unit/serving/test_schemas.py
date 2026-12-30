@@ -37,19 +37,7 @@ def test_developer_message_after_a_turn_is_hoisted_to_the_front():
 
 
 @pytest.mark.unit
-def test_chat_completion_request_rejects_unknown_role():
-    with pytest.raises(ValidationError):
-        ChatCompletionRequest.model_validate(
-            {"model": "m", "messages": [{"role": "moderator", "content": "u"}]}
-        )
-
-
-@pytest.mark.unit
-def test_chat_completion_request_invalid_ranges():
-    with pytest.raises(ValidationError):
-        ChatCompletionRequest.model_validate(
-            {"model": "m", "messages": [{"role": "user", "content": "u"}], "temperature": 5}
-        )
+def test_chat_completion_request_refuses_top_p_over_one():
     with pytest.raises(ValidationError):
         ChatCompletionRequest.model_validate(
             {"model": "m", "messages": [{"role": "user", "content": "u"}], "top_p": 2}

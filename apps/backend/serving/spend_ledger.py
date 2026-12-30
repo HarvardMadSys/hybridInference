@@ -72,6 +72,8 @@ from serving.utils.token_utils import normalize_usage
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from serving.accounting import AccountingPolicy
+
 logger = get_logger(__name__)
 
 #: Where an authenticated caller's context carries the :class:`SpendCheck` its
@@ -81,7 +83,8 @@ SPEND_CHECK_KEY = "spend_check"
 #: How long a write stays counted here after it was confirmed: longer than any
 #: gate takes from reading the counters to admitting the request, which the
 #: request timeout bounds (120 s by default). A gate older than this counts
-#: every confirmed write still kept, the conservative answer.
+#: every confirmed write still kept, the conservative answer, and what an
+#: admitted request's read has missed since is kept with it (:class:`_OpenRead`).
 LANDED_WINDOW_SECONDS = 300.0
 
 #: Retry delays after a failed write, doubling up to the last.
@@ -185,6 +188,7 @@ class _Unconfirmed:
     cost: Money = field(default_factory=lambda: get_accounting_policy().zero)
     requests: int = 0
     project_id: str | None = None
+    counted: Decimal = Decimal(0)
 
 
 @dataclass(slots=True)
@@ -212,6 +216,7 @@ class Reservation:
         "key_id",
         "organization_id",
         "project_id",
+        "read_at",
         "user_id",
     )
 
@@ -223,6 +228,8 @@ class Reservation:
         amount: Money,
         project_id: str | None = None,
         organization_id: str | None = None,
+        *,
+        read_at: float,
     ) -> None:
         """Count *amount* against *user_id* (and *key_id*) until released."""
         self._ledger = ledger
@@ -231,6 +238,7 @@ class Reservation:
         self.project_id = project_id
         self.organization_id = organization_id
         self.amount = amount
+        self.read_at = read_at
         self._open = True
 
     def release(self) -> None:
@@ -238,6 +246,20 @@ class Reservation:
         if self._open:
             self._open = False
             self._ledger._unreserve(self)
+
+
+@dataclass(slots=True)
+class _OpenRead:
+    """One reading of an account's counters that requests still running were admitted on.
+
+    A stream outlives :data:`LANDED_WINDOW_SECONDS` and reports the caller's
+    spend at its end: the account's writes confirmed since the read are summed
+    here as the ledger forgets them.
+    """
+
+    requests: int = 0
+    #: By (key, day, project).
+    costs: dict[tuple[int | None, str, str | None], Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -330,13 +352,37 @@ class SpendCheck:
             amount = quota.estimated_request_cost()
         if self.ledger is not None and getattr(self.ledger, "shared", False):
             if replacing is not None:
-                if callable(getattr(self.ledger, "readmit", None)):
-                    return await self.ledger.readmit(self, replacing, amount, operation=operation)
-                replacing.release()
+                return await self.ledger.readmit(self, replacing, amount, operation=operation)
             return await self.ledger.admit(self, amount, operation=operation)
         if replacing is not None:
             replacing.release()
         return self.admit(amount)
+
+
+_ZERO_COUNTED_4: tuple[Decimal, Decimal, Decimal, Decimal] = (
+    Decimal(0),
+    Decimal(0),
+    Decimal(0),
+    Decimal(0),
+)
+_ZERO_COUNTED_2: tuple[Decimal, Decimal] = (Decimal(0), Decimal(0))
+
+
+def _combine_counter(
+    policy: AccountingPolicy,
+    base: Money,
+    counted: Decimal,
+) -> Money:
+    """Combine a counter read *base* with exact *counted* deltas in the ledger's arithmetic.
+
+    When *counted* is zero, keeps ``policy.number(base)`` unchanged. When *counted* is
+    non-zero, sums ``policy.quantize(base)`` and *counted* in exact :class:`~decimal.Decimal`
+    before converting with ``policy.number`` so pre-flush and post-flush USD gates agree to
+    the counter's six decimal places.
+    """
+    if counted == 0:
+        return policy.number(base)
+    return policy.number(policy.quantize(base) + counted)
 
 
 def decide_admission(
@@ -345,6 +391,10 @@ def decide_admission(
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> tuple[Money | None, quota.BudgetRefusal | None]:
     """The admission policy: refuse, or what to reserve, given *extra* on top of *check*.
 
@@ -354,14 +404,30 @@ def decide_admission(
     never less than that minimum. Both ledgers apply exactly this, in the
     ledger's arithmetic (:meth:`~serving.accounting.AccountingPolicy.number`).
     """
-    refusal = _refusal(check, extra, project_extra, organization_extra)
+    refusal = _refusal(
+        check,
+        extra,
+        project_extra,
+        organization_extra,
+        extra_counted=extra_counted,
+        project_counted=project_counted,
+        organization_counted=organization_counted,
+    )
     if refusal is not None:
         return None, refusal
     number = get_accounting_policy().number
     minimum = quota.estimated_request_cost()
     if amount is None or number(amount) <= minimum:
         return minimum, None
-    headroom = _headroom(check, extra, project_extra, organization_extra)
+    headroom = _headroom(
+        check,
+        extra,
+        project_extra,
+        organization_extra,
+        extra_counted=extra_counted,
+        project_counted=project_counted,
+        organization_counted=organization_counted,
+    )
     return max(minimum, min(number(amount), headroom)), None
 
 
@@ -370,38 +436,55 @@ def _refusal(
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> quota.BudgetRefusal | None:
     """Apply *check*'s limits to what it read plus *extra* (day, month, key day, key month).
 
     *project_extra* is the project's day and month on top of what was read;
     *organization_extra* the organization's month.
     """
-    number = get_accounting_policy().number
-    day, month, key_day, key_month = (number(value) for value in extra)
-    project_day, project_month = (number(value) for value in project_extra)
-
-    def spent(value: Money) -> Money:
-        return number(value)
+    policy = get_accounting_policy()
+    number = policy.number
+    day, month, key_day, key_month = extra
+    project_day, project_month = project_extra
+    c_day, c_month, c_key_day, c_key_month = extra_counted
+    c_project_day, c_project_month = project_counted
 
     return quota.first_refusal(
         account_quota_usd=check.account_quota_usd,
-        account_spent_usd=spent(check.account_spent_usd) + day,
+        account_spent_usd=_combine_counter(policy, check.account_spent_usd, c_day) + number(day),
         account_quota_monthly_usd=check.account_quota_monthly_usd,
-        account_spent_month_usd=spent(check.account_spent_month_usd) + month,
+        account_spent_month_usd=(
+            _combine_counter(policy, check.account_spent_month_usd, c_month) + number(month)
+        ),
         key_budget_daily_usd=check.key_budget_daily_usd,
         key_budget_monthly_usd=check.key_budget_monthly_usd,
-        key_spent_today_usd=spent(check.key_spent_today_usd) + key_day,
-        key_spent_month_usd=spent(check.key_spent_month_usd) + key_month,
+        key_spent_today_usd=(
+            _combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day)
+        ),
+        key_spent_month_usd=(
+            _combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month)
+        ),
         key_prefix=check.key_prefix,
         key_label=check.key_label,
         project_budget_daily_usd=check.project_budget_daily_usd,
         project_budget_monthly_usd=check.project_budget_monthly_usd,
-        project_spent_today_usd=spent(check.project_spent_today_usd) + project_day,
-        project_spent_month_usd=spent(check.project_spent_month_usd) + project_month,
+        project_spent_today_usd=(
+            _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            + number(project_day)
+        ),
+        project_spent_month_usd=(
+            _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            + number(project_month)
+        ),
         project_name=check.project_name,
         organization_limit_usd=check.organization_limit_usd,
         organization_spent_month_usd=(
-            spent(check.organization_spent_month_usd) + number(organization_extra)
+            _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
+            + number(organization_extra)
         ),
         organization_name=check.organization_name,
     )
@@ -412,41 +495,59 @@ def _headroom(
     extra: tuple[Money, Money, Money, Money],
     project_extra: tuple[Money, Money] = (0.0, 0.0),
     organization_extra: Money = 0.0,
+    *,
+    extra_counted: tuple[Decimal, Decimal, Decimal, Decimal] = _ZERO_COUNTED_4,
+    project_counted: tuple[Decimal, Decimal] = _ZERO_COUNTED_2,
+    organization_counted: Decimal = Decimal(0),
 ) -> Money:
     """What the tightest of *check*'s limits has left, counting *extra* (see :func:`_refusal`)."""
-    number = get_accounting_policy().number
-    day, month, key_day, key_month = (number(value) for value in extra)
-    project_day, project_month = (number(value) for value in project_extra)
-    left = [number(check.account_quota_usd) - (number(check.account_spent_usd) + day)]
+    policy = get_accounting_policy()
+    number = policy.number
+    day, month, key_day, key_month = extra
+    project_day, project_month = project_extra
+    c_day, c_month, c_key_day, c_key_month = extra_counted
+    c_project_day, c_project_month = project_counted
+    left = [
+        number(check.account_quota_usd)
+        - (_combine_counter(policy, check.account_spent_usd, c_day) + number(day))
+    ]
     if check.account_quota_monthly_usd is not None:
         left.append(
             number(check.account_quota_monthly_usd)
-            - (number(check.account_spent_month_usd) + month)
+            - (_combine_counter(policy, check.account_spent_month_usd, c_month) + number(month))
         )
     if check.key_budget_daily_usd is not None:
         left.append(
-            number(check.key_budget_daily_usd) - (number(check.key_spent_today_usd) + key_day)
+            number(check.key_budget_daily_usd)
+            - (_combine_counter(policy, check.key_spent_today_usd, c_key_day) + number(key_day))
         )
     if check.key_budget_monthly_usd is not None:
         left.append(
-            number(check.key_budget_monthly_usd) - (number(check.key_spent_month_usd) + key_month)
+            number(check.key_budget_monthly_usd)
+            - (_combine_counter(policy, check.key_spent_month_usd, c_key_month) + number(key_month))
         )
     if check.project_budget_daily_usd is not None:
         left.append(
-            number(check.project_budget_daily_usd)
-            - number(check.project_spent_today_usd)
-            - project_day
+            (
+                number(check.project_budget_daily_usd)
+                - _combine_counter(policy, check.project_spent_today_usd, c_project_day)
+            )
+            - number(project_day)
         )
     if check.project_budget_monthly_usd is not None:
         left.append(
-            number(check.project_budget_monthly_usd)
-            - number(check.project_spent_month_usd)
-            - project_month
+            (
+                number(check.project_budget_monthly_usd)
+                - _combine_counter(policy, check.project_spent_month_usd, c_project_month)
+            )
+            - number(project_month)
         )
     if check.organization_limit_usd is not None:
         left.append(
-            number(check.organization_limit_usd)
-            - number(check.organization_spent_month_usd)
+            (
+                number(check.organization_limit_usd)
+                - _combine_counter(policy, check.organization_spent_month_usd, organization_counted)
+            )
             - number(organization_extra)
         )
     return min(left)
@@ -482,10 +583,12 @@ class SpendLedger:
         # Per user, everything recorded and not yet confirmed written: pending,
         # being written, written with an outcome nobody could tell, or refused.
         self._unconfirmed: dict[str, dict[tuple[int | None, str, str | None], _Unconfirmed]] = {}
-        # Writes confirmed: (when, {user: [(key, day, cost), ...]}).
+        # Writes confirmed: (when, {user: [(key, day, counted, project), ...]}).
         self._landed: deque[
-            tuple[float, dict[str, list[tuple[int | None, str, Money, str | None]]]]
+            tuple[float, dict[str, list[tuple[int | None, str, Decimal, str | None]]]]
         ] = deque()
+        # Per user, by when they read the counters: requests holding a reservation.
+        self._open_reads: dict[str, dict[float, _OpenRead]] = {}
         self._unknown: list[tuple[_Key, _Amount]] = []
         # Entries the counters refused for their own values, set aside.
         self._refused: list[tuple[_Key, _Amount]] = []
@@ -502,18 +605,26 @@ class SpendLedger:
 
     def refusal(self, check: SpendCheck) -> quota.BudgetRefusal | None:
         """Apply the gate's limits to what it read plus what only this ledger knows."""
-        project_extra = (0.0, 0.0)
+        return _refusal(check, **self._known_only_here(check))
+
+    def _known_only_here(self, check: SpendCheck) -> dict[str, Any]:
+        """What :func:`_refusal` and :func:`decide_admission` add to what *check* read."""
+        counted, reserved = self._extra_parts(check.user_id, check.key_id, check.read_at)
+        project_counted, project_reserved = _ZERO_COUNTED_2, (0.0, 0.0)
         if check.project_id is not None:
-            values = self._extra(
+            proj_c, proj_r = self._extra_parts(
                 check.user_id, check.key_id, check.read_at, project_id=check.project_id
             )
-            project_extra = values[:2]
-        return _refusal(
-            check,
-            self._extra(check.user_id, check.key_id, check.read_at),
-            project_extra,
-            self._organization_extra(check),
-        )
+            project_counted, project_reserved = proj_c[:2], proj_r[:2]
+        org_counted, org_reserved = self._organization_extra_parts(check)
+        return {
+            "extra": reserved,
+            "project_extra": project_reserved,
+            "organization_extra": org_reserved,
+            "extra_counted": counted,
+            "project_counted": project_counted,
+            "organization_counted": org_counted,
+        }
 
     def recorded_costs(self, check: SpendCheck) -> tuple[Money, Money, Money, Money, Money, Money]:
         """Costs recorded here that what *check* read may not show; no reservation.
@@ -523,20 +634,22 @@ class SpendLedger:
         reserve, which is an estimate and not spent. For a report of what the
         caller has spent (:mod:`serving.servers.usage_billing`), not to admit.
         """
-        zero = get_accounting_policy().zero
-        account = self._extra(check.user_id, check.key_id, check.read_at, reservations=False)
-        project = (
-            self._extra(
-                check.user_id,
-                check.key_id,
-                check.read_at,
-                project_id=check.project_id,
-                reservations=False,
-            )[:2]
-            if check.project_id is not None
-            else (zero, zero)
+        counted, _ = self._extra_parts(check.user_id, check.key_id, check.read_at)
+        project = _ZERO_COUNTED_4
+        if check.project_id is not None:
+            project, _ = self._extra_parts(
+                check.user_id, check.key_id, check.read_at, project_id=check.project_id
+            )
+        number = get_accounting_policy().number
+        day, month, key_day, key_month = counted
+        return (
+            number(day),
+            number(month),
+            number(key_day),
+            number(key_month),
+            number(project[0]),
+            number(project[1]),
         )
-        return (*account, *project)
 
     def admit(
         self, check: SpendCheck, amount: Money | None = None
@@ -556,21 +669,21 @@ class SpendLedger:
         it runs it holds what is left, so the requests admitted alongside it
         cannot overshoot the limit together.
         """
-        extra = self._extra(check.user_id, check.key_id, check.read_at)
-        project_extra = (
-            self._extra(check.user_id, check.key_id, check.read_at, project_id=check.project_id)[:2]
-            if check.project_id
-            else (0.0, 0.0)
-        )
-        decided, refusal = decide_admission(
-            check, amount, extra, project_extra, self._organization_extra(check)
-        )
+        decided, refusal = decide_admission(check, amount, **self._known_only_here(check))
         if refusal is not None or decided is None:
             return None, refusal
         amount = decided
         reservation = Reservation(
-            self, check.user_id, check.key_id, amount, check.project_id, check.organization_id
+            self,
+            check.user_id,
+            check.key_id,
+            amount,
+            check.project_id,
+            check.organization_id,
+            read_at=check.read_at,
         )
+        reads = self._open_reads.setdefault(check.user_id, {})
+        reads.setdefault(check.read_at, _OpenRead()).requests += 1
         if check.project_id is not None:
             _add_reserved(self._reserved_projects, check.project_id, amount)
         if check.organization_id is not None:
@@ -590,39 +703,46 @@ class SpendLedger:
         _remove_reserved(self._reserved_users, reservation.user_id, reservation.amount)
         if reservation.key_id is not None:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
+        reads = self._open_reads[reservation.user_id]
+        read = reads[reservation.read_at]
+        read.requests -= 1
+        if read.requests == 0:
+            del reads[reservation.read_at]
+            if not reads:
+                del self._open_reads[reservation.user_id]
 
-    def _extra(
+    def _extra_parts(
         self,
         user_id: str,
         key_id: int | None,
         read_at: float,
         *,
         project_id: str | None = None,
-        reservations: bool = True,
-    ) -> tuple[Money, Money, Money, Money]:
-        """What to add to the account's day and month, and the key's, for this gate.
+    ) -> tuple[tuple[Decimal, Decimal, Decimal, Decimal], tuple[Money, Money, Money, Money]]:
+        """Exact ``Decimal`` counted costs and in-flight reservations for this gate.
 
-        Without *reservations*, only the costs: not what requests in flight reserve.
+        Each for the account's day and month, then the key's; with *project_id*,
+        the project's day and month in place of the account's.
         """
         today = utc_day()
         month = today[:7]
         zero = get_accounting_policy().zero
-        totals = [zero, zero, zero, zero]
+        counted = [Decimal(0), Decimal(0), Decimal(0), Decimal(0)]
 
-        def count(cost_key: int | None, day: str, cost: Money, cost_project: str | None) -> None:
+        def count(cost_key: int | None, day: str, cost: Decimal, cost_project: str | None) -> None:
             if project_id is not None and cost_project != project_id:
                 return
             if day.startswith(month):
-                totals[1] += cost
+                counted[1] += cost
                 if day == today:
-                    totals[0] += cost
+                    counted[0] += cost
                 if key_id is not None and cost_key == key_id:
-                    totals[3] += cost
+                    counted[3] += cost
                     if day == today:
-                        totals[2] += cost
+                        counted[2] += cost
 
         for (cost_key, day, _project), amount in self._unconfirmed.get(user_id, {}).items():
-            count(cost_key, day, amount.cost, amount.project_id)
+            count(cost_key, day, amount.counted, amount.project_id)
         now = time.monotonic()
         self._forget_landed(now)
         stale = read_at < now - LANDED_WINDOW_SECONDS
@@ -631,24 +751,32 @@ class SpendLedger:
                 break
             for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
                 count(cost_key, day, cost, cost_project)
-        if not reservations:
-            return totals[0], totals[1], totals[2], totals[3]
+        read = self._open_reads.get(user_id, {}).get(read_at)
+        if read is not None:
+            for (cost_key, day, cost_project), cost in read.costs.items():
+                count(cost_key, day, cost, cost_project)
 
+        res = [zero, zero, zero, zero]
         reserved = (
             self._reserved_projects.get(project_id)
             if project_id is not None
             else self._reserved_users.get(user_id)
         )
         if reserved is not None:
-            totals[0] += reserved[0]
-            totals[1] += reserved[0]
+            res[0] += reserved[0]
+            res[1] += reserved[0]
         if key_id is not None and (reserved := self._reserved_keys.get(key_id)) is not None:
-            totals[2] += reserved[0]
-            totals[3] += reserved[0]
-        return totals[0], totals[1], totals[2], totals[3]
+            res[2] += reserved[0]
+            res[3] += reserved[0]
+        return (counted[0], counted[1], counted[2], counted[3]), (
+            res[0],
+            res[1],
+            res[2],
+            res[3],
+        )
 
-    def _organization_extra(self, check: SpendCheck) -> Money:
-        """What to add to the month of *check*'s organization, for this gate.
+    def _organization_extra_parts(self, check: SpendCheck) -> tuple[Decimal, Money]:
+        """What to add to the month of *check*'s organization: counted costs, and reservations.
 
         Everything the organization's members have in this process that the
         organization's counter did not show the gate: their costs not yet
@@ -661,18 +789,18 @@ class SpendLedger:
         zero = get_accounting_policy().zero
         organization_id = check.organization_id
         if organization_id is None:
-            return zero
+            return Decimal(0), zero
         members = self._organization_users.setdefault(organization_id, set())
         members.add(check.user_id)
         if check.organization_limit_usd is None:
-            return zero
+            return Decimal(0), zero
         month = utc_day()[:7]
-        total = zero
+        counted = Decimal(0)
         for user_id, entries in self._unconfirmed.items():
             if user_id in members:
                 for (_key, day, _project), amount in entries.items():
                     if day.startswith(month):
-                        total += amount.cost
+                        counted += amount.counted
         now = time.monotonic()
         self._forget_landed(now)
         stale = check.read_at < now - LANDED_WINDOW_SECONDS
@@ -683,15 +811,20 @@ class SpendLedger:
                 if user_id in members:
                     for _key, day, cost, _project in costs:
                         if day.startswith(month):
-                            total += cost
+                            counted += cost
         reserved = self._reserved_organizations.get(organization_id)
-        if reserved is not None:
-            total += reserved[0]
-        return total
+        return counted, (reserved[0] if reserved is not None else zero)
 
     def _forget_landed(self, now: float) -> None:
         while self._landed and self._landed[0][0] < now - LANDED_WINDOW_SECONDS:
-            self._landed.popleft()
+            confirmed_at, by_user = self._landed.popleft()
+            for user_id, costs in by_user.items():
+                for read_at, read in self._open_reads.get(user_id, {}).items():
+                    if confirmed_at < read_at:
+                        continue
+                    for cost_key, day, cost, project_id in costs:
+                        entry = (cost_key, day, project_id)
+                        read.costs[entry] = read.costs.get(entry, Decimal(0)) + cost
 
     # -- recording and writing ----------------------------------------------
 
@@ -701,10 +834,13 @@ class SpendLedger:
         """Record a finished request's cost, to be added to the counters.
 
         Synchronous: it runs where a request is torn down, which must not
-        suspend. The write follows at once when none is in flight, else with
-        the next. Returns the write task that will carry it, or the one in
-        flight, or None when no write could be started (no running loop, or
-        waiting out a failed one); everything recorded is written either way.
+        suspend. An idle ledger writes at once. A cost recorded during a write,
+        or less than :data:`_WRITE_COALESCE_WINDOW_S` after one, goes out with
+        the next: when that window ends, or as soon as
+        :data:`_WRITE_BATCH_MAX_REQUESTS` requests wait. Returns the write task
+        that will carry it, or the one in flight, or None when none was started
+        (within that window, waiting out a failed write, or no running loop);
+        what is recorded stays owed until it is written.
 
         A cost above :data:`MAX_REQUEST_COST_USD` cannot be a real request's: it
         is recorded as that ceiling, and logged and alerted for an operator.
@@ -722,13 +858,16 @@ class SpendLedger:
         context = req_ctx.get() or {}
         project_id = context.get(req_ctx.PROJECT_ID) or None
         key: _Key = (user_id, api_key_id, day, project_id)
+        counted = counted_amount(cost_usd)
         self._pending.setdefault(key, _Amount(cost=policy.zero, project_id=project_id)).add(
-            cost_usd, counted_amount(cost_usd), 1
+            cost_usd, counted, 1
         )
         unconfirmed = self._unconfirmed.setdefault(user_id, {}).setdefault(
-            (api_key_id, day, project_id), _Unconfirmed(cost=policy.zero, project_id=project_id)
+            (api_key_id, day, project_id),
+            _Unconfirmed(cost=policy.zero, project_id=project_id),
         )
         unconfirmed.cost += cost_usd
+        unconfirmed.counted += counted
         unconfirmed.requests += 1
         self._pending_requests += 1
         return self._start_write()
@@ -752,13 +891,8 @@ class SpendLedger:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-        store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
-            return None
         if (
-            getattr(store, "atomic_cost_increments", False) is True
-            and self._flush_waiters == 0
+            self._flush_waiters == 0
             and self._last_write_finished_at is not None
             and _WRITE_COALESCE_WINDOW_S > 0
             and self._pending_requests < _WRITE_BATCH_MAX_REQUESTS
@@ -774,10 +908,6 @@ class SpendLedger:
         if self._writer is not None:
             return self._writer
         if self._pool_closed or self._retry is not None or not self._pending:
-            return None
-        store = self._store()
-        if store is not None and _store_pool_closed(store):
-            self._mark_pool_closed()
             return None
         try:
             asyncio.get_running_loop()
@@ -810,16 +940,6 @@ class SpendLedger:
             for key, amount in batch.items():
                 self._unconfirm(key, amount)
             return
-        if _store_pool_closed(store):
-            # Restore unwritten entries so unwritten()/handoff_report() remain honest,
-            # while stopping background retry loops on a permanently closed pool.
-            for key, amount in batch.items():
-                self._pending.setdefault(key, _Amount(project_id=amount.project_id)).add(
-                    amount.cost, amount.counted, amount.requests
-                )
-                self._pending_requests += amount.requests
-            self._mark_pool_closed()
-            return
         self._writing = batch
         try:
             outcome = await _write(store, batch)
@@ -841,9 +961,7 @@ class SpendLedger:
                     batch[key].cost, batch[key].counted, batch[key].requests
                 )
                 self._pending_requests += batch[key].requests
-            if _store_pool_closed(store) or (
-                outcome.error is not None and _is_pool_closed_error(outcome.error)
-            ):
+            if outcome.error is not None and _is_pool_closed_error(outcome.error):
                 self._mark_pool_closed()
                 logger.warning(
                     "Cost counter pool is permanently closed; preserving %d unwritten entries",
@@ -872,11 +990,13 @@ class SpendLedger:
             raise outcome.error
 
     def _land(self, keys: list[_Key], batch: dict[_Key, _Amount]) -> None:
-        by_user: dict[str, list[tuple[int | None, str, float, str | None]]] = {}
+        by_user: dict[str, list[tuple[int | None, str, Decimal, str | None]]] = {}
         for key in keys:
             amount = batch[key]
             self._unconfirm(key, amount)
-            by_user.setdefault(key[0], []).append((key[1], key[2], amount.cost, amount.project_id))
+            by_user.setdefault(key[0], []).append(
+                (key[1], key[2], amount.counted, amount.project_id)
+            )
         now = time.monotonic()
         self._landed.append((now, by_user))
         self._forget_landed(now)
@@ -889,6 +1009,7 @@ class SpendLedger:
             return
         entry.requests -= amount.requests
         entry.cost -= amount.cost
+        entry.counted -= amount.counted
         if entry.requests <= 0:
             del per_user[(key_id, day, project_id)]
             if not per_user:
@@ -985,9 +1106,6 @@ class SpendLedger:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         self._flush_waiters += 1
-        if self._coalesce_timer is not None:
-            self._coalesce_timer.cancel()
-            self._coalesce_timer = None
         try:
             while True:
                 remaining = deadline - loop.time()
@@ -1000,6 +1118,9 @@ class SpendLedger:
                     return True
                 store = self._store()
                 if store is None:
+                    if self._coalesce_timer is not None:
+                        self._coalesce_timer.cancel()
+                        self._coalesce_timer = None
                     if self._retry is not None:
                         self._retry.cancel()
                         self._retry = None
@@ -1008,15 +1129,21 @@ class SpendLedger:
                     for key, amount in dropped.items():
                         self._unconfirm(key, amount)
                     return True
-                if self._pool_closed or _store_pool_closed(store):
-                    self._mark_pool_closed()
+                if self._pool_closed:
                     return False
+                if self._coalesce_timer is not None and self._retry is None:
+                    self._start_write()
                 if remaining <= 0:
                     return False
+                if self._writer is not None:
+                    continue
                 if self._retry is not None:
-                    self._retry.cancel()
-                    self._retry = None
+                    # Cancelled only once it is replaced: a flush that ends
+                    # here, out of time or cancelled, leaves it armed.
                     await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                    if self._retry is not None and loop.time() < deadline:
+                        self._retry.cancel()
+                        self._retry_now()
                     continue
                 self._start_write()
         finally:
@@ -1059,16 +1186,7 @@ class SpendLedger:
             "unconfirmed_usd": round(float(policy.as_usd(unconfirmed_cost)), 6),
             "unconfirmed_requests": sum(a.requests for a in unconfirmed),
             "finished": not owed and self._writer is None,
-            "confirmed": (
-                not unconfirmed
-                and not (
-                    bool(owed)
-                    and (
-                        self._pool_closed
-                        or ((store := self._store()) is not None and _store_pool_closed(store))
-                    )
-                )
-            ),
+            "confirmed": not unconfirmed and not (owed and self._pool_closed),
             **native,
         }
 
@@ -1150,38 +1268,14 @@ def _remove_reserved(table: dict[Any, list[Any]], who: Any, amount: Money) -> No
 async def _write(store: Any, batch: dict[_Key, _Amount]) -> _Outcome:
     """Write *batch*; say what became of each entry.
 
-    A store that applies a batch atomically and exactly once
-    (``atomic_cost_increments``, the PostgreSQL store) takes it in one call.
-    That call fails whole when the counters refuse any one entry, so a batch
+    The store applies a batch atomically and exactly once
+    (:meth:`~serving.storage.base.OperationalStore.increment_user_costs`). That
+    call fails whole when the counters refuse any one entry, so a batch
     that fails for anything but the store being down is written again one
     entry at a time, each exactly once as well: an entry the counters refuse
-    is then set aside, and cannot hold back everyone else's costs. Any other
-    store is written one entry at a time with ``increment_user_cost``.
+    is then set aside, and cannot hold back everyone else's costs.
     """
     keys = list(batch)
-    if getattr(store, "atomic_cost_increments", False) is not True:
-
-        async def write_one(key: _Key) -> None:
-            amount = batch[key]
-            scopes = {}
-            if amount.project_id is not None:
-                scopes["project_id"] = amount.project_id
-            # A native ledger writes its own counters with the exact counted
-            # amount; a USD one writes the dollars it always has.
-            if get_accounting_policy().native:
-                increment, value = store.increment_user_cost_amount, amount.counted
-            else:
-                increment, value = store.increment_user_cost, amount.cost
-            await increment(
-                key[0],
-                value,
-                day=key[2],
-                api_key_id=key[1],
-                requests=amount.requests,
-                **scopes,
-            )
-
-        return await _write_each(keys, write_one)
     try:
         await store.increment_user_costs([_increment(key, batch[key]) for key in keys])
     except CostWriteOutcomeUnknown as exc:
@@ -1269,20 +1363,6 @@ def _fire_retry(ref: weakref.ref[SpendLedger]) -> None:
     ledger = ref()
     if ledger is not None:
         ledger._retry_now()
-
-
-def _store_pool_closed(store: Any) -> bool:
-    """Return True when *store*'s underlying asyncpg pool is permanently closing or closed."""
-    pool = getattr(store, "_pool", None)
-    if pool is None:
-        return False
-    is_closing = getattr(pool, "is_closing", None)
-    if callable(is_closing):
-        try:
-            return is_closing() is True
-        except Exception:
-            return False
-    return getattr(pool, "_closed", False) is True or getattr(pool, "_closing", False) is True
 
 
 def _is_pool_closed_error(exc: BaseException) -> bool:

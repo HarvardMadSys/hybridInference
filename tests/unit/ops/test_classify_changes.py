@@ -47,7 +47,6 @@ def test_image_specific_dockerfile_change(path: str, category: str, matrix: list
         "pyproject.toml",
         "uv.lock",
         "Makefile",
-        "README.md",  # repo-root README is a Dockerfile COPY input, not docs
         ".github/workflows/ci.yml",
         "config/models.yaml",
         "distributions/example-site/overlay.yaml",
@@ -59,6 +58,13 @@ def test_full_triggers(path: str) -> None:
     assert result.python_tests is True
     assert "full" in _true_categories(result)
     assert result.docker_matrix() == ["frontend", "backend"]
+
+
+@pytest.mark.parametrize("path", ["benchmark/cli.py", "README.md"])
+def test_no_image_or_tutorial_reads_the_benchmark_or_the_root_readme(path: str) -> None:
+    result = classify([path])
+    assert _true_categories(result) == {"backend", "python_tests"}
+    assert result.docker_matrix() == []
 
 
 @pytest.mark.parametrize(

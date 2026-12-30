@@ -17,7 +17,6 @@ import anyio
 from serving.config.app_config import config_value
 from serving.servers.streaming_state import (
     REQUEST_TIMEOUT_SCOPE_STATE_KEY,
-    STREAMING_RESPONSE_MARKER_HEADER,
     STREAMING_RESPONSE_SCOPE_STATE_KEY,
 )
 
@@ -86,18 +85,6 @@ def longest_request_seconds() -> float | None:
     return _parse_timeout_env() + stream_timeout_s
 
 
-def _parse_positive_timeout_env(name: str, default: float) -> float:
-    """Read a strictly-positive timeout value with a safe default."""
-    raw = config_value(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 class TimeoutMiddleware:
     """Cancel requests that exceed ``REQUEST_TIMEOUT_SECONDS`` and return 504.
 
@@ -149,20 +136,17 @@ class TimeoutMiddleware:
                 if message["type"] == "http.response.start":
                     response_started = True
                     raw_headers = message.get("headers") or ()
+                    headers_materialized = not isinstance(raw_headers, list | tuple)
+                    if headers_materialized:
+                        raw_headers = list(raw_headers)
                     state = scope.get("state") or {}
                     is_streaming = bool(state.get(STREAMING_RESPONSE_SCOPE_STATE_KEY))
-                    strip_marker = False
-                    for name, value in raw_headers:
-                        lower_name = name.lower()
-                        if lower_name == STREAMING_RESPONSE_MARKER_HEADER:
-                            is_streaming = True
-                            strip_marker = True
-                        elif (
-                            not is_streaming
-                            and lower_name == b"content-type"
+                    if not is_streaming:
+                        is_streaming = any(
+                            name.lower() == b"content-type"
                             and value.lower().startswith(b"text/event-stream")
-                        ):
-                            is_streaming = True
+                            for name, value in raw_headers
+                        )
                     if is_streaming:
                         # Streams are legitimately long-lived, but not immortal:
                         # give them a separate cap so stuck bodies can't occupy
@@ -174,13 +158,8 @@ class TimeoutMiddleware:
                             if stream_timeout_s is None
                             else anyio.current_time() + stream_timeout_s
                         )
-                    if strip_marker:
-                        headers = [
-                            (name, value)
-                            for name, value in raw_headers
-                            if name.lower() != STREAMING_RESPONSE_MARKER_HEADER
-                        ]
-                        message = {**message, "headers": headers}
+                    if headers_materialized:
+                        message = {**message, "headers": raw_headers}
                 return send(message)
 
             await self.app(scope, receive, send_wrapper)

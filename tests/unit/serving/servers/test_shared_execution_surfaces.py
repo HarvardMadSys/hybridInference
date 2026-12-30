@@ -422,7 +422,6 @@ async def _raw_post(app: FastAPI, path: str, body: dict[str, Any], raw_headers) 
 @pytest.mark.parametrize(
     "raw_headers",
     [
-        pytest.param([(b"x-reasoning-passthrough", b"false")], id="lower"),
         pytest.param([(b"X-REASONING-PASSTHROUGH", b"0")], id="upper-raw"),
         pytest.param(
             [(b"x-reasoning-passthrough", b"no"), (b"X-Reasoning-PassThrough", b"false")],
@@ -524,33 +523,33 @@ async def _stream_text(gateway: _Gateway, path: str, body: dict[str, Any]) -> tu
     return response.status_code, _normalized(response.text), response.headers
 
 
-# The streams as the handlers wrote them before the extraction, ids and
-# timestamps normalised. Byte-for-byte otherwise: spacing, key order, frames.
+# The streams as the handlers emit them (ids and timestamps normalised;
+# compact msgspec JSON on Chat/Messages SSE). Byte-for-byte otherwise: key order, frames.
 _CHAT_SSE = (
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
     "data: [DONE]\n\n"
 )
 
 _MESSAGES_SSE = (
-    'event: message_start\ndata: {"type": "message_start", "message": {"id":"<id>", "type": "message", "role": "assistant", "model": "mid-b", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 9, "output_tokens": 0}}}\n\n'
-    'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}\n\n'
-    'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}\n\n'
-    'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
-    'event: message_delta\ndata: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 9, "output_tokens": 0}}\n\n'
-    'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"<id>","type":"message","role":"assistant","model":"mid-b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":0}}}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":0}}\n\n'
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 )
 
 _RESPONSES_SSE = (
-    'event: response.created\ndata: {"type": "response.created", "sequence_number": 0, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "in_progress", "error": null, "incomplete_details": null, "model": "mid-b", "output": [], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
-    'event: response.in_progress\ndata: {"type": "response.in_progress", "sequence_number": 1, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "in_progress", "error": null, "incomplete_details": null, "model": "mid-b", "output": [], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
-    'event: response.output_item.added\ndata: {"type": "response.output_item.added", "sequence_number": 2, "output_index": 0, "item": {"type": "message", "id":"<id>", "status": "in_progress", "role": "assistant", "content": []}}\n\n'
-    'event: response.content_part.added\ndata: {"type": "response.content_part.added", "sequence_number": 3, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}\n\n'
-    'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "sequence_number": 4, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "delta": "ok"}\n\n'
-    'event: response.output_text.done\ndata: {"type": "response.output_text.done", "sequence_number": 5, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "text": "ok"}\n\n'
-    'event: response.content_part.done\ndata: {"type": "response.content_part.done", "sequence_number": 6, "item_id":"<item_id>", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "ok", "annotations": []}}\n\n'
-    'event: response.output_item.done\ndata: {"type": "response.output_item.done", "sequence_number": 7, "output_index": 0, "item": {"type": "message", "id":"<id>", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}}\n\n'
-    'event: response.completed\ndata: {"type": "response.completed", "sequence_number": 8, "response": {"id":"<id>", "object": "response", "created_at":"<created_at>", "status": "completed", "error": null, "incomplete_details": null, "model": "mid-b", "output": [{"type": "message", "id":"<id>", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}], "previous_response_id": null, "store": false, "instructions": null, "max_output_tokens": null, "temperature": null, "top_p": null, "tools": [], "tool_choice": "auto", "parallel_tool_calls": true, "text": {"format": {"type": "text"}}, "reasoning": {"effort": null, "summary": null}, "metadata": {}, "truncation": "disabled"}}\n\n'
+    'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"in_progress","error":null,"incomplete_details":null,"model":"mid-b","output":[],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
+    'event: response.in_progress\ndata: {"type":"response.in_progress","sequence_number":1,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"in_progress","error":null,"incomplete_details":null,"model":"mid-b","output":[],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
+    'event: response.output_item.added\ndata: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"type":"message","id":"<id>","status":"in_progress","role":"assistant","content":[]}}\n\n'
+    'event: response.content_part.added\ndata: {"type":"response.content_part.added","sequence_number":3,"item_id":"<item_id>","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}\n\n'
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":4,"item_id":"<item_id>","output_index":0,"content_index":0,"delta":"ok"}\n\n'
+    'event: response.output_text.done\ndata: {"type":"response.output_text.done","sequence_number":5,"item_id":"<item_id>","output_index":0,"content_index":0,"text":"ok"}\n\n'
+    'event: response.content_part.done\ndata: {"type":"response.content_part.done","sequence_number":6,"item_id":"<item_id>","output_index":0,"content_index":0,"part":{"type":"output_text","text":"ok","annotations":[]}}\n\n'
+    'event: response.output_item.done\ndata: {"type":"response.output_item.done","sequence_number":7,"output_index":0,"item":{"type":"message","id":"<id>","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}}\n\n'
+    'event: response.completed\ndata: {"type":"response.completed","sequence_number":8,"response":{"id":"<id>","object":"response","created_at":"<created_at>","status":"completed","error":null,"incomplete_details":null,"model":"mid-b","output":[{"type":"message","id":"<id>","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"previous_response_id":null,"store":false,"instructions":null,"max_output_tokens":null,"temperature":null,"top_p":null,"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"text":{"format":{"type":"text"}},"reasoning":{"effort":null,"summary":null},"metadata":{},"truncation":"disabled"}}\n\n'
 )
 
 
@@ -790,9 +789,11 @@ async def test_a_malformed_messages_body_is_a_400_after_the_request_id(gateway):
 async def test_a_batch_item_without_a_batch_route_is_not_logged_as_invalid_reasoning(
     gateway, monkeypatch
 ):
+    from serving.surfaces.messages import execution as messages_execution
+
     codes: list[str] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
+        messages_execution, "_log_rejection", lambda *_, **row: codes.append(row["error_code"])
     )
     body = _anthropic(MID)
 

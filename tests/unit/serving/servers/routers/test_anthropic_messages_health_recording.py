@@ -62,9 +62,11 @@ def quiet_alerts(monkeypatch):
 def no_log_store(monkeypatch):
     """Swap DB logging for an in-memory capture so tests stay unit-fast."""
     captured: dict = {}
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import settlement as messages_settlement
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(
+        messages_settlement, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs)
+    )
     return captured
 
 
@@ -597,11 +599,11 @@ async def test_an_error_event_is_a_failed_stream(
     upstream then ends the body; the row is not a 200 and nothing is charged.
     """
     from serving.http import AsyncHTTPClient
-    from serving.servers.routers import anthropic_messages as amod
+    from serving.surfaces.messages import streaming as messages_streaming
 
     if ending == "stalls":
-        monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.01)
-        monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.02)
+        monkeypatch.setattr(messages_streaming, "_KEEPALIVE_INTERVAL", 0.01)
+        monkeypatch.setattr(messages_streaming, "_MAX_STREAM_IDLE", 0.02)
     body = before + _error_event("overloaded_error")
 
     async def _iter():

@@ -269,8 +269,8 @@ msgid ""
 msgstr "立即以 `timeout` 失败，因为 `max_tokens` 很大时产生的长输出或重复输出重试也会再次超时。建立连接时就超时的请求会被重试"
 
 #: ../user/batches.md:23
-msgid "A provider response that isn't valid JSON and UTF-8"
-msgstr "不是有效 JSON 和 UTF-8 的 provider 响应"
+msgid "A provider's answer that the gateway can't store as JSON and UTF-8"
+msgstr "网关无法存为 JSON 和 UTF-8 的 provider 回答"
 
 #: ../user/batches.md:23
 msgid ""
@@ -655,6 +655,14 @@ msgid ""
 "The response exceeded the per-request limit, or the batch reached its "
 "storage limit (remaining requests then fail without running)"
 msgstr "响应超过了单个请求的上限，或批次已达到存储上限（此后剩余的请求不运行，直接失败）"
+
+#: ../user/batches.md:23
+msgid "`batch_route_unavailable`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Not run: batches may no longer use any endpoint of the model (`400`)"
+msgstr "未运行：批次已不能再使用该模型的任何端点（`400`）"
 
 #: ../user/batches.md:23
 msgid "`batch_failed`"
@@ -1491,6 +1499,16 @@ msgstr "100,000（超过返回 `429`）"
 #: ../user/batches.md:23
 msgid "`BATCH_MAX_QUEUED_REQUESTS_PER_USER`"
 msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Create requests per user in progress, from the first byte until the batch "
+"is stored (per gateway process)"
+msgstr "每个用户正在进行的创建请求数，从收到第一个字节到批次存储完成（按网关进程计）"
+
+#: ../user/batches.md:23
+msgid "4 (`429` above)"
+msgstr "4（超过返回 `429`）"
 
 #: ../user/batches.md:23
 msgid "Batches created per user per hour, including finished and cancelled"

@@ -94,7 +94,7 @@ from serving.servers.routers.models import _build_model_list_async
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.storage import account_rows, user_active_hours, user_activity
 from serving.storage.base import PasswordChangedError
-from serving.storage.utils import coerce_json_object
+from serving.storage.utils import coerce_json_object, like_escape
 from serving.user_tags import (
     TAG_QUOTA_DAILY_KEY,
     TAG_QUOTA_MONTHLY_KEY,
@@ -174,11 +174,6 @@ _RECENT_REQUESTS_COUNT_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
-def _escape_ilike_substring_term(term: str) -> str:
-    """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
-    return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-
-
 #: The model a request's row shows its user: the auto model it asked for, when
 #: an auto model served it (serving/auto_mode.py), and the logged model
 #: otherwise. A user is never shown which model served an auto request, so the
@@ -255,7 +250,7 @@ def _build_user_recent_requests_filters(
     where_clauses = ["user_id = $1"]
     params: list[Any] = [user_id]
     if model_id:
-        params.append(_escape_ilike_substring_term(model_id))
+        params.append(like_escape(model_id))
         where_clauses.append(f"{_SHOWN_MODEL_SQL} ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
     if api_key_id is not None:
         params.append(str(api_key_id))
@@ -1007,9 +1002,9 @@ async def delete_api_key(
 ) -> APIKeyDeleteResponse:
     """Revoke an active key or remove a revoked key owned by the current user.
 
-    A revoked key is not removed (409) while it holds the account's quota for
-    the next key -- the account has no unrevoked key -- and that quota is
-    tighter than a new key's.
+    A revoked key is not removed (409) while it alone holds the account's quota
+    for the next key -- the account has no unrevoked key and does not record
+    that quota itself -- and the quota is tighter than a new key's.
     """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
@@ -1033,14 +1028,8 @@ async def delete_api_key(
             status_code=409, detail="Only active or revoked API keys can be deleted"
         )
 
-    disconnected = False
     if result.status == "revoked":
         action, message = "revoke_key", "API key revoked."
-        # An application that made or was linked to this account would ask for
-        # another key: revoking the one it has ends that as well.
-        disconnected = await op_store.disconnect_application_account(
-            user_id=account_id, key_prefix=key_prefix
-        )
     else:
         action, message = "delete_key", "Revoked API key removed."
     logger.info("API key %s for user: %s key_prefix=%s", result.status, account_id, key_prefix)
@@ -1050,7 +1039,7 @@ async def delete_api_key(
         details={
             "actor": "user",
             "key_prefix": key_prefix,
-            **({"disconnected_application": True} if disconnected else {}),
+            **({"disconnected_application": True} if result.disconnected_application else {}),
         },
         actor=user_audit_actor(request, current_user),
         target=AuditTarget.user(account_id),

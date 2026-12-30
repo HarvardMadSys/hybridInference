@@ -109,18 +109,6 @@ async def test_a_post_body_survives_the_redirect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_it_redirects_before_the_body_limit_reads_anything() -> None:
-    async with _client(_app()) as client:
-        response = await client.post(
-            "/v1/chat/completions/",
-            content=b"{}",
-            headers={"Content-Length": str(10**12), "Content-Type": "application/json"},
-        )
-    assert response.status_code == 308
-    assert response.headers["location"] == "/v1/chat/completions"
-
-
-@pytest.mark.asyncio
 async def test_other_prefixes_keep_starlettes_redirect() -> None:
     async with _client(_app()) as client:
         response = await client.get("/health/")

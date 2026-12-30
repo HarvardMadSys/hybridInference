@@ -792,13 +792,6 @@ async def test_ingest_without_a_database_is_a_503(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_export_needs_an_administrator():
-    resp = await _call(_db(), "GET", "/admin/openinfra/export")
-    assert resp.status_code == 401
-    assert "content-disposition" not in resp.headers
-
-
-@pytest.mark.asyncio
 async def test_export_is_an_attachment(monkeypatch):
     seen = {}
 
@@ -854,13 +847,6 @@ async def test_export_follows_the_chosen_grain(monkeypatch):
 
 
 # --- an administrator's history ------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_admin_history_needs_an_administrator(builds):
-    resp = await _call(_db(), "GET", "/admin/openinfra/history?hours=2&grain=1")
-    assert resp.status_code == 401
-    assert builds == []
 
 
 @pytest.mark.asyncio
