@@ -15,6 +15,7 @@ loop, and neither entering nor leaving awaits anything.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -105,15 +106,21 @@ INTERACTIVE_LOAD = InteractiveLoad()
 #: process that died or lost the database.
 LOAD_TTL_SECONDS = 10.0
 
+#: How often a process with nothing in flight publishes. It has no counts to
+#: keep fresh, only the heartbeat by which the admin console lists its worker
+#: (as alive for 30 seconds after one).
+IDLE_PUBLISH_SECONDS = 10.0
+
 
 class SharedInteractiveLoad:
     """The deployment's interactive load: every process's published counts.
 
     A publisher task writes this process's counts to the store every
-    ``publish_seconds``; :meth:`read` sums, in one snapshot, the rows of every
-    other process refreshed within ``ttl_seconds`` (a process that died or lost
-    the database drops out once its rows age past it), and adds this process's
-    live local count.
+    ``publish_seconds`` (every ``IDLE_PUBLISH_SECONDS`` while there are none);
+    :meth:`read` sums, in one snapshot, the rows of every other process
+    refreshed within ``ttl_seconds`` (a process that died or lost the database
+    drops out once its rows age past it), and adds this process's live local
+    count.
 
     Failure policy: when the shared rows cannot be read, :meth:`read` returns
     None and the worker starts no new batch request that round (it fails
@@ -135,12 +142,20 @@ class SharedInteractiveLoad:
         self._local = local
         self.ttl_seconds = ttl_seconds
         self.publish_seconds = publish_seconds
+        # When an empty load was published, while it is the last one published.
+        self._idle_published_at: float | None = None
 
     async def publish(self) -> None:
-        """Write this process's current counts."""
-        await self._store.publish_interactive_load(
-            process_id=self._process_id, load=self._local.snapshot()
-        )
+        """Write this process's current counts, unless they are still none and just written."""
+        load = self._local.snapshot()
+        now = time.monotonic()
+        published_at = self._idle_published_at
+        if not load and published_at is not None and now - published_at < IDLE_PUBLISH_SECONDS:
+            return
+        self._idle_published_at = None  # Unknown until the write below returns.
+        await self._store.publish_interactive_load(process_id=self._process_id, load=load)
+        if not load:
+            self._idle_published_at = now
 
     async def read(self) -> dict[str, int] | None:
         """Every fresh process's counts summed per model, or None when unreadable."""
@@ -160,4 +175,5 @@ class SharedInteractiveLoad:
 
     async def withdraw(self) -> None:
         """Remove this process's rows (a clean stop)."""
+        self._idle_published_at = None
         await self._store.withdraw_interactive_load(self._process_id)
