@@ -459,6 +459,35 @@ class _ReasoningScopeSelector:
         return self.reasoning.scope
 
 
+def _reroute_scope(
+    body: dict[str, Any],
+    route: Any,
+    *,
+    base_scope: CanonicalEndpointIds | None = None,
+    headers: dict[str, str] | None = None,
+) -> CanonicalEndpointIds | None:
+    """Check the target's protocol before giving up the original model.
+
+    Only capability matters here. The next step, _pick_dispatch_adapter,
+    intersects this scope with live weights, circuit and prompt-size limits.
+    A refusal at either step leaves the original binding and budget intact.
+    """
+    from serving.protocols.capabilities import ProtocolCapabilityGate
+
+    adapters = [adapter for adapter, _weight in route.adapters]
+    decision = ProtocolCapabilityGate().evaluate(
+        body,
+        model_id=body["model"],
+        enabled_adapters=adapters,
+        eligible_adapters=adapters,
+        base_scope=base_scope,
+        extra_headers=headers,
+    )
+    if decision.refusal is not None:
+        raise HTTPException(decision.refusal.status, decision.refusal.message)
+    return decision.endpoint_scope
+
+
 @dataclass(slots=True)
 class _RerouteRebindOp:
     """Closure-free validator and commit callbacks for atomic small-call rebind."""
@@ -470,13 +499,15 @@ class _RerouteRebindOp:
     model_visibility_resolver: Any
     intent: ReasoningIntent
     reasoning: _MessageReasoning | None
+    headers: dict[str, str] | None
     target_reasoning: _MessageReasoning
 
     def size_prompt(self, adapter: Any) -> int:
         return _prompt_tokens(self.body, adapter)
 
     def reasoning_scope_for(self, route: Any) -> CanonicalEndpointIds | None:
-        return self.target_reasoning.select(route, self.body, self.intent)
+        scope = self.target_reasoning.select(route, self.body, self.intent)
+        return _reroute_scope(self.body, route, base_scope=scope, headers=self.headers)
 
     async def validate_target(self, cand_exec: BoundRequestExecution) -> tuple[str, Any, Any]:
         return await _resolve(
@@ -515,6 +546,7 @@ async def _maybe_reroute_small_reasoning_call(
     execution: BoundRequestExecution | None = None,
     reasoning: _MessageReasoning | None = None,
     intent: ReasoningIntent = ReasoningIntent(),
+    headers: dict[str, str] | None = None,
 ) -> tuple[str, Any, Any]:
     """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model."""
     max_tokens = body.get("max_tokens")
@@ -539,6 +571,7 @@ async def _maybe_reroute_small_reasoning_call(
             model_visibility_resolver=model_visibility_resolver,
             intent=intent,
             reasoning=reasoning,
+            headers=headers,
             target_reasoning=_MessageReasoning(),
         )
         rebound, resolved = await execution.try_rebind(
@@ -564,6 +597,7 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=functools.partial(_prompt_tokens, body),
+            reasoning_scope_for=functools.partial(_reroute_scope, body, headers=headers),
             modalities=message_modalities(body),
         )
     except HTTPException:
@@ -700,6 +734,7 @@ async def prepare_messages_request(
     consume_session_fields(body)
     body["model"] = canonical
 
+    forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
     if carry is not None:
         resolved_reasoning, reasoning_scope = reasoning.resolved, reasoning.scope
         reroute_info = carry.reroute_info
@@ -718,6 +753,7 @@ async def prepare_messages_request(
             execution=execution,
             reasoning=reasoning,
             intent=intent,
+            headers=forwarded_headers,
         )
         resolved_reasoning, reasoning_scope = reasoning.resolved, reasoning.scope
         reroute_info = (
@@ -743,7 +779,6 @@ async def prepare_messages_request(
     ctx.admission.retarget(route_model)
     served_model_id = route_model if ctx.shadow is None else None
 
-    forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
     asked_model = auto_selection.requested if auto_selection is not None else model_id
     asked_model_for_gate = asked_model
     foreign_thinking_stripped = bool(auto_selection is not None and auto_selection.switches > 0)
