@@ -109,6 +109,24 @@ describe('ExperimentSummaryPanel', () => {
     expect(screen.getByText('Error · http_503')).toBeInTheDocument();
   });
 
+  it('says which setting the global cap is, and nothing beside the other reasons', async () => {
+    vi.mocked(getExperimentSummary).mockResolvedValue(
+      makeSummary({
+        declines: [
+          { reason: 'global_cap', count: 4 },
+          { reason: 'experiment_cap', count: 2 },
+        ],
+      }),
+    );
+    render(<ExperimentSummaryPanel experimentId="glm-candidate" hours={24} />);
+
+    const row = (await screen.findByText('Global in-flight cap')).closest('li')!;
+    expect(row).toHaveTextContent('under All experiments: "Shadows at once, per process"');
+    expect(screen.getByText("Experiment's in-flight cap").closest('li')).toHaveTextContent(
+      /^Experiment's in-flight cap2$/,
+    );
+  });
+
   it('breaks the samples down by the dimension chosen, the API first', async () => {
     render(<ExperimentSummaryPanel experimentId="glm-candidate" hours={24} />);
 
