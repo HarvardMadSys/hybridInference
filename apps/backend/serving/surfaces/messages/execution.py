@@ -268,8 +268,12 @@ class MessagesStream:
     ``frames`` is the stream itself, unbuffered; nothing upstream has been
     contacted until it is first iterated. It holds the endpoint's health claim:
     iterating it to the end, or closing it once started, releases the claim in
-    its own ``finally``. :meth:`aclose` on a stream never started releases the
-    claim here instead, since an unstarted generator runs no ``finally``.
+    its own ``finally``. An async generator that was never started runs no
+    ``finally``, so a caller that will not iterate ``frames`` must close the
+    stream before the first ``anext(frames)`` with :meth:`aclose` or
+    :meth:`release_if_unstarted`; until then this object, not the generator,
+    owns the claim and the bundle lease (held on the shared
+    :class:`~serving.surfaces.messages.streaming.MessagesStreamHandle`).
     """
 
     __slots__ = (

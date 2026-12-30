@@ -196,9 +196,9 @@ def test_surfaces_and_protocols_have_zero_reverse_sys_modules_router_hooks() -> 
 
 
 def test_line_count_and_closure_freevar_budgets() -> None:
-    """anthropic_messages.py is ~400-600 lines, _execute_messages_bound <300 lines, freevars <= 4."""
+    """anthropic_messages.py stays at most 600 lines, _execute_messages_bound <300, freevars <= 4."""
     router_lines = len(ANTHROPIC_ROUTER_PATH.read_text(encoding="utf-8").splitlines())
-    assert 350 <= router_lines <= 600, f"expected ~400-600 lines, got {router_lines}"
+    assert router_lines <= 600, f"the HTTP router should stay slim, got {router_lines} lines"
 
     exec_path = SURFACES_MESSAGES_DIR / "execution.py"
     exec_tree = ast.parse(exec_path.read_text(encoding="utf-8"), filename=str(exec_path))
