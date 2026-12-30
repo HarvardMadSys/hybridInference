@@ -3035,6 +3035,9 @@ def _verification_error_detail(exc: BaseException, *, secrets: Sequence[str] = (
             f"Provider answered with a redirect (HTTP {exc.redirect_status}), which verification "
             "does not follow. Use the Base URL it redirects to."
         )
+    if isinstance(exc, aiohttp.ContentTypeError):
+        # Its 502 is the gateway's, not what the provider answered.
+        return "Provider answered with something other than JSON. Check the Base URL."
     if isinstance(exc, aiohttp.ClientResponseError):
         message = error_message(getattr(exc, "error_body", ""), secrets=secrets)
         return f"{prefix} with HTTP {exc.status}" + (f": {message}" if message else "")

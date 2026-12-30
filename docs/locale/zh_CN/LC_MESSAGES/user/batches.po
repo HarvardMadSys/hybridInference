@@ -269,8 +269,8 @@ msgid ""
 msgstr "立即以 `timeout` 失败，因为 `max_tokens` 很大时产生的长输出或重复输出重试也会再次超时。建立连接时就超时的请求会被重试"
 
 #: ../user/batches.md:23
-msgid "A provider response that isn't valid JSON and UTF-8"
-msgstr "不是有效 JSON 和 UTF-8 的 provider 响应"
+msgid "A provider's answer that the gateway can't store as JSON and UTF-8"
+msgstr "网关无法存为 JSON 和 UTF-8 的 provider 回答"
 
 #: ../user/batches.md:23
 msgid ""
