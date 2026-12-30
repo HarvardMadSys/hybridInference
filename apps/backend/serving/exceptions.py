@@ -342,8 +342,20 @@ def model_queued_cause(exc: BaseException | None) -> UpstreamModelQueued | None:
     return None
 
 
-def _refused_outright(status: object) -> bool:
-    """Whether a provider answered 4xx, having run nothing (408: it may have been running)."""
+def _refused_outright(status: object, error: BaseException | str | None) -> bool:
+    """A queued model or a failed connect ran nothing; a 408 may have run."""
+    # Key rotation has the exception. Failed-attempt telemetry keeps only
+    # the concrete class name (including DNS, proxy and TLS subclasses).
+    if isinstance(error, str):
+        if error == UpstreamModelQueued.__name__:
+            return True
+        kind = vars(aiohttp.client_exceptions).get(error)
+    else:
+        kind = type(error)
+    if isinstance(kind, type) and issubclass(
+        kind, (UpstreamModelQueued, aiohttp.ConnectionTimeoutError, aiohttp.ClientConnectorError)
+    ):
+        return True
     return isinstance(status, int) and 400 <= status < 500 and status != 408
 
 
@@ -355,7 +367,7 @@ def mark_lost_answer(exc: BaseException, earlier: Iterable[BaseException]) -> No
     """
     if any(
         isinstance(error, (TimeoutError, aiohttp.ClientError))
-        and (lost_answer(error) or not _refused_outright(getattr(error, "status", None)))
+        and (lost_answer(error) or not _refused_outright(getattr(error, "status", None), error))
         for error in earlier
     ):
         exc.earlier_answer_lost = True  # type: ignore[attr-defined]
@@ -369,18 +381,24 @@ def lost_answer(exc: BaseException) -> bool:
 def upstreams_only_refused(exc: aiohttp.ClientResponseError) -> bool:
     """Return whether every upstream attempt behind ``exc`` was answered with a refusal.
 
-    A provider that answered 4xx ran nothing. One that timed out (408, or no
-    answer) or failed may have run, and charged, before its answer was lost; the
+    A provider that refused the request or queued the model ran nothing. One that
+    timed out or failed may have run, and charged, before its answer was lost; the
     attempts a router made besides the one it reports are in ``_routing``, and
     those of the other keys of a route in :func:`mark_lost_answer`'s mark.
     """
     routing = getattr(exc, "_routing", None)
     attempts = (routing.get("failed_attempts") if isinstance(routing, dict) else None) or ()
     return (
-        _refused_outright(exc.status)
+        _refused_outright(exc.status, exc)
         and not lost_answer(exc)
         and all(
-            _refused_outright(attempt.get("status_code")) and not attempt.get("earlier_answer_lost")
+            not attempt.get("earlier_answer_lost")
+            and (
+                _refused_outright(attempt.get("status_code"), attempt.get("error_type"))
+                # A local refusal (no key or slot) has no provider status. A
+                # proxy's 504 can also be exempt from the breaker, but may cost.
+                or (attempt.get("uncharged") and attempt.get("status_code") is None)
+            )
             for attempt in attempts
         )
     )

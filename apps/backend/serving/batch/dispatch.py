@@ -319,8 +319,9 @@ async def _dispatch(
     # The upstream may have run, and charged, without its billing point reporting it:
     # an attempt abandoned at its deadline, or one that crashed.
     uncertain = False
-    # Every provider asked refused the request without running it.
-    unbilled = False
+    # For an upstream 4xx, the final refusal decides retryability. Only the
+    # entire attempt history can tell us that nothing may have been billed.
+    only_refused: bool | None = None
     deadline = anyio.move_on_after(timeout_s)
     with observing() as observer:
         try:
@@ -363,17 +364,19 @@ async def _dispatch(
                 outcome = _paused(_detail_message(exc.detail, exc.status_code))
             elif (queued := model_queued_cause(exc)) is not None:
                 outcome = _model_queued(queued, _detail_message(exc.detail, exc.status_code))
-            elif (refused := _upstream_refused_account(exc)) is not None:
-                # The model's provider refused the operator's account (a
-                # revoked provider key, no credit): never the owner's key,
-                # which authenticated. Retried, so a batch outlives the account
-                # being fixed rather than failing whole at once, beyond
-                # retry-failed's reach.
-                outcome = _failure(
-                    502,
-                    f"The model's provider refused this gateway's account (HTTP {refused.status}).",
-                )
-                unbilled = upstreams_only_refused(refused)
+            elif (refused := _upstream_client_error(exc)) is not None:
+                only_refused = upstreams_only_refused(refused)
+                if refused.status in _PROVIDER_ACCOUNT_STATUSES:
+                    # Retry a refusal of the operator's account, not the owner's
+                    # request: a batch can outlive the account being fixed.
+                    outcome = _failure(
+                        502,
+                        f"The model's provider refused this gateway's account (HTTP {refused.status}).",
+                    )
+                else:
+                    outcome = _failure(
+                        exc.status_code, _detail_message(exc.detail, exc.status_code)
+                    )
             elif _caused_by_timeout(exc):
                 # The surface answers its upstream call's own timeout with the
                 # status it finds on the exception, 500 when there is none, and
@@ -401,7 +404,8 @@ async def _dispatch(
             else:
                 try:
                     outcome = _completed(target, result)
-                    unbilled = target == TARGET_MESSAGES and _messages_refused_account(result)
+                    if target == TARGET_MESSAGES:
+                        only_refused = _messages_only_refused(result)
                 except Exception as exc:
                     # Inference already returned (and may have been billed).
                     # Leaving this claim to its lease would run it again; the
@@ -425,8 +429,8 @@ async def _dispatch(
         if observer.billed:
             cost_status = "billed" if observer.cost_known else "unknown"
             cost_usd = observer.cost_usd
-        elif unbilled:
-            cost_status = "not_billed"
+        elif only_refused is not None:
+            cost_status = "not_billed" if only_refused else "unknown"
         elif uncertain or outcome.error is None or outcome.status_code in _UNCERTAIN_STATUSES:
             # Served (or perhaps served) but never priced by its billing point:
             # unknown, never zero. A gateway timeout or a broken connection
@@ -669,22 +673,16 @@ def _error_code(status_code: int) -> str:
     return "upstream_error" if status_code >= 500 else "invalid_request"
 
 
-def _upstream_refused_account(exc: BaseException) -> aiohttp.ClientResponseError | None:
-    """The upstream's refusal of the operator's account behind *exc*, if any.
+def _upstream_client_error(exc: BaseException) -> aiohttp.ClientResponseError | None:
+    """The upstream 4xx behind *exc*, if any.
 
-    One of ``_PROVIDER_ACCOUNT_STATUSES`` the provider answered (an
-    ``aiohttp.ClientResponseError`` the route raised its ``HTTPException``
-    from), as opposed to a refusal the gateway answers itself. Only by
-    ``__cause__``: the ``__context__`` of a fallback's error is the failure of
-    the route tried before it.
+    Follow only ``__cause__``: the ``__context__`` of a fallback's error is
+    the failure of the route tried before it.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if (
-            isinstance(current, aiohttp.ClientResponseError)
-            and current.status in _PROVIDER_ACCOUNT_STATUSES
-        ):
+        if isinstance(current, aiohttp.ClientResponseError) and 400 <= current.status < 500:
             return current
         seen.add(id(current))
         current = current.__cause__
@@ -802,13 +800,15 @@ def _no_route_message(body: dict[str, Any]) -> str:
     return "No provider is currently available for this model"
 
 
-def _messages_refused_account(result: Any) -> bool:
-    """Whether a Messages outcome is a provider's refusal of the account, with nothing run."""
-    return (
+def _messages_only_refused(result: Any) -> bool | None:
+    """The same attempt history check for Messages, which returns rather than raises a 4xx."""
+    if (
         isinstance(result, MessagesError)
-        and result.upstream_status in _PROVIDER_ACCOUNT_STATUSES
-        and result.upstreams_only_refused
-    )
+        and result.upstream_status is not None
+        and 400 <= result.upstream_status < 500
+    ):
+        return result.upstreams_only_refused
+    return None
 
 
 def _messages_completed(result: Any) -> tuple[int, Any] | DispatchResult:
