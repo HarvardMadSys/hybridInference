@@ -9,7 +9,9 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('@/lib/api/auth', () => ({ openAccount: vi.fn(), bindEmail: vi.fn() }));
 const login = vi.hoisted(() => vi.fn());
-vi.mock('@/components/providers/AuthProvider', () => ({ useAuth: () => ({ login }) }));
+vi.mock('@/components/providers/AuthProvider', () => ({
+  useAuth: () => ({ login, state: { user: null } }),
+}));
 vi.mock('@/lib/api/user', () => ({ giveResearchConsent: vi.fn() }));
 // The terms step has its own tests; here it only has to come first.
 vi.mock('../signup/SignupConsentStep', () => ({
