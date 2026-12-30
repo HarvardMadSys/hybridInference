@@ -91,7 +91,6 @@ class HedgedAdapter(BaseAdapter):
         backup: BaseAdapter | None = None,
         hedge_threshold_sec: float | None = None,
         event_sink: EndpointHealthRegistry | None = None,
-        backup_start_hook: Callable[[], bool] | None = None,
         backup_release: Callable[[], None] | None = None,
         checkpoint_backup_selector: CheckpointBackupSelector[BaseAdapter] | None = None,
         hedge_checkpoints_sec: Sequence[float] = (),
@@ -125,7 +124,6 @@ class HedgedAdapter(BaseAdapter):
             else _first_checkpoint(hedge_checkpoints_sec)
         )
         self.event_sink = event_sink
-        self.backup_start_hook = backup_start_hook
         self.backup_release = backup_release
         self.primary_release_handoff = primary_release_handoff
         self.backup_after_primary_failure = backup_after_primary_failure
@@ -205,8 +203,6 @@ class HedgedAdapter(BaseAdapter):
         else:
             if self.backup is None:
                 return None
-            if self.backup_start_hook is not None and not self.backup_start_hook():
-                return None
             dispatch = CheckpointBackupDispatch(
                 backup=self.backup,
                 elapsed_sec=float(elapsed_sec),
@@ -254,10 +250,7 @@ class HedgedAdapter(BaseAdapter):
             release()
 
     async def _close_generator(self, gen: AsyncGenerator[Any, None]) -> None:
-        if self._task_tracker is noop_task_tracker:
-            await _safe_aclose(gen)
-        else:
-            await _safe_aclose(gen, task_tracker=self._task_tracker)
+        await _safe_aclose(gen, task_tracker=self._task_tracker)
 
     def _schedule_stream_primary_cleanup(
         self,
@@ -507,10 +500,7 @@ class HedgedAdapter(BaseAdapter):
         task.add_done_callback(_on_backup_cleanup_done)
 
     def _record_sink_success(self, endpoint_id: str) -> None:
-        if self._caller_id is not None:
-            self.event_sink.record_success(endpoint_id, caller_id=self._caller_id)
-        else:
-            self.event_sink.record_success(endpoint_id)
+        self.event_sink.record_success(endpoint_id, caller_id=self._caller_id)
 
     def _record_sink_failure(
         self,
@@ -519,16 +509,13 @@ class HedgedAdapter(BaseAdapter):
         reason: str,
         exc: BaseException,
     ) -> None:
-        if self._caller_id is not None or self._caller_label is not None:
-            self.event_sink.record_failure(
-                endpoint_id,
-                reason=reason,
-                exc=exc,
-                caller_id=self._caller_id,
-                caller_label=self._caller_label,
-            )
-        else:
-            self.event_sink.record_failure(endpoint_id, reason=reason, exc=exc)
+        self.event_sink.record_failure(
+            endpoint_id,
+            reason=reason,
+            exc=exc,
+            caller_id=self._caller_id,
+            caller_label=self._caller_label,
+        )
 
     # ---------------------------------------------------------------
     # Non-streaming race

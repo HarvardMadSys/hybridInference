@@ -45,6 +45,7 @@ from serving.adapters.base import BaseAdapter, ModelConfig, UsageInfo
 from serving.batch.interactive_load import INTERACTIVE_LOAD
 from serving.batch.model_limits import BatchModelLimits
 from serving.batch.scheduler import BatchScheduler
+from serving.quota import BudgetRefusal
 from serving.servers.auth import decrypt_api_key, verify_api_key, verify_batch_management_identity
 from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_provider
 from serving.servers.deps import (
@@ -994,7 +995,8 @@ async def test_an_idempotent_replay_comes_before_quota_and_role(gateway):
     headers = {**KEY, "Idempotency-Key": "same-request"}
     first = await client.post("/v1/batches", headers=headers, json=body)
     assert first.status_code == 200, first.text
-    gateway.caller.update(quota_exceeded=True, role="free")
+    refusal = BudgetRefusal("account", "day", 1.0, 1.0)
+    gateway.caller.update(quota_exceeded=True, budget_refusal=refusal, role="free")
     replay = await client.post("/v1/batches", headers=headers, json=body)
     assert (replay.status_code, replay.json()["id"]) == (200, first.json()["id"])
     fresh = await client.post("/v1/batches", headers={**KEY, "Idempotency-Key": "other"}, json=body)

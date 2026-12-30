@@ -23,7 +23,7 @@ import json
 import math
 import time
 from typing import Any
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -62,6 +62,7 @@ from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.spend_ledger import ledger_for
 from serving.surfaces.context import ClientOrigin, ExecutionContext, admission_from, read_only
 from serving.utils.request_ip import ClientIpInfo
+from tests.fixtures.cost_increments import written_costs
 
 MODEL = "glm-5.3-flash"
 
@@ -653,8 +654,11 @@ async def test_nimbus_messages_parity_matrix(monkeypatch, case: str, stream: boo
                 assert limited.calls + backup.calls == 1
                 assert replies == [[200, "slots"]]
                 # Single billing and single log row on spill.
-                op_store.increment_user_cost.assert_awaited_once_with(
-                    "test-user", ANY, day=ANY, api_key_id=None, requests=1
+                (written,) = written_costs(op_store)
+                assert (written.user_id, written.api_key_id, written.requests) == (
+                    "test-user",
+                    None,
+                    1,
                 )
                 if case == "auto":
                     assert '"auto-intelligence"' in raw_bodies[0]

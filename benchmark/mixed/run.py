@@ -12,24 +12,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import platform
 import secrets
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from benchmark.common import harness
 from benchmark.common.cluster import (
+    ClusterQueueDepthPoller,
     MultiRssPoller,
     ResourceScope,
     WorkerCluster,
-    aggregate_synchronized_peaks,
     aggregate_worker_telemetry,
     apply_cpu_affinity,
     merge_worker_probe_samples,
@@ -45,7 +43,13 @@ from benchmark.common.config import (
     format_short_stages_spec,
     mixed_calibration_window,
 )
-from benchmark.common.database import DatabaseHandle, managed_database
+from benchmark.common.database import (
+    DatabaseHandle,
+    database_for_run,
+    fetch_owners,
+    snapshot_post_trial,
+    snapshot_pre_trial,
+)
 from benchmark.common.protocols import (
     direct_calibration_protocol,
     expected_log_surface,
@@ -56,7 +60,6 @@ from benchmark.common.reconcile import (
     UsageContract,
     build_cluster_drain_state,
     reconcile_mixed_trial,
-    snapshot_counters,
 )
 from benchmark.common.report import (
     attach_mixed_baselines,
@@ -67,106 +70,6 @@ from benchmark.common.report import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
-
-
-class _ClusterQueueDepthPoller:
-    """Poll ``/__bench__/progress`` across all workers on one shared monotonic clock."""
-
-    def __init__(
-        self,
-        cluster: WorkerCluster,
-        *,
-        interval_sec: float = 1.0,
-        expected_accounting_mode: str | None = None,
-        ramp_sec: float = 0.0,
-        duration_sec: float | None = None,
-    ) -> None:
-        self._cluster = cluster
-        self._interval_sec = max(0.05, float(interval_sec))
-        self._expected_accounting_mode = expected_accounting_mode
-        self._ramp_sec = max(0.0, float(ramp_sec))
-        self._duration_sec = float(duration_sec) if duration_sec is not None else None
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._t0 = 0.0
-        self._start_unix_s = 0.0
-        self._samples: dict[str, list[tuple[float, int]]] = {
-            w.worker_id: [] for w in cluster.workers
-        }
-        self._snapshots: list[tuple[float, dict[str, int | None]]] = []
-        self._validation_errors: list[str] = []
-
-    def _phase_for_elapsed(self, elapsed: float) -> str:
-        if elapsed < self._ramp_sec:
-            return "ramp"
-        if self._duration_sec is not None and elapsed >= (self._ramp_sec + self._duration_sec):
-            return "drain"
-        return "steady"
-
-    def start(self) -> None:
-        self._start_unix_s = time.time()
-        self._t0 = time.monotonic()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    @property
-    def start_unix_s(self) -> float:
-        return self._start_unix_s
-
-    def _run(self) -> None:
-        roster = self._cluster.expected_roster()
-        while not self._stop.wait(self._interval_sec):
-            elapsed = time.monotonic() - self._t0
-            poll_phase = self._phase_for_elapsed(elapsed)
-            progs, errs, _ = self._cluster.progress_all(phase=poll_phase)
-            for wid, err in errs.items():
-                self._validation_errors.append(f"progress:worker_error:{wid}({err})")
-            val = validate_worker_snapshots(
-                expected_workers=roster,
-                snapshots_by_worker=progs,
-                expected_accounting_mode=self._expected_accounting_mode,
-                stage="progress",
-            )
-            if not val["valid"]:
-                self._validation_errors.extend(val["reasons"])
-            snap: dict[str, int | None] = {}
-            for w in self._cluster.workers:
-                prog = progs.get(w.worker_id)
-                if not isinstance(prog, dict):
-                    snap[w.worker_id] = None
-                    continue
-                queued = (prog.get("logs") or {}).get("queued")
-                if isinstance(queued, int) and not isinstance(queued, bool):
-                    self._samples[w.worker_id].append((elapsed, queued))
-                    snap[w.worker_id] = queued
-                else:
-                    snap[w.worker_id] = None
-            self._snapshots.append((elapsed, snap))
-
-    def stop(
-        self, *, win_start: float, win_end: float
-    ) -> tuple[list[int], dict[str, list[tuple[float, int]]]]:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        in_win = {
-            wid: [(ts, q) for ts, q in pts if win_start <= ts < win_end]
-            for wid, pts in self._samples.items()
-        }
-        aligned = aggregate_synchronized_peaks(
-            self._snapshots,
-            expected_worker_ids=[w.worker_id for w in self._cluster.workers],
-            win_start=win_start,
-            win_end=win_end,
-        )
-        totals = [round(pt["total"]) for pt in aligned["timeline"]]
-        return totals, in_win
-
-    def synchronized_snapshots(self) -> list[tuple[float, dict[str, int | None]]]:
-        return list(self._snapshots)
-
-    def validation_errors(self) -> list[str]:
-        return list(dict.fromkeys(self._validation_errors))
 
 
 def _wait_cluster_drain(
@@ -346,100 +249,6 @@ def catchup_mock_events_after_drain(
         if isinstance(dropped_after, int) and not isinstance(dropped_after, bool):
             dropped_out = max(int(dropped_out or 0), dropped_after)
     return merged, dropped_out
-
-
-async def _fetch_owners_async(db_handle: DatabaseHandle) -> list[tuple[str, int, str]]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    try:
-        rows = await conn.fetch("SELECT user_id, id, project_id FROM api_keys ORDER BY id")
-        return [(str(r[0]), int(r[1]), str(r[2])) for r in rows]
-    finally:
-        await conn.close()
-
-
-async def _snapshot_pre_trial_async(
-    db_handle: DatabaseHandle,
-) -> tuple[dict[tuple[str, ...], tuple[int, int]], int]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    try:
-        before = await snapshot_counters(conn, bucketed=True)
-        last_id = int(await conn.fetchval("SELECT coalesce(max(id), 0) FROM api_logs"))
-        return before, last_id
-    finally:
-        await conn.close()
-
-
-async def _snapshot_post_trial_async(
-    db_handle: DatabaseHandle,
-    last_log_id: int,
-    *,
-    include_routing_cols: bool = False,
-) -> tuple[dict[tuple[str, ...], tuple[int, int]], list[dict[str, Any]], int]:
-    import asyncpg
-
-    conn = await asyncpg.connect(
-        host=db_handle.host,
-        port=db_handle.port,
-        user=db_handle.user,
-        password=db_handle.password,
-        database=db_handle.db_name,
-    )
-    routing_select = (
-        """provider,
-                metadata->>'endpoint_id' AS endpoint_id,
-                metadata->>'offload' AS offload,
-                metadata->>'fallback' AS fallback,
-                metadata->'failed_attempts' AS failed_attempts,
-                metadata->'routewise' AS routewise_meta,
-                metadata->'nimbus' AS nimbus_meta,
-                metadata->>'backend' AS routing_backend,
-                """
-        if include_routing_cols
-        else ""
-    )
-    try:
-        after = await snapshot_counters(conn, bucketed=True)
-        logs = [
-            dict(r)
-            for r in await conn.fetch(
-                f"""SELECT request_id, user_id,
-                {routing_select}key_id AS col_key_id,
-                project_id AS col_project_id,
-                metadata->>'api_key_id' AS kid,
-                metadata->>'project_id' AS project_id,
-                metadata->>'surface' AS surface,
-                coalesce(metadata->>'client_request_id', metadata->>'user_agent') AS client,
-                status_code, round(cost_usd * 1000000)::bigint AS amount,
-                prompt_tokens, completion_tokens,
-                coalesce((metadata->>'usage_estimated')::boolean, false) AS estimated,
-                prompt IS NOT NULL AS has_content,
-                metadata->'spend_charged_days' AS spend_charged_days,
-                to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS logged_day
-                FROM api_logs
-                WHERE id > $1""",
-                last_log_id,
-            )
-        ]
-        reservations = int(await conn.fetchval("SELECT count(*) FROM spend_reservations"))
-        return after, logs, reservations
-    finally:
-        await conn.close()
 
 
 def _partition_keys_for_contention(
@@ -733,7 +542,7 @@ def execute_mixed_trial_cycle(
     poller = MultiRssPoller(cluster.pids_by_worker, interval_sec=obs.sample_interval_sec)
     poller_start_unix_s = time.time()
     poller.start()
-    q_poller = _ClusterQueueDepthPoller(
+    q_poller = ClusterQueueDepthPoller(
         cluster,
         interval_sec=obs.sample_interval_sec,
         expected_accounting_mode=data.accounting_mode,
@@ -884,9 +693,7 @@ def execute_mixed_trial_cycle(
     stage_val_errs.extend(probe_val_errs)
 
     after_counters, logs, reservations_after = asyncio.run(
-        _snapshot_post_trial_async(
-            active_db, last_log_id, include_routing_cols=include_routing_cols
-        )
+        snapshot_post_trial(active_db, last_log_id, include_routing_cols=include_routing_cols)
     )
     long_rows = (
         json.loads(long_rec_path.read_text(encoding="utf-8")) if long_rec_path.is_file() else None
@@ -1065,21 +872,6 @@ def run_from_spec(
     load_cpus = allocation.active_roles.get("load", ())
     mock_cpus = allocation.active_roles.get("mock", ())
     gw_cpus = allocation.active_roles.get("gateway", ())
-    pg_cpus = allocation.active_roles.get("postgres", ())
-
-    @contextlib.contextmanager
-    def _db_context() -> Any:
-        if db_handle is not None:
-            yield db_handle
-        else:
-            with managed_database(
-                data.db_mode,
-                db_name=data.db_name,
-                pg_cpus=pg_cpus,
-                block_device=data.block_device,
-                shared_cpus=allocation.shared,
-            ) as managed_handle:
-                yield managed_handle
 
     with tempfile.TemporaryDirectory(prefix="hi-mixed-bench-") as tmp_str:
         tmpdir = Path(tmp_str)
@@ -1090,7 +882,7 @@ def run_from_spec(
         )
         engine_bin = engine_info.binary_path
 
-        with _db_context() as active_db, ResourceScope() as scope:
+        with database_for_run(db_handle, spec, allocation) as active_db, ResourceScope() as scope:
             mock_proc, mock_url = harness._start_mock(engine_bin, tmpdir, mock_ns)
             scope.register("mock", mock_proc)
             apply_cpu_affinity(mock_proc.pid, mock_cpus, shared=allocation.shared)
@@ -1120,7 +912,7 @@ def run_from_spec(
             long_keys_path, long_acc_base, short_keys_path, short_acc_base = (
                 _partition_keys_for_contention(all_keys, mx.account_contention, tmpdir)
             )
-            owners = asyncio.run(_fetch_owners_async(active_db))
+            owners = asyncio.run(fetch_owners(active_db))
             long_key_count = len(
                 [ln for ln in long_keys_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             )
@@ -1365,7 +1157,7 @@ def run_from_spec(
                     trial_id = _trial_id_for_combo(combo, rep)
                     trial_prefix = f"m{run_tag}t{c_idx}r{rep}"
                     trial_dur = float(combo["duration_sec"])
-                    before_counters, last_log_id = asyncio.run(_snapshot_pre_trial_async(active_db))
+                    before_counters, last_log_id = asyncio.run(snapshot_pre_trial(active_db))
                     t_begin_pre = time.time()
                     cluster.begin_all(expected_accounting_mode=data.accounting_mode)
                     begin_unix_s = (t_begin_pre + time.time()) / 2.0

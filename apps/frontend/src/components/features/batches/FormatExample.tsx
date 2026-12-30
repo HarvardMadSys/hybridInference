@@ -8,8 +8,7 @@ import { useT } from '@/components/providers/useT';
 import type { ConsoleTarget } from '@/lib/api/batches';
 import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
-
-import { saveText } from './errorReport';
+import { saveFile } from '@/lib/utils/saveFile';
 
 /**
  * The smallest file of each type the console takes: `url` and `method` are
@@ -137,7 +136,12 @@ export function FormatExample() {
               aria-label={fill(t('batches.create.example.download_label', 'Download {file}'), {
                 file: sample.filename,
               })}
-              onClick={() => saveText(sample.filename, sampleFile(type), 'application/jsonl')}
+              onClick={() =>
+                saveFile(
+                  sample.filename,
+                  new Blob([sampleFile(type)], { type: 'application/jsonl' }),
+                )
+              }
             >
               {t('batches.create.example.download', 'Download')}
             </Button>

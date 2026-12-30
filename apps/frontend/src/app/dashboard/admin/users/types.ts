@@ -60,7 +60,7 @@ export interface CostHistoryPoint {
   requests: number;
 }
 
-export interface SummaryUserItem {
+interface SummaryUserItem {
   currency?: 'USD' | 'CNY';
   id: string;
   email: string | null;

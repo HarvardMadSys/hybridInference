@@ -418,7 +418,7 @@ function Dash() {
 }
 
 /** The most labels a row shows; the rest are counted, and named on hover. */
-export const ROW_LABEL_LIMIT = 3;
+const ROW_LABEL_LIMIT = 3;
 
 /** An account's labels as the second line of its status cell. */
 function RowLabels({ labels }: { labels: string[] }) {

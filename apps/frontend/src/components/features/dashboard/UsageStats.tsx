@@ -14,6 +14,7 @@ import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { Select } from '@/components/ui/Select';
 import { popoverContainer, useAnchoredPopover } from '@/components/ui/anchoredPopover';
+import { share } from './share';
 
 const RESET_AT_FORMAT: Intl.DateTimeFormatOptions = {
   year: 'numeric',
@@ -23,11 +24,6 @@ const RESET_AT_FORMAT: Intl.DateTimeFormatOptions = {
   minute: '2-digit',
   timeZoneName: 'short',
 };
-
-/** `part / whole` within [0, 1]; 0 when there is no whole. */
-function share(part: number, whole: number): number {
-  return whole > 0 ? Math.min(Math.max(part / whole, 0), 1) : 0;
-}
 
 /**
  * The help button on a statistic's label. A press (or a tap, which a hover

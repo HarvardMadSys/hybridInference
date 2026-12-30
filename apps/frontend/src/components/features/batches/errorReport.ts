@@ -34,16 +34,3 @@ export function errorReportFile(
   if (truncated) rows.push(['', '', '', 'note', truncated].map(csvCell).join(','));
   return { content: `${rows.join('\r\n')}\r\n`, mime: 'text/csv' };
 }
-
-/** Hand a generated file to the browser to save. */
-export function saveText(filename: string, content: string, mime: string): void {
-  if (typeof URL.createObjectURL !== 'function') return;
-  const url = URL.createObjectURL(new Blob([content], { type: mime }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
-}
