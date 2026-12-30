@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from serving import grants
 from serving.config.settings import get_settings
+from serving.model_access import is_model_outside_project_scope
 from serving.servers.deps import (
     get_log_store,
     get_model_visibility_resolver,
@@ -95,6 +96,10 @@ class FakeStore:
         self.users: dict[str, dict[str, Any]] = {}
         self.grants: dict[str, dict[str, Any]] = {}
         self._by_attempt: dict[tuple[str, str], str] = {}
+        self.quota_rows: list[dict[str, Any]] = []
+
+    async def get_quota_context_for_user(self, _user_id: str) -> list[dict[str, Any]]:
+        return self.quota_rows
 
     async def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         return self.users.get(user_id)
@@ -135,7 +140,7 @@ class FakeStore:
         row = self.grants.get(grant_id)
         if row is None or row["revoked_at"] is not None or row["expires_at"] <= datetime.now(UTC):
             return None
-        row["expires_at"] = expires_at
+        row["expires_at"] = max(row["expires_at"], expires_at)
         return row
 
     async def revoke_agent_grant(self, grant_id: str) -> bool:
@@ -343,6 +348,26 @@ def test_a_model_the_owner_disabled_is_not_granted(client, store, monkeypatch) -
     assert seen["user_ctx"]["disabled_models"] == ["glm-5.1"]
     assert "glm-5.1" not in granted
     assert "kimi-k2" in granted, "the denylist narrowed more than the one model"
+
+
+def test_a_grant_leaves_out_the_models_the_default_project_does_not_allow(
+    client, store, monkeypatch
+) -> None:
+    """Inference holds a grant to the Default project's allowlist, so the mint must too."""
+
+    async def _visible(_router, **kwargs):
+        ctx = kwargs["user_ctx"]
+        return [
+            model
+            for model in ["glm-5.1", "qwen3.6-35b", "kimi-k2"]
+            if not is_model_outside_project_scope(model, ctx)
+        ]
+
+    monkeypatch.setattr(agent_grants, "agent_visible_models", _visible)
+    store.quota_rows = [{"project_allowed_models": ["kimi-k2"]}]
+
+    _, http = client
+    assert _mint(http).json()["allowed_models"] == ["kimi-k2"]
 
 
 def test_a_different_attempt_gets_its_own_grant(client) -> None:

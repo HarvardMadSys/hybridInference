@@ -456,11 +456,17 @@ class TestAPIKeyManagement:
     async def test_removing_a_revoked_key_waits_for_a_concurrent_quota_cut(
         self, auth_app_client, test_user_with_key, auth_headers, auth_db_pools
     ):
-        """A pending monthly cap must protect the last key when the delete reaches it."""
+        """A pending monthly cap must protect the last key when the delete reaches it.
+
+        The account has no quota record of its own, so the key alone holds the cap.
+        """
         from serving.storage.postgres_operational import _lock_account_keys
 
         pool = auth_db_pools.pool
         prefix = test_user_with_key["key_prefix"]
+        await pool.execute(
+            "DELETE FROM account_quotas WHERE user_id = $1", test_user_with_key["id"]
+        )
         await pool.execute("UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1", prefix)
         # Release the transaction's lock before joining the task that needs it.
         async with (
@@ -564,12 +570,43 @@ class TestAPIKeyManagement:
         )
 
     @pytest.mark.asyncio
+    async def test_a_revoked_key_is_removed_when_the_account_records_its_limits(
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
+    ):
+        """The account keeps an administrator's cut itself, so the key holds nothing."""
+        prefix, account = test_user_with_key["key_prefix"], test_user_with_key["id"]
+        async with auth_db_pools.pool.acquire() as conn:
+            for table in ("api_keys", "account_quotas"):
+                await conn.execute(
+                    f"UPDATE {table} SET quota_daily_cost_usd = 2, quota_monthly_cost_usd = 20 "
+                    "WHERE user_id = $1",
+                    account,
+                )
+        revoked = await auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+        assert revoked.json()["status"] == "revoked"
+
+        removed = await auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+
+        assert removed.status_code == 200
+        assert removed.json()["status"] == "deleted"
+        created = (await auth_app_client.post("/user/api-keys", headers=auth_headers)).json()
+        row = await auth_db_pools.pool.fetchrow(
+            "SELECT quota_daily_cost_usd, quota_monthly_cost_usd FROM api_keys "
+            "WHERE key_prefix = $1",
+            created["key_prefix"],
+        )
+        assert (row["quota_daily_cost_usd"], row["quota_monthly_cost_usd"]) == (2, 20)
+
+    @pytest.mark.asyncio
     async def test_the_revoked_key_holding_a_cut_is_kept_while_no_key_is_live(
         self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
-        """Removing it would let the next key start without the cut."""
+        """Removing it would let the next key start without the cut the account does not record."""
         prefix = test_user_with_key["key_prefix"]
         async with auth_db_pools.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM account_quotas WHERE user_id = $1", test_user_with_key["id"]
+            )
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', quota_daily_cost_usd = 2 "
                 "WHERE key_prefix = $1",

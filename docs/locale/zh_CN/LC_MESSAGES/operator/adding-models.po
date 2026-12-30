@@ -1030,10 +1030,11 @@ msgstr "全部为 0"
 #: ../operator/adding-models.md
 msgid ""
 "`prompt`, `completion`, `input_cache_reads` and `input_cache_writes` per "
-"1M tokens; `request` per request; `image` per image"
+"1M tokens. `request` and `image` are shown in the model listings but "
+"never charged"
 msgstr ""
 "`prompt`、`completion`、`input_cache_reads` 和 `input_cache_writes` 按每 100 万"
-" token 计；`request` 按每个请求计；`image` 按每张图片计"
+" token 计。`request` 和 `image` 会显示在模型列表中，但从不计费"
 
 #: ../operator/adding-models.md
 msgid "`pricing_currency`"

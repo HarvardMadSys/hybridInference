@@ -49,6 +49,7 @@ from serving.storage import user_usage_rollup
 from serving.storage.application_bindings import (
     disconnect_application,
     lock_application_accounts,
+    retire_made_account,
 )
 from serving.storage.audit_schema import (
     SELECT_COLUMNS as AUDIT_SELECT_COLUMNS,
@@ -1824,10 +1825,12 @@ class PostgresOperationalStore(
                 raise LoginNameTakenError(login_name.lower()) from exc
             raise
 
-    async def update_user_fields(self, user_id: str, **fields: Any) -> None:
-        """Update one or more columns on the users table for *user_id*."""
+    async def update_user_fields(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
+        """Update columns of *user_id*'s row, only while its status is *from_status* if given."""
         if not fields:
-            return
+            return False
         from .base import USERS_MUTABLE_COLUMNS
 
         invalid = set(fields) - USERS_MUTABLE_COLUMNS.keys()
@@ -1840,8 +1843,11 @@ class PostgresOperationalStore(
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
         sql = f"UPDATE users SET {', '.join(set_parts)} WHERE id = $1"
+        if from_status is not None:
+            params.append(from_status)
+            sql += f" AND status = ${len(params)}"
         async with self._pool.acquire() as conn:
-            await conn.execute(sql, *params)
+            return await conn.execute(sql, *params) == "UPDATE 1"
 
     async def promote_listed_account(
         self,
@@ -1869,7 +1875,9 @@ class PostgresOperationalStore(
             await _audit_promotion(conn, row["id"], row["email"], trigger)
         return True
 
-    async def suspend_user(self, user_id: str, **fields: Any) -> None:
+    async def suspend_user(
+        self, user_id: str, *, from_status: str | None = None, **fields: Any
+    ) -> bool:
         """Suspend *user_id* and revoke its active keys and sessions atomically.
 
         A suspension made here is the platform's. If an organization removed
@@ -1877,12 +1885,21 @@ class PostgresOperationalStore(
         organization cannot undo this suspension as its own.
         """
         async with self._pool.acquire() as conn, conn.transaction():
+            if from_status is not None:
+                # In the order a deletion takes its locks: the keys, then the row.
+                await _lock_account_keys(conn, user_id)
+                status = await conn.fetchval(
+                    "SELECT status FROM users WHERE id = $1 FOR UPDATE", user_id
+                )
+                if status != from_status:
+                    return False
             await self._suspend_user_on(conn, user_id, **fields)
             await conn.execute(
                 "UPDATE org_memberships SET removed_at = NULL, removed_by = NULL "
                 "WHERE user_id = $1 AND removed_at IS NOT NULL",
                 user_id,
             )
+        return True
 
     async def _lock_account_on(self, conn: asyncpg.Connection, user_id: str) -> None:
         """Take the lock every write to *user_id*'s keys takes first."""
@@ -3485,8 +3502,9 @@ class PostgresOperationalStore(
             if status != "revoked":
                 return AccountKeyDeleteResult("invalid_status")
 
-            # A revoked key can still carry an administrator's limits for the
-            # next key. Do not discard them while there is no other live key.
+            # Without another live key, a revoked key can still be the only place
+            # that has an administrator's limits: what ``account_quotas`` does
+            # not record, the next key takes from it (ACCOUNT_QUOTA_SOURCE_SQL).
             deleted = await conn.fetchrow(
                 """
                 DELETE FROM api_keys AS k
@@ -3496,8 +3514,15 @@ class PostgresOperationalStore(
                       SELECT 1 FROM api_keys AS live
                       WHERE live.user_id = k.user_id AND live.status <> 'revoked'
                     )
+                    OR EXISTS (
+                      SELECT 1 FROM account_quotas AS q
+                      WHERE q.user_id = k.user_id AND q.quota_daily_cost_usd IS NOT NULL
+                    )
                     OR (
-                      k.quota_monthly_cost_usd IS NULL
+                      (
+                        k.quota_monthly_cost_usd IS NULL
+                        OR EXISTS (SELECT 1 FROM account_quotas AS q WHERE q.user_id = k.user_id)
+                      )
                       AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
                     )
                   )
@@ -4516,6 +4541,10 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn, conn.transaction():
             await lock_application_accounts(conn, application)
             before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
+            # One handle an account: also when it was made for another one.
+            await retire_made_account(
+                conn, application=application, user_id=user_id, keep_handle=handle_hash
+            )
             await conn.execute(
                 "DELETE FROM application_account_links "
                 "WHERE application = $1 AND (handle_hash = $2 OR user_id = $3)",
@@ -4635,12 +4664,12 @@ class PostgresOperationalStore(
         return _decode_grant(row) if row else None
 
     async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
-        """Extend a live grant's expiry, returning the updated row."""
+        """Extend a live grant's expiry, never shortening it, and return the row."""
         async with self._pool.acquire() as conn:
             # Liveness is in the WHERE clause, not a prior read: a grant that
             # is revoked or lapsed between check and write must not be renewed.
             row = await conn.fetchrow(
-                "UPDATE agent_grants SET expires_at = $2 "
+                "UPDATE agent_grants SET expires_at = GREATEST(expires_at, $2) "
                 "WHERE grant_id = $1 AND revoked_at IS NULL AND expires_at > NOW() "
                 "RETURNING grant_id, user_id, external_job_id, external_attempt_id, "
                 "          allowed_models, created_at, expires_at, revoked_at",

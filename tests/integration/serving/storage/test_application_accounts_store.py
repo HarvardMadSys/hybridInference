@@ -272,6 +272,19 @@ async def test_a_link_comes_before_the_account_made_and_moves(store) -> None:
     assert await user(APP, OTHER_HANDLE) is None
 
 
+async def test_an_account_made_for_one_handle_and_linked_by_another_has_one(store) -> None:
+    """Both handles would else get keys on it, each request revoking the other's."""
+    made, _ = await _make(store, HANDLE)
+
+    await store.link_application_account(application=APP, handle_hash=OTHER_HANDLE, user_id=made)
+
+    assert await store.application_account_user(application=APP, handle_hash=OTHER_HANDLE) == made
+    assert await store.application_account_user(application=APP, handle_hash=HANDLE) is None
+    again, made_again = await _make(store, HANDLE)
+    assert made_again is True
+    assert again != made
+
+
 async def test_an_unlinked_handle_stands_for_the_account_made_for_it(store) -> None:
     made, _ = await _make(store, HANDLE)
     owned, _ = await _make(store, OTHER_HANDLE, application=OTHER_APP)
