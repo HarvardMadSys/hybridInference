@@ -31,6 +31,7 @@ from tests.fixtures.experiments import (
     Upstream,
     gateway,
     model_config,
+    offer_experiments,
     until,
 )
 from tests.fixtures.request_bodies import record_decodes, with_too_many_values
@@ -50,6 +51,7 @@ COVERED = {
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 def _candidate(**kwargs) -> Upstream:

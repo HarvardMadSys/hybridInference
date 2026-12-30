@@ -147,6 +147,92 @@ def test_validate_upstream_send_invokes_both_attempt_and_req_ctx_validators() ->
     assert calls == [("attempt", adapter, "k2")]
 
 
+def test_dispatch_guard_is_orthogonal_to_attempt_state_and_send_validator() -> None:
+    events: list[tuple[str, Any, str | None]] = []
+
+    def outer_guard() -> None:
+        events.append(("outer_guard", None, None))
+
+    def inner_guard() -> None:
+        events.append(("inner_guard", None, None))
+
+    def send_validator(adapter: Any, key: str | None) -> None:
+        events.append(("send", adapter, key))
+
+    adapter = object()
+    assert frozenset(attempt_context.AttemptDispatchState.__slots__) == frozenset(
+        {
+            "send_validator",
+            "priority",
+            "queue_deadline",
+            "dispatch_watch",
+            "engine_hold",
+            "admission_terms",
+            "model",
+            "provider",
+        }
+    )
+    with (
+        pytest.raises(TypeError, match="Unknown AttemptDispatchState"),
+        attempt_context.push_attempt_state(attempt_validator=lambda _a: None),
+    ):
+        pass
+
+    # Outside any push both guard and send_validator are no-ops.
+    assert attempt_context.get_dispatch_guard() is None
+    attempt_context.check_dispatch_guard()
+    attempt_context.validate_upstream_send(adapter, api_key="k0")
+    assert events == []
+
+    # push_dispatch_guard(None) is a no-op and leaves raw_attempt_state untouched.
+    with attempt_context.push_dispatch_guard(None):
+        assert attempt_context.get_dispatch_guard() is None
+        assert attempt_context.raw_attempt_state() is None
+
+    hold = upstream_limiter.EngineHold(1)
+    with attempt_context.push_dispatch_guard(outer_guard):
+        assert attempt_context.raw_attempt_state() is None
+        assert attempt_context.get_dispatch_guard() is outer_guard
+
+        with attempt_context.push_attempt_state(
+            model="m1",
+            provider="p1",
+            engine_hold=hold,
+            send_validator=send_validator,
+        ):
+            router_state = attempt_context.raw_attempt_state()
+            assert router_state is not None
+
+            # Inner guard chains inner then outer without touching router AttemptDispatchState.
+            with attempt_context.push_dispatch_guard(inner_guard):
+                assert attempt_context.raw_attempt_state() is router_state
+                attempt_context.check_dispatch_guard()
+                attempt_context.validate_upstream_send(adapter, api_key="k1")
+
+                # Clearing dispatch guard leaves AttemptDispatchState and send_validator intact.
+                with attempt_context.clear_dispatch_guard():
+                    assert attempt_context.get_dispatch_guard() is None
+                    assert attempt_context.raw_attempt_state() is router_state
+                    attempt_context.check_dispatch_guard()
+                    attempt_context.validate_upstream_send(adapter, api_key="k2")
+
+                assert attempt_context.get_dispatch_guard() is not None
+                assert attempt_context.raw_attempt_state() is router_state
+
+            # Exiting inner guard restores outer_guard without touching router_state.
+            assert attempt_context.get_dispatch_guard() is outer_guard
+            assert attempt_context.raw_attempt_state() is router_state
+
+    assert events == [
+        ("inner_guard", None, None),
+        ("outer_guard", None, None),
+        ("send", adapter, "k1"),
+        ("send", adapter, "k2"),
+    ]
+    assert attempt_context.get_dispatch_guard() is None
+    assert attempt_context.raw_attempt_state() is None
+
+
 def test_dispatch_record_and_engine_admission_read_attempt_context() -> None:
     record = dispatch_watch.DispatchRecord()
     terms = engine_admission.AdmissionTerms(remote_ttft_ms=150.0, session_id="sess-1")
@@ -192,6 +278,15 @@ with ac.push_attempt_state(model="m"):
     with ac.push_attempt_state():
         assert ac.get_attempt_state().model == "m"
         assert ac.is_attempt_field_set("model")
+        seen = []
+        with ac.push_dispatch_guard(lambda: seen.append("g")):
+            ac.check_dispatch_guard()
+            with ac.clear_dispatch_guard():
+                assert ac.get_dispatch_guard() is None
+                ac.check_dispatch_guard()
+            assert ac.get_attempt_state().model == "m"
+        assert seen == ["g"]
+        assert ac.get_dispatch_guard() is None
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],

@@ -23,8 +23,13 @@ export function AdminTabNav() {
   const pathname = usePathname() ?? '';
   const scrollerRef = useRef<HTMLElement>(null);
   const { features } = useSiteConfig();
-  // No Organizations tab while the deployment has organizations off.
-  const tabs = features.organizations ? TABS : TABS.filter((tab) => tab.slug !== 'organizations');
+  // No Organizations tab while the deployment has organizations off, and no
+  // Experiments tab unless it has experiments on.
+  const tabs = TABS.filter(
+    (tab) =>
+      (features.organizations || tab.slug !== 'organizations') &&
+      (features.experiments || tab.slug !== 'experiments'),
+  );
 
   // On a phone the row is wider than the screen: bring the current tab into
   // view on first load and after every navigation.
