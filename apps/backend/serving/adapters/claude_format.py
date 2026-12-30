@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 
 from serving.http import mask_sent_keys
+from serving.protocols.structured_output import instruction_text, requested_format
 from serving.stream import StreamChunk, done_sentinel
 from serving.utils.token_utils import optional_token_count
 
@@ -246,6 +247,14 @@ def chat_fields(
         "max_tokens": validated.get("max_tokens", config.max_output_length),
     }
     system = params.get("system") or extract_system(messages)
+    # Not forwarded, so the model is told the shape in the prompt instead.
+    wanted = requested_format(params)
+    if wanted is not None:
+        instruction = instruction_text(wanted)
+        if isinstance(system, list):
+            system = [*system, {"type": "text", "text": instruction}]
+        else:
+            system = f"{system}\n\n{instruction}" if system else instruction
     if system:
         fields["system"] = system
     for key in ("temperature", "top_p"):
@@ -342,11 +351,17 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "is_error": False,
             }
             if isinstance(content, str):
-                tool_result_block["content"] = [{"type": "text", "text": content}]
+                result_blocks = [{"type": "text", "text": content}]
             elif isinstance(content, list):
-                tool_result_block["content"] = [convert_content_block(item) for item in content]
+                result_blocks = [convert_content_block(item) for item in content]
             else:
-                tool_result_block["content"] = [{"type": "text", "text": json.dumps(content or "")}]
+                result_blocks = [{"type": "text", "text": json.dumps(content or "")}]
+            # Anthropic rejects a blank text block, and a result may have no content.
+            result_blocks = [
+                b for b in result_blocks if b["type"] != "text" or str(b["text"] or "").strip()
+            ]
+            if result_blocks:
+                tool_result_block["content"] = result_blocks
 
             raw_converted.append(
                 {

@@ -381,7 +381,8 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
 ### Structured output checks
 
 Adapters needn't validate structured output. The OpenAI-compatible adapter puts
-the format in the prompt when an endpoint can't take it; `kind: vllm` routes get
+the format in the prompt when an endpoint can't take it, as the Claude,
+Anthropic and Gemini adapters do with a schema; `kind: vllm` routes get
 `structured_outputs` with `disable_any_whitespace`; and a non-streaming reply
 that isn't valid JSON for the schema is retried up to twice with the schema in
 the prompt (unless `max_tokens` cut it off). If none conforms, the last reply

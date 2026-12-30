@@ -1,16 +1,19 @@
 """Google Gemini API adapter with cache and thinking token tracking."""
 
+import base64
 import json
 import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager
 from typing import Any
+from urllib.parse import unquote_to_bytes
 
 import aiohttp
 
 from serving.http import mask_sent_keys, stream_post_validated
 from serving.protocols.request_limits import MAX_BODY_VALUES, text_values
+from serving.protocols.structured_output import requested_format, with_instruction
 from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.token_utils import optional_token_count
@@ -161,21 +164,42 @@ def _prompt_blocked(data: dict[str, Any]) -> bool:
     return isinstance(feedback, dict) and bool(feedback.get("blockReason"))
 
 
+def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
+    """An ``image_url`` block as a Gemini part; None for one without a URL.
+
+    Only a ``data:`` URL holds the image. For any other the model is told that
+    it is missing, rather than left to answer as if none had been sent.
+    """
+    image_url = block.get("image_url")
+    url = image_url.get("url") if isinstance(image_url, dict) else image_url
+    if not url:
+        return None
+    header, comma, data = url.partition(",")
+    if not comma or header[:5].lower() != "data:":
+        return {"text": "[Image not attached: only a data: URL can be sent to this model]"}
+    media_type, *options = [field.strip().lower() for field in header[5:].split(";")]
+    if "base64" not in options:
+        data = base64.b64encode(unquote_to_bytes(data)).decode("ascii")
+    media_type = MIME_TYPE_ALIASES.get(media_type, media_type) or "image/jpeg"
+    return {"inlineData": {"mimeType": media_type, "data": data}}
+
+
 class GeminiAdapter(BaseAdapter):
     """Adapter for Google Gemini 2.0/2.5 models.
 
     This adapter translates OpenAI-style chat messages to Google
     Generative Language API payloads. It is defensive about Cursor/
-    OpenAI rich message payloads by extracting only textual content
-    for ``parts[].text`` and skipping empty/None values to avoid
-    400 Bad Request errors from the Gemini endpoints.
+    OpenAI rich message payloads: a user turn keeps its text and its
+    inline images, any other turn only its text, and empty/None values are
+    skipped to avoid 400 Bad Request errors from the Gemini endpoints.
     """
 
     @converts_client_body
     def _convert_messages_to_gemini(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """Convert OpenAI-style messages into Gemini request body.
 
-        - Flattens Cursor/OpenAI rich content into plain text.
+        - Flattens Cursor/OpenAI rich content into plain text, and sends a user
+          turn's ``data:`` images as ``inlineData``.
         - Skips empty/None parts to satisfy Gemini validation.
         - Maps roles: user -> "user", assistant -> "model".
         - Collects a systemInstruction with an explicit system role.
@@ -206,7 +230,6 @@ class GeminiAdapter(BaseAdapter):
                             t = item.get("text")
                         if isinstance(t, str) and t:
                             texts.append(t)
-                        # Ignore image_url/inputs; Gemini needs inline/file refs
                 return "\n".join([s for s in texts if s])
             if isinstance(content, dict):
                 if isinstance(content.get("text"), str):
@@ -217,6 +240,32 @@ class GeminiAdapter(BaseAdapter):
                 except Exception:
                     return str(content)
             return str(content)
+
+        def _user_parts(content: Any) -> list[dict[str, Any]]:
+            """A user turn's parts: its text, and its images where they stand in it."""
+            parts: list[dict[str, Any]] = []
+            text_items: list[Any] = []
+
+            def flush_text() -> None:
+                if text := _extract_text(text_items):
+                    parts.append({"text": text})
+                text_items.clear()
+
+            if isinstance(content, dict) and content.get("type") == "image_url":
+                content = [content]
+            if not isinstance(content, list):
+                text = _extract_text(content)
+                return [{"text": text}] if text else []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "image_url":
+                    image = _image_part(item)
+                    if image is not None:
+                        flush_text()
+                        parts.append(image)
+                else:
+                    text_items.append(item)
+            flush_text()
+            return parts
 
         # Every system message, in order: one turn's instructions must not
         # silently replace an earlier one's (the Claude conversion joins them too).
@@ -239,14 +288,14 @@ class GeminiAdapter(BaseAdapter):
                 continue
 
             if role == "user":
-                text = _extract_text(raw_content)
-                if text:
-                    contents.append({"role": "user", "parts": [{"text": text}]})
+                parts = _user_parts(raw_content)
+                if parts:
+                    contents.append({"role": "user", "parts": parts})
                 continue
 
             if role == "assistant":
                 text = _extract_text(raw_content)
-                parts: list[dict[str, Any]] = []
+                parts = []
                 if text:
                     parts.append({"text": text})
                 # Assistant turns may carry tool_calls with content=None. Emit one
@@ -491,6 +540,28 @@ class GeminiAdapter(BaseAdapter):
 
         return {"toolConfig": cfg} if cfg else {}
 
+    def _request_body(
+        self, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Build the ``generateContent`` body of a chat request."""
+        wanted = requested_format(params)
+        if wanted is not None and wanted.kind != "json_object":
+            # The schema is not forwarded, so the prompt describes it instead.
+            messages = with_instruction(messages, wanted)
+        request_body = self._convert_messages_to_gemini(messages)
+
+        generation_config = self._apply_generation_config(params)
+        if generation_config:
+            request_body["generationConfig"] = generation_config
+
+        if params.get("tools"):
+            request_body["tools"] = self._convert_tools(params["tools"])
+        # Optional tool choice mapping
+        tool_cfg = self._apply_tool_config(params)
+        if tool_cfg:
+            request_body.update(tool_cfg)
+        return request_body
+
     def _auth_headers(self) -> dict[str, str]:
         """Return the header carrying the API key.
 
@@ -510,18 +581,7 @@ class GeminiAdapter(BaseAdapter):
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         """Execute non-streaming chat completion with thinking and cache token extraction."""
-        request_body = self._convert_messages_to_gemini(messages)
-
-        generation_config = self._apply_generation_config(params)
-        if generation_config:
-            request_body["generationConfig"] = generation_config
-
-        if params.get("tools"):
-            request_body["tools"] = self._convert_tools(params["tools"])
-        # Optional tool choice mapping
-        tool_cfg = self._apply_tool_config(params)
-        if tool_cfg:
-            request_body.update(tool_cfg)
+        request_body = self._request_body(messages, params)
 
         # Use provider_model_id if available, otherwise fall back to config.id
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
@@ -573,6 +633,11 @@ class GeminiAdapter(BaseAdapter):
                         },
                     }
                 )
+
+        # What an estimate of the output counts: the answer and its tool calls.
+        output_text = text_content + "".join(
+            call["function"]["name"] + call["function"]["arguments"] for call in tool_calls
+        )
 
         if "usageMetadata" in data:
             usage_meta = data["usageMetadata"]
@@ -633,11 +698,6 @@ class GeminiAdapter(BaseAdapter):
 
         return self.format_response(
             content=text_content,
-        # What an estimate of the output counts: the answer and its tool calls.
-        output_text = text_content + "".join(
-            call["function"]["name"] + call["function"]["arguments"] for call in tool_calls
-        )
-
             model=self.config.id,
             usage=usage,
             tool_calls=tool_calls if tool_calls else None,
@@ -650,18 +710,7 @@ class GeminiAdapter(BaseAdapter):
         """Execute streaming chat completion with thinking and cache token extraction."""
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
-        request_body = self._convert_messages_to_gemini(messages)
-
-        generation_config = self._apply_generation_config(params)
-        if generation_config:
-            request_body["generationConfig"] = generation_config
-
-        if params.get("tools"):
-            request_body["tools"] = self._convert_tools(params["tools"])
-        # Optional tool choice mapping
-        tool_cfg = self._apply_tool_config(params)
-        if tool_cfg:
-            request_body.update(tool_cfg)
+        request_body = self._request_body(messages, params)
 
         # Use provider_model_id if available, otherwise fall back to config.id
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
@@ -669,6 +718,8 @@ class GeminiAdapter(BaseAdapter):
         url = f"{self.config.base_url}/models/{model_name}:streamGenerateContent?alt=sse"
 
         total_content = ""
+        # Tool-call names and arguments, for the usage estimate alone.
+        tool_text = ""
         prompt_tokens = 0
         reasoning_tokens = 0
         reasoning_reported = False
@@ -718,8 +769,6 @@ class GeminiAdapter(BaseAdapter):
                         saw_end = True
                         break
                     data = json.loads(raw)
-        # Tool-call names and arguments, for the usage estimate alone.
-        tool_text = ""
 
                     # An error frame ends the stream with the upstream's own
                     # reason, e.g. a 503 "model is overloaded" mid-generation.
@@ -841,6 +890,7 @@ class GeminiAdapter(BaseAdapter):
                                     ],
                                 }
                                 tool_call_count += 1
+                                tool_text += (name or "") + args_str
                                 yield chunk
                                 emitted_any = True
 
@@ -890,7 +940,6 @@ class GeminiAdapter(BaseAdapter):
             slot.release(status_code=upstream_outcome)
 
         # Prefer upstream precise values, fall back to estimation: bounded, as
-                                tool_text += (name or "") + args_str
         # this runs on the event loop and the prompt is the caller's size.
         final_prompt_tokens = prompt_tokens or estimate_request_prompt_tokens(
             messages, params.get("tools")
