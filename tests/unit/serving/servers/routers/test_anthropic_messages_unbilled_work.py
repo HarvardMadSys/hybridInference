@@ -43,9 +43,11 @@ def upstream(monkeypatch):
 @pytest.fixture
 def rejections(monkeypatch):
     """The rejection rows the route asks for."""
+    from serving.surfaces.messages import execution as messages_execution
+
     rows: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
+        messages_execution, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
     )
     return rows
 

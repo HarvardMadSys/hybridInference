@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -37,9 +36,7 @@ from routing.routers import (
     TargetUnavailableError,
     UnsupportedInputModalityError,
 )
-from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import normalize_inline_system
-from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.auto_mode import (
@@ -52,7 +49,6 @@ from serving.auto_mode import (
 )
 from serving.batch.attempts import note_request_id
 from serving.batch.targets import AdapterRequirement
-from serving.config.app_config import config_value, on_change
 from serving.exceptions import (
     UpstreamModelQueued,
     conceal_served_model,
@@ -64,8 +60,7 @@ from serving.exceptions import (
 from serving.grant_auth import ledger_attribution
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
-from serving.protocols.anthropic.sse_parser import _MessagesSSEParser
-from serving.protocols.anthropic.token_count import _shape_error
+from serving.protocols.anthropic import token_count as _anthropic_token_count
 from serving.protocols.reasoning import (
     InvalidReasoning,
     ReasoningIntent,
@@ -76,7 +71,10 @@ from serving.routing_runtime.checkout import BoundRequestExecution, checkout_mod
 from serving.routing_runtime.reasoning import ReasoningRefusal
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.routers.routing_refusal import unsupported_modality_refusal
-from serving.servers.sse import MAX_FRAME_CHARS
+from serving.surfaces.messages import (
+    preparation as _messages_preparation,
+    streaming as _messages_streaming,
+)
 from serving.surfaces.messages.dispatch import (
     _SPILLED,
     MessagesDispatchBinding,
@@ -84,11 +82,7 @@ from serving.surfaces.messages.dispatch import (
     _unless_spilled,
     bind_messages_dispatch,
 )
-from serving.surfaces.messages.preparation import (
-    _is_tool_safety_check,
-    prefill_inputs,
-    prepare_messages_request,
-)
+from serving.surfaces.messages.preparation import prepare_messages_request
 from serving.surfaces.messages.routewise_gate import (
     NESTED_TOO_DEEPLY as _NESTED_TOO_DEEPLY,
     RouteWiseGateRefusal,
@@ -99,10 +93,10 @@ from serving.surfaces.messages.settlement import (
     MessagesSettlementContext,
     _log_upstream_status_error,
     _map_upstream_status,
-    _schedule_log_store_task,
 )
 from serving.surfaces.messages.streaming import (
     MessagesCloudSpillRunner,
+    MessagesStreamHandle,
     MessagesStreamRequest,
     build_dispatch_unavailable_error,
     build_messages_stream,
@@ -123,48 +117,6 @@ if TYPE_CHECKING:
     from serving.utils.session_identity import SessionIdentity
 
 logger = get_logger("serving.servers.routers.anthropic_messages")
-
-_LEGACY_ROUTER_MODULE = "serving.servers.routers.anthropic_messages"
-_MISSING: Any = object()
-
-# Streaming keepalive and idle ceilings. During idle gaps the stream emits an
-# SSE comment heartbeat every _KEEPALIVE_INTERVAL seconds. Before the first
-# forwarded frame the upstream is prefilling (_MAX_FIRST_FRAME_IDLE, default
-# 300s); after the first frame it is decoding (_MAX_STREAM_IDLE, default 240s,
-# ordered between the adapter's 180s byte-level idle detector and the 300s
-# proxy read timeout). Both ceilings refresh whenever app_config changes.
-_KEEPALIVE_INTERVAL = 15
-_MAX_STREAM_IDLE = 240
-_MAX_FIRST_FRAME_IDLE = 300
-_CONFIGURED_KEEPALIVE_INTERVAL = 15
-_CONFIGURED_MAX_STREAM_IDLE = 240
-_CONFIGURED_MAX_FIRST_FRAME_IDLE = 300
-_STREAM_SENTINEL: Any = object()
-
-
-def _load_stream_limits() -> None:
-    """Read ``STREAM_MAX_IDLE_S`` and ``STREAM_MAX_FIRST_FRAME_IDLE_S`` and sync legacy globals."""
-    global _MAX_STREAM_IDLE, _MAX_FIRST_FRAME_IDLE
-    global _CONFIGURED_MAX_STREAM_IDLE, _CONFIGURED_MAX_FIRST_FRAME_IDLE
-    try:
-        max_stream_idle = int(config_value("STREAM_MAX_IDLE_S", "240") or "")
-    except (TypeError, ValueError):
-        max_stream_idle = 240
-    try:
-        max_first_frame_idle = int(config_value("STREAM_MAX_FIRST_FRAME_IDLE_S", "300") or "")
-    except (TypeError, ValueError):
-        max_first_frame_idle = 300
-    effective_first_frame = max(max_first_frame_idle, max_stream_idle)
-    _MAX_STREAM_IDLE = _CONFIGURED_MAX_STREAM_IDLE = max_stream_idle
-    _MAX_FIRST_FRAME_IDLE = _CONFIGURED_MAX_FIRST_FRAME_IDLE = effective_first_frame
-    legacy = sys.modules.get(_LEGACY_ROUTER_MODULE)
-    if legacy is not None:
-        legacy._MAX_STREAM_IDLE = max_stream_idle  # type: ignore[attr-defined]
-        legacy._MAX_FIRST_FRAME_IDLE = effective_first_frame  # type: ignore[attr-defined]
-
-
-_load_stream_limits()
-on_change(_load_stream_limits)
 
 
 def _messages_error(
@@ -322,13 +274,11 @@ class MessagesStream:
 
     __slots__ = (
         "__weakref__",
+        "_handle",
         "_release_unstarted",
         "_started",
-        "_stream_lease",
-        "admission_error",
         "frames",
         "headers",
-        "wait_for_admission",
     )
 
     def __init__(
@@ -338,75 +288,72 @@ class MessagesStream:
         headers: dict[str, str],
         started: Callable[[], bool],
         release_unstarted: Callable[[], None],
+        handle: MessagesStreamHandle | None = None,
     ) -> None:
-        """Hold *frames* and how to release what an unstarted stream holds."""
-        self.wait_for_admission = False
-        self.admission_error: MessagesError | None = None
+        """Hold *frames* and delegate bundle-lease lifecycle to *handle*."""
+        self._handle = handle if handle is not None else MessagesStreamHandle()
         self.frames = frames
         self.headers = headers
         self._started = started
         self._release_unstarted = release_unstarted
-        self._stream_lease: Any | None = None
+
+    @property
+    def wait_for_admission(self) -> bool:
+        """Return whether HTTP status should wait for local admission before 200."""
+        return self._handle.wait_for_admission
+
+    @wait_for_admission.setter
+    def wait_for_admission(self, value: bool) -> None:
+        self._handle.wait_for_admission = value
+
+    @property
+    def admission_error(self) -> MessagesError | None:
+        """Return any pre-frame admission/spill error surfaced before HTTP 200."""
+        return self._handle.admission_error
+
+    @admission_error.setter
+    def admission_error(self, value: MessagesError | None) -> None:
+        self._handle.admission_error = value
+
+    @property
+    def _stream_lease(self) -> Any | None:
+        return self._handle._stream_lease
+
+    @_stream_lease.setter
+    def _stream_lease(self, owner: Any | None) -> None:
+        self._handle._stream_lease = owner
 
     def bind_stream_lease(self, owner: Any) -> None:
-        """Attach the handed-off stream lease owner to this stream."""
-        self._stream_lease = owner
+        """Attach the handed-off stream lease owner to the shared stream handle."""
+        self._handle.bind_stream_lease(owner)
 
     def bind_current_task(self) -> None:
         """Record the task iterating this stream on its handed-off bundle lease."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            bind = getattr(owner, "bind_current_task", None)
-            if callable(bind):
-                bind()
+        self._handle.bind_current_task()
 
     def wrap_upstream(self, upstream: Any) -> Any:
         """Wrap *upstream* with the handed-off bundle lease when active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            wrap = getattr(owner, "wrap_stream", None)
-            if callable(wrap):
-                return wrap(upstream)
-        return upstream
+        return self._handle.wrap_upstream(upstream)
 
     def shutdown_force_close_event(self) -> asyncio.Event | None:
         """Return the handed-off lease's Stage-3 shutdown force-close event, if active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "shutdown_force_close_event", None)
-            if callable(fn):
-                ev = fn()
-                return ev if isinstance(ev, asyncio.Event) else None
-        return None
+        return self._handle.shutdown_force_close_event()
 
     def enter_reader_close(self) -> None:
         """Notify the handed-off stream lease that cancelled reader teardown is active."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "enter_reader_close", None)
-            if callable(fn):
-                fn()
+        self._handle.enter_reader_close()
 
     def exit_reader_close(self) -> None:
         """Notify the handed-off stream lease that cancelled reader teardown finished."""
-        owner = getattr(self, "_stream_lease", None)
-        if owner is not None:
-            fn = getattr(owner, "exit_reader_close", None)
-            if callable(fn):
-                fn()
+        self._handle.exit_reader_close()
 
     def release_stream_lease(self) -> None:
         """Idempotently release the handed-off stream lease owner."""
-        owner = getattr(self, "_stream_lease", None)
-        self._stream_lease = None
-        if owner is not None:
-            owner.release()
+        self._handle.release_stream_lease()
 
     def fork_spill_execution(self) -> BoundRequestExecution:
         """Fork a same-bundle child execution for Nimbus cloud spillover before release."""
-        if self._stream_lease is None:
-            raise RuntimeError("Cannot fork spillover execution without an active stream lease")
-        return self._stream_lease.fork_child_execution()
+        return self._handle.fork_spill_execution()
 
     def release_if_unstarted(self) -> None:
         """Release the claim of a stream that never started; leave a started one alone."""
@@ -450,64 +397,6 @@ def _log_rejection(ctx: ExecutionContext, services: MessagesServices, **fields: 
     )
 
 
-# --- Monkeypatch-compatible runtime hook resolution ------------------------
-
-_DEFAULT_TIME = time
-_DEFAULT_NOTE_REQUEST_ID = note_request_id
-_DEFAULT_COPY_OF = _copy_of
-_DEFAULT_LOG_REJECTION = _log_rejection
-_DEFAULT_SHAPE_ERROR = _shape_error
-_DEFAULT_PREFILL_INPUTS = prefill_inputs
-_DEFAULT_IS_TOOL_SAFETY_CHECK = _is_tool_safety_check
-_DEFAULT_MAX_FRAME_CHARS = MAX_FRAME_CHARS
-_DEFAULT_DISPATCH_RECORD = DispatchRecord
-_DEFAULT_SSE_PARSER = _MessagesSSEParser
-_DEFAULT_SCHEDULE_LOG = _schedule_log_store_task
-
-
-def _resolve_exec_hook(name: str, local_value: Any, baseline_value: Any) -> Any:
-    """Return *local_value* if patched here, else any patched legacy router value."""
-    if local_value != baseline_value:
-        return local_value
-    legacy = sys.modules.get(_LEGACY_ROUTER_MODULE)
-    if legacy is not None:
-        val = getattr(legacy, name, _MISSING)
-        if val is not _MISSING and val != baseline_value:
-            return val
-    return local_value
-
-
-class _CompatHostView:
-    """Stateless proxy exposing monkeypatched execution/router attributes to streaming & settlement."""
-
-    __slots__ = ()
-
-    def __getattr__(self, name: str) -> Any:
-        if name == "_KEEPALIVE_INTERVAL":
-            return _resolve_exec_hook(name, _KEEPALIVE_INTERVAL, _CONFIGURED_KEEPALIVE_INTERVAL)
-        if name == "_MAX_STREAM_IDLE":
-            return _resolve_exec_hook(name, _MAX_STREAM_IDLE, _CONFIGURED_MAX_STREAM_IDLE)
-        if name == "_MAX_FIRST_FRAME_IDLE":
-            return _resolve_exec_hook(name, _MAX_FIRST_FRAME_IDLE, _CONFIGURED_MAX_FIRST_FRAME_IDLE)
-        if name == "MAX_FRAME_CHARS":
-            return _resolve_exec_hook(name, MAX_FRAME_CHARS, _DEFAULT_MAX_FRAME_CHARS)
-        if name == "_MessagesSSEParser":
-            return _resolve_exec_hook(name, _MessagesSSEParser, _DEFAULT_SSE_PARSER)
-        if name == "DispatchRecord":
-            return _resolve_exec_hook(name, DispatchRecord, _DEFAULT_DISPATCH_RECORD)
-        if name == "_schedule_log_store_task":
-            return _resolve_exec_hook(name, _schedule_log_store_task, _DEFAULT_SCHEDULE_LOG)
-        legacy = sys.modules.get(_LEGACY_ROUTER_MODULE)
-        if legacy is not None:
-            val = getattr(legacy, name, _MISSING)
-            if val is not _MISSING:
-                return val
-        raise AttributeError(name)
-
-
-_COMPAT_HOST_VIEW = _CompatHostView()
-
-
 # --- Protocol execution entry points ---------------------------------------
 
 
@@ -531,12 +420,6 @@ async def execute_messages(
     caused by ``BatchRoutesPaused`` is raised, for the batch worker to give the
     item back.
     """
-    if carry is None:
-        legacy_mod = sys.modules.get(_LEGACY_ROUTER_MODULE)
-        if legacy_mod is not None:
-            patched_fn = getattr(legacy_mod, "execute_messages", None)
-            if patched_fn is not None and patched_fn is not execute_messages:
-                return await patched_fn(body, ctx, services, constraints)
     if carry is not None and carry.execution is not None:
         async with carry.execution:
             running = _execute_messages_entry(
@@ -563,20 +446,15 @@ async def _execute_messages_entry(
     user_ctx = ctx.user_ctx
     router_exec = services.router
     model_visibility_resolver = services.visibility
-    clock = _resolve_exec_hook("time", time, _DEFAULT_TIME)
-    note_req_id = _resolve_exec_hook("note_request_id", note_request_id, _DEFAULT_NOTE_REQUEST_ID)
-    copy_fn = _resolve_exec_hook("_copy_of", _copy_of, _DEFAULT_COPY_OF)
-    log_rejection_fn = _resolve_exec_hook("_log_rejection", _log_rejection, _DEFAULT_LOG_REJECTION)
-    shape_error_fn = _resolve_exec_hook("_shape_error", _shape_error, _DEFAULT_SHAPE_ERROR)
 
     if carry is not None:
         request_id = carry.request_id
     elif ctx.shadow is not None:
         request_id = ctx.shadow.request_id
     else:
-        request_id = f"amsg_{int(clock.time() * 1_000_000)}_{uuid.uuid4().hex[:16]}"
-    start = carry.start if carry is not None else clock.time()
-    note_req_id(request_id)
+        request_id = f"amsg_{int(time.time() * 1_000_000)}_{uuid.uuid4().hex[:16]}"
+    start = carry.start if carry is not None else time.time()
+    note_request_id(request_id)
     if constraints.anthropic_version:
         req_ctx.update({req_ctx.ANTHROPIC_VERSION: constraints.anthropic_version})
 
@@ -613,14 +491,14 @@ async def _execute_messages_entry(
         return _messages_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = shape_error_fn(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
     except InvalidReasoning as exc:
-        return _messages_error(400, f"invalid_reasoning: {exc}")
+        return _messages_error(400, exc.messages_detail)
 
     if intent.is_explicit:
         constraints = replace(constraints, pin_model=True)
@@ -631,7 +509,7 @@ async def _execute_messages_entry(
     client_request: dict[str, Any] | None = None
     if carried_execution is not None:
         spill_body = (
-            copy_fn(carry.rewritten_body)
+            _copy_of(carry.rewritten_body)
             if carry is not None and carry.rewritten_body is not None
             else body
         )
@@ -667,15 +545,11 @@ async def _execute_messages_entry(
 
     auto_mode = await auto_mode_for(model_id, services.app_services)
     if auto_mode is not None:
-        prefill_fn = _resolve_exec_hook("prefill_inputs", prefill_inputs, _DEFAULT_PREFILL_INPUTS)
-        safety_fn = _resolve_exec_hook(
-            "_is_tool_safety_check", _is_tool_safety_check, _DEFAULT_IS_TOOL_SAFETY_CHECK
-        )
-        prompt_messages, prompt_tools = prefill_fn(body)
+        prompt_messages, prompt_tools = _messages_preparation.prefill_inputs(body)
         features = anthropic_features(
             body,
             prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
-            side_call=safety_fn(body),
+            side_call=_messages_preparation._is_tool_safety_check(body),
         )
         try:
             auto_selection, execution = await auto_mode.select_with_checkout(
@@ -694,9 +568,9 @@ async def _execute_messages_entry(
             )
             del prompt_messages, prompt_tools, features
         except ReasoningRefusal as exc:
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         except AutoModelUnavailable as exc:
-            log_rejection_fn(
+            _log_rejection(
                 ctx,
                 services,
                 status_code=exc.status_code,
@@ -713,25 +587,22 @@ async def _execute_messages_entry(
                 prompt=body.get("messages") or "",
             )
             if exc.reasoning is not None:
-                return _messages_error(exc.status_code, f"{exc.reasoning.code}: {exc.reasoning}")
+                return _messages_error(exc.status_code, exc.reasoning.messages_detail)
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
             return _messages_error(exc.status_code, exc.detail or "")
     else:
-        alias_fn = _resolve_exec_hook(
-            "resolve_anthropic_alias", resolve_anthropic_alias, resolve_anthropic_alias
-        )
         execution = checkout_model(
             model_id,
             router_exec=router_exec,
             app_services=services.app_services,
-            alias_normalizer=alias_fn,
+            alias_normalizer=_messages_preparation.resolve_anthropic_alias,
         )
 
     async with execution:
         if auto_selection is not None:
-            client_request = copy_fn(body)
+            client_request = _copy_of(body)
             if client_request is None:
                 return _messages_error(400, _NESTED_TOO_DEEPLY)
             apply_to_anthropic_body(auto_selection, body, intent)
@@ -843,10 +714,7 @@ async def _execute_unary_messages(
 
     prefill_lease = dispatch_binding.begin_prefill()
     request_usage: dict[str, Any] = {}
-    dispatch_record_cls = _resolve_exec_hook(
-        "DispatchRecord", DispatchRecord, _DEFAULT_DISPATCH_RECORD
-    )
-    dispatch = dispatch_record_cls()
+    dispatch = _messages_streaming.DispatchRecord()
 
     try:
         ns_ctx_entries: dict[str, Any] = {
@@ -1067,12 +935,6 @@ async def _execute_messages_bound(
 ) -> MessagesOutcome:
     """Orchestrate request preparation, route binding, and unary or streaming execution."""
     user_ctx = ctx.user_ctx
-    copy_fn = _resolve_exec_hook("_copy_of", _copy_of, _DEFAULT_COPY_OF)
-    log_rejection_fn = _resolve_exec_hook("_log_rejection", _log_rejection, _DEFAULT_LOG_REJECTION)
-    prefill_fn = _resolve_exec_hook("prefill_inputs", prefill_inputs, _DEFAULT_PREFILL_INPUTS)
-    max_frame_chars = _resolve_exec_hook(
-        "MAX_FRAME_CHARS", MAX_FRAME_CHARS, _DEFAULT_MAX_FRAME_CHARS
-    )
 
     prepared_outcome = await prepare_messages_request(
         execution,
@@ -1088,9 +950,8 @@ async def _execute_messages_bound(
         request_id=request_id,
         start=start,
         error_factory=_messages_error,
-        log_rejection_fn=log_rejection_fn,
-        copy_body=copy_fn,
-        host_module=None,
+        log_rejection_fn=_log_rejection,
+        copy_body=_copy_of,
     )
     if not isinstance(prepared_outcome, tuple):
         return prepared_outcome
@@ -1109,13 +970,11 @@ async def _execute_messages_bound(
         carry=carry,
         auto_selection=auto_selection,
         affinity_key=affinity_key,
-        prefill_inputs_fn=prefill_fn,
-        copy_body=copy_fn,
-        max_frame_chars=max_frame_chars,
+        copy_body=_copy_of,
     )
     if isinstance(dispatch_outcome, RouteWiseGateRefusal):
         if dispatch_outcome.rejection_error_code is not None and carry is None:
-            log_rejection_fn(
+            _log_rejection(
                 ctx,
                 services,
                 status_code=dispatch_outcome.status,
@@ -1128,14 +987,13 @@ async def _execute_messages_bound(
         return _messages_error(dispatch_outcome.status, dispatch_outcome.detail)
 
     dispatch_binding = dispatch_outcome
-    canonical = prepared.canonical
     metadata = _build_messages_log_metadata(
         ctx=ctx,
         user_ctx=user_ctx,
         ip_info=ip_info,
         carry=carry,
         model_id=model_id,
-        canonical=canonical,
+        canonical=prepared.canonical,
         reroute_info=prepared.reroute_info,
         auto_selection=auto_selection,
         dispatch_endpoint_id=dispatch_binding.dispatch_endpoint_id,
@@ -1149,71 +1007,42 @@ async def _execute_messages_bound(
     )
 
     settlement = MessagesSettlementContext(
-        request_id=request_id,
-        canonical=canonical,
-        served_model_id=prepared.served_model_id,
-        start=start,
+        prepared=prepared,
+        binding=dispatch_binding,
         metadata=metadata,
-        params_for_log=prepared.params_for_log,
-        messages_for_log=prepared.messages_for_log,
-        request_payload_for_log=prepared.request_payload_for_log,
-        adapter=dispatch_binding.adapter,
-        effective_router_exec=execution.effective_router_exec,
-        router_dispatched=dispatch_binding.dispatcher is not None,
-        observation_router=dispatch_binding.observation_router,
-        is_synthetic_probe=prepared.is_synthetic_probe,
         is_shadow=ctx.shadow is not None,
         log_store=services.log_store,
         op_store=services.op_store,
         user_id=user_ctx.get("user_id"),
         completions_logger=services.completions_logger,
-        host_module=_COMPAT_HOST_VIEW,
     )
     spill_runner = (
         MessagesCloudSpillRunner(
-            canonical=canonical,
+            prepared=prepared,
+            binding=dispatch_binding,
             model_id=model_id,
-            served_model_id=prepared.served_model_id,
-            request_id=request_id,
-            start=start,
-            nimbus=dispatch_binding.nimbus,
-            locked_body=dispatch_binding.locked_body,
-            request_payload_for_log=prepared.request_payload_for_log,
-            messages_for_log=prepared.messages_for_log,
-            params_for_log=prepared.params_for_log,
             metadata=metadata,
             auto_selection=auto_selection,
-            reroute_info=prepared.reroute_info,
             carry=carry,
             ctx=ctx,
             services=services,
             constraints=constraints,
-            intent=intent,
             execute_fn=execute_messages,
-            settlement=settlement,
-            copy_body=copy_fn,
         )
         if dispatch_binding.admission_spill is not None
         else None
     )
 
     if bool(body.get("stream")):
-        stream_req = MessagesStreamRequest.from_binding(
-            dispatch_binding,
-            request_id=request_id,
-            start=start,
-            canonical=canonical,
-            asked_model=prepared.asked_model,
-            forwarded_headers=prepared.forwarded_headers,
+        stream_req = MessagesStreamRequest(
+            prepared=prepared,
+            binding=dispatch_binding,
             auto_selection=auto_selection,
-            all_served_names=prepared.all_served_names,
-            resolved=prepared.resolved_reasoning,
             carry=carry,
             timeout_probe=ctx.timeout_probe,
             settlement=settlement,
             error_factory=_messages_error,
             serve_on_cloud_fn=spill_runner,
-            host_module=_COMPAT_HOST_VIEW,
         )
         return build_messages_stream(
             stream_req,

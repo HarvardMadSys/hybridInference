@@ -152,9 +152,11 @@ async def test_the_refusal_is_logged_as_a_400_with_its_message(gateway, engine):
 
 @pytest.mark.asyncio
 async def test_a_messages_refusal_is_logged_under_its_own_code(gateway, engine, monkeypatch):
+    from serving.surfaces.messages import execution as messages_execution
+
     rows: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        anthropic_messages, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
+        messages_execution, "_log_rejection", lambda _ctx, _services, **row: rows.append(row)
     )
 
     await gateway.post("/v1/messages", _anthropic(BASE))

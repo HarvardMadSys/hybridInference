@@ -17,7 +17,10 @@ from serving.batch import dispatch as batch_dispatch
 from serving.config import app_config
 from serving.servers.routers import anthropic_messages
 from serving.surfaces.context import UNTRACKED, ClientOrigin, ExecutionContext, read_only
-from serving.surfaces.messages import execution as messages_execution
+from serving.surfaces.messages import (
+    execution as messages_execution,
+    streaming as messages_streaming,
+)
 from serving.surfaces.messages.execution import (
     MALFORMED_BODY,
     MessagesConstraints,
@@ -157,6 +160,39 @@ def test_no_reverse_imports_into_anthropic_messages_http_router() -> None:
         "render_messages_http",
         "serve_messages_http",
     }
+
+
+def test_surfaces_and_protocols_have_zero_reverse_sys_modules_router_hooks() -> None:
+    """No surface or protocol module reflects into sys.modules or legacy host_module proxies."""
+    forbidden_names = {
+        "_LEGACY_ROUTER_MODULE",
+        "_CompatHostView",
+        "_COMPAT_HOST_VIEW",
+        "_resolve_exec_hook",
+        "_resolve_hook",
+        "host_module",
+    }
+    scanned = [
+        *sorted(SURFACES_MESSAGES_DIR.glob("*.py")),
+        *sorted(PROTOCOLS_ANTHROPIC_DIR.glob("*.py")),
+    ]
+    violations: list[str] = []
+    for path in scanned:
+        rel = path.relative_to(BACKEND_ROOT)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in forbidden_names:
+                violations.append(f"{rel}:{node.lineno} references {node.id}")
+            elif isinstance(node, ast.arg) and node.arg in forbidden_names:
+                violations.append(f"{rel}:{node.lineno} defines parameter {node.arg}")
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr == "modules"
+            ):
+                violations.append(f"{rel}:{node.lineno} reads sys.modules")
+    assert not violations, "\n".join(violations)
 
 
 def test_line_count_and_closure_freevar_budgets() -> None:
@@ -306,10 +342,10 @@ async def test_direct_execute_messages_unary_streaming_and_errors(
     assert isinstance(bad, MessagesError)
     assert (bad.status, bad.error_type) == (400, "invalid_request_error")
 
-    # 2. Unary execution + legacy router time/note_request_id monkeypatch compatibility
+    # 2. Unary execution + canonical surface time/note_request_id monkeypatch
     noted_ids: list[str] = []
-    monkeypatch.setattr(anthropic_messages, "time", SimpleNamespace(time=lambda: 1_750_000_000.0))
-    monkeypatch.setattr(anthropic_messages, "note_request_id", noted_ids.append)
+    monkeypatch.setattr(messages_execution, "time", SimpleNamespace(time=lambda: 1_750_000_000.0))
+    monkeypatch.setattr(messages_execution, "note_request_id", noted_ids.append)
 
     unary = await execute_messages(
         {
@@ -347,35 +383,88 @@ async def test_direct_execute_messages_unary_streaming_and_errors(
 
 
 @pytest.mark.asyncio
-async def test_batch_dispatch_honours_both_execution_and_legacy_router_monkeypatches(
+async def test_execute_messages_passthrough_spy_causes_zero_recursion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Batch dispatch intercepts execute_messages patched on either execution or anthropic_messages."""
-    app, services = _batch_setup(_BatchUpstream())
-
-    legacy_mock = AsyncMock(
-        return_value=MessagesError(
-            status=429, message="rate limited", error_type="rate_limit_error"
-        )
+    """Wrapping execute_messages in a pass-through spy on router or execution never recurses."""
+    req_ctx.reset_request_scope(request_id="scope-spy")
+    adapter = _SurfaceStubAdapter()
+    router = FixedRouter()
+    router.register_route("surface-claude", [(adapter, 1.0)])
+    services = MessagesServices(
+        router=router,
+        log_store=None,
+        op_store=None,
+        visibility=None,
+        completions_logger=None,
+        app_services=SimpleNamespace(router=router, live_routing_table=None, auto_mode=None),
     )
-    monkeypatch.setattr(anthropic_messages, "execute_messages", legacy_mock)
-    res_legacy = await batch_dispatch.dispatch_item(
+
+    real_execute = messages_execution.execute_messages
+    spy_calls: list[tuple[str, Any]] = []
+
+    async def router_spy(
+        body: Any,
+        ctx: ExecutionContext,
+        svc: MessagesServices,
+        constraints: MessagesConstraints,
+        **kwargs: Any,
+    ) -> Any:
+        spy_calls.append(("router", body))
+        return await real_execute(body, ctx, svc, constraints, **kwargs)
+
+    async def execution_spy(
+        body: Any,
+        ctx: ExecutionContext,
+        svc: MessagesServices,
+        constraints: MessagesConstraints,
+        **kwargs: Any,
+    ) -> Any:
+        spy_calls.append(("execution", body))
+        return await real_execute(body, ctx, svc, constraints, **kwargs)
+
+    monkeypatch.setattr(anthropic_messages, "execute_messages", router_spy)
+    monkeypatch.setattr(messages_execution, "execute_messages", execution_spy)
+
+    # 1) Calling through anthropic_messages.execute_messages invokes router_spy once -> real_execute once
+    out_router = await anthropic_messages.execute_messages(
+        {
+            "model": "surface-claude",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "via router spy"}],
+        },
+        _direct_ctx(),
+        services,
+        MessagesConstraints.online(),
+    )
+    assert isinstance(out_router, MessagesResponse)
+    assert [tag for tag, _ in spy_calls] == ["router"]
+
+    # 2) Calling through batch dispatch invokes execution_spy once -> real_execute once
+    spy_calls.clear()
+    app, batch_services = _batch_setup(_BatchUpstream())
+    res_batch = await batch_dispatch.dispatch_item(
         app=app,
-        services=services,
+        services=batch_services,
         user_ctx=_batch_owner(),
         body=_batch_body(),
-        batch_id="batch-compat-1",
+        batch_id="batch-passthrough-spy",
         target="messages",
     )
-    assert res_legacy.status_code == 429
-    assert res_legacy.retryable is True
-    legacy_mock.assert_awaited_once()
+    assert res_batch.status_code == 200
+    assert [tag for tag, _ in spy_calls] == ["execution"]
 
-    monkeypatch.undo()
+
+@pytest.mark.asyncio
+async def test_batch_dispatch_uses_canonical_execution_surface(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch dispatch calls serving.surfaces.messages.execution.execute_messages directly."""
+    app, services = _batch_setup(_BatchUpstream())
 
     surface_mock = AsyncMock(
         return_value=MessagesError(
-            status=400, message="bad param", error_type="invalid_request_error"
+            status=429, message="rate limited", error_type="rate_limit_error"
         )
     )
     monkeypatch.setattr(messages_execution, "execute_messages", surface_mock)
@@ -384,18 +473,18 @@ async def test_batch_dispatch_honours_both_execution_and_legacy_router_monkeypat
         services=services,
         user_ctx=_batch_owner(),
         body=_batch_body(),
-        batch_id="batch-compat-2",
+        batch_id="batch-surface-1",
         target="messages",
     )
-    assert res_surface.status_code == 400
-    assert res_surface.retryable is False
+    assert res_surface.status_code == 429
+    assert res_surface.retryable is True
     surface_mock.assert_awaited_once()
 
 
-def test_stream_idle_settings_sync_across_execution_and_legacy_router(
+def test_stream_idle_settings_live_on_streaming_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """STREAM_MAX_IDLE_S updates both execution and anthropic_messages globals."""
+    """STREAM_MAX_IDLE_S updates canonical serving.surfaces.messages.streaming globals."""
     monkeypatch.delenv("STREAM_MAX_IDLE_S", raising=False)
     monkeypatch.delenv("STREAM_MAX_FIRST_FRAME_IDLE_S", raising=False)
     app_config._apply(
@@ -406,11 +495,8 @@ def test_stream_idle_settings_sync_across_execution_and_legacy_router(
         boot=True,
     )
     try:
-        assert messages_execution._MAX_STREAM_IDLE == 110
-        assert messages_execution._MAX_FIRST_FRAME_IDLE == 110
-        assert anthropic_messages._MAX_STREAM_IDLE == 110
-        assert anthropic_messages._MAX_FIRST_FRAME_IDLE == 110
+        assert messages_streaming._MAX_STREAM_IDLE == 110
+        assert messages_streaming._MAX_FIRST_FRAME_IDLE == 110
     finally:
         app_config.reset_state()
-    assert messages_execution._MAX_STREAM_IDLE == 240
-    assert anthropic_messages._MAX_STREAM_IDLE == 240
+    assert messages_streaming._MAX_STREAM_IDLE == 240

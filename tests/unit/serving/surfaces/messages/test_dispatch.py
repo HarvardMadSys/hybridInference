@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import pathlib
 import types
+import weakref
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -622,3 +625,343 @@ def test_bind_messages_dispatch_claims_direct_endpoint_and_sanitizes_openai_body
     assert result.dispatch_claim == "claim:glm-5:oai-1"
     assert "cache_control" not in body["messages"][0]["content"][0]
     assert result.prefill_tokens > 0
+
+
+class _TrackableDict(dict[str, Any]):
+    """Dict subclass supporting weakref so tests can observe exact container lifetime."""
+
+
+def _make_real_nimbus_bundle_world(
+    model_id: str = "qwen-nimbus",
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Build real LiveRoutingTable + PublishedModelBundle + NimbusRouter + local/cloud adapters."""
+    from routing.model_router_registry import ModelRouterRegistry
+    from routing.routers import FixedRouter
+    from serving.adapters.base import BaseAdapter, ModelConfig
+    from serving.routing_runtime.bundle import LiveRoutingTable, PublishedModelBundle
+    from serving.routing_runtime.snapshot import SnapshotStamp
+    from serving.routing_runtime.specs import CompiledEndpoint, EndpointSpec
+
+    class _RealAdapter(BaseAdapter):
+        native_format = "anthropic"
+
+        def __init__(self, endpoint_id: str, base_url: str, **cfg_extra: Any) -> None:
+            super().__init__(
+                ModelConfig(
+                    id=model_id,
+                    name=model_id,
+                    provider="anthropic",
+                    base_url=base_url,
+                    endpoint_id=endpoint_id,
+                    api_key="sk-test",
+                    pricing={"prompt": "0.5", "completion": "1.0"},
+                    context_length=8192,
+                    supported_params=["max_tokens", "stream"],
+                    **cfg_extra,
+                )
+            )
+            self.on_messages: Any = None
+
+        async def chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+            raise NotImplementedError
+
+        async def stream_chat_completion(
+            self, messages: list[dict[str, Any]], **params: Any
+        ) -> Any:
+            raise NotImplementedError
+
+        async def messages(self, body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+            if self.on_messages is not None:
+                return await self.on_messages(body, **kwargs)
+            return {
+                "id": "msg_cloud",
+                "type": "message",
+                "role": "assistant",
+                "model": model_id,
+                "content": [{"type": "text", "text": "cloud-ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 2},
+            }
+
+    local_adapter = _RealAdapter(
+        f"{model_id}:local-18000",
+        "http://localhost:18000/v1",
+        admission="nimbus",
+        deployment_type="self_hosted",
+        admission_lease_socket="/run/nimbus/test.sock",
+    )
+    cloud_adapter = _RealAdapter(
+        f"{model_id}:cloud-api",
+        "https://cloud.example.test/v1",
+        deployment_type="provider_api",
+    )
+
+    table = LiveRoutingTable()
+    route_table = FixedRouter(dispatch_gate=table.security_gate)
+    adapters = [(local_adapter, 1.0), (cloud_adapter, 1.0)]
+    route_table.register_route(model_id, adapters, required_role="free")
+    registry = ModelRouterRegistry(
+        {
+            model_id: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}},
+            }
+        },
+        shared_fixed_router=route_table,
+    )
+    nimbus = registry.get_router(model_id)
+
+    def _publish(rev: int) -> PublishedModelBundle:
+        compiled = tuple(
+            CompiledEndpoint(
+                spec=EndpointSpec(
+                    model_id=model_id,
+                    route_id=adp.config.endpoint_id or f"{model_id}:ep{idx}",
+                    endpoint_id=adp.config.endpoint_id or f"{model_id}:ep{idx}",
+                    origin="db",
+                    model_type="chat",
+                    route_type="on_demand",
+                    upstream_provider="anthropic",
+                    adapter_kind="anthropic",
+                    key_provider="",
+                    base_url=adp.config.base_url or "https://api.example.test/v1",
+                    provider_model_id=model_id,
+                    weight=w,
+                    deployment_type=adp.config.deployment_type,
+                ),
+                fingerprint=f"fp-{model_id}-{rev}-{idx}",
+                adapter=adp,
+            )
+            for idx, (adp, w) in enumerate(adapters)
+        )
+        bundle = PublishedModelBundle(
+            model_id=model_id,
+            model_type="chat",
+            origin="catalog",
+            aliases=(),
+            required_role="free",
+            strategy="nimbus",
+            stamp=SnapshotStamp(epoch="ep-1", model_revision=rev, provider_revision=1),
+            endpoints=compiled,
+            route=route_table.routes[model_id],
+            route_table=route_table,
+            router=nimbus,
+            embedding_adapter=None,
+        )
+        app_services = SimpleNamespace(
+            router=route_table,
+            live_routing_table=table,
+            managed_routers=[],
+        )
+        table.publish(bundle, services=app_services)
+        return bundle
+
+    bundle_v1 = _publish(1)
+    app_services = SimpleNamespace(
+        router=route_table,
+        live_routing_table=table,
+        managed_routers=[],
+        model_router_registry=None,
+        auto_mode=None,
+    )
+    return table, bundle_v1, _publish, nimbus, (local_adapter, cloud_adapter, app_services)
+
+
+@pytest.mark.asyncio
+async def test_spill_second_copy_body_failure_releases_real_bundle_sub_lease() -> None:
+    """Fault in second copy_body releases child BoundRequestExecution so PublishedModelBundle drains."""
+    from serving.routing_runtime.checkout import checkout_model
+    from serving.surfaces.messages.routewise_gate import copy_messages_body
+
+    table, bundle_v1, publish_rev, nimbus, (_local, _cloud, app_services) = (
+        _make_real_nimbus_bundle_world()
+    )
+
+    @dataclass(frozen=True)
+    class _Constraints:
+        pin_model: bool = False
+        reasoning_intent: ReasoningIntent | None = None
+
+    copy_calls = 0
+
+    def _faulty_second_copy(b: dict[str, Any]) -> dict[str, Any] | None:
+        nonlocal copy_calls
+        copy_calls += 1
+        if copy_calls == 2:
+            raise MemoryError("fault injected on second copy_body")
+        return copy_messages_body(b)
+
+    async def _unreachable_execute(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("execute_fn must not run when second copy_body raises")
+
+    parent_exec = checkout_model(
+        "qwen-nimbus",
+        router_exec=app_services.router,
+        app_services=app_services,
+    )
+    async with parent_exec:
+        assert bundle_v1.active_leases == 1
+        # Supersede bundle_v1 while parent_exec is in flight so it drains only if all leases release.
+        publish_rev(2)
+        assert bundle_v1.drained is False
+
+        with pytest.raises(MemoryError, match="fault injected on second copy_body"):
+            await serve_messages_spill_on_cloud(
+                _Spill(offload="kv_cache_high"),
+                fork_source=parent_exec,
+                canonical="qwen-nimbus",
+                model_id="qwen-nimbus",
+                served_model_id="qwen-nimbus",
+                request_id="req-lease-leak",
+                start=100.0,
+                nimbus=nimbus,
+                locked_body={
+                    "model": "qwen-nimbus",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                request_payload_for_log={
+                    "model": "qwen-nimbus",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+                messages_for_log=[{"role": "user", "content": "hi"}],
+                params_for_log={},
+                metadata={},
+                auto_selection=None,
+                reroute_info=None,
+                carry=None,
+                ctx=SimpleNamespace(user_ctx={"user_id": "u-1"}),  # type: ignore[arg-type]
+                services=SimpleNamespace(log_store=None, op_store=None, completions_logger=None),
+                constraints=_Constraints(),
+                intent=ReasoningIntent(),
+                execute_fn=_unreachable_execute,
+                schedule_log_fn=lambda **_kw: None,
+                copy_body=_faulty_second_copy,
+            )
+        # Child sub-lease must already be released back to parent's single active lease.
+        assert bundle_v1.active_leases == 1
+
+    await table.await_drain_tasks()
+    assert copy_calls == 2
+    assert bundle_v1.active_leases == 0
+    assert bundle_v1.drained is True
+
+
+@pytest.mark.asyncio
+async def test_spill_does_not_pin_retry_body_copy_across_cloud_execution() -> None:
+    """Inline retry copy passed to execute_messages is freed once cloud execution starts."""
+    from serving.routing_runtime.checkout import checkout_model
+    from serving.servers.routers.anthropic_messages import (
+        MessagesConstraints,
+        MessagesResponse,
+        MessagesServices,
+        execute_messages,
+    )
+    from serving.surfaces.context import UNTRACKED, ClientOrigin, ExecutionContext
+    from serving.surfaces.messages.routewise_gate import copy_messages_body
+    from serving.utils.request_ip import ClientIpInfo
+
+    table, bundle_v1, _publish_rev, nimbus, (_local, cloud_adapter, app_services) = (
+        _make_real_nimbus_bundle_world()
+    )
+
+    copy_weakrefs: list[weakref.ReferenceType[_TrackableDict]] = []
+
+    def _tracking_copy(b: dict[str, Any]) -> dict[str, Any] | None:
+        copied = copy_messages_body(b)
+        assert copied is not None
+        trackable = _TrackableDict(copied)
+        copy_weakrefs.append(weakref.ref(trackable))
+        return trackable
+
+    mid_flight_retry_alive: list[bool] = []
+
+    async def _on_cloud_messages(_body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        gc.collect()
+        # copy_weakrefs[0] is carry.rewritten_body; copy_weakrefs[1] is the inline retry copy
+        # passed into execute_messages(...), which must already be freed mid-flight!
+        assert len(copy_weakrefs) >= 2
+        mid_flight_retry_alive.append(copy_weakrefs[1]() is not None)
+        return {
+            "id": "msg_cloud",
+            "type": "message",
+            "role": "assistant",
+            "model": "qwen-nimbus",
+            "content": [{"type": "text", "text": "cloud-ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 2},
+        }
+
+    cloud_adapter.on_messages = _on_cloud_messages
+
+    exec_ctx = ExecutionContext(
+        user_ctx={"user_id": "u-1", "role": "free", "authenticated": True},
+        origin=ClientOrigin.for_batch(
+            path="/v1/messages",
+            ip=ClientIpInfo(
+                client_ip="127.0.0.1",
+                peer_ip="127.0.0.1",
+                source="peer",
+                trusted_proxy_headers=False,
+                resolved=True,
+            ),
+            user_agent="pytest",
+        ),
+        admission=UNTRACKED,
+        batch=None,
+        timeout_probe=None,
+    )
+    msg_services = MessagesServices(
+        router=app_services.router,
+        log_store=None,
+        op_store=None,
+        visibility=None,
+        completions_logger=None,
+        app_services=app_services,
+    )
+
+    parent_exec = checkout_model(
+        "qwen-nimbus",
+        router_exec=app_services.router,
+        app_services=app_services,
+    )
+    async with parent_exec:
+        outcome = await serve_messages_spill_on_cloud(
+            _Spill(offload="kv_cache_high"),
+            fork_source=parent_exec,
+            canonical="qwen-nimbus",
+            model_id="qwen-nimbus",
+            served_model_id="qwen-nimbus",
+            request_id="req-no-pin",
+            start=100.0,
+            nimbus=nimbus,
+            locked_body={
+                "model": "qwen-nimbus",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "large prompt"}],
+            },
+            request_payload_for_log={
+                "model": "qwen-nimbus",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "large prompt"}],
+            },
+            messages_for_log=[{"role": "user", "content": "large prompt"}],
+            params_for_log={},
+            metadata={},
+            auto_selection=None,
+            reroute_info=None,
+            carry=None,
+            ctx=exec_ctx,
+            services=msg_services,
+            constraints=MessagesConstraints.online(),
+            intent=ReasoningIntent(),
+            execute_fn=execute_messages,
+            schedule_log_fn=lambda **_kw: None,
+            copy_body=_tracking_copy,
+        )
+    await table.await_drain_tasks()
+    assert isinstance(outcome, MessagesResponse)
+    assert outcome.body["content"][0]["text"] == "cloud-ok"
+    assert mid_flight_retry_alive == [False]
+    assert bundle_v1.active_leases == 0

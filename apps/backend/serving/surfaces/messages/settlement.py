@@ -19,7 +19,7 @@ from serving.adapters.anthropic_translator import (
 )
 from serving.batch.attempts import observe_billing
 from serving.pricing import effective_pricing
-from serving.protocols.anthropic.accumulator import _estimate_request_input_tokens
+from serving.protocols.anthropic.token_count import _estimate_request_input_tokens
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
 from serving.storage.utils import json_safe
 from serving.utils.errors import is_caller_error_status
@@ -27,12 +27,12 @@ from serving.utils.logging import get_logger
 from serving.utils.token_utils import optional_token_count, usage_count
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     import aiohttp
 
     from serving.adapters.openai_compat import UpstreamStreamError
     from serving.servers.routewise_compat import RouteWiseRouter
+    from serving.surfaces.messages.dispatch import MessagesDispatchBinding
+    from serving.surfaces.messages.models import PreparedMessagesRequest
 
 logger = get_logger("serving.servers.routers.anthropic_messages")
 
@@ -302,12 +302,11 @@ def _log_failure(
     provider: str,
     pricing: dict[str, str],
     served_model_id: str | None,
-    schedule_log_fn: Callable[..., None] = _schedule_log_store_task,
 ) -> None:
     """Schedule an error log row for a failed non-streaming Messages request."""
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
-        schedule_log_fn(
+        _schedule_log_store_task(
             request_id=request_id,
             model_id=canonical,
             served_model_id=served_model_id,
@@ -346,7 +345,6 @@ def _finalize_cancelled_message(
     provider_override: str | None = None,
     pricing_override: dict[str, str] | None = None,
     served_model_id: str | None = None,
-    schedule_log_fn: Callable[..., None] = _schedule_log_store_task,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered."""
     if timed_out:
@@ -384,7 +382,7 @@ def _finalize_cancelled_message(
     if not log_store:
         return
     try:
-        schedule_log_fn(
+        _schedule_log_store_task(
             request_id=request_id,
             model_id=canonical,
             served_model_id=served_model_id,
@@ -431,7 +429,6 @@ def log_and_observe_unary_failure(
     request_payload_for_log: dict[str, Any] | None,
     served_model_id: str | None,
     observe: bool = True,
-    schedule_log_fn: Callable[..., None] = _schedule_log_store_task,
 ) -> None:
     """Closure-free unary failure logging and RouteWise observation settlement."""
     raw_routing = request_usage.get(ROUTING_SINK_KEY) or getattr(exc, "_routing", None)
@@ -479,41 +476,22 @@ def log_and_observe_unary_failure(
         provider=err_provider,
         pricing=err_pricing,
         served_model_id=served_model_id,
-        schedule_log_fn=schedule_log_fn,
     )
     drop_tracebacks([exc])
 
 
 @dataclass(slots=True, frozen=True)
 class MessagesSettlementContext:
-    """Immutable per-request context for unary and streaming post-dispatch settlement."""
+    """Immutable per-request context composing ``prepared`` and ``binding`` for settlement."""
 
-    request_id: str
-    canonical: str
-    served_model_id: str | None
-    start: float
+    prepared: PreparedMessagesRequest
+    binding: MessagesDispatchBinding
     metadata: dict[str, Any]
-    params_for_log: dict[str, Any]
-    messages_for_log: Any
-    request_payload_for_log: dict[str, Any] | None
-    adapter: Any
-    effective_router_exec: Any
-    router_dispatched: bool
-    observation_router: RouteWiseRouter | None
-    is_synthetic_probe: bool
     is_shadow: bool
     log_store: Any
     op_store: Any
     user_id: str | None
     completions_logger: Any
-    host_module: Any | None = None
-    schedule_log_fn: Callable[..., None] = _schedule_log_store_task
-
-    def resolve_schedule_log_fn(self) -> Callable[..., None]:
-        """Return active ``_schedule_log_store_task`` respecting call-time monkeypatches."""
-        if self.host_module is not None:
-            return getattr(self.host_module, "_schedule_log_store_task", self.schedule_log_fn)
-        return self.schedule_log_fn
 
     def log_unary_failure(
         self,
@@ -526,6 +504,8 @@ class MessagesSettlementContext:
         observe: bool = True,
     ) -> None:
         """Log and observe a non-streaming dispatch failure."""
+        prep = self.prepared
+        bind = self.binding
         log_and_observe_unary_failure(
             exc,
             status_code=status_code,
@@ -533,23 +513,22 @@ class MessagesSettlementContext:
             operator_error=operator_error,
             request_usage=request_usage,
             metadata=self.metadata,
-            adapter=self.adapter,
-            effective_router_exec=self.effective_router_exec,
-            canonical=self.canonical,
-            request_id=self.request_id,
-            router_dispatched=self.router_dispatched,
-            observation_router=self.observation_router,
-            is_synthetic_probe=self.is_synthetic_probe,
+            adapter=bind.adapter,
+            effective_router_exec=bind.execution.effective_router_exec,
+            canonical=prep.canonical,
+            request_id=prep.request_id,
+            router_dispatched=bind.dispatcher is not None,
+            observation_router=bind.observation_router,
+            is_synthetic_probe=prep.is_synthetic_probe,
             is_shadow=self.is_shadow,
             completions_logger=self.completions_logger,
-            start=self.start,
+            start=prep.start,
             log_store=self.log_store,
-            params_for_log=self.params_for_log,
-            messages_for_log=self.messages_for_log,
-            request_payload_for_log=self.request_payload_for_log,
-            served_model_id=self.served_model_id,
+            params_for_log=prep.params_for_log,
+            messages_for_log=prep.messages_for_log,
+            request_payload_for_log=prep.request_payload_for_log,
+            served_model_id=prep.served_model_id,
             observe=observe,
-            schedule_log_fn=self.resolve_schedule_log_fn(),
         )
 
     def finalize_cancelled_unary(
@@ -560,6 +539,8 @@ class MessagesSettlementContext:
         timed_out: bool,
     ) -> None:
         """Bill and log a cancelled non-streaming request."""
+        prep = self.prepared
+        bind = self.binding
         (
             cancel_provider,
             cancel_pricing,
@@ -569,31 +550,30 @@ class MessagesSettlementContext:
         ) = _resolve_messages_log_routing(
             base_metadata=self.metadata,
             raw_routing=request_usage.get(ROUTING_SINK_KEY),
-            fallback_adapter=self.adapter,
-            router_exec=self.effective_router_exec,
-            canonical=self.canonical,
-            request_id=self.request_id,
-            router_dispatched=self.router_dispatched,
+            fallback_adapter=bind.adapter,
+            router_exec=bind.execution.effective_router_exec,
+            canonical=prep.canonical,
+            request_id=prep.request_id,
+            router_dispatched=bind.dispatcher is not None,
         )
         _finalize_cancelled_message(
             sent=sent,
             timed_out=timed_out,
-            adapter=self.adapter,
-            canonical=self.canonical,
-            request_id=self.request_id,
-            request_payload=self.request_payload_for_log,
-            messages_for_log=self.messages_for_log,
+            adapter=bind.adapter,
+            canonical=prep.canonical,
+            request_id=prep.request_id,
+            request_payload=prep.request_payload_for_log,
+            messages_for_log=prep.messages_for_log,
             metadata=cancel_metadata,
-            params_for_log=self.params_for_log,
-            start=self.start,
+            params_for_log=prep.params_for_log,
+            start=prep.start,
             log_store=self.log_store,
             op_store=self.op_store,
             user_id=self.user_id,
             completions_logger=self.completions_logger,
             provider_override=cancel_provider,
             pricing_override=cancel_pricing,
-            served_model_id=self.served_model_id,
-            schedule_log_fn=self.resolve_schedule_log_fn(),
+            served_model_id=prep.served_model_id,
         )
 
     def settle_unary_success(
@@ -603,6 +583,8 @@ class MessagesSettlementContext:
         request_usage: dict[str, Any],
     ) -> None:
         """Log, bill, and record RouteWise observation for a completed unary response."""
+        prep = self.prepared
+        bind = self.binding
         usage = (resp.get("usage") or {}) if isinstance(resp, dict) else {}
         usage_for_log: dict[str, Any] = {
             field: usage_count(usage.get(field), field=field)
@@ -617,7 +599,7 @@ class MessagesSettlementContext:
                 usage_for_log[key] = cache_count
         if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
             usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
-        latency_ms = int((time.time() - self.start) * 1000)
+        latency_ms = int((time.time() - prep.start) * 1000)
         raw_routing = request_usage.get(ROUTING_SINK_KEY)
         (
             provider,
@@ -628,46 +610,45 @@ class MessagesSettlementContext:
         ) = _resolve_messages_log_routing(
             base_metadata=self.metadata,
             raw_routing=raw_routing,
-            fallback_adapter=self.adapter,
-            router_exec=self.effective_router_exec,
-            canonical=self.canonical,
-            request_id=self.request_id,
-            router_dispatched=self.router_dispatched,
+            fallback_adapter=bind.adapter,
+            router_exec=bind.execution.effective_router_exec,
+            canonical=prep.canonical,
+            request_id=prep.request_id,
+            router_dispatched=bind.dispatcher is not None,
         )
         if self.log_store:
-            schedule_fn = self.resolve_schedule_log_fn()
-            schedule_fn(
-                request_id=self.request_id,
-                model_id=self.canonical,
-                served_model_id=self.served_model_id,
+            _schedule_log_store_task(
+                request_id=prep.request_id,
+                model_id=prep.canonical,
+                served_model_id=prep.served_model_id,
                 provider=provider,
                 usage=usage_for_log,
                 latency_ms=latency_ms,
                 status_code=200,
                 pricing=served_pricing,
                 metadata=routed_metadata,
-                params=self.params_for_log,
-                prompt=self.messages_for_log,
+                params=prep.params_for_log,
+                prompt=prep.messages_for_log,
                 response=resp if isinstance(resp, dict) else None,
-                request_payload=self.request_payload_for_log,
+                request_payload=prep.request_payload_for_log,
                 upstream_cost_usd=upstream_cost_usd,
                 op_store=self.op_store,
                 user_id=self.user_id,
                 completions_logger=self.completions_logger,
             )
         if (
-            self.observation_router is not None
-            and not self.is_synthetic_probe
+            bind.observation_router is not None
+            and not prep.is_synthetic_probe
             and not self.is_shadow
         ):
             _record_messages_routewise_observation(
                 completions_logger=self.completions_logger,
-                routewise_router=self.observation_router,
-                canonical=self.canonical,
+                routewise_router=bind.observation_router,
+                canonical=prep.canonical,
                 routing=routing_info if routing_info is not None else raw_routing,
-                request_id=self.request_id,
+                request_id=prep.request_id,
                 ttft_ms=None,
-                total_latency_ms=(time.time() - self.start) * 1000,
+                total_latency_ms=(time.time() - prep.start) * 1000,
                 usage_source=usage_for_log,
                 success=True,
             )

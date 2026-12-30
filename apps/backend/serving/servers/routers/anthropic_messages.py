@@ -7,10 +7,7 @@ protocol translation live in ``serving.surfaces.messages`` and ``serving.protoco
 
 from __future__ import annotations
 
-import asyncio  # noqa: F401
 import json
-import sys
-import time  # noqa: F401
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -20,24 +17,18 @@ from routing.prefill_load import estimate_prefill_tokens  # noqa: F401
 from routing.routers import drop_tracebacks
 from serving import spend_ledger  # noqa: F401
 from serving.accounting import get_accounting_policy
-from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     OPENAI_USAGE_SINK_KEY,  # noqa: F401
     has_unreadable_document,
 )
-from serving.adapters.dispatch_watch import DispatchRecord  # noqa: F401
 from serving.auto_mode import auto_mode_for
-from serving.batch.attempts import (
-    note_request_id,  # noqa: F401
-    observe_billing,  # noqa: F401
-)
-from serving.config.batch_routes import batch_endpoint_scope  # noqa: F401
 from serving.exceptions import (
     conceal_served_model,
     generic_message_for_status,
     safe_detail_text,
 )
 from serving.experiments.edge import capture_for, note_error_answer
+from serving.protocols.anthropic import token_count as _anthropic_token_count
 from serving.protocols.anthropic.accumulator import (
     _accumulated_output_text,  # noqa: F401
     _apply_sse_payload,  # noqa: F401
@@ -50,17 +41,14 @@ from serving.protocols.anthropic.accumulator import (
 from serving.protocols.anthropic.sse_parser import _MessagesSSEParser  # noqa: F401
 from serving.protocols.anthropic.token_count import (
     _ESTIMATE_CHAR_CAP,  # noqa: F401
-    COUNT_TOKENS_MAX_CHARS,
     _bounded_text_tokens,  # noqa: F401
-    _count_request_tokens as _protocol_count_request_tokens,
     _estimate_request_input_tokens,  # noqa: F401
-    _shape_error,
+    _shape_error,  # noqa: F401
     _unreadable_document_message,
 )
 from serving.protocols.request_limits import TooManyValues, messages_limit_problem
 from serving.quota import next_utc_midnight
 from serving.routing_runtime.checkout import checkout_model
-from serving.schemas import message_modalities  # noqa: F401
 from serving.servers.auth import (
     verify_api_key,
     verify_api_key_for_balance,
@@ -79,7 +67,6 @@ from serving.servers.deps import (
 )
 from serving.servers.model_availability import model_not_found_detail
 from serving.servers.request_body import decode_json_body, take_json_body
-from serving.servers.sse import MAX_FRAME_CHARS  # noqa: F401
 from serving.servers.streaming_response import close_body
 from serving.servers.surface_http import (
     ClientDisconnectedError,
@@ -88,13 +75,9 @@ from serving.servers.surface_http import (
     timeout_probe,
 )
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
-from serving.surfaces.messages import (
-    execution as _messages_execution,
-    preparation as _messages_preparation,
-)
+from serving.surfaces.messages import preparation as _messages_preparation
 from serving.surfaces.messages.dispatch import _RoutedMessagesDispatcher  # noqa: F401
 from serving.surfaces.messages.execution import (
-    _KEEPALIVE_INTERVAL,  # noqa: F401
     MALFORMED_BODY,
     MessagesConstraints,
     MessagesError,
@@ -102,20 +85,14 @@ from serving.surfaces.messages.execution import (
     MessagesResponse,  # noqa: F401
     MessagesServices,
     MessagesStream,
-    _log_rejection,  # noqa: F401
     execute_messages,
 )
 from serving.surfaces.messages.preparation import (
     _is_tool_safety_check,  # noqa: F401
-    _load_small_call_reroute,  # noqa: F401
     _maybe_reroute_small_reasoning_call,  # noqa: F401
-    _modality_problem,  # noqa: F401
     _pick_adapter_for_role,  # noqa: F401
     _pick_dispatch_adapter,  # noqa: F401
-    _reroute_enabled,  # noqa: F401
     _resolve,
-    may_reroute_small_call,  # noqa: F401
-    prefill_inputs,  # noqa: F401
 )
 from serving.surfaces.messages.routewise_gate import (
     apply_reasoning_effort as _apply_reasoning_effort,  # noqa: F401
@@ -131,7 +108,6 @@ from serving.surfaces.messages.settlement import (
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 from serving.utils.tokens import (
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,  # noqa: F401
     run_tokenization,
 )
@@ -144,13 +120,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-
-# Dynamic app_config-backed globals (synced by _messages_execution and _messages_preparation).
-_MAX_STREAM_IDLE = _messages_execution._MAX_STREAM_IDLE
-_MAX_FIRST_FRAME_IDLE = _messages_execution._MAX_FIRST_FRAME_IDLE
-_SMALL_MAXTOK_REROUTE_TARGET = _messages_preparation._SMALL_MAXTOK_REROUTE_TARGET
-_SMALL_MAXTOK_THRESHOLD = _messages_preparation._SMALL_MAXTOK_THRESHOLD
-_SMALL_MAXTOK_FLOOR = _messages_preparation._SMALL_MAXTOK_FLOOR
 
 _ANTHROPIC_PATHS = ("/v1/messages", "/anthropic/")
 
@@ -477,7 +446,7 @@ async def anthropic_count_tokens(
         return _anthropic_error(
             413 if isinstance(limit_problem, TooManyValues) else 400, limit_problem
         )
-    shape_error = _shape_error(body)
+    shape_error = _anthropic_token_count._shape_error(body)
     if shape_error is not None:
         return _anthropic_error(400, shape_error)
 
@@ -499,7 +468,7 @@ async def anthropic_count_tokens(
                 model_id,
                 router_exec=router_exec,
                 app_services=app_services,
-                alias_normalizer=resolve_anthropic_alias,
+                alias_normalizer=_messages_preparation.resolve_anthropic_alias,
             ) as count_execution:
                 _canonical, route, _adapter = await _resolve(
                     model_id,
@@ -509,7 +478,6 @@ async def anthropic_count_tokens(
                     for_dispatch=False,
                     effective_required_role=count_execution.effective_required_role,
                     execution=count_execution,
-                    host_module=sys.modules[__name__],
                 )
                 if has_unreadable_document(body) and all(
                     entry[0].native_format == "openai" for entry in route.adapters
@@ -519,21 +487,12 @@ async def anthropic_count_tokens(
         return _anthropic_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
 
     try:
-        input_tokens = await run_tokenization(_count_request_tokens, body)
+        input_tokens = await run_tokenization(_anthropic_token_count._count_request_tokens, body)
     except Exception:
         logger.exception("count_tokens estimation failed")
         return _anthropic_error(500, "Failed to count tokens")
 
     return JSONResponse(content={"input_tokens": int(input_tokens)})
-
-
-def _count_request_tokens(body: dict[str, Any]) -> int:
-    """Delegate ``count_tokens`` estimation while honouring router-level monkeypatches."""
-    return _protocol_count_request_tokens(
-        body,
-        estimate_bounded=estimate_prompt_tokens_bounded,
-        max_chars=COUNT_TOKENS_MAX_CHARS,
-    )
 
 
 def _ledger_value(user_ctx: dict[str, Any], name: str) -> Any:

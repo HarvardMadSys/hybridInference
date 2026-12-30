@@ -674,14 +674,14 @@ async def test_a_messages_item_never_reaches_an_adapter_that_would_drop_a_parame
 
 
 async def test_a_native_error_response_is_read_by_its_status(monkeypatch):
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import execution as messages_execution
 
     app, services, _upstream, _embedder = _setup()
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_execution,
         "execute_messages",
         AsyncMock(
-            return_value=anthropic_messages.MessagesError(
+            return_value=messages_execution.MessagesError(
                 status=529, message="busy", error_type="overloaded_error"
             )
         ),
@@ -810,7 +810,7 @@ def cny_policy():
 _BILLING_MODULES = (
     "serving.servers.routers.completions_cost",
     "serving.servers.routers.embeddings",
-    "serving.servers.routers.anthropic_messages",
+    "serving.surfaces.messages.settlement",
 )
 
 
@@ -959,14 +959,14 @@ async def test_cny_zero_or_unknown_pricing_never_charges(
 
 
 async def test_cny_message_error_answer_is_not_billed(monkeypatch, cny_policy, observed_charges):
-    from serving.servers.routers import anthropic_messages
+    from serving.surfaces.messages import execution as messages_execution
 
     app, services, _upstream, _embedder = _setup()
     monkeypatch.setattr(
-        anthropic_messages,
+        messages_execution,
         "execute_messages",
         AsyncMock(
-            return_value=anthropic_messages.MessagesError(
+            return_value=messages_execution.MessagesError(
                 status=529, message="busy", error_type="overloaded_error"
             )
         ),

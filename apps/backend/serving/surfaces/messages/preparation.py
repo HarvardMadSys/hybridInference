@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -55,7 +54,7 @@ from serving.utils.session_identity import consume_session_fields, session_ident
 from serving.utils.synthetic_probe import is_trusted_probe_headers
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from serving.adapters.reasoning_effort import ResolvedReasoning
     from serving.auto_mode import AutoSelection
@@ -64,9 +63,6 @@ if TYPE_CHECKING:
     from serving.surfaces.context import ExecutionContext
 
 logger = get_logger("serving.servers.routers.anthropic_messages")
-
-_LEGACY_ROUTER_MODULE = "serving.servers.routers.anthropic_messages"
-_MISSING: Any = object()
 
 
 def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
@@ -86,23 +82,31 @@ def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
     return messages, body.get("tools")
 
 
-_DEFAULT_PREFILL_INPUTS = prefill_inputs
-_DEFAULT_RESOLVE_ALIAS = resolve_anthropic_alias
-_DEFAULT_BATCH_ENDPOINT_SCOPE = batch_endpoint_scope
+def _prompt_tokens(body: dict[str, Any], adapter: Any) -> int:
+    """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
+
+    The inputs prefill accounting sizes (``prefill_inputs``), plus the
+    structured-output schema in ``output_config.format`` for a native Anthropic
+    adapter, which is forwarded the body as it is. An OpenAI-backed one never
+    sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
+    """
+    messages, tools = prefill_inputs(body)
+    output_format = None
+    output_config = body.get("output_config")
+    if adapter.native_format != "openai" and isinstance(output_config, dict):
+        output_format = output_config.get("format")
+    return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
+
 
 # --- Small-budget reasoning-call reroute -----------------------------------
 _SMALL_MAXTOK_REROUTE_TARGET: str | None = "qwen3.6-35b"
 _SMALL_MAXTOK_THRESHOLD = 64
 _SMALL_MAXTOK_FLOOR = 512
-_CONFIGURED_REROUTE_TARGET: str | None = _SMALL_MAXTOK_REROUTE_TARGET
-_CONFIGURED_REROUTE_THRESHOLD: int = _SMALL_MAXTOK_THRESHOLD
-_CONFIGURED_REROUTE_FLOOR: int = _SMALL_MAXTOK_FLOOR
 
 
 def _load_small_call_reroute() -> None:
-    """Read the ``SMALL_MAXTOK_REASONING_*`` settings and keep legacy router globals synced."""
+    """Read the ``SMALL_MAXTOK_REASONING_*`` settings."""
     global _SMALL_MAXTOK_REROUTE_TARGET, _SMALL_MAXTOK_THRESHOLD, _SMALL_MAXTOK_FLOOR
-    global _CONFIGURED_REROUTE_TARGET, _CONFIGURED_REROUTE_THRESHOLD, _CONFIGURED_REROUTE_FLOOR
     target = config_value("SMALL_MAXTOK_REASONING_TARGET", "qwen3.6-35b")
     try:
         threshold = int(config_value("SMALL_MAXTOK_REASONING_THRESHOLD", "64") or "")
@@ -112,14 +116,9 @@ def _load_small_call_reroute() -> None:
         floor = int(config_value("SMALL_MAXTOK_REASONING_FLOOR", "512") or "")
     except (TypeError, ValueError):
         floor = 512
-    _SMALL_MAXTOK_REROUTE_TARGET = _CONFIGURED_REROUTE_TARGET = target
-    _SMALL_MAXTOK_THRESHOLD = _CONFIGURED_REROUTE_THRESHOLD = threshold
-    _SMALL_MAXTOK_FLOOR = _CONFIGURED_REROUTE_FLOOR = floor
-    legacy = sys.modules.get(_LEGACY_ROUTER_MODULE)
-    if legacy is not None:
-        legacy._SMALL_MAXTOK_REROUTE_TARGET = target  # type: ignore[attr-defined]
-        legacy._SMALL_MAXTOK_THRESHOLD = threshold  # type: ignore[attr-defined]
-        legacy._SMALL_MAXTOK_FLOOR = floor  # type: ignore[attr-defined]
+    _SMALL_MAXTOK_REROUTE_TARGET = target
+    _SMALL_MAXTOK_THRESHOLD = threshold
+    _SMALL_MAXTOK_FLOOR = floor
 
 
 _load_small_call_reroute()
@@ -151,120 +150,6 @@ async def _reroute_enabled() -> bool:
         return default
 
 
-_DEFAULT_REROUTE_ENABLED = _reroute_enabled
-
-
-def _resolve_hook(
-    name: str,
-    local_value: Any,
-    baseline_value: Any,
-    host_module: Any | None = None,
-) -> Any:
-    """Resolve a monkeypatchable symbol across *host_module*, this module, and legacy router."""
-    if host_module is not None:
-        val = getattr(host_module, name, _MISSING)
-        if val is not _MISSING:
-            return val
-    if local_value != baseline_value:
-        return local_value
-    legacy = sys.modules.get(_LEGACY_ROUTER_MODULE)
-    if legacy is not None:
-        val = getattr(legacy, name, _MISSING)
-        if val is not _MISSING and val != baseline_value:
-            return val
-    return local_value
-
-
-def _effective_prefill_inputs(
-    host_module: Any | None = None,
-) -> Callable[[dict[str, Any]], tuple[list[dict[str, Any]], Any]]:
-    return _resolve_hook("prefill_inputs", prefill_inputs, _DEFAULT_PREFILL_INPUTS, host_module)
-
-
-def _effective_alias_resolver(host_module: Any | None = None) -> Callable[[str], str]:
-    return _resolve_hook(
-        "resolve_anthropic_alias",
-        resolve_anthropic_alias,
-        _DEFAULT_RESOLVE_ALIAS,
-        host_module,
-    )
-
-
-def _effective_batch_endpoint_scope(host_module: Any | None = None) -> Callable[..., Any]:
-    return _resolve_hook(
-        "batch_endpoint_scope",
-        batch_endpoint_scope,
-        _DEFAULT_BATCH_ENDPOINT_SCOPE,
-        host_module,
-    )
-
-
-def _effective_reroute_enabled(
-    host_module: Any | None = None,
-) -> Callable[[], Awaitable[bool]]:
-    return _resolve_hook(
-        "_reroute_enabled",
-        _reroute_enabled,
-        _DEFAULT_REROUTE_ENABLED,
-        host_module,
-    )
-
-
-def _effective_reroute_settings(
-    host_module: Any | None = None,
-) -> tuple[str | None, int, int]:
-    target = _resolve_hook(
-        "_SMALL_MAXTOK_REROUTE_TARGET",
-        _SMALL_MAXTOK_REROUTE_TARGET,
-        _CONFIGURED_REROUTE_TARGET,
-        host_module,
-    )
-    threshold = int(
-        _resolve_hook(
-            "_SMALL_MAXTOK_THRESHOLD",
-            _SMALL_MAXTOK_THRESHOLD,
-            _CONFIGURED_REROUTE_THRESHOLD,
-            host_module,
-        )
-    )
-    floor = int(
-        _resolve_hook(
-            "_SMALL_MAXTOK_FLOOR",
-            _SMALL_MAXTOK_FLOOR,
-            _CONFIGURED_REROUTE_FLOOR,
-            host_module,
-        )
-    )
-    return target, threshold, floor
-
-
-def _prompt_tokens(
-    body: dict[str, Any],
-    adapter: Any,
-    *,
-    host_module: Any | None = None,
-    prefill_inputs_fn: Callable[[dict[str, Any]], tuple[list[dict[str, Any]], Any]] | None = None,
-) -> int:
-    """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
-
-    The inputs prefill accounting sizes (``prefill_inputs``), plus the
-    structured-output schema in ``output_config.format`` for a native Anthropic
-    adapter, which is forwarded the body as it is. An OpenAI-backed one never
-    sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
-    """
-    extract_fn = (
-        prefill_inputs_fn
-        if prefill_inputs_fn is not None
-        else _effective_prefill_inputs(host_module)
-    )
-    messages, tools = extract_fn(body)
-    output_format = None
-    output_config = body.get("output_config")
-    if adapter.native_format != "openai" and isinstance(output_config, dict):
-        output_format = output_config.get("format")
-    return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
-
-
 def _pick_adapter_for_role(adapters: Any, user_role: str) -> Any:
     """Return the first of ``adapters`` that holds a key *user_role* may spend."""
     for entry in adapters:
@@ -287,12 +172,14 @@ def _pick_dispatch_adapter(
     lab_routes: bool = False,
     endpoint_scope: frozenset[str] | None = None,
     modalities: frozenset[str] = frozenset(),
-    host_module: Any | None = None,
 ) -> Any:
     """Return the route adapter this request may actually be dispatched to."""
     lab_routes = lab_routes and batch_routes_only
-    scope_fn = _effective_batch_endpoint_scope(host_module)
-    scope = scope_fn(router_exec, canonical, lab_routes=lab_routes) if batch_routes_only else None
+    scope = (
+        batch_endpoint_scope(router_exec, canonical, lab_routes=lab_routes)
+        if batch_routes_only
+        else None
+    )
     if scope is not None and not scope:
         if batch_scope_paused(router_exec, canonical, lab_routes=lab_routes):
             raise HTTPException(503, batch_route_paused_message(model_id)) from BatchRoutesPaused(
@@ -379,14 +266,9 @@ async def _resolve(
     execution: BoundRequestExecution | None = None,
     reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
     modalities: frozenset[str] = frozenset(),
-    host_module: Any | None = None,
-    alias_resolver: Callable[[str], str] | None = None,
 ) -> tuple[str, Any, Any]:
     """Return ``(canonical_model_id, route, adapter)`` after access and route checks."""
-    resolve_alias = (
-        alias_resolver if alias_resolver is not None else _effective_alias_resolver(host_module)
-    )
-    canonical = resolve_alias(model_id)
+    canonical = resolve_anthropic_alias(model_id)
     route = execution.route if execution is not None else router_exec.routes.get(canonical)
     if route is None:
         req_ctx.mark_model_not_found()
@@ -430,7 +312,6 @@ async def _resolve(
             lab_routes=lab_routes,
             endpoint_scope=endpoint_scope,
             modalities=modalities,
-            host_module=host_module,
         )
     require_source_pricing(adapter.config)
     return canonical, route, adapter
@@ -479,17 +360,14 @@ def _small_reasoning_call(
     canonical: str,
     adapters: Iterable[Any],
     body: Mapping[str, Any],
-    *,
-    host_module: Any | None = None,
 ) -> bool:
     """Whether the reroute's in-memory gates take a call aimed at one of *adapters*."""
-    reroute_target, threshold, _floor = _effective_reroute_settings(host_module)
     max_tokens = body.get("max_tokens")
     return (
-        threshold > 0
+        _SMALL_MAXTOK_THRESHOLD > 0
         and isinstance(max_tokens, int)
-        and max_tokens <= threshold
-        and canonical != reroute_target
+        and max_tokens <= _SMALL_MAXTOK_THRESHOLD
+        and canonical != _SMALL_MAXTOK_REROUTE_TARGET
         and any(_is_reasoning_model(adapter) for adapter in adapters)
         and not _is_tool_safety_check(body)
     )
@@ -499,20 +377,17 @@ async def may_reroute_small_call(
     canonical: str,
     route: Any,
     body: Mapping[str, Any],
-    *,
-    host_module: Any | None = None,
 ) -> bool:
     """Whether the small-budget reroute could serve this request on another model."""
     adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
-    if not _small_reasoning_call(canonical, adapters, body, host_module=host_module):
+    if not _small_reasoning_call(canonical, adapters, body):
         return False
     try:
         if parse_reasoning(body, "messages").is_explicit:
             return False
     except InvalidReasoning:
         return False
-    enabled_fn = _effective_reroute_enabled(host_module)
-    return await enabled_fn()
+    return await _reroute_enabled()
 
 
 @dataclass(slots=True)
@@ -553,22 +428,29 @@ class _MessageReasoning:
 
 @dataclass(slots=True)
 class _ReasoningScopeSelector:
-    """Closure-free ``reasoning_scope_for`` callback used during initial model resolution."""
+    """Closure-free ``reasoning_scope_for`` callback evaluated lazily after access checks."""
 
     reasoning: _MessageReasoning
     body: dict[str, Any]
     intent: ReasoningIntent
     batch: bool
-    existing: frozenset[str] | None
+    router_exec: Any
+    canonical_alias: str
+    lab_routes: bool
     dispatch: Any | None
 
     def __call__(self, route: Any) -> CanonicalEndpointIds | None:
+        existing = (
+            batch_endpoint_scope(self.router_exec, self.canonical_alias, lab_routes=self.lab_routes)
+            if self.batch
+            else None
+        )
         self.reasoning.select(
             route,
             self.body,
             self.intent,
             batch=self.batch,
-            existing=self.existing,
+            existing=existing,
         )
         if self.dispatch is not None and self.reasoning.resolved is not None:
             self.reasoning.resolved, self.reasoning.scope = self.dispatch.bind_reasoning(
@@ -582,7 +464,6 @@ class _RerouteRebindOp:
     """Closure-free validator and commit callbacks for atomic small-call rebind."""
 
     reroute_target: str
-    floor: int
     max_tokens: int
     body: dict[str, Any]
     user_ctx: Mapping[str, Any] | None
@@ -590,10 +471,9 @@ class _RerouteRebindOp:
     intent: ReasoningIntent
     reasoning: _MessageReasoning | None
     target_reasoning: _MessageReasoning
-    host_module: Any | None
 
     def size_prompt(self, adapter: Any) -> int:
-        return _prompt_tokens(self.body, adapter, host_module=self.host_module)
+        return _prompt_tokens(self.body, adapter)
 
     def reasoning_scope_for(self, route: Any) -> CanonicalEndpointIds | None:
         return self.target_reasoning.select(route, self.body, self.intent)
@@ -608,7 +488,6 @@ class _RerouteRebindOp:
             execution=cand_exec,
             reasoning_scope_for=self.reasoning_scope_for,
             modalities=message_modalities(self.body),
-            host_module=self.host_module,
         )
 
     def commit_target(
@@ -619,7 +498,7 @@ class _RerouteRebindOp:
             self.reasoning.resolved = self.target_reasoning.resolved
             self.reasoning.scope = self.target_reasoning.scope
         self.body["model"] = new_canon
-        self.body["max_tokens"] = max(self.max_tokens, self.floor)
+        self.body["max_tokens"] = max(self.max_tokens, _SMALL_MAXTOK_FLOOR)
 
 
 async def _maybe_reroute_small_reasoning_call(
@@ -636,19 +515,17 @@ async def _maybe_reroute_small_reasoning_call(
     execution: BoundRequestExecution | None = None,
     reasoning: _MessageReasoning | None = None,
     intent: ReasoningIntent = ReasoningIntent(),
-    host_module: Any | None = None,
 ) -> tuple[str, Any, Any]:
     """Reroute a tiny-``max_tokens`` call aimed at a reasoning model to a fast model."""
     max_tokens = body.get("max_tokens")
     if pin_model:
         return canonical, route, adapter
-    if not _small_reasoning_call(canonical, (adapter,), body, host_module=host_module):
+    if not _small_reasoning_call(canonical, (adapter,), body):
         return canonical, route, adapter
-    enabled_fn = _effective_reroute_enabled(host_module)
-    if not await enabled_fn():
+    if not await _reroute_enabled():
         return canonical, route, adapter
 
-    reroute_target, _threshold, floor = _effective_reroute_settings(host_module)
+    reroute_target = _SMALL_MAXTOK_REROUTE_TARGET
     if reroute_target is None:
         return canonical, route, adapter
     assert isinstance(max_tokens, int)
@@ -656,7 +533,6 @@ async def _maybe_reroute_small_reasoning_call(
     if execution is not None:
         op = _RerouteRebindOp(
             reroute_target=reroute_target,
-            floor=floor,
             max_tokens=max_tokens,
             body=body,
             user_ctx=user_ctx,
@@ -664,13 +540,12 @@ async def _maybe_reroute_small_reasoning_call(
             intent=intent,
             reasoning=reasoning,
             target_reasoning=_MessageReasoning(),
-            host_module=host_module,
         )
         rebound, resolved = await execution.try_rebind(
             reroute_target,
             validator=op.validate_target,
             on_commit=op.commit_target,
-            alias_normalizer=_effective_alias_resolver(host_module),
+            alias_normalizer=resolve_anthropic_alias,
             recoverable_exceptions=(HTTPException, ReasoningRefusal),
         )
         if not rebound or resolved is None:
@@ -688,14 +563,13 @@ async def _maybe_reroute_small_reasoning_call(
             router_exec,
             user_ctx,
             model_visibility_resolver,
-            size_prompt=functools.partial(_prompt_tokens, body, host_module=host_module),
+            size_prompt=functools.partial(_prompt_tokens, body),
             modalities=message_modalities(body),
-            host_module=host_module,
         )
     except HTTPException:
         return canonical, route, adapter
     body["model"] = new_canonical
-    body["max_tokens"] = max(max_tokens, floor)
+    body["max_tokens"] = max(max_tokens, _SMALL_MAXTOK_FLOOR)
     logger.info(
         f"[{request_id}] Rerouted small-budget reasoning call: {canonical} "
         f"(max_tokens={max_tokens}) -> {new_canonical} (max_tokens={body['max_tokens']})"
@@ -733,7 +607,6 @@ async def prepare_messages_request(
     error_factory: Callable[[int, str], Any],
     log_rejection_fn: Callable[..., None],
     copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] = copy_messages_body,
-    host_module: Any | None = None,
 ) -> tuple[PreparedMessagesRequest, Any, Any] | Any:
     """Resolve model access, extract session identity, reroute tiny calls, and freeze snapshot.
 
@@ -747,10 +620,9 @@ async def prepare_messages_request(
     model_visibility_resolver = services.visibility
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
-    alias_resolver = _effective_alias_resolver(host_module)
 
     reasoning = _MessageReasoning()
-    resolved_alias = alias_resolver(model_id)
+    resolved_alias = resolve_anthropic_alias(model_id)
     use_lab = constraints.batch_routes_only and (
         bound_bundle.strategy == "fixed"
         and type(bound_bundle.router) is type(effective_router_exec)
@@ -761,17 +633,14 @@ async def prepare_messages_request(
             resolved_alias,
         )
     )
-    scope_fn = _effective_batch_endpoint_scope(host_module)
     scope_selector = _ReasoningScopeSelector(
         reasoning=reasoning,
         body=body,
         intent=intent,
         batch=constraints.batch_routes_only,
-        existing=(
-            scope_fn(effective_router_exec, resolved_alias, lab_routes=use_lab)
-            if constraints.batch_routes_only
-            else None
-        ),
+        router_exec=effective_router_exec,
+        canonical_alias=resolved_alias,
+        lab_routes=use_lab,
         dispatch=services.dispatch,
     )
 
@@ -781,7 +650,7 @@ async def prepare_messages_request(
             effective_router_exec,
             user_ctx,
             model_visibility_resolver,
-            size_prompt=functools.partial(_prompt_tokens, body, host_module=host_module),
+            size_prompt=functools.partial(_prompt_tokens, body),
             requirement=constraints.adapter_requirement,
             batch_routes_only=constraints.batch_routes_only,
             lab_routes=use_lab,
@@ -790,12 +659,10 @@ async def prepare_messages_request(
             effective_required_role=execution.effective_required_role,
             execution=execution,
             modalities=message_modalities(body),
-            host_module=host_module,
-            alias_resolver=alias_resolver,
         )
-    except (HTTPException, ReasoningRefusal) as exc:
-        if isinstance(exc, ReasoningRefusal):
-            return error_factory(exc.status, f"{exc.code}: {exc}")
+    except ReasoningRefusal as exc:
+        return error_factory(exc.status, exc.messages_detail)
+    except HTTPException as exc:
         if isinstance(exc.__cause__, BatchRoutesPaused):
             raise
         if carry is not None:
@@ -851,7 +718,6 @@ async def prepare_messages_request(
             execution=execution,
             reasoning=reasoning,
             intent=intent,
-            host_module=host_module,
         )
         resolved_reasoning, reasoning_scope = reasoning.resolved, reasoning.scope
         reroute_info = (
