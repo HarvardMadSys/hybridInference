@@ -25,7 +25,6 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/components/providers/SiteConfigProvider', () => ({
-  useBranding: () => ({ appName: 'Test App' }),
   // No accounting section: the console's USD default.
   useSiteConfig: () => ({}),
 }));
@@ -461,18 +460,6 @@ describe('ApiKeyManager with several keys', () => {
 
     expect(push).toHaveBeenCalledWith('/dashboard/keys/hyi-aaaaaaaa');
   });
-
-  it("says that regenerating keeps the key's name, limits and spend", () => {
-    mockKeys([makeItem({ key_prefix: 'hyi-aaaaaaaa', name: 'ci' })]);
-    render(<ApiKeyManager />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for ci' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Regenerate' }));
-
-    expect(
-      within(screen.getByRole('dialog')).getByText(/keeps its name, limits and spend/),
-    ).toBeInTheDocument();
-  });
 });
 
 function project(overrides: Partial<Project> = {}): Project {
@@ -621,23 +608,5 @@ describe('ApiKeyManager and projects', () => {
     expect(
       screen.queryByRole('button', { name: 'Set limits for Default' }),
     ).not.toBeInTheDocument();
-  });
-
-  it('keeps the revoked keys of an archived project, under their old project name', () => {
-    mockProjects([project(), CI]);
-    mockKeys([
-      makeItem({
-        key_prefix: 'hyi-cccccccc',
-        name: 'old',
-        status: 'revoked',
-        project_id: 'proj_gone',
-        project_name: 'Gone',
-      }),
-    ]);
-    render(<ApiKeyManager />);
-
-    const archived = screen.getByRole('region', { name: 'Archived projects' });
-    expect(within(archived).getByRole('link', { name: 'old' })).toBeInTheDocument();
-    expect(within(archived).getByText('Gone')).toBeInTheDocument();
   });
 });

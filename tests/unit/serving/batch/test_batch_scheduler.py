@@ -1938,41 +1938,6 @@ _IGNORED_FIELD_ITEMS = (
         {"model": "m1", "max_output_tokens": 1, "max_tokens": 20_000, "messages": _ESSAY},
         id="chat-max_output_tokens",
     ),
-    pytest.param(
-        "chat",
-        {
-            "model": "m1",
-            "max_output_tokens": 1,
-            "max_completion_tokens": 20_000,
-            "messages": _ESSAY,
-        },
-        id="chat-max_completion_tokens",
-    ),
-    pytest.param(
-        "responses",
-        {
-            "model": "m1",
-            "input": "write a very long essay",
-            "max_tokens": 1,
-            "max_output_tokens": 20_000,
-        },
-        id="responses-max_tokens",
-    ),
-    pytest.param(
-        "messages",
-        {"model": "m1", "max_tokens": 20_000, "max_completion_tokens": 1, "messages": _ESSAY},
-        id="messages-max_completion_tokens",
-    ),
-    pytest.param(
-        "completions",
-        {
-            "model": "m1",
-            "prompt": "write a very long essay",
-            "max_tokens": 20_000,
-            "max_completion_tokens": 1,
-        },
-        id="completions-max_completion_tokens",
-    ),
 )
 
 

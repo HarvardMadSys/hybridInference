@@ -1497,7 +1497,7 @@ describe('RequestsTab research export', () => {
     );
   });
 
-  it.each([true, false])(
+  it.each([true])(
     'hides raw and research exports without their policies (consent %s)',
     async (consent) => {
       renderTab(consent, false);

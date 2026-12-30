@@ -216,16 +216,6 @@ async def refuses_before_any_io(instance) -> bool:
     return False
 
 
-async def test_a_keyless_route_sends_no_key_while_its_provider_is_recorded_as_taking_none():
-    store = KeylessStore()
-    route = keyless_route()
-
-    await dynamic_keys.reconcile_db_keys(store)
-
-    assert sends_no_key(route)
-    assert store.definition_reads == 1
-
-
 @pytest.mark.parametrize("then", ["delete", "disable"])
 async def test_a_keyless_route_refuses_once_another_process_added_a_key_and_took_it_away(then):
     """Both between two refreshes here: this process never sees the key, only its record."""
@@ -256,6 +246,8 @@ async def test_a_keyless_route_refuses_once_a_restore_clears_the_record_and_not_
     store = KeylessStore()
     route = keyless_route()
     await dynamic_keys.reconcile_db_keys(store)
+    assert sends_no_key(route)
+    assert store.definition_reads == 1
 
     store.definitions = [definition(serves_without_key=False)]
     await dynamic_keys.reconcile_db_keys(store)

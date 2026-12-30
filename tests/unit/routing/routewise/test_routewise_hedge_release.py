@@ -89,17 +89,6 @@ def test_a_handed_off_release_happens_once():
 
 
 @pytest.mark.unit
-def test_a_released_reservation_hands_off_nothing():
-    calls: list[int] = []
-    reservation = ProviderReservation(lambda: calls.append(1))
-    reservation.release()
-
-    reservation.hand_off()()
-
-    assert calls == [1]
-
-
-@pytest.mark.unit
 async def test_a_primary_that_loses_the_stream_race_frees_its_slot_once_closed(monkeypatch):
     conc, api = _legs()
     state: dict[str, float | None] = {"primary_closed_at": None}

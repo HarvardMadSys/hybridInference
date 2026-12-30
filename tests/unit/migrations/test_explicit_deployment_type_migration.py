@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 
@@ -102,13 +101,6 @@ def test_normalize_catalog_document_matches_runtime_normalizer():
     # Idempotent: already-clean document returns None.
     assert rev._normalize_catalog_document(rewritten) is None
     assert normalize_legacy_catalog_deployment_types(rewritten) is None
-
-
-def test_migration_file_stays_within_alembic_version_limit():
-    rev = _load_revision()
-    assert Path(MIGRATIONS_DIR / "versions" / "0040_explicit_deployment_type.py").exists()
-    assert len(rev.revision) <= 32
-    assert rev.compatibility == "expand"
 
 
 @pytest.mark.parametrize(

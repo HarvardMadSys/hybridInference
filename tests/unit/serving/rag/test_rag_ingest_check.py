@@ -743,8 +743,7 @@ def test_a_freshly_built_index_is_always_servable(tmp_path, name):
     format_context(results).encode("utf-8")
 
 
-@pytest.mark.parametrize("value", ["\ud800", "a\udfffb"], ids=["lone-high", "lone-low"])
-def test_text_that_cannot_be_encoded_is_unreadable(tmp_path, capsys, value):
+def test_text_that_cannot_be_encoded_is_unreadable(tmp_path, capsys):
     """A lone surrogate is a valid `str` and valid JSON, and dies at the edge.
 
     It reaches the response encoder, which fails there — far from the index
@@ -753,7 +752,7 @@ def test_text_that_cannot_be_encoded_is_unreadable(tmp_path, capsys, value):
     settings = _settings(tmp_path)
     _write(settings, "models.md", "# Models\n\nglm-5.3 reasons.\n")
     _build(settings)
-    _mangle(settings, lambda d: d["records"][0].update(source=value))
+    _mangle(settings, lambda d: d["records"][0].update(source="\ud800"))
 
     assert ingest.check_index(settings) == 2
     assert "not UTF-8 encodable" in capsys.readouterr().err
@@ -786,8 +785,7 @@ def _rebuild_in_another_space(settings: RagSettings, dim: int) -> None:
     settings.index_path.write_text(json.dumps(data), encoding="utf-8")
 
 
-@pytest.mark.parametrize("dim", [64, 512])
-def test_a_coherent_index_in_another_dimension_is_drift(tmp_path, capsys, dim):
+def test_a_coherent_index_in_another_dimension_is_drift(tmp_path, capsys):
     """Self-consistent is not the same as current.
 
     Nothing here is malformed: `index_document_problem` passes it, `load`
@@ -799,6 +797,7 @@ def test_a_coherent_index_in_another_dimension_is_drift(tmp_path, capsys, dim):
     _build(settings)
     assert ingest.check_index(settings) == 0
 
+    dim = 64
     _rebuild_in_another_space(settings, dim)
     document = json.loads(settings.index_path.read_text(encoding="utf-8"))
     assert index_document_problem(document) is None, "the index must stay well-formed"

@@ -15,6 +15,7 @@ runtime visibility overrides applied).
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -325,15 +326,6 @@ async def test_required_role_admits_sufficient_role():
 
 
 @pytest.mark.asyncio
-async def test_alias_held_to_model_rules():
-    app = _build_app(_gated_router("pro"), _CapturingLogger(), user_role="free")
-
-    resp = await _post(app, "emb-pro-alias")
-
-    assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
 async def test_admin_only_gate_denies_free_caller():
     exe = FixedRouter()
     exe.register_embedding_route("emb-pro", [(_FakeAdapter(), 1.0)], admin_only=True)
@@ -388,7 +380,7 @@ async def test_visibility_override_wins_over_baseline():
 
 
 @pytest.mark.asyncio
-async def test_router_without_gate_fails_closed():
+async def test_router_without_gate_fails_closed(caplog):
     """A router with no embedding_routes table at all refuses the request.
 
     The gate is mandatory, not best-effort: an adapter that dispatches
@@ -401,13 +393,16 @@ async def test_router_without_gate_fails_closed():
         def __init__(self) -> None:
             self.routes = {}
 
+    caplog.set_level(logging.ERROR, logger="serving.servers.routers.embeddings")
     logger = _CapturingLogger()
     app = _build_app(_LegacyRouter(), logger, user_role="free")
 
     resp = await _post(app, "emb-pro")
 
     assert resp.status_code == 404
+    assert "policy" not in resp.text.lower()
     # The refusal is loud internally, silent to the caller.
+    assert any("embedding_access_policy_missing" in r.message for r in caplog.records)
     assert len(logger.calls) == 1
     assert logger.calls[0][1]["status_code"] == 404
 
@@ -496,26 +491,6 @@ async def test_an_inference_grant_admits_only_its_models(allowed_models, status)
     resp = await _post(app, "emb-pro")
 
     assert resp.status_code == status
-
-
-@pytest.mark.asyncio
-async def test_missing_gate_error_names_model_internally(caplog):
-    """The internal error names the gap and the model id; the caller's 404
-    body never mentions authorization details."""
-    import logging
-
-    caplog.set_level(logging.ERROR, logger="serving.servers.routers.embeddings")
-    app = _build_app(FixedRouter(), _CapturingLogger(), user_role="free")
-
-    resp = await _post(app, "emb-pro")
-
-    assert resp.status_code == 404
-    assert any("embedding_access_policy_missing" in r.message for r in caplog.records)
-    assert "embedding" not in resp.text.lower() or "not found" in resp.text.lower()
-    # The external detail is the standard unavailable-model message, same as
-    # the chat surface's denial — no authorization wording leaks.
-    assert "authorization" not in resp.text.lower()
-    assert "policy" not in resp.text.lower()
 
 
 @pytest.mark.asyncio

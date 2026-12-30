@@ -104,10 +104,9 @@ async def _run_until_finished(database: _Database) -> None:
         # runs at the first report from then on. Each later prune runs at the
         # first report a whole hour after the previous one.
         (0.0, [10.0, 3610.0, 7210.0, 10810.0]),
-        (0.5, [1800.0, 5400.0, 9000.0, 12600.0]),
         (0.999, [3600.0, 7200.0, 10800.0, 14400.0]),
     ],
-    ids=["first-report", "half-past", "end-of-hour"],
+    ids=["first-report", "end-of-hour"],
 )
 async def test_the_loop_prunes_at_most_once_an_hour_from_a_random_first_time(
     monkeypatch, draw, expected

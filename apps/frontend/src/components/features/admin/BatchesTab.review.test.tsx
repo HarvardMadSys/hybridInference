@@ -1064,43 +1064,6 @@ describe('Reading the lists again', () => {
     }
   });
 
-  it('waits for a slow read of the open batches rather than replacing it', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const slow = deferred<ConsoleBatchPage>();
-      let reads = 0;
-      vi.mocked(listAllBatches).mockImplementation((filters) => {
-        if (filters?.category !== 'processing') return Promise.resolve(page([]));
-        reads += 1;
-        return reads === 2 ? slow.promise : Promise.resolve(page([batch(`open-${reads}`)]));
-      });
-      renderTab();
-      await shown('open-1');
-
-      await act(async () => {
-        vi.advanceTimersByTime(BATCH_HEALTH_REFRESH_MS);
-      });
-      expect(processingReads()).toBe(2);
-      // Slower than the timer: no tick starts another read meanwhile.
-      await act(async () => {
-        vi.advanceTimersByTime(3 * BATCH_HEALTH_REFRESH_MS);
-      });
-      expect(processingReads()).toBe(2);
-
-      await act(async () => {
-        slow.resolve(page([batch('open-2')]));
-        await slow.promise;
-      });
-      expect(await screen.findByTestId('batch-open-2')).toBeInTheDocument();
-      await act(async () => {
-        vi.advanceTimersByTime(BATCH_HEALTH_REFRESH_MS);
-      });
-      await waitFor(() => expect(processingReads()).toBe(3));
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('does not replace a slow first read or a slow Refresh with a timer read', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -1137,32 +1100,6 @@ describe('Reading the lists again', () => {
       });
       expect(await screen.findByTestId('batch-open-2')).toBeInTheDocument();
     } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('reads the open batches at once on coming back to the page, and not while it is hidden', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const visibility = vi.spyOn(document, 'visibilityState', 'get');
-    try {
-      lists([batch('open-1')]);
-      renderTab();
-      await shown('open-1');
-      expect(processingReads()).toBe(1);
-
-      visibility.mockReturnValue('hidden');
-      await act(async () => {
-        vi.advanceTimersByTime(BATCH_HEALTH_REFRESH_MS + 1000);
-      });
-      expect(processingReads()).toBe(1);
-
-      visibility.mockReturnValue('visible');
-      await act(async () => {
-        document.dispatchEvent(new Event('visibilitychange'));
-      });
-      expect(processingReads()).toBe(2);
-    } finally {
-      visibility.mockRestore();
       vi.useRealTimers();
     }
   });

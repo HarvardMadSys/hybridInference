@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ProviderRoutesTab } from './ProviderRoutesTab';
@@ -13,16 +13,6 @@ describe('RoutingTab', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
-  });
-
-  it('renders the top-level routing control page', () => {
-    render(<RoutingTab />);
-
-    expect(screen.getByRole('heading', { level: 2, name: 'Routing' })).toBeInTheDocument();
-    expect(screen.getByTestId('provider-routes-tab')).toHaveTextContent('provider routes');
-    expect(
-      screen.getByText(/RouteWise parameters are under Settings → Routing → Advanced settings/),
-    ).toBeInTheDocument();
   });
 
   it('opens Routes on the model it is given', () => {

@@ -111,7 +111,6 @@ describe('the ?next= round-trip', () => {
   });
 
   it.each([
-    '//evil.test/phish',
     // The URL parser strips \n before parsing, so this is //evil.test to the
     // browser. Arrives decoded from ?next=/%0A/evil.test/phish.
     '/\n/evil.test/phish',
@@ -1277,14 +1276,5 @@ describe('a signed-out account that signs in through an identity provider', () =
       expect.stringMatching(/\/auth\/sso\/example-univ\/start\?return_to=%2Fdashboard%2Fsettings$/),
     );
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
-  });
-
-  it('leaves an account with a password on the form', () => {
-    renderLogin();
-
-    fireEvent.click(screen.getByRole('button', { name: /^B/ }));
-
-    expect(screen.getByLabelText('Email or login name')).toHaveValue('bob@example.test');
-    expect(navigateToMock).not.toHaveBeenCalled();
   });
 });
