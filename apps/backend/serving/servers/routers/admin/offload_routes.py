@@ -57,8 +57,9 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.admin import provider_routes
 from serving.servers.routers.admin._common import (
-    is_canonical_model,
+    canonical_route as _canonical_route,
     raw_route_entries as _raw_route_entries,
+    require_canonical_route as _require_canonical_route,
 )
 from serving.servers.routers.admin.strategy_snapshot import (
     StrategySnapshot,
@@ -66,31 +67,6 @@ from serving.servers.routers.admin.strategy_snapshot import (
 )
 
 router = APIRouter(prefix="/admin")
-
-
-def _canonical_route(services: Any, model_id: str) -> Any | None:
-    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
-    if active_table is not None:
-        bundle = active_table.resolve(model_id)
-        if (
-            bundle is None
-            or bundle.model_type == "embedding"
-            or bundle.model_id != model_id
-            or active_table.is_model_retired(bundle.model_id)
-        ):
-            return None
-        return bundle.route
-    route = services.router.routes.get(model_id)
-    if route is None or not is_canonical_model(model_id, route):
-        return None
-    return route
-
-
-def _require_canonical_route(services: Any, model_id: str) -> Any:
-    route = _canonical_route(services, model_id)
-    if route is None:
-        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
-    return route
 
 
 def _require_resolver(services: Any) -> OffloadRouteResolver:
