@@ -375,6 +375,22 @@ async def test_an_image_goes_to_the_route_that_accepts_it(
 
 
 @pytest.mark.asyncio
+async def test_a_native_route_that_declares_no_image_still_takes_one(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """It forwards the image, so only a translated route would lose it."""
+    anthropic_compat_router.register_route(
+        DUAL_MODEL,
+        [(_adapter("zai", PRIMARY_URL), 0.9), (_native_adapter("other", BACKUP_URL), 0.1)],
+    )
+    urls = _capture_upstream(monkeypatch)
+
+    await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert urls and urls[0].startswith(BACKUP_URL)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("image_route", "status", "error_type", "message"),
     [

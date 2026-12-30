@@ -1055,7 +1055,8 @@ def _pick_dispatch_adapter(
     by ``BatchRoutesPaused``, so the batch worker gives the item back.
     ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
     ``modalities`` is the request's non-text media: only a route that accepts it
-    is a candidate, since another one's adapter drops the media. Without one the
+    is a candidate, since another one's adapter drops the media; a native route,
+    which forwards them, stands in when none declares it. Without either the
     answer is ``/v1/chat/completions``': a 400 when no enabled route of the
     model takes the media, a 503 when one does but cannot serve now.
     """
@@ -1095,7 +1096,10 @@ def _pick_dispatch_adapter(
                 )
             raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     if modalities:
-        eligible = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
+        capable = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
+        # A native route forwards the body with its media, so one that does not
+        # declare them still serves the request when no other route can.
+        eligible = capable or [e for e in eligible if e[0].native_format != "openai"]
         if not eligible:
             problem = _modality_problem(
                 model_id, canonical, router_exec, modalities, batch=batch_routes_only
