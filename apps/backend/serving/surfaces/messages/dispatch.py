@@ -74,16 +74,18 @@ from serving.servers import sse as sse_mod
 from serving.servers.routers.routing_refusal import unsupported_modality_message
 from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import SSEMessage, SSEParser, WholeEvents
+from serving.surfaces.messages import (
+    preparation as _preparation_mod,
+    routewise_gate as _routewise_gate_mod,
+)
 from serving.surfaces.messages.preparation import (
     _pick_adapter_for_role,
     _prompt_tokens,
-    prefill_inputs,
 )
 from serving.surfaces.messages.routewise_gate import (
     NESTED_TOO_DEEPLY,
     RouteWiseGateRefusal,
     apply_reasoning_effort,
-    copy_messages_body,
     effective_structured_formats,
     ordered_candidates_for_role,
     prepare_openai_body_for_adapter,
@@ -384,7 +386,7 @@ class _MessagesLeafExecutor:
         intent: ReasoningIntent,
         openai_routes: list[Any],
         session_id: str | None,
-        copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] = copy_messages_body,
+        copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
         max_frame_chars: int | None = None,
     ) -> None:
         self._raw_body = raw_body
@@ -395,7 +397,7 @@ class _MessagesLeafExecutor:
         self._intent = intent
         self._openai_routes = openai_routes
         self._session_id = session_id
-        self._copy_body = copy_body
+        self._copy_body = _routewise_gate_mod.copy_messages_body if copy_body is None else copy_body
         self._max_frame_chars = max_frame_chars
         self._attempt_sinks: dict[str, dict[str, Any]] = {}
         self._last_endpoint_id: str | None = None
@@ -646,7 +648,7 @@ class _RoutedMessagesDispatcher:
         resolved: ResolvedReasoning | None = None,
         intent: ReasoningIntent = ReasoningIntent(),
         openai_routes: list[Any] | None = None,
-        copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] = copy_messages_body,
+        copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
         max_frame_chars: int | None = None,
     ) -> None:
         """Bind *router* to one ``/v1/messages`` request context."""
@@ -666,7 +668,7 @@ class _RoutedMessagesDispatcher:
         self._resolved = resolved
         self._intent = intent
         self._openai_routes = list(openai_routes) if openai_routes is not None else []
-        self._copy_body = copy_body
+        self._copy_body = _routewise_gate_mod.copy_messages_body if copy_body is None else copy_body
         self._max_frame_chars = max_frame_chars
 
     def _lease_ctx(self) -> Any:
@@ -1223,13 +1225,11 @@ def bind_messages_dispatch(
     carry: _SpillCarry | None,
     auto_selection: AutoSelection | None,
     affinity_key: str,
-    prefill_inputs_fn: Callable[
-        [dict[str, Any]], tuple[list[dict[str, Any]], Any]
-    ] = prefill_inputs,
-    copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] = copy_messages_body,
+    copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     max_frame_chars: int | None = None,
 ) -> MessagesDispatchBinding | RouteWiseGateRefusal:
     """Plan Nimbus/RouteWise/direct dispatch, claim endpoint health, and size prefill load."""
+    effective_copy_body = _routewise_gate_mod.copy_messages_body if copy_body is None else copy_body
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
     is_shadow_dispatch = services.dispatch is not None
@@ -1250,7 +1250,7 @@ def bind_messages_dispatch(
     admission_spill: _Spill | None = None
     admission_terms: dict[str, Any] = {}
     if is_shadow_dispatch and getattr(adapter.config, "admission", None) is not None:
-        plan_messages, plan_tools = prefill_inputs_fn(body)
+        plan_messages, plan_tools = _preparation_mod.prefill_inputs(body)
         shadow_oai_fmt, shadow_native_fmt = effective_structured_formats(body)
         is_openai_shadow = getattr(adapter, "native_format", "openai") == "openai"
         shadow_fmt = shadow_oai_fmt if is_openai_shadow else shadow_native_fmt
@@ -1277,7 +1277,7 @@ def bind_messages_dispatch(
             nimbus = _nimbus_router(services, canonical)
 
     if nimbus is not None:
-        locked_body = prepared.snapshot_locked_body(body, copy_body)
+        locked_body = prepared.snapshot_locked_body(body, effective_copy_body)
         if locked_body is None:
             return RouteWiseGateRefusal(status=400, detail=NESTED_TOO_DEEPLY)
         enabled_adapters = _enabled_adapters_for(effective_router_exec, canonical, route)
@@ -1301,7 +1301,7 @@ def bind_messages_dispatch(
                 failure = unavailable()
                 return RouteWiseGateRefusal(
                     status=503,
-                    detail=f"{failure.code}: {failure}",
+                    detail=failure.messages_detail,
                     rejection_error_code=failure.code,
                 )
             return RouteWiseGateRefusal(
@@ -1310,7 +1310,7 @@ def bind_messages_dispatch(
                 rejection_error_code=cap_decision.refusal.error_code,
             )
         gated_scope = cap_decision.endpoint_scope
-        plan_messages, plan_tools = prefill_inputs_fn(locked_body)
+        plan_messages, plan_tools = _preparation_mod.prefill_inputs(locked_body)
         openai_output_fmt, native_output_fmt = effective_structured_formats(locked_body)
         base_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
         openai_plan_tokens = (
@@ -1411,7 +1411,7 @@ def bind_messages_dispatch(
                 failure = unavailable()
                 return RouteWiseGateRefusal(
                     status=503,
-                    detail=f"{failure.code}: {failure}",
+                    detail=failure.messages_detail,
                     rejection_error_code=failure.code,
                 )
             if not effective_router_exec.accepts_input_modalities(canonical, modalities):
@@ -1480,7 +1480,7 @@ def bind_messages_dispatch(
                         intent=intent,
                         resolved=resolved,
                         prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
-                        copy_body=copy_body,
+                        copy_body=effective_copy_body,
                     )
                     if cloud_plan.refusal is not None:
                         return cloud_plan.refusal
@@ -1512,7 +1512,7 @@ def bind_messages_dispatch(
                             for cand in cloud_plan.admissible_enabled
                             if cand.native_format == "openai"
                         ],
-                        copy_body=copy_body,
+                        copy_body=effective_copy_body,
                         max_frame_chars=max_frame_chars,
                     )
     elif (
@@ -1526,7 +1526,7 @@ def bind_messages_dispatch(
             else _routewise_router(services, canonical)
         )
         if top_rw is not None:
-            locked_body = prepared.snapshot_locked_body(body, copy_body)
+            locked_body = prepared.snapshot_locked_body(body, effective_copy_body)
             if locked_body is None:
                 return RouteWiseGateRefusal(status=400, detail=NESTED_TOO_DEEPLY)
             enabled_adapters = _enabled_adapters_for(effective_router_exec, canonical, route)
@@ -1586,7 +1586,7 @@ def bind_messages_dispatch(
                     intent=intent,
                     resolved=resolved,
                     prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
-                    copy_body=copy_body,
+                    copy_body=effective_copy_body,
                 )
                 if rw_plan.refusal is not None:
                     return rw_plan.refusal
@@ -1618,7 +1618,7 @@ def bind_messages_dispatch(
                         for cand in rw_plan.admissible_enabled
                         if cand.native_format == "openai"
                     ],
-                    copy_body=copy_body,
+                    copy_body=effective_copy_body,
                     max_frame_chars=max_frame_chars,
                 )
 
@@ -1687,7 +1687,7 @@ def bind_messages_dispatch(
                 routes=[adapter],
             )
     elif resolved is None and dispatcher._openai_routes and locked_body is not None:
-        probe_body = copy_body(locked_body)
+        probe_body = effective_copy_body(locked_body)
         if probe_body is not None:
             lowered_effort = apply_reasoning_effort(
                 probe_body,
@@ -1702,12 +1702,8 @@ def bind_messages_dispatch(
         if dispatcher is not None and getattr(adapter, "native_format", "openai") == "openai"
         else body
     )
-    prefill_messages, prefill_tools = prefill_inputs_fn(prefill_source)
-    prefill_tokens = _prompt_tokens(
-        prefill_source,
-        adapter,
-        prefill_inputs_fn=prefill_inputs_fn,
-    )
+    prefill_messages, prefill_tools = _preparation_mod.prefill_inputs(prefill_source)
+    prefill_tokens = _prompt_tokens(prefill_source, adapter)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     schedules_by_priority = bool(getattr(adapter.config, "priority_scheduling", False))
     prefill_anchor = prompt_anchor(prefill_messages) if schedules_by_priority else None
@@ -1773,7 +1769,7 @@ async def serve_messages_spill_on_cloud(
     intent: ReasoningIntent,
     execute_fn: Callable[..., Awaitable[Any]],
     schedule_log_fn: Callable[..., None],
-    copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] = copy_messages_body,
+    copy_body: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> Any:
     """Serve a declined Nimbus request once more on the model's cloud routes.
 
@@ -1782,34 +1778,37 @@ async def serve_messages_spill_on_cloud(
     A second pass that fails before claiming a cloud route logs nothing itself,
     so its failure is logged here (the stream may already have answered 200).
     """
+    effective_copy_body = _routewise_gate_mod.copy_messages_body if copy_body is None else copy_body
     _log_offload(canonical, spill.offload, request_id)
     fork_spill = getattr(fork_source, "fork_spill_execution", None)
     child_execution = fork_spill() if callable(fork_spill) else fork_source.fork_child_execution()
-    resolved_alias_input = (
-        carry.alias_input if carry is not None else (model_id if model_id != canonical else None)
-    )
-    spill_snapshot = copy_body(locked_body) if locked_body is not None else None
-    handed = _SpillCarry(
-        request_id=request_id,
-        start=start,
-        offload=spill.offload,
-        nimbus=nimbus,
-        execution=child_execution,
-        canonical_model=canonical,
-        rewritten_body=spill_snapshot,
-        auto_selection=auto_selection,
-        client_request=request_payload_for_log,
-        reroute_info=reroute_info,
-        alias_input=resolved_alias_input,
-    )
-    retry_body = (
-        copy_body(locked_body)
-        if locked_body is not None
-        else (copy_body(request_payload_for_log) if request_payload_for_log is not None else None)
-    )
     try:
+        resolved_alias_input = (
+            carry.alias_input
+            if carry is not None
+            else (model_id if model_id != canonical else None)
+        )
+        handed = _SpillCarry(
+            request_id=request_id,
+            start=start,
+            offload=spill.offload,
+            nimbus=nimbus,
+            execution=child_execution,
+            canonical_model=canonical,
+            rewritten_body=effective_copy_body(locked_body) if locked_body is not None else None,
+            auto_selection=auto_selection,
+            client_request=request_payload_for_log,
+            reroute_info=reroute_info,
+            alias_input=resolved_alias_input,
+        )
         outcome = await execute_fn(
-            retry_body,
+            effective_copy_body(locked_body)
+            if locked_body is not None
+            else (
+                effective_copy_body(request_payload_for_log)
+                if request_payload_for_log is not None
+                else None
+            ),
             ctx,
             services,
             replace(constraints, pin_model=True, reasoning_intent=intent),

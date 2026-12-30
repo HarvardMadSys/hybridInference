@@ -225,7 +225,6 @@ from serving.utils.token_utils import (
     with_completion_at_least,
 )
 from serving.utils.tokens import (
-    estimate_prompt_tokens_bounded,
     estimate_text_tokens,  # noqa: F401
     run_tokenization,
 )
