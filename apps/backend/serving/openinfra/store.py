@@ -717,6 +717,10 @@ async def _served_from_samples(
     that kept serving. The median follows the reporter, whatever its flush
     interval, and three spacings leave room for a late or lost sample. The last
     sample covers one spacing, or one bucket when it is the only one.
+
+    The names are joined to the totals, not to the samples: every report updates
+    its engine's row, and while a long snapshot (a dump) keeps the old versions,
+    each lookup reads all of them.
     """
     rows = await conn.fetch(
         "WITH spaced AS ("
@@ -734,12 +738,15 @@ async def _served_from_samples(
         "), covered AS ("
         "SELECT p.*, LEAST(COALESCE(p.gap, u.spacing), 3 * u.spacing) AS ms "
         "FROM spaced p JOIN usual u USING (engine_id)"
-        ") "
-        "SELECT sv.id AS server_id, sv.name, "
+        "), totals AS ("
+        "SELECT c.engine_id, "
         "SUM(c.reqs * c.ms) AS reqs, SUM(c.cached_tps * c.ms) AS cached_tps, "
         "SUM(c.prefill_tps * c.ms) AS prefill_tps, SUM(c.decode_tps * c.ms) AS decode_tps "
-        "FROM covered c JOIN openinfra_engines sv ON sv.id = c.engine_id "
-        "GROUP BY sv.id, sv.name",
+        "FROM covered c GROUP BY c.engine_id"
+        ") "
+        "SELECT sv.id AS server_id, sv.name, "
+        "t.reqs, t.cached_tps, t.prefill_tps, t.decode_tps "
+        "FROM totals t JOIN openinfra_engines sv ON sv.id = t.engine_id",
         since // SAMPLE_MS,
         since,
         "",
