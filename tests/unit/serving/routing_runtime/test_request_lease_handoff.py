@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -78,6 +80,10 @@ from tests.fixtures.routing_runtime import (
     make_default_world,
     seed_cloud_candidate,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+ROUTERS_DIR = REPO_ROOT / "apps" / "backend" / "serving" / "servers" / "routers"
+SURFACES_DIR = REPO_ROOT / "apps" / "backend" / "serving" / "surfaces"
 
 
 def _origin(path: str = "/v1/chat/completions") -> ClientOrigin:
@@ -485,6 +491,48 @@ async def test_fork_child_execution_shares_parent_bundle_and_refuses_drained() -
     await table.await_drain_tasks()
 
 
+def test_http_routers_have_no_raw_bundle_lease_handling() -> None:
+    forbidden_calls = {
+        "acquire_lease",
+        "_release_bundle_lease",
+        "_release_messages_bundle_lease",
+        "_release_lease",
+    }
+    surface_paths = sorted(SURFACES_DIR.rglob("*.py"))
+    assert surface_paths, f"expected surface modules under {SURFACES_DIR}"
+    guarded_paths = [
+        *(
+            ROUTERS_DIR / name
+            for name in ("completions.py", "anthropic_messages.py", "embeddings.py")
+        ),
+        *surface_paths,
+    ]
+    for path in guarded_paths:
+        label = path.relative_to(REPO_ROOT / "apps" / "backend").as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id in forbidden_calls:
+                    pytest.fail(f"{label}:{node.lineno} calls raw lease helper {func.id!r}")
+                if isinstance(func, ast.Attribute) and func.attr in forbidden_calls:
+                    pytest.fail(f"{label}:{node.lineno} calls raw lease method {func.attr!r}")
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "acquire"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "live_table"
+                ):
+                    pytest.fail(f"{label}:{node.lineno} calls live_table.acquire directly")
+            elif (
+                isinstance(node, ast.ImportFrom) and node.module == "serving.routing_runtime.bundle"
+            ):
+                imported = {a.name for a in node.names}
+                assert "wrap_stream_with_bundle_lease" not in imported, (
+                    f"{label}:{node.lineno} imports wrap_stream_with_bundle_lease directly"
+                )
+
+
 # -- 2. Failure-injection & surface lifecycle regressions ----------------------
 
 
@@ -634,14 +682,16 @@ async def test_messages_small_budget_reroute_target_republish_keeps_adapter_and_
     fast_v1_adapter.messages = _fast_v1_messages  # type: ignore[method-assign]
     fast_v2_adapter.messages = _fast_v2_messages  # type: ignore[method-assign]
 
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", "fast-small")
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_THRESHOLD", 64)
-    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_FLOOR", 512)
+    from serving.surfaces.messages import preparation as messages_preparation
+
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_REROUTE_TARGET", "fast-small")
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_THRESHOLD", 64)
+    monkeypatch.setattr(messages_preparation, "_SMALL_MAXTOK_FLOOR", 512)
 
     async def _always_reroute() -> bool:
         return True
 
-    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", _always_reroute)
+    monkeypatch.setattr(messages_preparation, "_reroute_enabled", _always_reroute)
 
     orig_access = runtime_checkout.model_access_denial
 

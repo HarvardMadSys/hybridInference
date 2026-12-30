@@ -3,6 +3,8 @@ import { branding as buildTimeBranding, type Branding } from './branding';
 import type { ConsentCopy } from './site-config-document.server';
 
 export interface RuntimeSiteConfig {
+  /** The default used when the administrator leaves the site key unset. */
+  experimentsDefaultOn?: boolean;
   consentTerms?: { en: ConsentCopy; 'zh-CN'?: ConsentCopy };
   reportPanels?: Partial<
     Record<
@@ -46,6 +48,11 @@ export interface RuntimeSiteConfig {
     organizations: boolean;
     /** The deployment requires additional confirmations before registration. */
     researchConsent: boolean;
+    /**
+     * Experiments: Admin's Experiments tab, the research experiment API and
+     * request shadow sampling. Off unless the deployment turns them on.
+     */
+    experiments: boolean;
   };
   /** First-run setup: while required, every route but `/setup` redirects there. */
   setup: {
@@ -84,6 +91,7 @@ export const buildTimeSiteConfig: RuntimeSiteConfig = {
     openinfra: false,
     organizations: true,
     researchConsent: false,
+    experiments: false,
   },
   setup: { required: false },
   configuration: { incomplete: false },

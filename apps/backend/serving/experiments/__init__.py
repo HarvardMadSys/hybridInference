@@ -20,4 +20,26 @@ Nothing in this package can change the user's answer, latency, bill or quota,
 their stored responses, or the routing state of the routers serving them; the
 guards of :mod:`serving.experiments.isolation` report any write that slips
 through. The design record is ``docs/agents/specs/2026-12-06-experiments-design.md``.
+
+Experiments are opt-in (:mod:`serving.experiments.feature`): until the site
+configuration sets ``features.experiments: true``, their routes answer 404 and
+no request is copied.
 """
+
+from serving.experiments.feature import (
+    DISABLED_DETAIL,
+    feature_enabled,
+    require_feature_enabled,
+    site_config_stale,
+    site_config_valid,
+    worker_quiesced_for_rollback,
+)
+
+__all__ = [
+    "DISABLED_DETAIL",
+    "feature_enabled",
+    "require_feature_enabled",
+    "site_config_stale",
+    "site_config_valid",
+    "worker_quiesced_for_rollback",
+]

@@ -95,6 +95,7 @@ from serving.schemas import (
     ChatCompletionResponse,
     ErrorResponse,
     block_modality,
+    file_reference_index,
     required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
@@ -234,7 +235,8 @@ def _fast_parse_chat_request(
     ``ChatCompletionRequest.model_validate(body)`` and
     ``payload.model_dump(include={"messages"})["messages"]`` exactly. Returns
     ``None`` on any complex field (``tools``, ``tool_choice``, ``thinking``,
-    ``response_format``, ``logprob_token_ids``, ``developer`` role, ``tool_calls``)
+    ``response_format``, ``logprob_token_ids``, ``developer`` role, ``tool_calls``,
+    a file named by ``file_id``)
     or any type/range mismatch so Pydantic handles coercion and 400 error details.
     """
     if not isinstance(body, dict):
@@ -361,10 +363,13 @@ def _fast_parse_chat_request(
         reasoning_content = raw_msg.get("reasoning_content")
         if reasoning_content is not None and not isinstance(reasoning_content, str):
             return None
+        content = raw_msg.get("content")
+        if file_reference_index(content) is not None:
+            return None
         messages.append(
             {
                 "role": role,
-                "content": raw_msg.get("content"),
+                "content": content,
                 "tool_call_id": tool_call_id,
                 "name": name,
                 "reasoning_content": reasoning_content,

@@ -42,6 +42,11 @@ class ReasoningRefusal(ValueError):
         self.code = "reasoning_unavailable" if unavailable else "unsupported_reasoning"
         super().__init__(message)
 
+    @property
+    def messages_detail(self) -> str:
+        """Format the published-choice refusal message for the Messages surface."""
+        return f"{self.code}: {self}"
+
 
 @dataclass(frozen=True, slots=True)
 class CompiledReasoningPolicy:
