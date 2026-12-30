@@ -317,7 +317,10 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
             )
     assert await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
-        await conn.execute("ANALYZE api_logs")
+        # PostgreSQL 16 extends the heap in bulk and leaves empty pages after the
+        # rows. No snapshot holds back VACUUM on those: it drops them or marks
+        # them all-visible.
+        await conn.execute("VACUUM (ANALYZE) api_logs")
         visible, pages = await conn.fetchrow(
             "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
