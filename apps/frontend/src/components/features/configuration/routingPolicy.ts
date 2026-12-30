@@ -31,7 +31,7 @@ export const DEPLOYMENT_SECTIONS = ['local_deployment', 'remote_deployment'] as 
 export type DeploymentSection = (typeof DEPLOYMENT_SECTIONS)[number];
 
 /** Routers offered for the deployment-wide `default_router` fallback. */
-export const DEFAULT_ROUTERS = ['fixed', 'routewise'] as const;
+const DEFAULT_ROUTERS = ['fixed', 'routewise'] as const;
 
 /** What the backend uses when the policy leaves a value out. */
 export const POLICY_DEFAULTS = {
@@ -42,7 +42,7 @@ export const POLICY_DEFAULTS = {
 } as const;
 
 /** How each router is named in the console. */
-export const ROUTER_LABELS: Record<string, string> = {
+const ROUTER_LABELS: Record<string, string> = {
   fixed: 'Fixed',
   routewise: 'RouteWise',
   nimbus: 'Nimbus',

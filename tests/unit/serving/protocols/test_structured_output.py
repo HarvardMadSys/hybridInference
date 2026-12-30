@@ -784,6 +784,20 @@ def test_the_instruction_goes_into_the_last_user_turn_without_touching_the_origi
     assert '"enum":["A","B","C","D"]' in updated[3]["content"][1]["text"]
 
 
+@pytest.mark.parametrize(
+    "turn",
+    ["hi", [{"type": "text", "text": "hi"}], None],
+    ids=["text", "parts", "no-user-turn"],
+)
+def test_a_format_already_described_is_not_described_again(turn):
+    """A retry carries the instruction, and the adapter that serves it adds its own."""
+    messages = [{"role": "user", "content": turn}] if turn else []
+
+    once = with_instruction(messages, STRICT)
+
+    assert with_instruction(once, STRICT) == once
+
+
 def test_with_no_user_turn_the_instruction_is_one():
     updated = with_instruction([{"role": "system", "content": "s"}], STRICT)
 

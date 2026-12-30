@@ -74,8 +74,6 @@ def _check(ledger: SpendLedger, **overrides: Any) -> SpendCheck:
 class _AtomicStore:
     """A store that applies batches atomically, like the PostgreSQL one."""
 
-    atomic_cost_increments = True
-
     def __init__(self) -> None:
         self.batches: list[list[CostIncrement]] = []
         self.fail_next: list[BaseException] = []
@@ -226,7 +224,9 @@ async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
     ledger = SpendLedger(_AtomicStore())
     day = utc_day()
     other_day = day[:8] + ("02" if day[8:] != "02" else "03")
-    ledger._unconfirmed["u1"] = {(None, other_day, None): spend_ledger._Unconfirmed(0.5, 1)}
+    ledger._unconfirmed["u1"] = {
+        (None, other_day, None): spend_ledger._Unconfirmed(0.5, 1, counted=Decimal("0.5"))
+    }
 
     assert _check(ledger, account_quota_usd=0.1).refusal() is None
     month = _check(ledger, account_quota_usd=10.0, account_quota_monthly_usd=0.1)
@@ -278,6 +278,18 @@ async def test_a_failed_write_is_retried_and_counted_meanwhile():
     assert store.totals() == {("u1", None, utc_day()): (Decimal("0.500000"), 1)}
 
 
+async def test_a_flush_that_runs_out_of_time_leaves_the_retry_armed():
+    store = _AtomicStore()
+    store.fail_next = [ConnectionError("db down")]
+    ledger = SpendLedger(store)
+    await asyncio.wait({ledger.record("u1", 0.5)})
+
+    assert not await ledger.flush(timeout=0.02)
+
+    assert ledger._retry is not None  # nothing else would write it
+    assert await ledger.flush()
+
+
 async def test_an_unknown_outcome_is_not_written_again_but_still_counted(caplog):
     store = _AtomicStore()
     store.fail_next = [CostWriteOutcomeUnknown(42)]
@@ -327,8 +339,6 @@ class _Counters:
     The batch is one statement: when any counter would overflow, all of it
     fails, with the error asyncpg raises for that (SQLSTATE 22003).
     """
-
-    atomic_cost_increments = True
 
     def __init__(self) -> None:
         self.counters: dict[tuple[str, str], Decimal] = {}
@@ -708,23 +718,14 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     """A permanently closed asyncpg pool stops retries without hanging and preserves owed spend."""
     import asyncpg
 
-    class _FakeClosedPool:
+    class _PoolStore:
         def __init__(self) -> None:
             self.closed = False
-
-        def is_closing(self) -> bool:
-            return self.closed
-
-    class _PoolStore:
-        atomic_cost_increments = True
-
-        def __init__(self) -> None:
-            self._pool = _FakeClosedPool()
             self.calls = 0
 
         async def increment_user_costs(self, increments) -> None:
             self.calls += 1
-            if self._pool.closed:
+            if self.closed:
                 raise asyncpg.InterfaceError("pool is closed")
 
     store = _PoolStore()
@@ -738,12 +739,13 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     ledger.record("u-closed", 0.02)
     assert ledger._coalesce_timer is not None
     assert ledger.unwritten() == (0.02, 1)
-    store._pool.closed = True
+    store.closed = True
 
-    # flush() returns False immediately without hanging, cancels timers, and preserves owed spend.
+    # flush() makes the one attempt the pool refuses, then returns False without hanging,
+    # cancels timers, and preserves owed spend.
     ok = await asyncio.wait_for(ledger.flush(timeout=1.0), timeout=0.5)
     assert ok is False
-    assert store.calls == 1
+    assert store.calls == 2
     assert ledger._coalesce_timer is None
     assert ledger._retry is None
     assert ledger.unwritten() == (0.02, 1)
@@ -753,11 +755,9 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert report["finished"] is False
     assert report["confirmed"] is False
 
-    # Even if InterfaceError("pool is closed") surfaces mid-write before is_closing flips,
-    # the failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
+    # When the ledger's first write meets InterfaceError("pool is closed"), the
+    # failed batch is restored into pending, retries stop, and handoff reports unconfirmed.
     class _RaceClosedStore:
-        atomic_cost_increments = True
-
         async def increment_user_costs(self, increments) -> None:
             raise asyncpg.InterfaceError("pool is closed")
 
@@ -789,7 +789,7 @@ async def test_closed_pool_stops_retry_preserves_unwritten_and_reports_unconfirm
     assert t_pin is not None
     await t_pin
     pin_ledger.record("u-pin", 0.02)
-    pin_store._pool.closed = True
+    pin_store.closed = True
     caplog.clear()
     await asyncio.wait_for(sl_mod.flush_all(timeout=1.0), timeout=0.5)
     assert pin_ledger.unwritten() == (0.02, 1)
@@ -803,8 +803,6 @@ async def test_blocked_write_accumulates_backlog_beyond_flush_trigger_and_flushe
     """20ms and 64-request thresholds trigger flushes; a blocked write still tracks full backlog."""
 
     class _BlockedStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.block = asyncio.Event()
             self.started = asyncio.Event()

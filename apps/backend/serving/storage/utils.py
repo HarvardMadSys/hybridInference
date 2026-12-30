@@ -901,15 +901,6 @@ def billable_output_tokens(
         if math.isclose(total_tokens, prompt_plus_completion, rel_tol=0.0, abs_tol=1e-9):
             return completion_tokens
 
-        prompt_plus_completion_plus_reasoning = prompt_plus_completion + reasoning_tokens
-        if math.isclose(
-            total_tokens,
-            prompt_plus_completion_plus_reasoning,
-            rel_tol=0.0,
-            abs_tol=1e-9,
-        ):
-            return completion_tokens + reasoning_tokens
-
     return completion_tokens + reasoning_tokens
 
 

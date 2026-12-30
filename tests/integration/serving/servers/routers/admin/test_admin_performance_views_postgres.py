@@ -318,8 +318,12 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
     assert await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
         await conn.execute("ANALYZE api_logs")
+        # Pages with rows, not relpages: COPY extends the table in bulk and can
+        # leave empty pages behind, which are not marked all-visible.
         visible, pages = await conn.fetchrow(
-            "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
+            "SELECT relallvisible, "
+            "(SELECT count(DISTINCT (ctid::text::point)[0]) FROM api_logs) "
+            "FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
         assert visible == pages > 0
     clauses, params = metrics._build_recent_requests_filters(

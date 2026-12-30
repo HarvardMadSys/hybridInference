@@ -33,7 +33,9 @@ from typing import Any
 
 import aiohttp
 
+from routing.endpoint_health import http_status_of
 from routing.routers import AllCircuitsOpenError, drop_tracebacks
+from serving.exceptions import lost_answer
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -147,6 +149,7 @@ class FallbackEmbeddingAdapter:
         (e.g. cancellation) is intentionally not caught.
         """
         total = len(self._adapters)
+        failed_attempts: list[dict[str, Any]] = []
         for index, adapter in enumerate(self._adapters):
             config = getattr(adapter, "config", self.config)
             # Until another backend is asked, this one's answer or error is the
@@ -196,7 +199,16 @@ class FallbackEmbeddingAdapter:
                         exc,
                     )
                     raise
+                failed_attempts.append(
+                    {
+                        "endpoint_id": endpoint,
+                        "status_code": http_status_of(exc),
+                        "earlier_answer_lost": lost_answer(exc),
+                    }
+                )
                 if index + 1 == total:
+                    # As the chat router reports a walk: what every backend answered.
+                    exc._routing = {"failed_attempts": failed_attempts}  # type: ignore[attr-defined]
                     logger.error(
                         "Embedding backend %s failed (%s); no fallback routes left",
                         endpoint,

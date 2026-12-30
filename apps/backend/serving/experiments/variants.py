@@ -664,6 +664,7 @@ def plan_engine(
         needs: What the request asks of its route.
         router: The shared router.
         registry: The per-model routers, or None.
+        live_table: The published routing table, when the gateway has one.
 
     Returns:
         The plan; one with a ``decline`` runs no shadow.

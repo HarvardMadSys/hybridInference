@@ -25,6 +25,7 @@ from serving.config import app_config
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
+from serving.config.weight_overrides import WeightOverrideResolver
 from serving.routing_runtime import specs as runtime_specs
 from serving.routing_runtime.errors import EpochChangedError, RoutingConflictError
 from serving.routing_runtime.snapshot import PROVIDERS_SCOPE
@@ -1038,6 +1039,57 @@ async def test_same_model_cross_version_inflight_counters_stay_continuous() -> N
     finally:
         fixed_v1.router.prefill_load.release(fixed_lease)
     assert services.router.prefill_load.backlog(f"{MODEL_ID}:ondemand-2") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [20, 2], ids=["raised", "lowered"])
+async def test_a_replaced_boot_router_does_not_restore_its_concurrency_limit(limit: int) -> None:
+    """A refresh for another model reaches the boot router, which no longer owns the pools."""
+    services, db, store, rec = make_default_world()
+    db.settings.clear()
+    registry = services.model_router_registry
+    registry._configs[MODEL_ID] = {"router": "routewise"}
+    plan = _catalog_plan("plan", 9102)
+    # A named pool keeps its id when the route is edited in Admin.
+    plan.config.concurrency_pool = "shared-plan"
+    services.router.register_route(
+        MODEL_ID, [(make_catalog_endpoint("api", 9101), 1.0), (plan, 1.0)]
+    )
+    services.router.register_route(
+        "other", [(make_catalog_endpoint("other-a", 9201, model_id="other"), 1.0)]
+    )
+    boot_router = registry.get_router(MODEL_ID)
+    services.weight_override_resolver = WeightOverrideResolver(store)
+    services.router.weight_override_resolver = services.weight_override_resolver
+    rec.seed_from_services()
+    sync = await _start(services, db, store, rec)
+
+    db.configs[(MODEL_ID, "plan")] = {
+        **_stored_address("plan", 9102),
+        "route_type": "concurrency",
+        "quota_limit": None,
+        "concurrency_limit": limit,
+        "weight": 1.0,
+    }
+    db.bump(MODEL_ID)
+    await sync.refresh()
+
+    live_router = rec.live_table.resolve(MODEL_ID).router
+    assert live_router is not boot_router
+    assert live_router.runtime_state is boot_router.runtime_state
+    (pool_id,) = live_router.concurrency_pools
+    assert pool_id in boot_router.concurrency_pools
+    pool = live_router._resolve_concurrency_pool(pool_id)
+    assert pool.limit == limit
+
+    db.weights[("other", "other-a")] = 0.3
+    db.bump("other")
+    await sync.refresh()
+
+    assert rec.live_table.resolve(MODEL_ID).router is live_router
+    assert live_router._resolve_concurrency_pool(pool_id) is pool
+    assert pool.limit == limit
+    await rec.live_table.await_drain_tasks()
 
 
 @pytest.mark.asyncio

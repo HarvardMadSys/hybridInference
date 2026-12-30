@@ -35,7 +35,7 @@ export interface OrganizationListItem extends Organization {
 }
 
 /** The figures over all organizations, whatever the list is narrowed to. */
-export interface OrganizationTotals {
+interface OrganizationTotals {
   organizations: number;
   members: number;
   requests: number | null;

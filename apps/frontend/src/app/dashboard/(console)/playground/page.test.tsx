@@ -947,6 +947,43 @@ describe('PlaygroundPage', () => {
     expect(close).toHaveFocus();
   });
 
+  it('leaves focus in the message box when a new chat closes a drawer', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    for (const name of ['History', 'Configuration']) {
+      fireEvent.click(screen.getByRole('button', { name }));
+      const newChat = screen.getByRole('button', { name: 'New chat' });
+      newChat.focus();
+      fireEvent.click(newChat);
+      expect(screen.getByRole('button', { name })).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getByLabelText('Message')).toHaveFocus();
+    }
+  });
+
+  it('closes only the connect dialog, not the drawer under it, on Escape', async () => {
+    mockStream([]);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    const configuration = screen.getByRole('button', { name: 'Configuration' });
+    fireEvent.click(configuration);
+    const add = screen.getByRole('button', { name: '+ Add MCP server' });
+    add.focus();
+    fireEvent.click(add);
+
+    // A list open inside the dialog takes the first Escape for itself.
+    const authentication = screen.getByRole('combobox', { name: 'Authentication' });
+    openOptions(authentication);
+    fireEvent.keyDown(authentication, { key: 'Escape' });
+    expect(authentication).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    fireEvent.keyDown(screen.getByLabelText('MCP server URL'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(configuration).toHaveAttribute('aria-expanded', 'true');
+    expect(add).toHaveFocus();
+  });
+
   it('says on the History button that another session is still generating', async () => {
     const first = controlledStream();
     mockChats(first.response);
@@ -965,6 +1002,22 @@ describe('PlaygroundPage', () => {
 
   describe('in a wide window', () => {
     afterEach(() => vi.unstubAllGlobals());
+
+    it('keeps focus in a field when widening turns the drawer into the panel', async () => {
+      const { setWide } = stubWindowWidth(false);
+      mockStream([]);
+      render(<PlaygroundPage />);
+      await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+      fireEvent.click(screen.getByRole('button', { name: 'Configuration' }));
+      const panel = screen.getByRole('complementary', { name: 'Configuration' });
+      const field = panel.querySelector('textarea')!;
+      field.focus();
+
+      setWide(true);
+
+      expect(screen.queryByRole('button', { name: 'Close configuration' })).toBeNull();
+      expect(field).toHaveFocus();
+    });
 
     it('shows Configuration beside the conversation until it is collapsed', async () => {
       stubWindowWidth(true);
@@ -1179,6 +1232,60 @@ describe('PlaygroundPage', () => {
       );
       expect(JSON.parse(call?.[2].body).arguments).toEqual({ city: 'Paris' });
     });
+  });
+
+  it('runs a tool call with the server as the session has it now', async () => {
+    stubWindowWidth(true);
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) => {
+      if (path === '/internal/playground/models') return MODELS;
+      if (path === '/internal/playground/mcp/tools') {
+        const tools = [{ name: 'search', description: 'Docs', inputSchema: { type: 'object' } }];
+        return { ok: true, json: async () => ({ tools }) };
+      }
+      if (path === '/internal/playground/mcp/call') return errorResponse('Unauthorized', 401);
+      return sseResponse([
+        frame({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [{ index: 0, id: 'c1', function: { name: 'search', arguments: '{}' } }],
+              },
+            },
+          ],
+        }),
+      ]);
+    });
+    const connect = async (token: string) => {
+      fireEvent.click(screen.getByRole('button', { name: '+ Add MCP server' }));
+      fireEvent.change(screen.getByLabelText('MCP server URL'), {
+        target: { value: 'https://mcp.example/mcp' },
+      });
+      chooseOption('Authentication', 'Access token / API key');
+      fireEvent.change(screen.getByLabelText('access token'), { target: { value: token } });
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    };
+    const sentTokens = () =>
+      fetchWithAuth.mock.calls
+        .filter(([, path]) => path === '/internal/playground/mcp/call')
+        .map(([, , init]) => JSON.parse(init.body).headers.Authorization);
+
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    await connect('expired');
+    fireEvent.click(screen.getByRole('checkbox', { name: /search/ }));
+    await sendPrompt('look it up');
+    fireEvent.click(await screen.findByRole('button', { name: 'Run' }));
+    await screen.findByText('Unauthorized');
+
+    await connect('fresh');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(sentTokens()).toEqual(['Bearer expired', 'Bearer fresh']));
+    await screen.findByText('Unauthorized');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Remove .*mcp\.example/ }));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('connects an MCP server from the dialog with a Bearer token and a description', async () => {

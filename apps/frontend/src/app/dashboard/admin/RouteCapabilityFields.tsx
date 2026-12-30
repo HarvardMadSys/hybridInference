@@ -19,7 +19,6 @@ export {
   capabilityDefaultsLabel,
   capabilityDraftFrom,
   describeCapabilities,
-  describeEffortMap,
   emptyCapabilityDraft,
   readCapabilityDraft,
   readEffortRows,

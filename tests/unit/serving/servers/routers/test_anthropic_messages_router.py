@@ -10,6 +10,7 @@ import aiohttp
 import pytest
 
 from serving.servers.routers import anthropic_messages
+from tests.fixtures.upstream_errors import answer_with_a_web_page
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -521,6 +522,29 @@ async def test_non_streaming_upstream_error_logs_the_status_returned(
     assert captured.get("status_code") == status
     assert captured.get("error") is not None
     assert len(captured["error"]) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
+async def test_an_upstream_answering_with_a_web_page_is_a_502(
+    anthropic_test_client, monkeypatch, model
+):
+    """A 200 that is not JSON is an upstream fault, not a 200 with an error body."""
+    answer_with_a_web_page(monkeypatch)
+    logged: dict = {}
+    monkeypatch.setattr(
+        anthropic_messages, "_schedule_log_store_task", lambda **kwargs: logged.update(kwargs)
+    )
+
+    r = await anthropic_test_client.post(
+        "/v1/messages",
+        json={"model": model, "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}]},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 502
+    assert r.json()["error"]["type"] == "api_error"
+    assert logged["status_code"] == 502
 
 
 # ---------------------------------------------------------------------------
@@ -1340,7 +1364,7 @@ async def test_failed_request_does_not_increment_quota_counter(
     assert r.status_code != 200
 
     await asyncio.sleep(0.05)
-    mock_operational_store.increment_user_cost.assert_not_awaited()
+    mock_operational_store.increment_user_costs.assert_not_awaited()
 
 
 # --- adapter selection under tier-reserved keys -----------------------------

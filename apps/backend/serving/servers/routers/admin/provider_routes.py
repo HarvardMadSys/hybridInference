@@ -9,7 +9,8 @@ import socket
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from functools import partial
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
@@ -75,7 +76,6 @@ from serving.routing_runtime.errors import (
     StoredRouteUnbuildableError,
 )
 from serving.routing_runtime.provider_specs import (
-    OPENROUTER_API_BASE_URL as OPENROUTER_API_BASE_URL,
     PROVIDER_TARGETS,
     ProviderTarget,
     catalog_model_ids,
@@ -167,6 +167,7 @@ from serving.servers.registry import (
 from serving.servers.routers.admin._common import (
     nimbus_engine as _nimbus_engine,
     raw_route_entries as _raw_route_entries,
+    require_canonical_route as _validate_canonical_route,
 )
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
@@ -206,13 +207,6 @@ BASE_URL_DNS_TIMEOUT_SEC = 5.0
 # How long a rebuild waits before it looks up again a host it could not
 # resolve (_resolve_base_url_host).
 UNRESOLVED_HOST_RETRY_SEC = 60.0
-OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
-OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
-# Adapter attribute holding the stored override row a config route's adapter
-# was built from (see _override_row_key). The adapter does not say which key
-# row it uses, so this is how a reconcile tells that it already serves the row.
-OVERRIDE_ROW_ATTR = "_provider_route_override_row"
-DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 _T = TypeVar("_T")
 
@@ -403,14 +397,6 @@ def _nimbus_uses_routewise(services: AppServices, model_id: str) -> bool:
     return registry is not None and registry.nimbus_uses_routewise(model_id)
 
 
-def _remote_strategy_for_model(
-    services: AppServices, model_id: str, strategy: str
-) -> Literal["fixed", "routewise"] | None:
-    if strategy != "nimbus":
-        return None
-    return "routewise" if _nimbus_uses_routewise(services, model_id) else "fixed"
-
-
 def _configured_strategy_for_model(services: AppServices, model_id: str) -> str:
     registry = services.model_router_registry
     if registry is None:
@@ -506,8 +492,6 @@ def _validate_model_router_strategy(
     model_id: str,
     strategy: str,
     *,
-    nimbus_params: dict | None = None,
-    restoring_nimbus: bool = False,
     snapshot: RoutingModelSnapshot,
 ) -> tuple[str, Any]:
     if strategy not in MODEL_ROUTER_STRATEGIES and strategy != "nimbus":
@@ -516,15 +500,14 @@ def _validate_model_router_strategy(
     route = _validate_canonical_route(services, model_id)
     canonical_model_id = route.adapters[0][0].config.id
     configured_strategy = _configured_strategy_for_model(services, canonical_model_id)
-    if strategy == "nimbus" and configured_strategy != "nimbus" and nimbus_params is None:
+    if strategy == "nimbus" and configured_strategy != "nimbus":
         raise HTTPException(
             status_code=422,
             detail="nimbus strategy requires router: nimbus in the model catalog",
         )
-    # Require both pools when enabling Nimbus. A worker applying an already
-    # committed policy must keep its limits even if a provider was disabled
-    # afterwards. NimbusRouter still validates the declared route topology.
-    if strategy == "nimbus" and not restoring_nimbus:
+    # Require both pools when enabling Nimbus. NimbusRouter validates the
+    # declared route topology.
+    if strategy == "nimbus":
         usable = _usable_route_ids(services, canonical_model_id, route)
         usable_entries = [
             adapter
@@ -562,21 +545,11 @@ def _validate_model_router_strategy(
             ),
         )
     try:
-        if nimbus_params is None:
-            registry.validate_router_strategy(canonical_model_id, strategy)
-        else:
-            registry.validate_router_strategy(
-                canonical_model_id, strategy, nimbus_params=nimbus_params
-            )
+        registry.validate_router_strategy(canonical_model_id, strategy)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if strategy == "fixed" or (
-        strategy == "nimbus"
-        and not (
-            nimbus_params.get("routewise") is not None
-            if nimbus_params is not None
-            else registry.nimbus_uses_routewise(canonical_model_id)
-        )
+        strategy == "nimbus" and not registry.nimbus_uses_routewise(canonical_model_id)
     ):
         resource_route_types = sorted(
             {
@@ -942,24 +915,6 @@ def _route_index_for_id(entries: list[tuple[object, float, str]], route_id: str)
     if matches:
         return matches[0]
     raise HTTPException(status_code=400, detail="unknown route id")
-
-
-def _validate_canonical_route(services, model_id: str):
-    active_table = resolve_active_live_routing_table(services, getattr(services, "router", None))
-    if active_table is not None:
-        bundle = active_table.resolve(model_id)
-        if (
-            bundle is None
-            or bundle.model_type == "embedding"
-            or bundle.model_id != model_id
-            or active_table.is_model_retired(bundle.model_id)
-        ):
-            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
-        return bundle.route
-    route = services.router.routes.get(model_id)
-    if route is None or not _is_canonical_model(model_id, route):
-        raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
-    return route
 
 
 def _model_exists(services, model_id: str) -> bool:
@@ -1843,11 +1798,6 @@ def _declared_capabilities(adapter) -> dict[str, Any] | None:
     return declared
 
 
-def _jsonb_value(raw: Any) -> Any:
-    """Decode a JSONB column read back without a codec, which asyncpg returns as text."""
-    return json.loads(raw) if isinstance(raw, str) else raw
-
-
 def _validate_create_route_type_for_provider(route_type: str, upstream_provider: str) -> None:
     try:
         _runtime_validate_create_route_type_for_provider(route_type, upstream_provider)
@@ -2316,6 +2266,7 @@ async def _prepare_model_route_candidate(
     pricing: dict[str, str] | str | None,
     capabilities: dict[str, Any] | str | None,
     strategy: str,
+    nimbus_routewise: bool = False,
     route_id: str | None = None,
     deployment_type: str | None = None,
     deployment_type_inferred: bool = False,
@@ -2337,6 +2288,7 @@ async def _prepare_model_route_candidate(
     ) = await _validate_candidate_route_inputs(
         route_type=route_type,
         strategy=strategy,
+        nimbus_routewise=nimbus_routewise,
         upstream_provider=upstream_provider,
         openrouter_sort=openrouter_sort,
         base_url=base_url,
@@ -2375,6 +2327,7 @@ async def _prepare_model_route_candidate(
         candidate_route_id=candidate_route_id,
         candidate_endpoint_id=candidate_endpoint_id,
         strategy=strategy,
+        remote_routewise=nimbus_routewise,
         deployment_type=deployment_type,
         deployment_type_inferred=deployment_type_inferred,
         capabilities=_normalize_runtime_model_capabilities(capabilities),
@@ -2926,6 +2879,7 @@ async def _prepare_route_candidate_edit(
                 pricing=old_adapter.config.pricing,
                 capabilities=_declared_capabilities(old_adapter),
                 strategy=_strategy_for_model(services, model_id),
+                nimbus_routewise=_nimbus_uses_routewise(services, model_id),
                 existing_model=True,
                 allow_drop_unmappable_effort=True,
                 **build_args,
@@ -2977,9 +2931,9 @@ async def _prepare_route_candidate_edit(
 def _candidate_row_describes(row: dict[str, Any], adapter: Any, endpoint_id: str) -> bool:
     """Whether a stored runtime route row is the route this process is serving.
 
-    Runtime routes load at boot, so another gateway process can have edited the
-    row since. Editing from this process's stale copy would write its old
-    values back over that edit for every field the admin did not touch.
+    Another gateway process can have edited the row, which this one serves only
+    after its next routing refresh. Editing from the older copy meanwhile would
+    write its values back over that edit for every field the admin did not touch.
     """
     current = _candidate_target(adapter)
     return (
@@ -3035,6 +2989,9 @@ def _verification_error_detail(exc: BaseException, *, secrets: Sequence[str] = (
             f"Provider answered with a redirect (HTTP {exc.redirect_status}), which verification "
             "does not follow. Use the Base URL it redirects to."
         )
+    if isinstance(exc, aiohttp.ContentTypeError):
+        # Its 502 is the gateway's, not what the provider answered.
+        return "Provider answered with something other than JSON. Check the Base URL."
     if isinstance(exc, aiohttp.ClientResponseError):
         message = error_message(getattr(exc, "error_body", ""), secrets=secrets)
         return f"{prefix} with HTTP {exc.status}" + (f": {message}" if message else "")
@@ -3389,7 +3346,6 @@ async def _prepare_model_candidate_from_payload(
     op_store,
     *,
     payload: CreateProviderRouteModelRequest,
-    route_id: str | None = None,
 ) -> PreparedRouteCandidate:
     # The auto models are served under these names (serving/auto_mode.py). A
     # model created under one would be hidden by a tier of that name, or turn
@@ -3427,7 +3383,6 @@ async def _prepare_model_candidate_from_payload(
         pricing=payload.pricing,
         capabilities=payload.capabilities.model_dump(exclude_none=True),
         strategy=payload.strategy,
-        route_id=route_id,
     )
     _refuse_unmappable_effort(candidate.adapter, payload.capabilities.model_dump(exclude_none=True))
     return candidate
@@ -3774,11 +3729,7 @@ class _RoutePublication:
             reasoning = ModelReasoning(list(policy.supported_efforts), policy)
         else:
             reasoning = model_reasoning(route)
-        raw_overrides = (
-            bundle.capability_overrides
-            if bundle is not None
-            else (getattr(route, "_provider_route_capability_overrides", None) or {})
-        )
+        raw_overrides = bundle.capability_overrides if bundle is not None else {}
         overrides = {str(k): dict(_thaw_value(v)) for k, v in raw_overrides.items()}
         if bundle is not None:
             strategy = bundle.strategy
@@ -3831,7 +3782,6 @@ async def _route_row(
     op_store,
     *,
     model_id: str,
-    strategy: str,
     publication: _RoutePublication,
     route_id: str,
     adapter,
@@ -4004,7 +3954,6 @@ async def _build_routes_for_model(
                 op_store,
                 publication=publication,
                 model_id=model_id,
-                strategy=publication.strategy,
                 route_id=route_id,
                 adapter=adapter,
                 yaml_weight=float(yaml_weight),
@@ -4177,23 +4126,7 @@ async def list_provider_routes(
         raise HTTPException(status_code=500, detail="Database not configured")
 
     route = _validate_canonical_route(services, model_id)
-    publication = _RoutePublication.capture(services, model_id, route)
-    override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    return ListProviderRoutesResponse(
-        model_id=model_id,
-        strategy=publication.strategy,
-        remote_strategy=publication.remote_strategy,
-        configured_strategy=_configured_strategy_for_model(services, model_id),
-        provider_options=await _route_provider_options(op_store),
-        openrouter_provider_options=_openrouter_provider_options(services),
-        routes=await _build_routes_for_model(
-            services,
-            op_store,
-            model_id=model_id,
-            publication=publication,
-            overrides=_rows_by_route_id(override_rows),
-        ),
-    )
+    return await _list_model_routes_response(services, op_store, model_id, route)
 
 
 @router.get("/routing/provider-routes", response_model=ListAllProviderRoutesResponse)
@@ -4430,6 +4363,40 @@ async def _reconcile_model_via_runtime(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
+async def _raise_committed_refresh_failure(
+    services,
+    model_id: str,
+    exc: BaseException,
+    audit: Callable[[BaseException], Awaitable[None]] | None,
+) -> NoReturn:
+    """Answer a live refresh that failed after its write was committed.
+
+    The database keeps the write, so *model_id* is queued in
+    ``routing_retry_models``, the write is still audited, and the caller gets a
+    503 saying the configuration was saved. A cancellation is raised unchanged.
+    """
+    _retry_in_routing_refresh(services, model_id)
+    if audit is not None:
+        try:
+            await audit(exc)
+        except Exception:
+            logger.error(
+                "Failed to record audit log after committed write refresh failure model=%s",
+                model_id,
+                exc_info=True,
+            )
+    if isinstance(exc, Exception):
+        reason = exc.detail if isinstance(exc, HTTPException) else exc
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Configuration was saved, but live routing refresh failed and is queued "
+                f"for retry: {reason}"
+            ),
+        ) from exc
+    raise exc
+
+
 async def _refresh_committed_model_write(
     services,
     op_store,
@@ -4441,10 +4408,7 @@ async def _refresh_committed_model_write(
 ):
     """Publish a committed DB write without rolling back durable DB state on refresh failure.
 
-    When in-process publication fails after the DB transaction has committed,
-    the model is queued in ``routing_retry_models``, the committed write is
-    still audited, and callers receive an explicit HTTP error noting that the
-    configuration was saved and queued for retry.
+    A failure is answered by :func:`_raise_committed_refresh_failure`.
     """
     canonical_id = services.routing_reconciler.canonical_model_id(model_id)
     try:
@@ -4456,33 +4420,9 @@ async def _refresh_committed_model_write(
             required_route_id=required_route_id,
         )
     except BaseException as exc:
-        _retry_in_routing_refresh(services, canonical_id)
-        if audit_on_refresh_failure is not None:
-            try:
-                await audit_on_refresh_failure(exc)
-            except Exception:
-                logger.error(
-                    "Failed to record audit log after committed write refresh failure model=%s",
-                    canonical_id,
-                    exc_info=True,
-                )
-        if isinstance(exc, HTTPException):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Configuration was saved, but live routing refresh failed and is queued "
-                    f"for retry: {exc.detail}"
-                ),
-            ) from exc
-        if isinstance(exc, Exception):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Configuration was saved, but live routing refresh failed and is queued "
-                    f"for retry: {exc}"
-                ),
-            ) from exc
-        raise
+        await _raise_committed_refresh_failure(
+            services, canonical_id, exc, audit_on_refresh_failure
+        )
 
 
 def _require_published_entry_for_route(bundle, route_id: str) -> tuple[Any, float, str]:
@@ -4578,7 +4518,10 @@ async def update_provider_route_strategy(
 
         async def persist_and_reconcile_strategy() -> _RoutePublication:
             await _commit_in_transaction(op_store, write_strategy, snapshot=snapshot)
-            await _reload_committed_exclusions(services)
+            try:
+                await _reload_committed_exclusions(services)
+            except BaseException as exc:
+                await _raise_committed_refresh_failure(services, model_id, exc, audit_strategy)
             bundle = await _refresh_committed_model_write(
                 services,
                 op_store,
@@ -4599,22 +4542,7 @@ async def update_provider_route_strategy(
             persist_and_reconcile_strategy()
         )
 
-    override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    return ListProviderRoutesResponse(
-        model_id=model_id,
-        strategy=publication.strategy,
-        remote_strategy=publication.remote_strategy,
-        configured_strategy=_configured_strategy_for_model(services, model_id),
-        provider_options=await _route_provider_options(op_store),
-        openrouter_provider_options=_openrouter_provider_options(services),
-        routes=await _build_routes_for_model(
-            services,
-            op_store,
-            model_id=model_id,
-            publication=publication,
-            overrides=_rows_by_route_id(override_rows),
-        ),
-    )
+    return await _publication_routes_response(services, op_store, model_id, publication)
 
 
 async def _refuse_persisted_runtime_model_state(op_store, model_id: str) -> None:
@@ -4889,7 +4817,6 @@ async def create_provider_route_model(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=candidate.route_id,
         adapter=published_adapter,
         yaml_weight=published_weight,
@@ -5133,7 +5060,6 @@ async def create_provider_route_candidate(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=candidate.route_id,
         adapter=candidate.adapter,
         yaml_weight=candidate.weight,
@@ -5287,12 +5213,11 @@ async def update_provider_route_candidate(
 
     The route keeps its route id, type and weight. A change to where requests
     go is checked against the upstream before anything is saved
-    (:func:`_verify_for_save`); the row is
-    updated in place (compare-and-swap on ``updated_at``) and the live route
-    swapped under the model's transition lock, and a failed swap restores the
-    row, so the database and the serving route never disagree. A limit-only
-    edit changes the live route's limit in place and rebuilds nothing. A
-    capability change in the body is saved with the edit and restored with it.
+    (:func:`_verify_for_save`); a limit-only edit skips that check. The row is
+    updated in place (compare-and-swap on ``updated_at``), with any capability
+    change in the body, and the model is then republished, all under its
+    transition lock. When publishing fails the saved edit stays: the answer is
+    503 and the routing refresh tries again.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -5354,8 +5279,7 @@ async def update_provider_route_candidate(
                 status_code=409,
                 detail=(
                     "The saved route no longer matches the one this gateway is serving; "
-                    "it was changed from another gateway process. Restart this process "
-                    "or edit the route there."
+                    "it was changed from another gateway process. Reload and try again shortly."
                 ),
             )
         pricing = (
@@ -5509,7 +5433,6 @@ async def update_provider_route_candidate(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=candidate.adapter,
         yaml_weight=edit.old_weight,
@@ -5748,7 +5671,6 @@ async def _change_route_capabilities(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -5826,8 +5748,9 @@ async def update_provider_route(
 
     The new target is checked against the upstream first
     (:func:`_verify_for_save`). A body with ``capabilities`` or
-    ``reset_capabilities`` saves that change in the same request: a failure in
-    either restores both.
+    ``reset_capabilities`` saves that change in the same transaction: either
+    both are stored or neither is. When publishing them fails they stay stored:
+    the answer is 503 and the routing refresh tries again.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -6040,7 +5963,6 @@ async def update_provider_route(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=update.adapter,
         yaml_weight=context.old_weight,
@@ -6208,7 +6130,6 @@ async def delete_provider_route_override(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=restored_adapter,
         yaml_weight=restored_weight,
@@ -6515,25 +6436,9 @@ async def delete_provider_route_candidate(
                         already_locked=True,
                     )
                 except BaseException as exc:
-                    _retry_in_routing_refresh(services, canonical_model_id)
-                    await audit_delete(removed, refresh_error=exc)
-                    if isinstance(exc, HTTPException):
-                        raise HTTPException(
-                            status_code=503,
-                            detail=(
-                                "Configuration was saved, but live routing refresh failed "
-                                f"and is queued for retry: {exc.detail}"
-                            ),
-                        ) from exc
-                    if isinstance(exc, Exception):
-                        raise HTTPException(
-                            status_code=503,
-                            detail=(
-                                "Configuration was saved, but live routing refresh failed "
-                                f"and is queued for retry: {exc}"
-                            ),
-                        ) from exc
-                    raise
+                    await _raise_committed_refresh_failure(
+                        services, canonical_model_id, exc, partial(audit_delete, removed)
+                    )
             else:
 
                 async def write_candidate_delete(bound, _tx, _conn) -> None:
@@ -6580,8 +6485,16 @@ async def delete_provider_route_candidate(
     return await _list_model_routes_response(services, op_store, model_id, route)
 
 
-async def _list_model_routes_response(services, op_store, model_id: str, route):
+async def _list_model_routes_response(
+    services, op_store, model_id: str, route
+) -> ListProviderRoutesResponse:
     publication = _RoutePublication.capture(services, model_id, route)
+    return await _publication_routes_response(services, op_store, model_id, publication)
+
+
+async def _publication_routes_response(
+    services, op_store, model_id: str, publication: _RoutePublication
+) -> ListProviderRoutesResponse:
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
     return ListProviderRoutesResponse(
         model_id=model_id,
@@ -6785,7 +6698,6 @@ async def update_provider_route_state(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -6863,7 +6775,6 @@ async def update_provider_route_batch(
         op_store,
         publication=publication,
         model_id=model_id,
-        strategy=publication.strategy,
         route_id=route_id,
         adapter=adapter,
         yaml_weight=float(raw_weight),
@@ -7071,32 +6982,7 @@ async def _remove_config_model_locked(
             schedule_recovery=False,
         )
         _drop_model_aliases(services, model_id, route)
-        _retry_in_routing_refresh(services, model_id)
-        try:
-            await audit_model_delete(refresh_error=exc)
-        except Exception:
-            logger.error(
-                "Failed to record audit log after catalog model removal refresh failure model=%s",
-                model_id,
-                exc_info=True,
-            )
-        if isinstance(exc, HTTPException):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Configuration was saved, but live routing refresh failed and is queued "
-                    f"for retry: {exc.detail}"
-                ),
-            ) from exc
-        if isinstance(exc, Exception):
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Configuration was saved, but live routing refresh failed and is queued "
-                    f"for retry: {exc}"
-                ),
-            ) from exc
-        raise exc
+        await _raise_committed_refresh_failure(services, model_id, exc, audit_model_delete)
 
     async def persist_and_remove() -> None:
         committed_in_catalog_tx = False
@@ -7781,7 +7667,7 @@ async def _reload_committed_exclusions(services) -> None:
     try:
         await reload_effective_route_resolvers(services)
     except Exception as exc:
-        raise HTTPException(503, "Could not apply route weights and exclusions. Retry.") from exc
+        raise HTTPException(503, "Could not apply route weights and exclusions") from exc
 
 
 async def refresh_nimbus_model(services, op_store, model_id: str) -> None:

@@ -54,9 +54,7 @@ def _patch_shutdown_externals(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _configure_fake_op_for_shutdown(svc: Any, op: Any, log_store: Any) -> None:
     """Provide spend-ledger and cleanup hooks on FakeOperationalStore and swap logger cleanly."""
-    op.atomic_cost_increments = True  # type: ignore[attr-defined]
     op.increment_user_costs = AsyncMock()  # type: ignore[attr-defined]
-    op.increment_user_cost = AsyncMock()  # type: ignore[attr-defined]
     op.cleanup = AsyncMock()  # type: ignore[attr-defined]
     if getattr(svc, "completions_logger", None) is not None:
         await svc.completions_logger.stop()

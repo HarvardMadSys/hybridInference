@@ -985,6 +985,7 @@ async def test_readonly_admission_and_admin_readers_succeed_under_forbidden_mirr
     op_store.list_disabled_provider_env_key_hashes = AsyncMock(return_value=set())
     op_store.list_removed_provider_env_key_hashes = AsyncMock(return_value=set())
     op_store.list_model_visibility_overrides = AsyncMock(return_value=[])
+    op_store.get_quota_context_for_user = AsyncMock(return_value=[])
     op_store.get_user_by_id = AsyncMock(
         return_value={"id": "u-pr5b", "role": "free", "status": "active", "is_active": True}
     )
@@ -993,7 +994,7 @@ async def test_readonly_admission_and_admin_readers_succeed_under_forbidden_mirr
     op_store.record_cost_counter_increments = AsyncMock()
     op_store.increment_cost_counters = AsyncMock()
     op_store.apply_cost_counter_increments = AsyncMock()
-    op_store.increment_user_cost = AsyncMock()
+    op_store.increment_user_costs = AsyncMock()
 
     log_store = MagicMock()
     log_store.health_check = AsyncMock(return_value=True)

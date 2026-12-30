@@ -114,7 +114,11 @@ async def test_analytics_visibility_settings_persist_for_a_new_reader(admin_clie
     async def set_setting(name, value, value_type, updated_by):
         rows[name] = {"key": name, "value": value, "value_type": value_type}
 
+    async def list_settings():
+        return list(rows.values())
+
     op_store.get_setting.side_effect = get_setting
+    op_store.list_settings.side_effect = list_settings
     op_store.set_setting.side_effect = set_setting
 
     async def listed_value():
@@ -394,10 +398,13 @@ async def test_a_setting_that_does_not_read_can_be_listed_and_repaired(
     client, op_store, log_action = admin_client
     headers = {"Authorization": "Bearer test-admin"}
 
+    row = {"key": key, "value": text, "value_type": value_type}
+
     async def stored(name):
-        return {"value": text, "value_type": value_type} if name == key else None
+        return row if name == key else None
 
     op_store.get_setting = AsyncMock(side_effect=stored)
+    op_store.list_settings = AsyncMock(return_value=[row])
 
     listed = await client.get("/admin/settings", headers=headers)
     assert listed.status_code == 200

@@ -54,7 +54,7 @@ def _store(*, quota_usd: float, spent_usd: float = 0.0, **row: Any) -> MagicMock
         }
     )
     store.update_key_last_used = AsyncMock()
-    store.increment_user_cost = AsyncMock()
+    store.increment_user_costs = AsyncMock()
     return store
 
 

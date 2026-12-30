@@ -20,7 +20,7 @@ interface ListRouteWeightsResponse {
 }
 
 export type RoutewiseSettingValue = string | number | boolean | null;
-export type RoutewiseSettingSource = 'runtime_override' | 'model_config' | 'global_default';
+type RoutewiseSettingSource = 'runtime_override' | 'model_config' | 'global_default';
 
 export interface RoutewiseSettingItem {
   key: string;
@@ -65,7 +65,7 @@ interface RunRoutewiseProbeRequest {
   idle_only?: boolean;
 }
 
-export interface RoutewiseProbeRunResult {
+interface RoutewiseProbeRunResult {
   model_id: string;
   endpoint_id: string;
   ok: boolean;
@@ -268,7 +268,7 @@ export async function runRoutewiseProbe(
 export type DecisionsRange = '24h' | '7d' | '30d';
 export type RoutewiseDecisionsRange = DecisionsRange;
 
-export interface RoutewiseSelectionShareItem {
+interface RoutewiseSelectionShareItem {
   endpoint: string;
   provider_type: string;
   count: number;
@@ -277,7 +277,7 @@ export interface RoutewiseSelectionShareItem {
 // Hedge outcome counts over ALL routewise rows in one bucket. The three counts
 // partition every routewise row: not_hedged + hedged_primary_won +
 // hedged_backup_won == total routewise rows in the bucket.
-export interface RoutewiseDecisionBucketHedge {
+interface RoutewiseDecisionBucketHedge {
   not_hedged: number;
   hedged_primary_won: number;
   hedged_backup_won: number;
@@ -291,7 +291,7 @@ export interface RoutewiseDecisionBucket {
 
 // Window-level hedge KPIs. hedge_rate is over all requests; backup_win_rate is
 // over hedged requests.
-export interface RoutewiseHedgeSummary {
+interface RoutewiseHedgeSummary {
   hedged: number;
   hedge_rate: number;
   backup_won: number;
@@ -326,10 +326,10 @@ export async function getRoutewiseDecisions(
  * provider connected without one.
  */
 type ProviderRouteKeySource = 'default' | 'db' | 'env' | 'missing' | 'none';
-export type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
+type ProviderRouteSource = 'yaml' | 'override' | 'runtime';
 export type RouteDeploymentType = 'self_hosted' | 'provider_api';
 
-export interface ProviderRouteApiKeyRef {
+interface ProviderRouteApiKeyRef {
   id: string | null;
   provider: string;
   label: string | null;
@@ -584,7 +584,7 @@ export async function listModelProviderRoutes(
   return data;
 }
 
-export interface RouteEffortPreset {
+interface RouteEffortPreset {
   label: string;
   reasoning_effort_map: Record<string, string>;
 }
@@ -874,9 +874,10 @@ function routeDeletion(method: 'POST' | 'DELETE', password?: string): RequestIni
 /**
  * Delete a catalog route from this deployment.
  *
- * While the model has another route, Restore brings this one back. Deleting
- * the model's last route removes the model from the stored catalog, once the
- * administrator confirms it with `password`.
+ * The console offers no way back; the gateway's `DELETE` on the same path
+ * restores the route while the model has another one. Deleting the model's last
+ * route removes the model from the stored catalog, once the administrator
+ * confirms it with `password`.
  */
 export async function removeProviderRoute(
   modelId: string,
@@ -887,19 +888,6 @@ export async function removeProviderRoute(
     API_BASE,
     providerRoutePath('provider-route-removals', modelId, routeId),
     routeDeletion('POST', password),
-  );
-  return jsonOrThrow<ListProviderRoutesResponse>(resp);
-}
-
-/** Restore a deleted config route, with the edits and weight it had. */
-export async function restoreProviderRoute(
-  modelId: string,
-  routeId: string,
-): Promise<ListProviderRoutesResponse> {
-  const resp = await fetchWithAuth(
-    API_BASE,
-    providerRoutePath('provider-route-removals', modelId, routeId),
-    { method: 'DELETE' },
   );
   return jsonOrThrow<ListProviderRoutesResponse>(resp);
 }

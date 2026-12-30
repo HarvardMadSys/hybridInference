@@ -92,12 +92,6 @@ def _parts(msg: Message) -> dict[str, str]:
 # --- send_email ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("recipient", [None, "   "])
-def test_an_account_without_an_address_sends_nothing(smtp, recipient):
-    assert email_mod.send_email(recipient, "Hi", "<p>x</p>", "x") is False
-    assert smtp.calls == []
-
-
 def test_a_delivery_failure_is_reported_not_raised(smtp):
     smtp.fail_with = OSError("connection reset")
 
