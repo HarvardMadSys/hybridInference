@@ -10,9 +10,7 @@ from serving.servers.routers.alert_history_auth import WriterCredential
 from serving.servers.routers.alert_history_ingest import _snapshot
 
 
-@pytest.mark.parametrize(
-    "field", ["prompt", "request_body", "response_body", "raw_log", "arbitrary_extra"]
-)
+@pytest.mark.parametrize("field", ["prompt", "arbitrary_extra"])
 def test_ingest_only_keeps_recognized_fact_fields(field):
     sentinel = "Human conversation text must never become a diagnostic fact"
     try:

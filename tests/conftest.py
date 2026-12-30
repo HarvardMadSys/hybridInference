@@ -275,6 +275,19 @@ def _reset_setup_state():
 
 
 @pytest.fixture(autouse=True)
+def _forget_spend_ledgers():
+    """Drop the spend ledgers a test leaves behind.
+
+    A cost a test's store refused stays in its ledger, and every later
+    application shutdown in the worker then waits 10 seconds trying to write it.
+    """
+    yield
+    from serving import spend_ledger
+
+    spend_ledger._LEDGERS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_report_only_policy():
     """Hold no alert for the daily report unless a test asks to.
 

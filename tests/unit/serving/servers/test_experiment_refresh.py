@@ -42,7 +42,9 @@ async def test_the_refresh_loop_survives_a_failed_reload_and_keeps_polling():
     resolver = _FlakyResolver()
 
     task = asyncio.create_task(_refresh_experiment_snapshots(resolver, interval_seconds=0.001))
-    await asyncio.sleep(0.05)
+    async with asyncio.timeout(10):
+        while resolver.loads < 2:
+            await asyncio.sleep(0.001)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

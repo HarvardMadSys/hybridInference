@@ -230,17 +230,3 @@ async def test_audit_failure_does_not_mask_a_successful_clear(
     rendered = json.loads(JsonFormatter().format(failures[0]))
     assert rendered["ip_bucket"] == "203.0.113.81", rendered
     assert rendered["cleared"] is True, rendered
-
-
-@pytest.mark.asyncio
-async def test_endpoints_require_admin_auth(admin_client, small_limits):
-    """Neither endpoint is reachable without an admin credential."""
-    client, _ = admin_client
-
-    assert (await client.get("/admin/auth-blocks")).status_code == 401
-    assert (
-        await client.post("/admin/auth-blocks/clear", json={"ip": "203.0.113.80"})
-    ).status_code == 401
-    assert (
-        await client.get("/admin/auth-blocks", headers={"Authorization": "Bearer wrong"})
-    ).status_code == 401

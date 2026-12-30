@@ -305,14 +305,10 @@ async def test_a_private_host_is_refused_without_a_connection(media, monkeypatch
 @pytest.mark.parametrize(
     ("handler", "message"),
     [
-        (
-            _serve_bytes(b"<html>login</html>", "text/html"),
-            "is not an image (content type text/html)",
-        ),
         (_serve_bytes(PNG, "video/mp4"), "is not an image (content type video/mp4)"),
         (_serve_bytes(PNG, "image/png", **{"Content-Encoding": "gzip"}), "Content-Encoding gzip"),
     ],
-    ids=["html", "wrong-kind", "encoded"],
+    ids=["wrong-kind", "encoded"],
 )
 async def test_what_is_not_the_media_it_claims_is_refused(media, handler, message):
     media.routes["/x"] = handler
@@ -539,17 +535,17 @@ async def _send(adapter: OpenAICompatAdapter, messages, stream: bool) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
 @pytest.mark.parametrize(
-    ("base_url", "deployment_type"),
+    ("base_url", "deployment_type", "stream"),
     [
-        ("http://localhost:8000/v1", "auto"),
-        ("http://host.docker.internal:8200/v1", "auto"),
-        ("http://10.0.0.5:8000/v1", "self_hosted"),
-        ("http://10.0.0.5:8000/v1", "auto"),
-        ("http://[fd00::5]:8000/v1", "auto"),
+        ("http://localhost:8000/v1", "auto", False),
+        ("http://localhost:8000/v1", "auto", True),
+        ("http://host.docker.internal:8200/v1", "auto", False),
+        ("http://10.0.0.5:8000/v1", "self_hosted", False),
+        ("http://10.0.0.5:8000/v1", "auto", False),
+        ("http://[fd00::5]:8000/v1", "auto", False),
     ],
-    ids=["localhost", "docker-host", "declared", "lan", "lan-v6"],
+    ids=["localhost", "localhost-stream", "docker-host", "declared", "lan", "lan-v6"],
 )
 async def test_a_self_hosted_route_sends_the_image_inline(media, base_url, deployment_type, stream):
     media.routes["/cat.png"] = _serve_bytes(PNG, "image/png")

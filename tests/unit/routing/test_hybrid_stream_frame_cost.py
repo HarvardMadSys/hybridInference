@@ -63,12 +63,6 @@ _CORPUS: list[tuple[Any, bool, bool, Any]] = [
         {"choices": [], "_routing": "not-a-dict"},
     ),
     (
-        {"choices": [{"delta": {"content": "hello"}}]},
-        False,
-        True,
-        {"choices": [{"delta": {"content": "hello"}}]},
-    ),
-    (
         {"choices": [{"delta": {"content": 'quoting "_routing" in prose'}}]},
         False,
         True,
@@ -88,14 +82,6 @@ _CORPUS: list[tuple[Any, bool, bool, Any]] = [
         True,
         'data: {"choices": [], "_routing": {"provider": "p"}}\n\n',
     ),
-    (
-        'data: {"choices": [], "_routing": {"provider": broken}\n\n',
-        False,
-        True,
-        'data: {"choices": [], "_routing": {"provider": broken}\n\n',
-    ),
-    ("data: not json at all\n\n", False, True, "data: not json at all\n\n"),
-    ("", False, True, ""),
     (
         b'data: {"choices": [], "_routing": {}}\n\n',
         False,

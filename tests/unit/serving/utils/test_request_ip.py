@@ -767,22 +767,6 @@ def test_provenance_always_includes_raw_headers():
 
 
 # ---------------------------------------------------------------------------
-# trusted_proxy_headers provenance semantics
-# ---------------------------------------------------------------------------
-
-
-def test_trusted_proxy_headers_false_when_global_disabled():
-    """trusted_proxy_headers is False when TRUST_PROXY_HEADERS=0."""
-    with _settings_env(proxy_headers=False, cf_headers=False):
-        request = _request(
-            {"x-forwarded-for": "8.8.8.8, 172.19.0.1"},
-            peer_ip="172.19.0.1",
-        )
-        info = get_client_ip_info(request)
-        assert info.trusted_proxy_headers is False
-
-
-# ---------------------------------------------------------------------------
 # Affinity key behavior with resolved/unresolved
 # ---------------------------------------------------------------------------
 

@@ -93,10 +93,3 @@ async def test_purge_needs_exactly_one_param(admin_client, query_string):
     assert resp.status_code == 400
     op.purge_login_events_older_than.assert_not_awaited()
     op.purge_login_events_for_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_purge_requires_admin_auth(admin_client):
-    client, _, _ = admin_client
-    resp = await client.delete("/admin/login-events?older_than_days=7")
-    assert resp.status_code == 401

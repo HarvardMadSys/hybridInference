@@ -422,7 +422,9 @@ class TestEnvelope5RequestValidation:
     """
 
     @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
-    def test_loc_field_names_are_published(self, client: TestClient, prefix: str) -> None:
+    def test_the_fields_are_named_and_the_submitted_input_is_never_published(
+        self, client: TestClient, prefix: str
+    ) -> None:
         resp = client.post(f"{prefix}/validate", json=BAD_VALIDATION_BODY)
 
         assert resp.status_code == 422
@@ -432,12 +434,6 @@ class TestEnvelope5RequestValidation:
         # bare word would pass on an empty field list.
         assert "body.model" in resp.text
         assert "body.max_tokens" in resp.text
-
-    @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
-    def test_the_submitted_input_is_never_published(self, client: TestClient, prefix: str) -> None:
-        resp = client.post(f"{prefix}/validate", json=BAD_VALIDATION_BODY)
-
-        assert resp.status_code == 422
         # The values, in either error entry ...
         assert "sk-secret-value" not in resp.text
         assert "not-an-int" not in resp.text

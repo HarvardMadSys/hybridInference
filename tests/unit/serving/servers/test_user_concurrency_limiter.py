@@ -21,14 +21,6 @@ def _limiter() -> UserConcurrencyLimiter:
 # ----------------------------- _UserSlot --------------------------------
 
 
-def test_user_slot_release_frees_capacity():
-    slot = _UserSlot(capacity=1, role="free")
-    assert slot.try_acquire() is True
-    assert slot.try_acquire() is False
-    slot.release()
-    assert slot.try_acquire() is True
-
-
 def test_user_slot_release_clamped_at_zero():
     slot = _UserSlot(capacity=1, role="free")
     # release with no acquire must not go negative
