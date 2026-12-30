@@ -2974,6 +2974,27 @@ export interface ExperimentLimits {
   text_storage_available: boolean;
 }
 
+/** Live experiments runtime state of the single gateway worker that answered. */
+export interface ExperimentWorkerStatus {
+  instance: string;
+  runner_configured: boolean;
+  site_config_valid: boolean;
+  site_config_fresh: boolean;
+  settings_fresh: boolean;
+  snapshot_fresh: boolean;
+  kill_switch_loaded: boolean;
+  kill_switch_off: boolean;
+  feature_enabled: boolean;
+  enabled: boolean;
+  watching: boolean;
+  draining: boolean;
+  running: number;
+  in_flight: number;
+  pending_pairs: number;
+  unwritten: number;
+  finished: boolean;
+}
+
 export interface ListExperimentsResponse {
   research_source?: string | null;
   settings: ExperimentSettings;
@@ -2982,6 +3003,8 @@ export interface ListExperimentsResponse {
   experiments: Experiment[];
   unreadable: UnreadableExperiment[];
   limits: ExperimentLimits;
+  /** Live experiments runtime state of the worker that answered, if available. */
+  worker?: ExperimentWorkerStatus | null;
 }
 
 /**

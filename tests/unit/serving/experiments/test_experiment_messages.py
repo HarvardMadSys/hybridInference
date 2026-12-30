@@ -23,6 +23,7 @@ from tests.fixtures.experiments import (
     engine_variant,
     gateway,
     model_config,
+    offer_experiments,
     running_experiment,
     until,
     with_timeout,
@@ -34,6 +35,7 @@ PATH = "/v1/messages"
 @pytest.fixture(autouse=True)
 def _auth_disabled(monkeypatch):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    offer_experiments(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

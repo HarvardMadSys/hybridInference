@@ -139,6 +139,7 @@ If you use HybridInference, RouteWise or Nimbus in your research, please cite:
 - [Join Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
 - Report bugs or request features in [GitHub Issues](https://github.com/HarvardMadSys/hybridInference/issues).
   The [contributing guide](docs/developer/contributing.md) explains what to include.
+  Every issue created by an agent must have the `agent` label.
 
 Please [report security vulnerabilities privately](SECURITY.md).
 
