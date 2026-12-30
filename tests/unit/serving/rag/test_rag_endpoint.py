@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -325,6 +326,34 @@ async def test_gateway_embed_transport_ok(monkeypatch):
     # No on-behalf-of by default: the header is only sent when a user id is passed.
     assert seen["obo"] is None
     assert seen["assertion"] is None
+
+
+async def test_gateway_calls_share_one_ssl_context(monkeypatch):
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}}]})
+
+    _patch_transport(monkeypatch, handler)
+    patched = httpx.AsyncClient
+
+    def recording(*args, **kwargs):
+        seen.append(kwargs.get("verify"))
+        return patched(*args, **kwargs)
+
+    monkeypatch.setattr(rag_module.httpx, "AsyncClient", recording)
+    settings = _settings(monkeypatch)
+    await rag_module._gateway_embed(settings, "m", "hello")
+    await rag_module._gateway_chat_json(settings, "m", [])
+    _, aclose = await rag_module._open_chat_stream(settings, "m", [])
+    await aclose()
+
+    assert len(seen) == 3
+    assert isinstance(seen[0], ssl.SSLContext)
+    assert seen[0].verify_mode is ssl.CERT_REQUIRED
+    assert seen[0] is seen[1] is seen[2]
 
 
 async def test_gateway_embed_sends_on_behalf_of_header(monkeypatch):
