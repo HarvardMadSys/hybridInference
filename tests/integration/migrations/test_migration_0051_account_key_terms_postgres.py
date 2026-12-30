@@ -138,6 +138,59 @@ async def test_a_restriction_the_previous_release_lifts_is_lifted(expiry):
     assert extended == {"u": (False, expiry)}
 
 
+@pytest.mark.parametrize(
+    ("replacement", "expiry"),
+    [(None, None), (None, LATER), (LATER, LATER)],
+    ids=["clear-null", "extend-null", "confirm-later"],
+)
+async def test_an_old_expiry_patch_replaces_a_deadline_no_live_key_carries(replacement, expiry):
+    async with mig.migrated_database(PREVIOUS) as scratch:
+        async with mig.connected(scratch) as conn:
+            await _account(conn, "u")
+            await _key(conn, "u", "k-first", expires_at=PASSED)
+        await mig.upgrade(scratch, REVISION)
+
+        async with mig.connected(scratch) as conn:
+            # The previous release sees no expiry to inherit after the owner's
+            # revoke. Its replacement takes just the expiry requested, if any.
+            await conn.execute(_REVOKE, "k-first")
+            await _key(conn, "u", "k-next", expires_at=replacement)
+            assert await _terms(conn) == {"u": (False, PASSED)}
+
+            assert await conn.execute(_SET_EXPIRY, "u", expiry) == "UPDATE 1"
+            changed = await _terms(conn)
+            await conn.execute(_REVOKE, "k-next")
+            after_revoke = await _terms(conn)
+
+    assert changed == after_revoke == {"u": (False, expiry)}
+
+
+@pytest.mark.parametrize("replacement", [None, LATER], ids=["no-expiry", "later"])
+async def test_an_old_insert_status_change_or_rotation_does_not_lift_expiry(replacement):
+    async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
+        await _account(conn, "u")
+        await _key(conn, "u", "k-first", expires_at=PASSED)
+        await conn.execute(_REVOKE, "k-first")
+        await _key(conn, "u", "k-next", expires_at=replacement)
+        assert await _terms(conn) == {"u": (False, PASSED)}
+        await conn.execute(_SET_STATUS, "u", "suspended")
+        assert await _terms(conn) == {"u": (True, PASSED)}
+        await conn.execute(_SET_STATUS, "u", "active")
+        assert await _terms(conn) == {"u": (False, PASSED)}
+
+        # Rotation names expires_at too, but the old release sees only the live key.
+        rotated = await conn.execute(
+            "UPDATE api_keys SET key_hash = 'hash-rotated', key_prefix = 'k-rotated', "
+            "api_key_encrypted = NULL, expires_at = LEAST(expires_at, $1::timestamptz) "
+            "WHERE account_id = 'u' AND key_prefix = 'k-next' AND status = 'active'",
+            replacement,
+        )
+        assert rotated == "UPDATE 1"
+        assert await _terms(conn) == {"u": (False, PASSED)}
+        await conn.execute(_REVOKE, "k-rotated")
+        assert await _terms(conn) == {"u": (False, PASSED)}
+
+
 async def test_a_key_lifted_on_its_own_leaves_what_the_others_hold():
     async with mig.migrated_database(REVISION) as scratch, mig.connected(scratch) as conn:
         await _account(conn, "u")

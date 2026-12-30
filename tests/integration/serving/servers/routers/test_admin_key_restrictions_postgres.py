@@ -883,21 +883,147 @@ async def test_only_a_restriction_is_written_to_an_account_without_a_live_key(ga
     assert (mixed.status_code, status) == (409, 409)
 
 
+async def _old_admin_hard_delete(gw: Gateway, user_id: str) -> None:
+    """The previous release deletes the keys and counters, unaware of account_key_terms."""
+    async with gw.pool.acquire() as conn, conn.transaction():
+        await conn.execute("DELETE FROM api_keys WHERE user_id = $1", user_id)
+        await conn.execute("DELETE FROM api_key_daily_cost WHERE user_id = $1", user_id)
+
+
+@pytest.mark.parametrize("action", ["update_key", "revoke_key", "hard_delete_key"])
+async def test_an_administrator_can_release_terms_after_an_old_hard_delete(
+    gateway: Gateway, action: str
+):
+    account = await _console_account(gateway)
+    uid = account.user_id
+    await gateway.store.update_key(uid, quota_daily_cost_usd=5, quota_monthly_cost_usd=20)
+    # The old release writes only the key: the migration's trigger records its expiry.
+    await _set(gateway, account.first_key, "expires_at", _passed())
+    await _old_admin_hard_delete(gateway, uid)
+    path = f"/admin/api-keys/{uid}"
+    assert (await gateway.client.get(path, headers=ADMIN)).status_code == 404
+    assert await account.issue() == (409, None)
+
+    if action == "update_key":
+        released = await gateway.client.patch(path, headers=ADMIN, json={"expires_at": None})
+    else:
+        released = await gateway.client.delete(
+            path, headers=ADMIN, params={"hard_delete": action == "hard_delete_key"}
+        )
+    assert released.status_code == 200, released.text
+    assert await _keys(gateway, uid) == []
+    # Neither an empty terms record (PATCH) nor an absent one (DELETE) is a target.
+    missing = await gateway.client.patch(path, headers=ADMIN, json={"status": "suspended"})
+    assert missing.status_code == 404, missing.text
+    assert (await gateway.client.delete(path, headers=ADMIN)).status_code == 404
+    actions = await gateway.pool.fetch(
+        "SELECT action, actor_type FROM admin_audit_log WHERE target_user_id = $1 "
+        "AND action IN ('update_key', 'revoke_key', 'hard_delete_key') AND success",
+        uid,
+    )
+    assert [tuple(row) for row in actions] == [(action, "admin_token")]
+    status, key = await account.issue()
+    assert status == 201 and key is not None
+    assert await _expiry(gateway, key) is None
+    quota = await gateway.pool.fetchrow(
+        "SELECT quota_daily_cost_usd, quota_monthly_cost_usd FROM api_keys WHERE user_id = $1", uid
+    )
+    assert tuple(quota) == (5, 20)
+
+
+async def test_keyless_terms_require_an_administrator_and_refuse_quota_changes(gateway: Gateway):
+    account = await _console_account(gateway)
+    await _set(gateway, account.first_key, "expires_at", _passed())
+    await _old_admin_hard_delete(gateway, account.user_id)
+    path = f"/admin/api-keys/{account.user_id}"
+    for headers, expected in (({}, 401), (account.headers, 403)):
+        edit = await gateway.client.patch(path, headers=headers, json={"expires_at": None})
+        remove = await gateway.client.delete(path, headers=headers, params={"hard_delete": True})
+        assert (edit.status_code, remove.status_code) == (expected, expected)
+
+    mixed = await gateway.client.patch(
+        path, headers=ADMIN, json={"expires_at": None, "quota_daily_cost_usd": 1}
+    )
+    assert mixed.status_code == 409, mixed.text
+    assert await account.issue() == (409, None)
+    assert await _keys(gateway, account.user_id) == []
+
+
+async def test_keyless_changes_keep_the_other_term_and_find_a_future_expiry(gateway: Gateway):
+    account = await _console_account(gateway)
+    uid = account.user_id
+    await gateway.store.update_key(uid, status="suspended", expires_at=_passed())
+    await _old_admin_hard_delete(gateway, uid)
+
+    deadline = datetime.now(UTC) + timedelta(days=1)
+    await _restrict(gateway, uid, expires_at=deadline.isoformat())
+    assert await account.issue() == (409, None)
+    await _restrict(gateway, uid, status="active")
+    # The future expiry alone is still a target, even though it does not block issuance.
+    later = deadline + timedelta(days=1)
+    await _restrict(gateway, uid, expires_at=later.isoformat())
+    status, key = await account.issue()
+    assert status == 201 and key is not None
+    assert await _expiry(gateway, key) == later
+
+
+async def test_concurrent_releases_of_keyless_terms_have_only_one_target(gateway: Gateway):
+    account = await _console_account(gateway)
+    await _set(gateway, account.first_key, "expires_at", _passed())
+    await _old_admin_hard_delete(gateway, account.user_id)
+    path = f"/admin/api-keys/{account.user_id}"
+    responses = await asyncio.gather(
+        gateway.client.patch(path, headers=ADMIN, json={"expires_at": None}),
+        gateway.client.delete(path, headers=ADMIN),
+    )
+    assert sorted(response.status_code for response in responses) == [200, 404]
+
+
 @pytest.mark.parametrize("quota", [False, True], ids=["no-quota", "recorded-quota"])
 async def test_the_last_revoked_key_of_a_restricted_account_is_not_removed(
     gateway: Gateway, quota: bool
 ):
-    """With no key row left, the administrator's routes would not find the account to release it."""
+    """Keep just the last row for the administrator's detail view, not the entire history."""
     account = await _console_account(gateway)
+    _, other = await account.issue()
+    assert other is not None
     if quota:
         await gateway.store.update_key(account.user_id, quota_daily_cost_usd=5)
+    else:
+        await gateway.pool.execute("DELETE FROM account_quotas WHERE user_id = $1", account.user_id)
     await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
     path = f"/user/api-keys/{account.first_key[:12]}"
     await _revoke_every_key(gateway, account)
 
+    redundant = await gateway.client.delete(f"/user/api-keys/{other[:12]}", headers=account.headers)
+    assert redundant.status_code == 200, redundant.text
+    assert redundant.json()["status"] == "deleted"
     kept = await gateway.client.delete(path, headers=account.headers)
+    assert kept.status_code == 409, kept.text
+    assert await _keys(gateway, account.user_id) == [(hash_api_key(account.first_key), "revoked")]
+    assert await account.issue() == (409, None)
     await _restrict(gateway, account.user_id, expires_at=None)
     removed = await gateway.client.delete(path, headers=account.headers)
 
-    assert kept.status_code == 409, kept.text
     assert (removed.status_code, removed.json()["status"]) == (200, "deleted")
+
+
+async def test_another_revoked_key_does_not_replace_a_key_only_quota(gateway: Gateway):
+    account = await _console_account(gateway)
+    _, limited = await account.issue()
+    assert limited is not None
+    await gateway.pool.execute("DELETE FROM account_quotas WHERE user_id = $1", account.user_id)
+    await _set(gateway, limited, "quota_monthly_cost_usd", 20)
+    await _restrict(gateway, account.user_id, expires_at=_passed().isoformat())
+    await _revoke_every_key(gateway, account)
+
+    path = f"/user/api-keys/{limited[:12]}"
+    assert (await gateway.client.delete(path, headers=account.headers)).status_code == 409
+    await _restrict(gateway, account.user_id, expires_at=None)
+    assert (await gateway.client.delete(path, headers=account.headers)).status_code == 409
+    status, key = await account.issue()
+    assert status == 201 and key is not None
+    monthly = await gateway.pool.fetchval(
+        "SELECT quota_monthly_cost_usd FROM api_keys WHERE key_hash = $1", hash_api_key(key)
+    )
+    assert monthly == 20

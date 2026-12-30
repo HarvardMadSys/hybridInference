@@ -14,6 +14,7 @@ from serving.audit import AuditActor
 from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
+from serving.storage.base import AccountKeysNotFoundError, NoLiveKeyError
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
 
@@ -362,7 +363,6 @@ async def test_get_api_key_detail_reports_a_zero_quota_as_exhausted(admin_client
 @pytest.mark.asyncio
 async def test_update_api_key_success(admin_client):
     client, op_store, _log_store, log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice"}
 
     response = await client.patch(
         "/admin/api-keys/alice",
@@ -373,6 +373,9 @@ async def test_update_api_key_success(admin_client):
     assert response.status_code == 200
     body = response.json()
     assert body["updated_fields"] == ["quota_daily_cost_usd"]
+    op_store.update_key.assert_awaited_once_with(
+        "alice", require_existing=True, quota_daily_cost_usd=200
+    )
     log_action.assert_awaited()
 
 
@@ -380,7 +383,7 @@ async def test_update_api_key_success(admin_client):
 async def test_update_api_key_refuses_a_revoked_key_instead_of_reporting_success(admin_client):
     """``update_key`` skips revoked rows, so a 200 here claimed a change never written."""
     client, op_store, _log_store, log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "revoked"}
+    op_store.update_key.side_effect = NoLiveKeyError
 
     response = await client.patch(
         "/admin/api-keys/alice",
@@ -389,14 +392,13 @@ async def test_update_api_key_refuses_a_revoked_key_instead_of_reporting_success
     )
 
     assert response.status_code == 409
-    op_store.update_key.assert_not_awaited()
+    op_store.update_key.assert_awaited_once_with("alice", require_existing=True, status="active")
     log_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_update_api_key_still_updates_a_suspended_key(admin_client):
     client, op_store, _log_store, _log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "suspended"}
 
     response = await client.patch(
         "/admin/api-keys/alice",
@@ -405,7 +407,7 @@ async def test_update_api_key_still_updates_a_suspended_key(admin_client):
     )
 
     assert response.status_code == 200
-    op_store.update_key.assert_awaited_once_with("alice", status="active")
+    op_store.update_key.assert_awaited_once_with("alice", require_existing=True, status="active")
 
 
 @pytest.mark.asyncio
@@ -421,8 +423,8 @@ async def test_update_api_key_no_fields(admin_client):
 
 @pytest.mark.asyncio
 async def test_update_api_key_not_found(admin_client):
-    client, op_store, _log_store, _log_action = admin_client
-    op_store.get_key_detail.return_value = None
+    client, op_store, _log_store, log_action = admin_client
+    op_store.update_key.side_effect = AccountKeysNotFoundError
 
     response = await client.patch(
         "/admin/api-keys/missing",
@@ -430,12 +432,25 @@ async def test_update_api_key_not_found(admin_client):
         json={"quota_daily_cost_usd": 100},
     )
     assert response.status_code == 404
+    log_action.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_revoke_api_key_not_found(admin_client):
+    client, op_store, _log_store, log_action = admin_client
+    op_store.revoke_key.side_effect = AccountKeysNotFoundError
+
+    response = await client.delete(
+        "/admin/api-keys/missing", headers={"Authorization": "Bearer test-admin"}
+    )
+
+    assert response.status_code == 404
+    log_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_revoke_api_key_soft_delete(admin_client):
     client, op_store, _log_store, log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice"}
 
     response = await client.delete(
         "/admin/api-keys/alice",
@@ -443,14 +458,13 @@ async def test_revoke_api_key_soft_delete(admin_client):
     )
 
     assert response.status_code == 200
-    op_store.revoke_key.assert_awaited_once()
+    op_store.revoke_key.assert_awaited_once_with("alice", hard_delete=False, require_existing=True)
     log_action.assert_awaited()
 
 
 @pytest.mark.asyncio
 async def test_revoke_api_key_hard_delete(admin_client):
     client, op_store, _log_store, _log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice"}
 
     response = await client.delete(
         "/admin/api-keys/alice",
@@ -459,7 +473,7 @@ async def test_revoke_api_key_hard_delete(admin_client):
     )
 
     assert response.status_code == 200
-    op_store.revoke_key.assert_awaited_once()
+    op_store.revoke_key.assert_awaited_once_with("alice", hard_delete=True, require_existing=True)
 
 
 @pytest.mark.asyncio
@@ -481,7 +495,6 @@ async def test_admin_metadata_cannot_name_the_application_that_created_a_key(
     """
     client, op_store, _log_store, log_action = signed_in_admin
     op_store.check_active_key_exists.return_value = False
-    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "active"}
     headers = {"Authorization": "Bearer test-admin"}
 
     created = await client.post(
@@ -504,7 +517,6 @@ async def test_admin_metadata_cannot_name_the_application_that_created_a_key(
 @pytest.mark.asyncio
 async def test_other_admin_metadata_is_still_written(admin_client):
     client, op_store, _log_store, _log_action = admin_client
-    op_store.get_key_detail.return_value = {"user_id": "alice", "status": "active"}
 
     response = await client.patch(
         "/admin/api-keys/alice",
@@ -513,4 +525,6 @@ async def test_other_admin_metadata_is_still_written(admin_client):
     )
 
     assert response.status_code == 200
-    op_store.update_key.assert_awaited_once_with("alice", metadata={"team": "ml"})
+    op_store.update_key.assert_awaited_once_with(
+        "alice", require_existing=True, metadata={"team": "ml"}
+    )

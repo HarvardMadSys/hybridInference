@@ -11,16 +11,18 @@ both.
   that only the keys carry. A row leaves with its account.
 - The ``record_account_key_terms`` trigger writes it whenever a key that is not
   revoked is suspended or given an expiry, whichever release does it: the
-  suspension stands once one key has it, and the soonest expiry wins. A key
-  resumed, or one whose expiry is put off or cleared, is an administrator
-  lifting it, so the record goes back to what the unrevoked keys still hold.
-  Revoking a key changes nothing in it.
+  suspension stands once one key has it, and the soonest expiry wins. Resuming
+  a key leaves the suspension only if another still holds it.
+- ``refresh_account_key_expiry`` handles an administrator explicitly extending
+  or clearing the expiry, even when the previous release writes the same value
+  the key already has. The account's record can be earlier than every live key.
+  Neither rotating nor revoking a key lifts that record.
 - The accounts restricted now are read from their unrevoked keys. A revoked key
   says nothing: its expiry may have been lifted, or replaced, before.
 
-The trigger is created before the keys are read, and its lock on ``api_keys``
+The triggers are created before the keys are read, and the lock on ``api_keys``
 keeps writers out until the revision commits, so no restriction set meanwhile
-is missed. It fires for ``status`` and ``expires_at`` only, never for the
+is missed. They fire for ``status`` and ``expires_at`` only, never for the
 ``last_used_at`` a request writes.
 
 Expand only: a table earlier releases never read. While one runs beside this
@@ -60,20 +62,11 @@ STATEMENTS: tuple[str, ...] = (
         IF NEW.status = 'revoked' THEN
             RETURN NULL;
         END IF;
-        IF TG_OP = 'UPDATE' THEN
-            IF OLD.status = 'suspended' AND NEW.status <> 'suspended' THEN
-                UPDATE account_key_terms SET updated_at = NOW(), suspended = EXISTS (
-                    SELECT 1 FROM api_keys
-                    WHERE user_id = NEW.user_id AND status = 'suspended')
-                WHERE user_id = NEW.user_id;
-            END IF;
-            IF OLD.status <> 'revoked' AND OLD.expires_at IS NOT NULL
-               AND (NEW.expires_at IS NULL OR NEW.expires_at > OLD.expires_at) THEN
-                UPDATE account_key_terms SET updated_at = NOW(), expires_at = (
-                    SELECT MIN(expires_at) FROM api_keys
-                    WHERE user_id = NEW.user_id AND status <> 'revoked')
-                WHERE user_id = NEW.user_id;
-            END IF;
+        IF TG_OP = 'UPDATE' AND OLD.status = 'suspended' AND NEW.status <> 'suspended' THEN
+            UPDATE account_key_terms SET updated_at = NOW(), suspended = EXISTS (
+                SELECT 1 FROM api_keys
+                WHERE user_id = NEW.user_id AND status = 'suspended')
+            WHERE user_id = NEW.user_id;
         END IF;
         IF NEW.status = 'suspended' OR NEW.expires_at IS NOT NULL THEN
             INSERT INTO account_key_terms AS t (user_id, suspended, expires_at)
@@ -89,6 +82,24 @@ STATEMENTS: tuple[str, ...] = (
     "CREATE OR REPLACE TRIGGER record_account_key_terms "
     "AFTER INSERT OR UPDATE OF status, expires_at ON api_keys "
     "FOR EACH ROW EXECUTE FUNCTION record_account_key_terms()",
+    # UPDATE OF distinguishes SET expires_at = NULL on a NULL row from a
+    # status-only update. Rotation also names expires_at, but changes key_hash:
+    # it may tighten the record above, never replace it with a later expiry.
+    """CREATE OR REPLACE FUNCTION refresh_account_key_expiry() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+        UPDATE account_key_terms AS t SET updated_at = NOW(), expires_at = (
+            SELECT MIN(k.expires_at) FROM api_keys AS k
+            WHERE k.user_id = NEW.user_id AND k.status <> 'revoked')
+        WHERE t.user_id = NEW.user_id AND t.expires_at IS NOT NULL
+          AND (NEW.expires_at IS NULL OR NEW.expires_at > t.expires_at);
+        RETURN NULL;
+    END $$""",
+    "CREATE OR REPLACE TRIGGER refresh_account_key_expiry "
+    "AFTER UPDATE OF expires_at ON api_keys FOR EACH ROW "
+    "WHEN (OLD.status <> 'revoked' AND NEW.status <> 'revoked' "
+    "AND OLD.user_id = NEW.user_id AND OLD.key_hash = NEW.key_hash) "
+    "EXECUTE FUNCTION refresh_account_key_expiry()",
     "INSERT INTO account_key_terms (user_id, suspended, expires_at) "
     "SELECT k.user_id, bool_or(k.status = 'suspended'), MIN(k.expires_at) "
     "FROM api_keys k JOIN users u ON u.id = k.user_id "
@@ -98,10 +109,10 @@ STATEMENTS: tuple[str, ...] = (
 
 
 def upgrade() -> None:
-    """Add the table and its trigger, and record the restrictions in force."""
+    """Add the table and its triggers, and record the restrictions in force."""
     for statement in STATEMENTS:
         op.execute(statement)
 
 
 def downgrade() -> None:
-    """Keep both: earlier code never reads the table, and the trigger keeps it current."""
+    """Keep the table and its triggers: earlier code never reads the table."""

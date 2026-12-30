@@ -118,6 +118,14 @@ class AccountKeyDeleteResult(NamedTuple):
     disconnected_application: bool = False
 
 
+class AccountKeysNotFoundError(Exception):
+    """The account has neither a key row nor a standing key suspension or expiry."""
+
+
+class NoLiveKeyError(Exception):
+    """The requested update needs an unrevoked key and the account has none."""
+
+
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
 
@@ -1578,7 +1586,9 @@ class OperationalStore(ABC):
         """Fetch full key row for a given *user_id* (admin detail view)."""
 
     @abstractmethod
-    async def update_key(self, user_id: str, **fields: Any) -> None:
+    async def update_key(
+        self, user_id: str, *, require_existing: bool = False, **fields: Any
+    ) -> None:
         """Dynamically update key columns on every unrevoked key *user_id* holds.
 
         Account-level: the quota in particular must stay identical on each of
@@ -1586,14 +1596,23 @@ class OperationalStore(ABC):
         expiry written here bind the keys the account gets later as well
         (:meth:`create_key`, :meth:`rotate_key`), also once every key it holds
         now is revoked, and are written for an account with no unrevoked key.
+
+        With ``require_existing``, check the administrator's target under the
+        account lock. Raise :class:`AccountKeysNotFoundError` if neither keys
+        nor restrictions remain. Without a live key only a change to existing
+        key terms is allowed; otherwise raise :class:`NoLiveKeyError`.
         """
 
     @abstractmethod
-    async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
+    async def revoke_key(
+        self, user_id: str, *, hard_delete: bool = False, require_existing: bool = False
+    ) -> None:
         """Soft-revoke (status='revoked') or hard-delete the account's keys, as an administrator.
 
         Lifts the suspension and expiry :meth:`update_key` set on them. No other
-        revoke does: not the owner's, nor an organization's.
+        revoke does: not the owner's, nor an organization's. With
+        ``require_existing``, raise :class:`AccountKeysNotFoundError` if neither
+        keys nor restrictions remain when the account lock is taken.
         """
 
     @abstractmethod

@@ -41,6 +41,7 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.admin._common import _serialize_for_audit, clamp_page
 from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.storage.base import AccountKeysNotFoundError, NoLiveKeyError
 
 router = APIRouter(prefix="/admin")
 
@@ -373,8 +374,9 @@ async def update_api_key(
     expiry. Both are recorded for the account, so revoking its keys lifts
     neither, whether its owner revokes them, or archives their project, or its
     organization does. Only an administrator does, here or with ``DELETE``. The
-    two fields, alone, are therefore also accepted for an account whose keys are
-    all revoked while it is under either; anything else there is 409.
+    two fields, alone, are therefore also accepted while either restriction
+    stands and all keys have been revoked or deleted; anything else there is
+    409. Without a key row or a restriction the answer is 404.
 
     Requires: Authorization: Bearer {ADMIN_TOKEN}
     """
@@ -386,20 +388,12 @@ async def update_api_key(
     if not payload_dict:
         raise HTTPException(422, "No fields to update")
 
-    existing = await op_store.get_key_detail(user_id)
-    if not existing:
-        raise HTTPException(404, f"User '{user_id}' not found")
-    # ``get_key_detail`` prefers a live key, so a revoked row means the user has
-    # none -- and ``update_key`` never writes a revoked row. Answering 200 and
-    # auditing the change would report an update that did not happen. A
-    # suspension or expiry the account still carries is no key's: with every key
-    # revoked, this is where it is lifted or changed.
-    held = existing.get("account_keys_suspended") or existing.get("account_keys_expire_at")
-    terms_only = payload_dict.keys() <= {"status", "expires_at"}
-    if existing.get("status") == "revoked" and not (held and terms_only):
-        raise HTTPException(409, f"API key for user '{user_id}' is revoked; nothing to update")
-
-    await op_store.update_key(user_id, **payload_dict)
+    try:
+        await op_store.update_key(user_id, require_existing=True, **payload_dict)
+    except AccountKeysNotFoundError as exc:
+        raise HTTPException(404, f"User '{user_id}' not found") from exc
+    except NoLiveKeyError as exc:
+        raise HTTPException(409, f"No unrevoked API key for user '{user_id}' to update") from exc
 
     await log_admin_action(
         op_store,
@@ -428,7 +422,8 @@ async def revoke_api_key(
     """Revoke or delete an API key.
 
     Releases the account as well: a suspension or expiry set on its keys
-    (``PATCH``) is lifted with them, also when its keys were all revoked before.
+    (``PATCH``) is lifted with them, even if its keys were all revoked or
+    deleted by a previous release.
 
     Query Parameters:
     - hard_delete: If true, permanently delete from database (irreversible)
@@ -439,11 +434,10 @@ async def revoke_api_key(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
-    existing = await op_store.get_key_detail(user_id)
-    if not existing:
-        raise HTTPException(404, f"User '{user_id}' not found")
-
-    await op_store.revoke_key(user_id, hard_delete=hard_delete)
+    try:
+        await op_store.revoke_key(user_id, hard_delete=hard_delete, require_existing=True)
+    except AccountKeysNotFoundError as exc:
+        raise HTTPException(404, f"User '{user_id}' not found") from exc
 
     if hard_delete:
         action_type = "hard_delete_key"

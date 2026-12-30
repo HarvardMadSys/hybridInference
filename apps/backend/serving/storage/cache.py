@@ -551,15 +551,21 @@ class CachedOperationalStore(OperationalStore):
 
     # -- key writes (invalidate auth caches) ---------------------------------
 
-    async def update_key(self, user_id: str, **fields: Any) -> None:
+    async def update_key(
+        self, user_id: str, *, require_existing: bool = False, **fields: Any
+    ) -> None:
         """Delegate then invalidate auth caches."""
-        await self._store.update_key(user_id, **fields)
+        await self._store.update_key(user_id, require_existing=require_existing, **fields)
         # Every cached auth entry of this user's keys carries the user's tag.
         await self.invalidate_user_auth_caches(user_id)
 
-    async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
+    async def revoke_key(
+        self, user_id: str, *, hard_delete: bool = False, require_existing: bool = False
+    ) -> None:
         """Delegate then invalidate auth caches."""
-        await self._store.revoke_key(user_id, hard_delete=hard_delete)
+        await self._store.revoke_key(
+            user_id, hard_delete=hard_delete, require_existing=require_existing
+        )
         await self.invalidate_user_auth_caches(user_id)
 
     async def delete_account_key(

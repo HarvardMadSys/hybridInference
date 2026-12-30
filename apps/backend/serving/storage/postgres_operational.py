@@ -59,9 +59,11 @@ from serving.storage.base import (
     ADMIN_EMAILS_PROMOTION,
     USER_PREFERENCES_MAX_BYTES,
     AccountKeyDeleteResult,
+    AccountKeysNotFoundError,
     BrowserSignIn,
     CostIncrement,
     CostWriteOutcomeUnknown,
+    NoLiveKeyError,
     OperationalStore,
     PasswordChangedError,
     ProviderDefinitionRow,
@@ -1036,6 +1038,38 @@ async def _account_key_expiry(
     if terms["expired"]:
         raise AccountKeysExpiredError
     return terms["expires_at"]
+
+
+async def _require_admin_key_target(
+    conn: asyncpg.Connection, user_id: str, fields: Mapping[str, Any] | None = None
+) -> None:
+    """Check a PATCH (*fields*) or DELETE while holding the account's key lock.
+
+    An older release can hard-delete every key without lifting the account's
+    terms. Those terms alone are still editable, but a cleared record is not
+    a target. Check in the write transaction so two releases cannot both
+    claim the same remaining restriction.
+    """
+    target = await conn.fetchval(
+        """
+        SELECT CASE
+          WHEN EXISTS (SELECT 1 FROM api_keys WHERE user_id = $1 AND status <> 'revoked')
+            THEN 'live'
+          WHEN EXISTS (SELECT 1 FROM account_key_terms WHERE user_id = $1
+                       AND (suspended OR expires_at IS NOT NULL))
+            THEN 'terms'
+          WHEN EXISTS (SELECT 1 FROM api_keys WHERE user_id = $1)
+            THEN 'revoked'
+        END
+        """,
+        user_id,
+    )
+    if target is None:
+        raise AccountKeysNotFoundError
+    if fields is None or target == "live":
+        return
+    if target != "terms" or fields.keys() - {"status", "expires_at"}:
+        raise NoLiveKeyError
 
 
 async def _set_account_key_terms(
@@ -3546,39 +3580,38 @@ class PostgresOperationalStore(
             # Without another live key, a revoked key can still be the only place
             # that has an administrator's limits: what ``account_quotas`` does
             # not record, the next key takes from it (ACCOUNT_QUOTA_SOURCE_SQL).
-            # Nor the last key of an account whose keys are suspended or have an
-            # expiry: the administrator's routes find the account by it, to lift
-            # that.
+            # Separately, keep one row visible in the admin key view while a
+            # restriction stands. Another revoked row suffices for that, but
+            # does not replace the quota check.
             deleted = await conn.fetchrow(
                 """
                 DELETE FROM api_keys AS k
                 WHERE k.account_id = $1 AND k.key_prefix = $2 AND k.status = 'revoked'
                   AND (
                     EXISTS (
+                      SELECT 1 FROM api_keys AS other
+                      WHERE other.user_id = k.user_id AND other.id <> k.id
+                    )
+                    OR NOT EXISTS (
+                      SELECT 1 FROM account_key_terms AS t
+                      WHERE t.user_id = k.user_id AND (t.suspended OR t.expires_at IS NOT NULL)
+                    )
+                  )
+                  AND (
+                    EXISTS (
                       SELECT 1 FROM api_keys AS live
                       WHERE live.user_id = k.user_id AND live.status <> 'revoked'
                     )
+                    OR EXISTS (
+                      SELECT 1 FROM account_quotas AS q
+                      WHERE q.user_id = k.user_id AND q.quota_daily_cost_usd IS NOT NULL
+                    )
                     OR (
-                      NOT EXISTS (
-                        SELECT 1 FROM account_key_terms AS t
-                        WHERE t.user_id = k.user_id
-                          AND (t.suspended OR t.expires_at IS NOT NULL)
+                      (
+                        k.quota_monthly_cost_usd IS NULL
+                        OR EXISTS (SELECT 1 FROM account_quotas AS q WHERE q.user_id = k.user_id)
                       )
-                      AND (
-                        EXISTS (
-                          SELECT 1 FROM account_quotas AS q
-                          WHERE q.user_id = k.user_id AND q.quota_daily_cost_usd IS NOT NULL
-                        )
-                        OR (
-                          (
-                            k.quota_monthly_cost_usd IS NULL
-                            OR EXISTS (
-                              SELECT 1 FROM account_quotas AS q WHERE q.user_id = k.user_id
-                            )
-                          )
-                          AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
-                        )
-                      )
+                      AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
                     )
                   )
                 RETURNING k.user_id
@@ -3761,7 +3794,9 @@ class PostgresOperationalStore(
                 d["metadata"] = None
         return d
 
-    async def update_key(self, user_id: str, **fields: Any) -> None:
+    async def update_key(
+        self, user_id: str, *, require_existing: bool = False, **fields: Any
+    ) -> None:
         """Dynamically update the columns of every unrevoked key *user_id* holds.
 
         An account-level write: an account may hold several keys, and the
@@ -3822,6 +3857,8 @@ class PostgresOperationalStore(
         )
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
+            if require_existing:
+                await _require_admin_key_target(conn, user_id, fields)
             await conn.execute(sql, *params)
             await _set_account_key_terms(conn, user_id, fields)
             quota = {
@@ -3837,7 +3874,9 @@ class PostgresOperationalStore(
             if quota:
                 await _set_account_quota(conn, user_id, **quota)
 
-    async def revoke_key(self, user_id: str, *, hard_delete: bool = False) -> None:
+    async def revoke_key(
+        self, user_id: str, *, hard_delete: bool = False, require_existing: bool = False
+    ) -> None:
         """Soft-revoke (status='revoked') or hard-delete every key of *user_id*.
 
         An administrator's act, and the one revoke that also lifts the
@@ -3845,6 +3884,8 @@ class PostgresOperationalStore(
         """
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
+            if require_existing:
+                await _require_admin_key_target(conn, user_id)
             await _release_account_keys(conn, user_id)
             if hard_delete:
                 await conn.execute("DELETE FROM api_keys WHERE user_id = $1", user_id)
