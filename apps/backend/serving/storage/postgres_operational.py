@@ -1292,7 +1292,7 @@ async def _insert_key(
         metadata = json.dumps(metadata)
 
     await _lock_account_keys(conn, user_id)
-    # A suspension or a deletion revokes every key of the account under this
+    # A suspension or a deletion revokes every active key of the account under this
     # lock. A create that waited for it (a delete of the account's organization
     # holds the lock of all accounts) would insert a live key after that, one
     # that works once the account is resumed. An id with no account row, which
@@ -1878,7 +1878,7 @@ class PostgresOperationalStore(
     async def suspend_user(
         self, user_id: str, *, from_status: str | None = None, **fields: Any
     ) -> bool:
-        """Suspend *user_id* and revoke its keys and sessions atomically.
+        """Suspend *user_id* and revoke its active keys and sessions atomically.
 
         A suspension made here is the platform's. If an organization removed
         this member earlier, the mark of that removal goes, so the
@@ -1910,7 +1910,7 @@ class PostgresOperationalStore(
         await _lock_all_account_keys(conn)
 
     async def _suspend_user_on(self, conn: asyncpg.Connection, user_id: str, **fields: Any) -> None:
-        """Suspend *user_id* and revoke its keys and sessions, in the caller's transaction."""
+        """Suspend *user_id* and revoke its active keys and sessions, in the caller's transaction."""
         _suspension_columns(fields)  # an unknown column is refused before the lock is taken
         await _lock_account_keys(conn, user_id)
         await self._suspend_accounts_on(conn, [user_id], **fields)
@@ -1918,7 +1918,7 @@ class PostgresOperationalStore(
     async def _suspend_accounts_on(
         self, conn: asyncpg.Connection, user_ids: Sequence[str], **fields: Any
     ) -> None:
-        """Suspend accounts and revoke their keys and sessions, in the caller's transaction.
+        """Suspend accounts and revoke their active keys and sessions, in the caller's transaction.
 
         Three statements however many accounts. The caller holds the key lock:
         of each account (:func:`_lock_account_keys`), or of all
@@ -1932,7 +1932,13 @@ class PostgresOperationalStore(
             ids,
             *columns.values(),
         )
-        await conn.execute(f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[])", ids)
+        # Not a key an administrator suspended: that one serves nothing as it is, and
+        # is what still holds the account's keys suspended once the account is back
+        # (``update_key``). An organization, which can remove a member and restore it,
+        # must not lift that.
+        await conn.execute(
+            f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[]) AND status = 'active'", ids
+        )
         await conn.execute(
             "UPDATE auth_sessions SET revoked = TRUE "
             "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
