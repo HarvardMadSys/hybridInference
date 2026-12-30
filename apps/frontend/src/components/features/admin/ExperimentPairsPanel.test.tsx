@@ -174,6 +174,18 @@ describe('ExperimentPairsPanel', () => {
     expect(await screen.findByText(/No text was kept for this sample/)).toBeInTheDocument();
   });
 
+  it('says why a declined sample has no text', async () => {
+    vi.mocked(listExperimentPairs).mockResolvedValue(page([declined]));
+    vi.mocked(getExperimentPair).mockResolvedValue({ ...declined, text: null });
+    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
+    await screen.findByRole('table', { name: 'Samples' });
+
+    fireEvent.click(within(rows()[0]).getByRole('button', { name: 'Details' }));
+
+    expect(await screen.findByText(/A declined sample keeps no text/)).toBeInTheDocument();
+    expect(screen.queryByText(/No text was kept/)).not.toBeInTheDocument();
+  });
+
   it("says a prompt experiment's kept prompt is the user's, not the shadow's", async () => {
     const changed = makeSample({ variant_kind: 'prompt' });
     vi.mocked(listExperimentPairs).mockResolvedValue(page([changed]));

@@ -24,7 +24,8 @@ Writes
 Text
     The prompt and both answers are stored only when the experiment asked for
     text and the deployment stores full content (``DB_STORE_FULL_CONTENT``),
-    bounded as ``api_logs`` bounds content. Otherwise each answer keeps only
+    bounded as ``api_logs`` bounds content, and not for a declined sample,
+    which has one answer and nothing to compare it with. Otherwise each answer keeps only
     its length and a keyed 64-bit hash of it, enough to count identical answers
     without keeping either.
 
@@ -815,8 +816,12 @@ class ExperimentStore:
     # -- writes ---------------------------------------------------------------
 
     def keeps_text(self, sample: ExperimentResult) -> bool:
-        """Whether a write of *sample* stores its prompt and answers."""
-        return self.persist_text and sample.store_text
+        """Whether a write of *sample* stores its prompt and answers.
+
+        A declined sample has no second answer to read against the user's. Its
+        text is in the request log, if the request was logged.
+        """
+        return self.persist_text and sample.store_text and sample.decline_reason is None
 
     def digest(self, text: str | None) -> tuple[int | None, int | None]:
         """An answer's length and keyed hash, as a write of its text would store them."""

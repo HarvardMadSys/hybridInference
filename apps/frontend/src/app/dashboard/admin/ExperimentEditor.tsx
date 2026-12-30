@@ -1528,7 +1528,7 @@ export function ExperimentEditor({
                 Keep the prompt and both answers
                 <span className="block text-[11px] text-gray-500">
                   {limits.text_storage_available
-                    ? 'Kept with the results until the retention deletes them, and removed with an account.'
+                    ? 'Not for declined samples. Kept with the results until the retention deletes them, and removed with an account.'
                     : 'This deployment does not store full content, so only lengths and hashes are kept.'}
                 </span>
               </span>
