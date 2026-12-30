@@ -491,6 +491,29 @@ class TestRouteWiseRouterScaffold:
         assert rebuild_depths == [1]
         assert commit_lock.depth == 0
 
+    def test_refresh_of_a_replaced_router_leaves_the_shared_pools_alone(self):
+        """Only the runtime-state owner, or a staged router, may rebuild on refresh."""
+        replaced, _conc, _api = _make_router_with_conc_and_api(concurrency_limit=4)
+        (pool_id,) = replaced.concurrency_pools
+        raised, _conc, _api = _make_router_with_conc_and_api(concurrency_limit=20)
+        owner = RouteWiseRouter(
+            config=RouteWiseConfig(),
+            runtime_state=replaced.runtime_state,
+            stage_runtime_state=True,
+        )
+        owner.attach_route_table(raised.route_table)
+
+        # The replaced router still owns the state, and a staged one may prepare its routes.
+        replaced.refresh_route_table()
+        owner.refresh_route_table()
+        assert replaced._resolve_concurrency_pool(pool_id).limit == 4
+        assert owner._staged_concurrency_limits == {pool_id: 20}
+
+        owner.activate_runtime_state()
+        replaced.refresh_route_table()
+
+        assert owner._resolve_concurrency_pool(pool_id).limit == 20
+
     def test_constructor_does_not_dispatch_to_overridden_public_refresh(self):
         route_table = _FakeRouteTable()
         route_table.add("test-model", [(_make_adapter(), 1.0)])
