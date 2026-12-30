@@ -53,7 +53,7 @@ Deleting a code's tag stops the code, since its accounts would have no limits.
 
 ## Disable join codes for a deployment
 
-Set `HI_JOIN_CODES_DISABLED=1` in the gateway environment (`.env` under Compose) and restart every gateway process with the new environment. Leave it unset or set it to `0` to offer codes. An empty or invalid boolean stops startup. This switch cannot be changed in Admin.
+In **Admin → Settings → General → Site configuration → Features**, turn off **Join codes** and save. This stores `features.join_codes: false` in `SITE_CONFIGURATION`. Other workers pick up the change on their next configuration refresh, normally within 10 seconds. No restart is required. A missing or null switch keeps codes on. Upgrade all gateway workers before saving this field.
 
 Check that `GET /site-config` reports `join_codes_enabled: false` at the top level. The four Admin endpoints above return `404`. An updated console hides the panel and sign-up field and ignores codes in links. Older consoles may still show them, but the gateway refuses a nonblank `join_code` on email or phone sign-up with `400` before creating an account. Sign-up without a code follows the usual approval policy.
 

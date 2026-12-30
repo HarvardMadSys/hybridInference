@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.audit import AuditTarget
-from serving.auth.join_codes import generate_join_code, hash_join_code
+from serving.auth.join_codes import generate_join_code, hash_join_code, join_codes_enabled
 from serving.schemas_admin import (
     CreateJoinCodeRequest,
     CreateJoinCodeResponse,
@@ -38,7 +38,14 @@ from serving.utils.jwt import generate_ulid
 if TYPE_CHECKING:
     from serving.audit import AuditActor
 
-router = APIRouter(prefix="/admin")
+
+def require_join_codes() -> None:
+    """Check the live policy on each request, including on already mounted routes."""
+    if not join_codes_enabled():
+        raise HTTPException(404, "Join codes are disabled on this deployment.")
+
+
+router = APIRouter(prefix="/admin", dependencies=[Depends(require_join_codes)])
 
 #: The longest a code may last: a class, not a standing way in.
 MAX_LIFETIME = timedelta(days=366)

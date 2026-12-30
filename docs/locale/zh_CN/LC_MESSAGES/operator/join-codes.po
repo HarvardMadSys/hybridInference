@@ -266,14 +266,8 @@ msgid "Disable join codes for a deployment"
 msgstr "为整个部署禁用加入码"
 
 #: ../operator/join-codes.md:56
-msgid ""
-"Set `HI_JOIN_CODES_DISABLED=1` in the gateway environment (`.env` under "
-"Compose) and restart every gateway process with the new environment. Leave "
-"it unset or set it to `0` to offer codes. An empty or invalid boolean stops "
-"startup. This switch cannot be changed in Admin."
-msgstr ""
-"在网关环境中设置 `HI_JOIN_CODES_DISABLED=1`（使用 Compose 时写入 `.env`），并用新环境重启所有网关进程。"
-"不设该变量或将其设为 `0` 时，加入码可用。空值或无效的布尔值会阻止网关启动。此开关无法在管理台修改。"
+msgid "In **Admin → Settings → General → Site configuration → Features**, turn off **Join codes** and save. This stores `features.join_codes: false` in `SITE_CONFIGURATION`. Other workers pick up the change on their next configuration refresh, normally within 10 seconds. No restart is required. A missing or null switch keeps codes on. Upgrade all gateway workers before saving this field."
+msgstr "在 **Admin → Settings → General → Site configuration → Features** 中关闭 **Join codes** 并保存。这会在 `SITE_CONFIGURATION` 中写入 `features.join_codes: false`。其他进程会在下次刷新配置时生效，通常在 10 秒内，无需重启。省略该开关或设为 null 时，加入码仍可使用。保存前请先升级所有网关进程。"
 
 #: ../operator/join-codes.md:58
 msgid ""
@@ -294,4 +288,3 @@ msgid ""
 "change existing accounts. If you turn codes back on, any still valid can "
 "be used again."
 msgstr "保留数据库迁移。禁用加入码不会撤销已有的码，也不会更改现有账号。重新开启后，仍然有效的加入码可以继续使用。"
-
