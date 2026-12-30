@@ -20,7 +20,6 @@ from serving.config.settings import get_settings
 from serving.model_access import ModelAccessDenial, model_view_access_denial
 from serving.model_catalog import (
     agent_model_reasoning,
-    agent_model_reasoning_efforts,
     agent_visible_models,
 )
 from serving.routing_runtime.bundle import PublishedModelBundle
@@ -396,10 +395,6 @@ async def test_same_version_dual_read_parity_across_listings_catalog_and_admissi
         "claude-sonnet-4.6": ["low", "high"],
     }
     assert defaults == {"strict-think": "max"}
-    assert (
-        agent_model_reasoning_efforts(services.router, visible_pro, app_services=services)
-        == efforts
-    )
 
 
 @pytest.mark.asyncio

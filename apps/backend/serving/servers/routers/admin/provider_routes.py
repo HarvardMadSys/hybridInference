@@ -76,7 +76,6 @@ from serving.routing_runtime.errors import (
     StoredRouteUnbuildableError,
 )
 from serving.routing_runtime.provider_specs import (
-    OPENROUTER_API_BASE_URL as OPENROUTER_API_BASE_URL,
     PROVIDER_TARGETS,
     ProviderTarget,
     catalog_model_ids,
@@ -493,8 +492,6 @@ def _validate_model_router_strategy(
     model_id: str,
     strategy: str,
     *,
-    nimbus_params: dict | None = None,
-    restoring_nimbus: bool = False,
     snapshot: RoutingModelSnapshot,
 ) -> tuple[str, Any]:
     if strategy not in MODEL_ROUTER_STRATEGIES and strategy != "nimbus":
@@ -503,15 +500,14 @@ def _validate_model_router_strategy(
     route = _validate_canonical_route(services, model_id)
     canonical_model_id = route.adapters[0][0].config.id
     configured_strategy = _configured_strategy_for_model(services, canonical_model_id)
-    if strategy == "nimbus" and configured_strategy != "nimbus" and nimbus_params is None:
+    if strategy == "nimbus" and configured_strategy != "nimbus":
         raise HTTPException(
             status_code=422,
             detail="nimbus strategy requires router: nimbus in the model catalog",
         )
-    # Require both pools when enabling Nimbus. A worker applying an already
-    # committed policy must keep its limits even if a provider was disabled
-    # afterwards. NimbusRouter still validates the declared route topology.
-    if strategy == "nimbus" and not restoring_nimbus:
+    # Require both pools when enabling Nimbus. NimbusRouter validates the
+    # declared route topology.
+    if strategy == "nimbus":
         usable = _usable_route_ids(services, canonical_model_id, route)
         usable_entries = [
             adapter
@@ -549,21 +545,11 @@ def _validate_model_router_strategy(
             ),
         )
     try:
-        if nimbus_params is None:
-            registry.validate_router_strategy(canonical_model_id, strategy)
-        else:
-            registry.validate_router_strategy(
-                canonical_model_id, strategy, nimbus_params=nimbus_params
-            )
+        registry.validate_router_strategy(canonical_model_id, strategy)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if strategy == "fixed" or (
-        strategy == "nimbus"
-        and not (
-            nimbus_params.get("routewise") is not None
-            if nimbus_params is not None
-            else registry.nimbus_uses_routewise(canonical_model_id)
-        )
+        strategy == "nimbus" and not registry.nimbus_uses_routewise(canonical_model_id)
     ):
         resource_route_types = sorted(
             {
@@ -1810,11 +1796,6 @@ def _declared_capabilities(adapter) -> dict[str, Any] | None:
         # Stored as ordered pairs: a JSONB object would lose the offer order.
         declared[EFFORT_MAP_FIELD] = stored_effort_map(read_effort_map(declared[EFFORT_MAP_FIELD]))
     return declared
-
-
-def _jsonb_value(raw: Any) -> Any:
-    """Decode a JSONB column read back without a codec, which asyncpg returns as text."""
-    return json.loads(raw) if isinstance(raw, str) else raw
 
 
 def _validate_create_route_type_for_provider(route_type: str, upstream_provider: str) -> None:
@@ -3365,7 +3346,6 @@ async def _prepare_model_candidate_from_payload(
     op_store,
     *,
     payload: CreateProviderRouteModelRequest,
-    route_id: str | None = None,
 ) -> PreparedRouteCandidate:
     # The auto models are served under these names (serving/auto_mode.py). A
     # model created under one would be hidden by a tier of that name, or turn
@@ -3403,7 +3383,6 @@ async def _prepare_model_candidate_from_payload(
         pricing=payload.pricing,
         capabilities=payload.capabilities.model_dump(exclude_none=True),
         strategy=payload.strategy,
-        route_id=route_id,
     )
     _refuse_unmappable_effort(candidate.adapter, payload.capabilities.model_dump(exclude_none=True))
     return candidate
