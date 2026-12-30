@@ -455,8 +455,11 @@ async def test_messages_on_openai_backend_parses_upstream_once(
     assert counts["loads"] == 1 + 1 + n_content + 1
     text = out.decode("utf-8")
     assert "event: message_start" in text
-    assert '"thinking": "think"' in text
-    assert '"text": "tok0"' in text
+    parsed_events = [
+        real_loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")
+    ]
+    assert any(ev.get("delta", {}).get("thinking") == "think" for ev in parsed_events)
+    assert any(ev.get("delta", {}).get("text") == "tok0" for ev in parsed_events)
     assert "event: message_stop" in text
     assert usage_sink["output_tokens"] == n_content
     assert usage_sink["_routing"]["provider"] == "local-vllm"

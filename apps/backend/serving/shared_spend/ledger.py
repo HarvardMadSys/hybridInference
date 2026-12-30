@@ -545,25 +545,7 @@ class SharedSpendLedger:
             AccountErased: The account was hard-deleted meanwhile.
             ReservationConflict: The id was already used otherwise (a defect).
         """
-        started = time.monotonic()
-        outcome = "failed"
-        try:
-            reservation, refusal = await self._admit(check, amount, operation=operation)
-            outcome = "admitted" if reservation is not None else "refused"
-            return reservation, refusal
-        except SpendAdmissionUnavailable as exc:
-            outcome = "unavailable"
-            self._admission_unavailable(exc)
-            raise
-        except AccountErased:
-            outcome = "erased"
-            raise
-        except asyncio.CancelledError:
-            outcome = "cancelled"
-            raise
-        finally:
-            self._stats.admitted(outcome, time.monotonic() - started)
-            self._start_upkeep()
+        return await self._admit_measured(check, amount, operation=operation)
 
     async def readmit(
         self,
@@ -591,14 +573,24 @@ class SharedSpendLedger:
         )
         if requested == existing._requested_amount:
             return existing, None
+        return await self._admit_measured(
+            check, amount, operation=existing.operation, existing=existing
+        )
+
+    async def _admit_measured(
+        self,
+        check: SpendCheck,
+        amount: float,
+        *,
+        operation: str,
+        existing: SharedReservation | None = None,
+    ) -> tuple[SharedReservation | None, quota.BudgetRefusal | None]:
+        """:meth:`_admit`, with its outcome and duration counted and an outage alerted."""
         started = time.monotonic()
         outcome = "failed"
         try:
             reservation, refusal = await self._admit(
-                check,
-                amount,
-                operation=existing.operation,
-                existing=existing,
+                check, amount, operation=operation, existing=existing
             )
             outcome = "admitted" if reservation is not None else "refused"
             return reservation, refusal
@@ -971,14 +963,16 @@ class SharedSpendLedger:
         """Turn admissions known to have ended into release members; keep the rest waiting."""
         if not self._abandoned:
             return
-        xids = sorted({x for entry in self._abandoned for x in entry.xids})
+        entries = list(self._abandoned)
+        xids = sorted({x for entry in entries for x in entry.xids})
         try:
             status = await self._backend.transaction_status(xids)
         except Exception:
             logger.warning("Reading admission transaction status failed", exc_info=True)
             return
-        waiting: list[_Abandoned] = []
-        for entry in self._abandoned:
+        # Those abandoned during the await were not asked about: they wait.
+        waiting = self._abandoned[len(entries) :]
+        for entry in entries:
             states = [status.get(x) for x in entry.xids]
             if "in progress" in states:
                 waiting.append(entry)
@@ -1519,9 +1513,12 @@ class SharedSpendLedger:
             if remaining <= 0:
                 return False
             if self._retry is not None:
-                self._retry.cancel()
-                self._retry = None
+                # Cancelled only once it is replaced: a flush that ends here,
+                # out of time or cancelled, leaves it armed.
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                if self._retry is not None and loop.time() < deadline:
+                    self._retry.cancel()
+                    self._retry_now()
                 continue
             if self._start_write() is None:
                 await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))

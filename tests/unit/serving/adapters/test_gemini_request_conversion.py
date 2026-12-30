@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -56,7 +56,14 @@ def test_text_is_flattened_and_empty_parts_are_dropped(adapter):
     )
 
     assert body["contents"] == [
-        {"role": "user", "parts": [{"text": "look\nand this"}]},
+        {
+            "role": "user",
+            "parts": [
+                {"text": "look"},
+                {"inlineData": {"mimeType": "image/png", "data": "AA"}},
+                {"text": "and this"},
+            ],
+        },
         {"role": "user", "parts": [{"text": "a mapping"}]},
         {"role": "user", "parts": [{"text": '{"no": "text field"}'}]},
     ]
@@ -442,3 +449,86 @@ def test_tool_choice_maps_to_tool_config(adapter, choice, config):
     params: dict[str, Any] = {"tool_choice": choice} if choice is not None else {}
 
     assert adapter._apply_tool_config(params) == config
+
+
+# --- structured output ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"])
+async def test_a_json_schema_is_described_in_the_prompt(adapter, stream):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    wanted = {"type": "json_schema", "json_schema": {"name": "c", "schema": schema}}
+    reply = {"candidates": [{"content": {"parts": [{"text": "{}"}]}, "finishReason": "STOP"}]}
+    adapter.http.json_post = AsyncMock(return_value=reply)
+    sent: dict[str, Any] = {}
+
+    async def stream_post(url, **kw):
+        sent.update(kw["json"])
+        yield f"data: {json.dumps(reply)}"
+
+    adapter.http.stream_post = stream_post
+    messages = [{"role": "user", "content": "where?"}]
+
+    if stream:
+        async for _ in adapter.stream_chat_completion(messages, response_format=wanted):
+            pass
+    else:
+        await adapter.chat_completion(messages, response_format=wanted)
+        sent.update(adapter.http.json_post.call_args.kwargs["json"])
+
+    text = sent["contents"][-1]["parts"][0]["text"]
+    assert text.startswith("where?")
+    assert json.dumps(schema, separators=(",", ":")) in text
+
+
+# --- images -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("url", "part"),
+    [
+        (
+            "data:image/png;base64,AAAA",
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+        ),
+        (
+            "data:image/png;base64,iVBO%2BA%3D%3D",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
+        (
+            "data:image/png;base64,iVBO+A==",
+            {"inlineData": {"mimeType": "image/png", "data": "iVBO+A=="}},
+        ),
+        ("data:image/jpg,%01%02", {"inlineData": {"mimeType": "image/jpeg", "data": "AQI="}}),
+        (
+            "https://example.com/cat.png",
+            {"text": "[Image not attached: only a data: URL can be sent to this model]"},
+        ),
+    ],
+    ids=["base64", "encoded-base64", "base64-with-plus", "percent-encoded", "remote"],
+)
+def test_an_image_stays_where_it_stands_in_the_user_turn(adapter, url, part):
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": url}},
+        {"type": "text", "text": "after"},
+    ]
+
+    body = adapter._convert_messages_to_gemini([{"role": "user", "content": content}])
+
+    assert body["contents"] == [
+        {"role": "user", "parts": [{"text": "before"}, part, {"text": "after"}]}
+    ]
+
+
+@pytest.mark.parametrize("url", ["", "data:image/png;base64,", "data:image/png,"])
+def test_an_image_without_data_is_left_out(adapter, url):
+    content = [
+        {"type": "text", "text": "before"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
+
+    body = adapter._convert_messages_to_gemini([{"role": "user", "content": content}])
+
+    assert body["contents"] == [{"role": "user", "parts": [{"text": "before"}]}]

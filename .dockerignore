@@ -1,8 +1,8 @@
 .git
 .venv
 .venv-nimbus
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 
 # Local dotenv files are neither deterministic build inputs nor safe context.
 # In particular, Next automatically loads nested apps/frontend/.env*. The

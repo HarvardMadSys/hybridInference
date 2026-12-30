@@ -35,7 +35,6 @@ from serving.servers.deps import (
     get_operational_store,
 )
 from serving.servers.routers.admin._common import (
-    _escape_ilike_substring_term,
     accounts_named,
     planned_reads,
     require_audited_pool,
@@ -44,6 +43,7 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
+from serving.storage.utils import like_escape
 from serving.utils.jwt import get_jwt_secret
 from serving.utils.logging import get_logger
 
@@ -224,7 +224,8 @@ def export_filters(
 
     Query Parameters:
     - start_time: ISO8601 datetime, inclusive lower bound (required)
-    - end_time: ISO8601 datetime, inclusive upper bound (defaults to now)
+    - end_time: ISO8601 datetime, inclusive upper bound (defaults to now); one
+      before ``start_time`` is a 422
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID (substring match)
@@ -253,6 +254,8 @@ def export_filters(
         end_time = datetime.now(UTC)
     elif end_time.tzinfo is None:
         raise HTTPException(422, "end_time must be timezone-aware (e.g. 2024-01-01T00:00:00Z)")
+    if end_time < start_time:
+        raise HTTPException(422, "end_time (now, when omitted) must not be before start_time")
     filters = ExportFilters(
         start_time=start_time,
         end_time=end_time,
@@ -285,10 +288,11 @@ def _where(
     where_clauses: list[str] = ["l.timestamp >= $1", "l.timestamp <= $2"]
     params: list[Any] = [filters.start_time, filters.end_time]
 
-    # Filters mirror /admin/recent-requests so the JSONL export matches exactly
-    # what the admin sees in the Requests tab (which reuses the same filter
-    # values): the accounts the user search names, and a substring match on
-    # model id, or an exact one under ``model_exact``.
+    # Beside the time range, whose end is inclusive here and exclusive in the
+    # list, the filters mirror /admin/recent-requests, so the JSONL export takes
+    # what the admin filtered in the Requests tab: the accounts the user search
+    # names, and a substring match on model id, or an exact one under
+    # ``model_exact``.
     if user_ids is not None:
         params.append(user_ids)
         where_clauses.append(f"l.user_id = ANY(${len(params)}::text[])")
@@ -304,7 +308,7 @@ def _where(
         params.append(filters.model_id)
         where_clauses.append(f"l.model_id = ${len(params)}")
     elif filters.model_id:
-        params.append(_escape_ilike_substring_term(filters.model_id))
+        params.append(like_escape(filters.model_id))
         where_clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     # Same outcome vocabulary as the list view, so exporting the rows an admin

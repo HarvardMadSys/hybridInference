@@ -1381,7 +1381,7 @@ def test_reconcile_upstream_attempts_probe_degradation_and_drain_negatives(
     ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
         return after_ok, [log_ok], 0
 
-    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+    monkeypatch.setattr(streaming_run, "snapshot_post_trial", _fake_post_snap)
 
     # 3a. Streaming entrypoint: leaked upstream_http.acquired=2 -> accounted=False.
     monkeypatch.setattr(
@@ -4432,7 +4432,7 @@ def test_pr2543_review_fixes_post_drain_events_probe_isolation_and_dropped_event
     ) -> tuple[dict[Any, Any], list[dict[str, Any]], int]:
         return after_2, [log1, log2], 0
 
-    monkeypatch.setattr(streaming_run, "_snapshot_streaming_post_trial_async", _fake_post_snap)
+    monkeypatch.setattr(streaming_run, "snapshot_post_trial", _fake_post_snap)
     monkeypatch.setattr(
         streaming_run,
         "_wait_backend_drain",

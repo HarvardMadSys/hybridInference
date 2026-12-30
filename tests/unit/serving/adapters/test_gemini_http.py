@@ -547,7 +547,15 @@ async def test_streamed_messages_count_thoughts_in_output(upstream):
         ]
     )
 
-    assert b'"output_tokens": 11' in wire
+    parsed_events = [
+        json.loads(line[6:])
+        for line in wire.decode("utf-8").splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(
+        ev.get("type") == "message_delta" and ev.get("usage", {}).get("output_tokens") == 11
+        for ev in parsed_events
+    )
     assert b"reasoning_tokens" not in wire
     assert sink["output_tokens"] == 11
     assert sink[OPENAI_USAGE_SINK_KEY]["reasoning_tokens"] == 8

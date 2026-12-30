@@ -316,11 +316,11 @@ export function OffloadRoutePanel({
           </label>
           <label className="flex flex-col gap-1 text-[12px] font-medium text-gray-500">
             Engine queue limit
+            {/* Text, not a number field: that one reads a typo as empty, which is no limit. */}
             <input
               aria-label="Engine queue limit"
-              type="number"
-              min={1}
-              step={1}
+              type="text"
+              inputMode="numeric"
               placeholder="Off"
               value={draftLimit}
               onChange={(event) => changeDraft('limit', event.target.value)}
@@ -332,9 +332,8 @@ export function OffloadRoutePanel({
             Max offload input (tokens)
             <input
               aria-label="Max offload input tokens"
-              type="number"
-              min={1}
-              step={1}
+              type="text"
+              inputMode="numeric"
               placeholder="No limit"
               value={draftMaxInput}
               onChange={(event) => changeDraft('maxInput', event.target.value)}

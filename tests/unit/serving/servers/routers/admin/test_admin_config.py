@@ -2452,14 +2452,14 @@ async def test_a_setting_changed_during_the_confirmation_is_not_reverted_unconfi
     ).json()["security_changes"]
     assert "app_config:TRUSTED_PROXIES" not in changes
 
-    real_confirm = config_backup_routes._confirm_administrator
+    real_confirm = config_backup_routes.confirm_administrator
 
     async def confirm_while_another_admin_saves(*args, **kwargs) -> None:
         await real_confirm(*args, **kwargs)
         store.rows["TRUSTED_PROXIES"] = row("TRUSTED_PROXIES", "192.168.0.0/16")
 
     monkeypatch.setattr(
-        config_backup_routes, "_confirm_administrator", confirm_while_another_admin_saves
+        config_backup_routes, "confirm_administrator", confirm_while_another_admin_saves
     )
     before = dict(store.rows)
     audit.reset_mock()

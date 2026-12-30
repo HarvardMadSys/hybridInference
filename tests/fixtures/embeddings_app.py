@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -27,6 +27,11 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.routers import embeddings
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from serving.storage.base import CostIncrement
 
 # A prompt price of 1.0 USD / 1M tokens.
 _PAID_PRICING = {"prompt": "1.0", "completion": "0"}
@@ -65,24 +70,15 @@ class _CapturingLogger:
 
 
 class _CapturingOpStore:
-    """Records ``increment_user_cost`` calls from the embeddings handler."""
+    """Records ``increment_user_costs`` calls from the embeddings handler."""
 
     def __init__(self) -> None:
         self.increments: list[tuple[str, float]] = []
         self.key_ids: list[int | None] = []
 
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day=None,
-        api_key_id=None,
-        requests=1,
-        project_id=None,
-    ) -> None:
-        self.increments.append((user_id, cost_usd))
-        self.key_ids.append(api_key_id)
+    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
+        self.increments.extend((i.user_id, float(i.cost_usd)) for i in increments)
+        self.key_ids.extend(i.api_key_id for i in increments)
 
 
 class _FakeRuntimeSettings:

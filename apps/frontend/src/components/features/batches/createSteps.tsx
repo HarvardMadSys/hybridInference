@@ -15,10 +15,11 @@ import type {
 } from '@/lib/api/batches';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
+import { saveFile } from '@/lib/utils/saveFile';
 
 import { consoleTypeLabel, formatBytes, formatTime } from './batchText';
 import { draftOverrides, fileModelUsable, type CreateDraft } from './createDraft';
-import { errorReportFile, saveText } from './errorReport';
+import { errorReportFile } from './errorReport';
 import { FormatExample } from './FormatExample';
 
 function StepCard({ title, children }: { title: string; children: ReactNode }) {
@@ -90,10 +91,9 @@ function ErrorList({ report }: { report: PreflightReport }) {
             variant="secondary"
             onClick={() => {
               const file = errorReportFile(report, format);
-              saveText(
+              saveFile(
                 `${report.source.filename ?? 'batch'}.errors.${format}`,
-                file.content,
-                file.mime,
+                new Blob([file.content], { type: file.mime }),
               );
             }}
           >

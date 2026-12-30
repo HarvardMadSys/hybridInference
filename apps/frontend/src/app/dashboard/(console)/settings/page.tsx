@@ -45,27 +45,7 @@ function createPasswordSchema(requireOldPassword: boolean, t: Translate) {
       oldPassword: requireOldPassword
         ? z.string().min(1, t('settings.password.current_required', 'Current password is required'))
         : z.string().optional(),
-      newPassword: z
-        .string()
-        .min(8, t('auth.validation.password_min', 'Password must be at least 8 characters'))
-        .regex(
-          /[A-Z]/,
-          t(
-            'auth.validation.password_upper',
-            'Password must contain at least one uppercase letter',
-          ),
-        )
-        .regex(
-          /[a-z]/,
-          t(
-            'auth.validation.password_lower',
-            'Password must contain at least one lowercase letter',
-          ),
-        )
-        .regex(
-          /[0-9]/,
-          t('auth.validation.password_number', 'Password must contain at least one number'),
-        ),
+      newPassword: createAuthSchemas(t).passwordSchema,
       confirmPassword: z.string(),
     })
     .refine((data) => data.newPassword === data.confirmPassword, {

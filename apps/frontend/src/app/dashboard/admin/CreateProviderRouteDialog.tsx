@@ -79,7 +79,7 @@ import {
  * What a route save's confirmation says when the save changes more than where
  * the provider's keys go. Without one, it asks about the keys' new address.
  */
-export interface RouteSavePrompt {
+interface RouteSavePrompt {
   title: string;
   /** What the save does, in a sentence or two the password request follows. */
   body: ReactNode;
@@ -94,7 +94,7 @@ export type PerformRouteSave = (
   prompt?: RouteSavePrompt,
 ) => Promise<string | null>;
 
-export type CreateRouteDialogMode = 'route' | 'model';
+type CreateRouteDialogMode = 'route' | 'model';
 
 interface CreateProviderRouteDialogProps {
   mode: CreateRouteDialogMode;
@@ -320,11 +320,9 @@ export function CreateProviderRouteDialog({
     createForm.routeType === 'quota' || createForm.routeType === 'concurrency' || showCreateWeight;
 
   const parsedCreateQuotaLimit =
-    createForm.routeType === 'quota' ? Number.parseInt(createForm.quotaLimit, 10) : null;
+    createForm.routeType === 'quota' ? Number(createForm.quotaLimit) : null;
   const parsedCreateConcurrencyLimit =
-    createForm.routeType === 'concurrency'
-      ? Number.parseInt(createForm.concurrencyLimit, 10)
-      : null;
+    createForm.routeType === 'concurrency' ? Number(createForm.concurrencyLimit) : null;
   const parsedCreateWeight = Number.parseFloat(createForm.weight);
   const createPricingValid =
     !creatingModel ||

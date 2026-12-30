@@ -240,8 +240,6 @@ async def test_shutdown_drain_timeout_aborts_inflight_stream_and_preserves_final
             events.append("log_store.cleanup")
 
     class _RecordingOpStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
 
@@ -832,8 +830,6 @@ async def test_shutdown_real_sse_delayed_upstream_aclose_past_abort_grace_preser
             events.append("log_store.cleanup")
 
     class _RecordingOpStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
 
@@ -1005,8 +1001,6 @@ async def test_shutdown_real_sse_wedged_upstream_aclose_stays_bounded_and_preser
             events.append("log_store.cleanup")
 
     class _RecordingOpStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
 
@@ -1190,8 +1184,6 @@ async def test_shutdown_cancels_routewise_hedged_loser_cleanup_task_after_parent
             events.append("log_store.cleanup")
 
     class _RecordingOpStore:
-        atomic_cost_increments = True
-
         def __init__(self) -> None:
             self.closed = False
 
@@ -2077,7 +2069,6 @@ async def test_chat_asgi23_disconnect_across_hot_reload_waits_for_upstream_close
         op.closed = True
 
     op.closed = False  # type: ignore[attr-defined]
-    op.atomic_cost_increments = True  # type: ignore[attr-defined]
     op.increment_user_costs = increments  # type: ignore[attr-defined]
     op.cleanup = close_op  # type: ignore[attr-defined]
     svc.log_store = _LogStore()
@@ -2290,7 +2281,6 @@ async def test_messages_asgi23_disconnect_across_hot_reload_waits_for_upstream_c
         op.closed = True
 
     op.closed = False  # type: ignore[attr-defined]
-    op.atomic_cost_increments = True  # type: ignore[attr-defined]
     op.increment_user_costs = increments  # type: ignore[attr-defined]
     op.cleanup = close_op  # type: ignore[attr-defined]
     svc.log_store = _LogStore()
@@ -2514,7 +2504,6 @@ async def test_asgi23_disconnect_overlapping_shutdown_holds_v1_lease_and_stores_
         op.closed = True
 
     op.closed = False  # type: ignore[attr-defined]
-    op.atomic_cost_increments = True  # type: ignore[attr-defined]
     op.increment_user_costs = increments  # type: ignore[attr-defined]
     op.cleanup = close_op  # type: ignore[attr-defined]
     svc.log_store = _LogStore()

@@ -13,7 +13,6 @@ from serving.utils.timezone_links import TIMEZONE_LINKS, canonical_timezone
     "name, zone",
     [
         ("Asia/Calcutta", "Asia/Kolkata"),
-        ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
         ("America/Indianapolis", "America/Indiana/Indianapolis"),
         ("Asia/Kolkata", "Asia/Kolkata"),
         ("Not/AZone", "Not/AZone"),

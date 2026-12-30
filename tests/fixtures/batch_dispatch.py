@@ -76,7 +76,7 @@ def _setup(upstream: _Upstream) -> tuple[FastAPI, AppServices]:
     log_store = MagicMock()
     log_store.log_request = AsyncMock()
     op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
+    op_store.increment_user_costs = AsyncMock()
     services = AppServices(router=router, log_store=log_store, operational_store=op_store)
     app = FastAPI()
     app.state.services = services

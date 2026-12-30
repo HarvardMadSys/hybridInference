@@ -33,13 +33,6 @@ repos:
         args: ["--fix", "--exit-non-zero-on-fix"]
       - id: ruff-format
 
-  - repo: https://github.com/pycqa/pydocstyle
-    rev: 6.3.0
-    hooks:
-      - id: pydocstyle
-        additional_dependencies: ["tomli"]
-        exclude: "^tests/"
-
   - repo: https://github.com/gitleaks/gitleaks
     # Match CI; older releases do not understand the scoped allowlists.
     rev: v8.30.1

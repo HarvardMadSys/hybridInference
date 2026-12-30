@@ -598,3 +598,88 @@ async def test_a_buffered_stream_keeps_the_matched_stop(upstream):
     reply = await _adapter(upstream)._chat_completion_from_stream(USER, {"stop": ["END"]})
 
     assert reply["_matched_stop"] == "END"
+
+
+@pytest.mark.parametrize("usage", ["missing", None, {}])
+async def test_a_reply_without_usage_is_estimated_as_its_stream_is(upstream, usage):
+    call = {"id": "c", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    message = {"role": "assistant", "content": "a full answer", "reasoning_content": "thoughts"}
+    upstream.reply["choices"][0]["message"] = {**message, "tool_calls": [call]}
+    if usage == "missing":
+        del upstream.reply["usage"]
+    else:
+        upstream.reply["usage"] = usage
+
+    out = await _adapter(upstream).chat_completion(USER, tools=TOOLS)
+
+    upstream.frames = [
+        _chunk({"reasoning_content": "thoughts"}),
+        _chunk({"content": "a full answer"}),
+        _chunk({"tool_calls": [{"index": 0, **call}]}, "tool_calls"),
+        "[DONE]",
+    ]
+    streamed = [c for c in await _stream(_adapter(upstream), tools=TOOLS) if isinstance(c, dict)]
+    assert out["usage"]["prompt_tokens"] == streamed[-1]["usage"]["prompt_tokens"] > 0
+    assert out["usage"]["completion_tokens"] > 0
+    assert out["usage"]["total_tokens"] == sum(
+        out["usage"][name] for name in ("prompt_tokens", "completion_tokens")
+    )
+
+
+async def test_an_estimated_reply_counts_the_thinking_its_processor_removes(upstream):
+    del upstream.reply["usage"]
+    completion = []
+    for content in ("ok", "<think>a long train of thought</think>ok"):
+        upstream.reply["choices"][0]["message"] = {"role": "assistant", "content": content}
+        out = await _adapter(upstream, processor="think_block").chat_completion(USER)
+        assert out["choices"][0]["message"]["content"] == "ok"
+        completion.append(out["usage"]["completion_tokens"])
+
+    assert completion[1] > completion[0]
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        ({"code": 400, "message": "prompt is too long"}, 400),
+        ({"code": 429, "message": "prompt is too long"}, 429),
+        ({"message": "prompt is too long"}, 502),
+    ],
+)
+async def test_an_error_body_in_a_200_keeps_its_status(upstream, error, status):
+    upstream.reply = {"error": error}
+
+    with pytest.raises(aiohttp.ClientError, match="prompt is too long") as caught:
+        await _adapter(upstream).chat_completion(USER)
+
+    assert caught.value.status == status
+
+
+@pytest.mark.parametrize("processor", ["default", "glm", "qwen_coder", "think_block"])
+@pytest.mark.parametrize("finish", [None, "stop"])
+async def test_a_frame_with_a_null_delta_does_not_end_the_stream(upstream, processor, finish):
+    upstream.frames = [
+        _chunk({"content": "answer "}),
+        {**_chunk({}), "choices": [{"index": 0, "delta": None, "finish_reason": finish}]},
+        _chunk({"content": "goes on"}, "stop"),
+        "[DONE]",
+    ]
+
+    chunks = [
+        c for c in await _stream(_adapter(upstream, processor=processor)) if isinstance(c, dict)
+    ]
+
+    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks)
+    assert text == "answer goes on"
+
+
+async def test_the_reasoning_processor_takes_a_null_delta(upstream):
+    upstream.frames = [
+        _chunk({"content": "answer"}),
+        {**_chunk({}), "choices": [{"index": 0, "delta": None, "finish_reason": "length"}]},
+        "[DONE]",
+    ]
+
+    chunks = await _stream(_adapter(upstream, processor="reasoning_extract"))
+
+    assert chunks[-2]["choices"][0]["finish_reason"] == "length"

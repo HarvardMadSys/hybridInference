@@ -5,7 +5,7 @@ Run against the public base URL of a deployment -- through its entry, the way
 clients reach it -- while a release, restart or entry change is under way, to
 see whether inference requests survive it. It is the probe of the inference
 entry split design (docs/agents/specs/2026-11-11-inference-entry-split-design.zh.md,
-section 8.1), and it works the same on either topology: the console's
+section 5), and it works the same on either topology: the console's
 built-in forwarding or an entry that sends ``/v1`` and ``/anthropic`` straight
 to the gateway.
 
@@ -657,7 +657,7 @@ def run_short(
 
 
 def check_boundary(target: Target, api_key: str, entries: list[dict[str, Any]]) -> list[dict]:
-    """The section 5.1 checks a client can make. Each row has ``ok``."""
+    """The section 3 checks a client can make. Each row has ``ok``."""
     rows: list[dict] = []
 
     def row(name: str, problems: list[str], **detail: Any) -> None:

@@ -8,7 +8,7 @@ import pytest_asyncio
 
 from serving.storage.batch_file_store import BatchFileQuotaExceeded, BatchFileStore
 from serving.storage.batch_store import BatchStore
-from tests.fixtures import postgres
+from tests.fixtures import batch_rows, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -82,7 +82,9 @@ async def test_deleted_but_pinned_upload_still_consumes_storage_quota(stores, pi
         await batches.take_read_lease(file_id=first, ttl_seconds=60)
     assert await files.delete_file(first, user_id=owner)
     await files.collect_garbage()
-    assert await files.upload_exists(first), "The first upload must remain physically pinned"
+    assert await batch_rows.upload_exists(files, first), (
+        "The first upload must remain physically pinned"
+    )
     with pytest.raises(BatchFileQuotaExceeded):
         await upload(files, owner, payload, cap)
 

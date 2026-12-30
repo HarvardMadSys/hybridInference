@@ -44,6 +44,7 @@ vi.mock('@/components/providers/useT', () => ({
   useT: () => (_key: string, fallback: string) => fallback,
 }));
 
+import { plainHttpClipboard } from '@/test-utils/clipboard';
 import { ReauthPassword } from '@/components/features/admin/confirm/ReauthPassword';
 import { TwoFactorProvider } from '@/components/providers/TwoFactorProvider';
 import { AdminTwoFactorGate, useAdminTwoFactorPassed } from './AdminTwoFactorGate';
@@ -337,6 +338,18 @@ describe('the settings section', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Change authenticator app' }));
     expect(await screen.findByTitle('QR code for your authenticator app')).toBeInTheDocument();
     expect(api.setup).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it('copies the recovery codes on a plain-http console', async () => {
+    const copied = plainHttpClipboard();
+    api.status.mockResolvedValue(ON);
+    api.codes.mockResolvedValue({ recovery_codes: RECOVERY });
+    mount(<Section />);
+    fireEvent.click(await screen.findByRole('button', { name: 'New recovery codes' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy' }));
+
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(copied.text).toBe(RECOVERY.join('\n'));
   });
 
   it('turns off, after asking, for an account it is not required of', async () => {

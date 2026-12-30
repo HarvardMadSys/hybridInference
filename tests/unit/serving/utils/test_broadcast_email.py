@@ -13,6 +13,19 @@ def test_render_broadcast_template_missing_var_leaves_placeholder():
     assert "{date}" in result["body_html"] or "{duration}" in result["body_html"]
 
 
+def test_render_broadcast_template_escapes_values_in_the_html_only():
+    from serving.utils.email import render_broadcast_template
+
+    result = render_broadcast_template(
+        "announcement", {"feature_name": "R&D <beta>", "description": "limit < 5"}
+    )
+
+    assert "New: R&amp;D &lt;beta&gt;</h2>" in result["body_html"]
+    assert "<p>limit &lt; 5</p>" in result["body_html"]
+    assert result["subject"] == "Announcing R&D <beta>"
+    assert result["body_text"] == "New: R&D <beta>\n\nlimit < 5"
+
+
 def test_render_broadcast_template_markdown_takes_precedence_over_html():
     from serving.utils.email import render_broadcast_template
 
