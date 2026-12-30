@@ -297,7 +297,8 @@ async def batch_summary(
 
 
 #: How recent a worker's heartbeat must be for the health view to list it
-#: idle. Workers publish one every two seconds (the shared interactive load).
+#: idle. An idle worker publishes one about every ten seconds, a busy one every two
+#: (the shared interactive load).
 HEALTH_SEEN_SECONDS = 30.0
 
 #: The statuses a batch item has.

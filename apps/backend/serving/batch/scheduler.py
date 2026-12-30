@@ -689,7 +689,8 @@ class BatchScheduler:
                 )
             finally:
                 self._claiming -= 1
-        return self._timings.poll_seconds
+        # The phases are due at a fixed time, which this round may have come before.
+        return min(self._timings.poll_seconds, max(self._next_phases - self._clock(), 0.0))
 
     def _note_enabled(self, enabled: bool) -> None:
         if enabled == self._enabled:

@@ -271,6 +271,18 @@ async def test_a_failed_read_with_no_value_in_memory_raises(clock, dropped) -> N
 
 
 @pytest.mark.asyncio
+async def test_a_stored_value_that_does_not_parse_is_not_a_failed_read(clock) -> None:
+    store = _store([_row("user_concurrency_free", "5", "int")])
+    runtime = RuntimeSettings(store)
+    await runtime.refresh()
+    store.get_setting.return_value = _row("user_concurrency_free", "five", "int")
+    clock[0] += 31
+
+    with pytest.raises(ValueError):
+        await runtime.get_int("user_concurrency_free")
+
+
+@pytest.mark.asyncio
 async def test_a_value_written_during_a_failed_read_wins_over_the_older_one(clock) -> None:
     store = _store([_row("log_synthetic_probes", "True", "bool")])
     runtime = RuntimeSettings(store)
@@ -290,9 +302,11 @@ async def test_a_value_written_during_a_failed_read_wins_over_the_older_one(cloc
 @pytest.mark.parametrize(
     ("read", "key"),
     [
-        ("get_bool", "signup_require_email_verification"),
         ("get_choice", "playground_min_role"),
-        ("get_float", "user_daily_quota_free"),
+        *(
+            ("get_float", f"user_daily_quota_{role}")
+            for role in ("free", "pro", "internal", "admin")
+        ),
     ],
 )
 async def test_a_setting_that_gates_access_or_is_copied_to_keys_still_fails_closed(

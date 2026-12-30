@@ -2347,6 +2347,8 @@ async def test_a_paused_worker_claims_nothing_and_finishes_what_it_runs(worker, 
     assert store.count("queued") == 3
 
     scheduler.resume_claims()
+    # Batches created meanwhile may be waiting to be validated or sealed.
+    assert scheduler._phases_due == {"validate", "seal"}
     await until(lambda: store.count("completed") == 4)
     assert scheduler.handoff_report()["paused"] is False
 

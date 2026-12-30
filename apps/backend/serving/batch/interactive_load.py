@@ -7,10 +7,11 @@ worker (:mod:`serving.batch.scheduler`) leaves that many of a model's batch
 slots to interactive traffic while ``BATCH_YIELD_TO_INTERACTIVE`` is on.
 
 The counts are per process. Each process also publishes its counts to the
-database every couple of seconds (:class:`SharedInteractiveLoad`), so the batch
-worker of every process yields to the interactive traffic of all of them. No
-lock, like the per-user limiter: the counts are only touched from the event
-loop, and neither entering nor leaving awaits anything.
+database every couple of seconds, less often while it has none
+(:class:`SharedInteractiveLoad`), so the batch worker of every process yields
+to the interactive traffic of all of them. No lock, like the per-user limiter:
+the counts are only touched from the event loop, and neither entering nor
+leaving awaits anything.
 """
 
 from __future__ import annotations

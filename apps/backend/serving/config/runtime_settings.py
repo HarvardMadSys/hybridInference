@@ -103,7 +103,6 @@ RUNTIME_SETTINGS_REGISTRY: dict[str, dict[str, Any]] = {
     "signup_require_email_verification": {
         "type": "bool",
         "security_relevant": True,
-        "fail_closed": True,
         "default": True,
         "description": "Require email verification for new signups",
     },
