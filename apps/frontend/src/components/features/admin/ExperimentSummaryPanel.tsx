@@ -29,6 +29,7 @@ import { ComputedAt } from './ComputedAt';
 import { bucketLabel } from './EndpointTrendCharts';
 import {
   SHADOW_STATUS_LABELS,
+  DECLINE_REASON_HINTS,
   DECLINE_REASON_LABELS,
   METRIC_TEXT,
   formatCount,
@@ -234,7 +235,7 @@ function CountList({
   empty,
 }: {
   title: string;
-  rows: Array<{ label: string; count: number; key: string }>;
+  rows: Array<{ label: string; count: number; key: string; hint?: string }>;
   empty: string;
 }) {
   return (
@@ -248,7 +249,12 @@ function CountList({
               key={row.key}
               className="flex items-center justify-between gap-3 py-1.5 text-[12px]"
             >
-              <span className="text-gray-700">{row.label}</span>
+              <span className="min-w-0 text-gray-700">
+                {row.label}
+                {row.hint ? (
+                  <span className="block text-[11px] text-gray-500">{row.hint}</span>
+                ) : null}
+              </span>
               <span className="tabular-nums text-gray-900">{formatCount(row.count)}</span>
             </li>
           ))}
@@ -570,6 +576,7 @@ export function ExperimentSummaryPanel({
   const declines = (shownSummary?.declines ?? []).map((row) => ({
     key: row.reason ?? '\u0000none',
     label: labelOf(DECLINE_REASON_LABELS, row.reason),
+    hint: row.reason ? DECLINE_REASON_HINTS[row.reason] : undefined,
     count: row.count,
   }));
   const statuses = (shownSummary?.shadow_statuses ?? []).map((row) => ({

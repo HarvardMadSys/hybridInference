@@ -627,7 +627,7 @@ class Experiment:
 
     @property
     def effective_max_in_flight(self) -> int:
-        """The per-process in-flight cap the experiment runs with."""
+        """The experiment's own per-process in-flight cap, before the global one."""
         if self.allow_shared_capacity:
             return min(self.caps.max_in_flight, SHARED_CAPACITY_MAX_IN_FLIGHT)
         return self.caps.max_in_flight

@@ -83,7 +83,8 @@ SPEND_CHECK_KEY = "spend_check"
 #: How long a write stays counted here after it was confirmed: longer than any
 #: gate takes from reading the counters to admitting the request, which the
 #: request timeout bounds (120 s by default). A gate older than this counts
-#: every confirmed write still kept, the conservative answer.
+#: every confirmed write still kept, the conservative answer, and what an
+#: admitted request's read has missed since is kept with it (:class:`_OpenRead`).
 LANDED_WINDOW_SECONDS = 300.0
 
 #: Retry delays after a failed write, doubling up to the last.
@@ -222,6 +223,7 @@ class Reservation:
         "key_id",
         "organization_id",
         "project_id",
+        "read_at",
         "user_id",
     )
 
@@ -233,6 +235,8 @@ class Reservation:
         amount: Money,
         project_id: str | None = None,
         organization_id: str | None = None,
+        *,
+        read_at: float,
     ) -> None:
         """Count *amount* against *user_id* (and *key_id*) until released."""
         self._ledger = ledger
@@ -241,6 +245,7 @@ class Reservation:
         self.project_id = project_id
         self.organization_id = organization_id
         self.amount = amount
+        self.read_at = read_at
         self._open = True
 
     def release(self) -> None:
@@ -248,6 +253,20 @@ class Reservation:
         if self._open:
             self._open = False
             self._ledger._unreserve(self)
+
+
+@dataclass(slots=True)
+class _OpenRead:
+    """One reading of an account's counters that requests still running were admitted on.
+
+    A stream outlives :data:`LANDED_WINDOW_SECONDS` and reports the caller's
+    spend at its end: the account's writes confirmed since the read are summed
+    here as the ledger forgets them.
+    """
+
+    requests: int = 0
+    #: By (key, day, project).
+    costs: dict[tuple[int | None, str, str | None], Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -577,6 +596,8 @@ class SpendLedger:
         self._landed: deque[
             tuple[float, dict[str, list[tuple[int | None, str, Decimal, str | None]]]]
         ] = deque()
+        # Per user, by when they read the counters: requests holding a reservation.
+        self._open_reads: dict[str, dict[float, _OpenRead]] = {}
         self._unknown: list[tuple[_Key, _Amount]] = []
         # Entries the counters refused for their own values, set aside.
         self._refused: list[tuple[_Key, _Amount]] = []
@@ -676,8 +697,16 @@ class SpendLedger:
             return None, refusal
         amount = decided
         reservation = Reservation(
-            self, check.user_id, check.key_id, amount, check.project_id, check.organization_id
+            self,
+            check.user_id,
+            check.key_id,
+            amount,
+            check.project_id,
+            check.organization_id,
+            read_at=check.read_at,
         )
+        reads = self._open_reads.setdefault(check.user_id, {})
+        reads.setdefault(check.read_at, _OpenRead()).requests += 1
         if check.project_id is not None:
             _add_reserved(self._reserved_projects, check.project_id, amount)
         if check.organization_id is not None:
@@ -697,6 +726,13 @@ class SpendLedger:
         _remove_reserved(self._reserved_users, reservation.user_id, reservation.amount)
         if reservation.key_id is not None:
             _remove_reserved(self._reserved_keys, reservation.key_id, reservation.amount)
+        reads = self._open_reads[reservation.user_id]
+        read = reads[reservation.read_at]
+        read.requests -= 1
+        if read.requests == 0:
+            del reads[reservation.read_at]
+            if not reads:
+                del self._open_reads[reservation.user_id]
 
     def _extra_parts(
         self,
@@ -734,6 +770,10 @@ class SpendLedger:
             if confirmed_at < read_at and not stale:
                 break
             for cost_key, day, cost, cost_project in by_user.get(user_id, ()):
+                count(cost_key, day, cost, cost_project)
+        read = self._open_reads.get(user_id, {}).get(read_at)
+        if read is not None:
+            for (cost_key, day, cost_project), cost in read.costs.items():
                 count(cost_key, day, cost, cost_project)
 
         res = [zero, zero, zero, zero]
@@ -834,7 +874,14 @@ class SpendLedger:
 
     def _forget_landed(self, now: float) -> None:
         while self._landed and self._landed[0][0] < now - LANDED_WINDOW_SECONDS:
-            self._landed.popleft()
+            confirmed_at, by_user = self._landed.popleft()
+            for user_id, costs in by_user.items():
+                for read_at, read in self._open_reads.get(user_id, {}).items():
+                    if confirmed_at < read_at:
+                        continue
+                    for cost_key, day, cost, project_id in costs:
+                        entry = (cost_key, day, project_id)
+                        read.costs[entry] = read.costs.get(entry, Decimal(0)) + cost
 
     # -- recording and writing ----------------------------------------------
 
