@@ -249,6 +249,14 @@ export function formatMs(value: number | null | undefined): string {
   return `${Math.round(value).toLocaleString('en-US')} ms`;
 }
 
+/** Output speed in tokens a second: one decimal below 100, whole from there. */
+export function formatTps(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return Math.abs(value) >= 100
+    ? `${Math.round(value).toLocaleString('en-US')} tok/s`
+    : `${value.toFixed(1)} tok/s`;
+}
+
 /** US dollars, with the precision a per-request cost needs. */
 export function formatUsd(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
@@ -265,6 +273,7 @@ export const METRIC_TEXT: ReadonlyArray<{
 }> = [
   { key: 'latency_ms', label: 'Latency', format: formatMs },
   { key: 'ttft_ms', label: 'Time to first token', format: formatMs },
+  { key: 'decode_tps', label: 'Throughput (streams of 2 s or more)', format: formatTps },
   { key: 'completion_tokens', label: 'Completion tokens', format: formatCount },
   { key: 'response_chars', label: 'Answer length (chars)', format: formatCount },
   { key: 'cost_usd', label: 'Cost', format: formatUsd },
