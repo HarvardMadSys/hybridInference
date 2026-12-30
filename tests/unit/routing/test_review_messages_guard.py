@@ -7,7 +7,7 @@ import pytest
 
 from routing.backends_leaf import LEAF_EXECUTOR_PARAM, LeafBackend
 from serving.adapters import attempt_context as ctx
-from serving.servers.routers.anthropic_messages import _MESSAGES_RESPONSE_KEY, _MessagesLeafExecutor
+from serving.surfaces.messages.dispatch import _MESSAGES_RESPONSE_KEY, _MessagesLeafExecutor
 
 
 class SwitchOff(RuntimeError):
