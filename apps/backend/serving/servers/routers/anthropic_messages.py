@@ -1711,6 +1711,8 @@ def _pick_dispatch_adapter(
     lab_routes: bool = False,
     endpoint_scope: frozenset[str] | None = None,
     modalities: frozenset[str] = frozenset(),
+    fixed: bool = True,
+    native_document: bool = False,
 ):
     """Return the route adapter this request may actually be dispatched to.
 
@@ -1749,9 +1751,10 @@ def _pick_dispatch_adapter(
     ``lab_routes`` lets a batch item's lab routes in (``batch_lab_routes``).
     ``modalities`` is the request's non-text media: only a route that accepts it
     is a candidate, since another one's adapter drops the media; a native route,
-    which forwards them, stands in when none declares it. Without either the
-    answer is ``/v1/chat/completions``': a 400 when no enabled route of the
-    model takes the media, a 503 when one does but cannot serve now.
+    which forwards them, stands in when no declaring route can serve the caller.
+    On a ``fixed`` model, ``native_document`` means the same request also
+    contains a document that cannot be translated. As on ``/v1/chat/completions``,
+    no enabled route for the media means 400; a temporary outage means 503.
     """
     lab_routes = lab_routes and batch_routes_only
     scope = (
@@ -1789,13 +1792,29 @@ def _pick_dispatch_adapter(
                 )
             raise HTTPException(503, f"No provider is currently available for model '{model_id}'")
     if modalities:
-        capable = [e for e in eligible if adapter_supports_modalities(e[0], modalities)]
-        # A native route forwards the body with its media, so one that does not
-        # declare them still serves the request when no other route can.
-        eligible = capable or [e for e in eligible if e[0].native_format != "openai"]
-        if not eligible:
+        declared, native_fallback = [], []
+        for entry in eligible:
+            adapter = entry[0]
+            # Reject an incompatible target before a small-call rebind commits.
+            # A route that translates images still cannot translate a PDF.
+            if native_document and adapter.native_format == "openai":
+                continue
+            if adapter_supports_modalities(adapter, modalities):
+                declared.append(entry)
+            elif adapter.native_format != "openai":
+                native_fallback.append(entry)
+        # Keep native fallbacks through the tier check on fixed models: none
+        # of the declaring routes may have a key the caller can use.
+        eligible = declared + native_fallback if fixed else declared or native_fallback
+        if not eligible and native_document:
+            enabled = _enabled_adapters_for(router_exec, canonical, router_exec.routes[canonical])
+            if not any(a.native_format != "openai" for a in enabled):
+                message = _unreadable_document_message(model_id)
+                raise HTTPException(400, message) from UntranslatableRequest(message)
+            # The native route is enabled but unavailable: the usual 503 below.
+        elif not eligible:
             problem = _modality_problem(
-                model_id, canonical, router_exec, modalities, batch=batch_routes_only
+                model_id, canonical, router_exec, modalities, batch=batch_routes_only, fixed=fixed
             )
             if problem is not None:
                 raise HTTPException(400, problem) from UnsupportedInputModalityError(
@@ -1813,21 +1832,35 @@ def _pick_dispatch_adapter(
 
 
 def _modality_problem(
-    model_id: str, canonical: str, router_exec, modalities: frozenset[str], *, batch: bool
+    model_id: str,
+    canonical: str,
+    router_exec,
+    modalities: frozenset[str],
+    *,
+    batch: bool,
+    fixed: bool = True,
 ) -> str | None:
     """Why no route of the model can take the media, or None when one may again by itself.
 
     A batch item counts lab routes, and waits for a muted route rather than
     failing, as it does on the chat surface.
     """
+    route = router_exec.routes[canonical]
     supported: set[str] = set()
-    for adapter, _weight in router_exec.routes[canonical].adapters:
+    for adapter, _weight in route.adapters:
         if not batch and is_lab_route(adapter):
             continue
         if adapter.native_format != "openai":
-            # It takes any media, declared or not (_pick_dispatch_adapter), once
-            # it serves again.
-            return None
+            # A native route accepts undeclared media, but only one with a
+            # positive effective weight can recover without an admin change.
+            if batch or not fixed:
+                return None
+            if any(
+                a.native_format != "openai" or adapter_supports_modalities(a, modalities)
+                for a in _enabled_adapters_for(router_exec, canonical, route)
+            ):
+                return None
+            return unsupported_modality_message(model_id, modalities)
         supported.update(adapter.config.input_modalities or ["text"])
     unsupported = sorted(modalities - supported)
     if unsupported:
@@ -1853,6 +1886,8 @@ async def _resolve(
     execution: BoundRequestExecution | None = None,
     reasoning_scope_for: Callable[[Any], frozenset[str] | None] | None = None,
     modalities: frozenset[str] = frozenset(),
+    native_document: bool = False,
+    model_router_registry: Any | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -1865,7 +1900,7 @@ async def _resolve(
     adapter would be sent them, for an offload route with a max input
     (``_pick_dispatch_adapter``). ``requirement``, ``batch_routes_only`` and
     ``lab_routes`` narrow the candidates of a batch item, and ``modalities``
-    those of a request with media (``_pick_dispatch_adapter``).
+    and ``native_document`` those of a request with media.
     An experiment's shadow is sent to its ``dispatch``'s adapter, after the same
     checks of the model it asked for, and none of the route's is picked.
     """
@@ -1910,6 +1945,13 @@ async def _resolve(
             raise unavailable()
     else:
         user_role = (user_ctx or {}).get("role", "free")
+        # Every strategy has a FixedRouter route table. Consult the leased
+        # model's own strategy, or the registry on an unbundled router.
+        fixed = bool(modalities) and not batch_routes_only
+        if fixed and execution is not None and execution.bundle is not None:
+            fixed = execution.bundle.strategy == "fixed"
+        elif fixed and model_router_registry is not None:
+            fixed = model_router_registry.get_router_name(canonical) == "fixed"
         adapter = _pick_dispatch_adapter(
             model_id,
             canonical,
@@ -1921,6 +1963,8 @@ async def _resolve(
             lab_routes=lab_routes,
             endpoint_scope=endpoint_scope,
             modalities=modalities,
+            fixed=fixed,
+            native_document=fixed and native_document,
         )
     require_source_pricing(adapter.config)
     return (
@@ -2174,6 +2218,9 @@ async def _maybe_reroute_small_reasoning_call(
     *,
     pin_model: bool = False,
     execution: BoundRequestExecution | None = None,
+    model_router_registry: Any | None = None,
+    modalities: frozenset[str] | None = None,
+    native_document: bool = False,
     reasoning: _MessageReasoning | None = None,
     intent: ReasoningIntent = ReasoningIntent(),
 ):
@@ -2199,6 +2246,10 @@ async def _maybe_reroute_small_reasoning_call(
     if not await _reroute_enabled():
         return canonical, route, adapter
 
+    if modalities is None:  # Standalone calls have not resolved the original model here.
+        modalities = message_modalities(body)
+        native_document = bool(modalities) and has_unreadable_document(body)
+
     if execution is not None:
         if _SMALL_MAXTOK_REROUTE_TARGET is None:
             return canonical, route, adapter
@@ -2217,7 +2268,9 @@ async def _maybe_reroute_small_reasoning_call(
                 size_prompt=lambda a: _prompt_tokens(body, a),
                 execution=cand_exec,
                 reasoning_scope_for=lambda route: target.select(route, body, intent),
-                modalities=message_modalities(body),
+                modalities=modalities,
+                native_document=native_document,
+                model_router_registry=model_router_registry,
             )
 
         def _commit_target(_rebound: BoundRequestExecution, resolved: tuple[str, Any, Any]) -> None:
@@ -2250,7 +2303,9 @@ async def _maybe_reroute_small_reasoning_call(
             user_ctx,
             model_visibility_resolver,
             size_prompt=lambda adapter: _prompt_tokens(body, adapter),
-            modalities=message_modalities(body),
+            modalities=modalities,
+            native_document=native_document,
+            model_router_registry=model_router_registry,
         )
     except HTTPException:
         # Target not configured, not visible to this caller, unable to take the
@@ -4276,7 +4331,11 @@ async def _execute_messages_bound(
 
     bound_bundle = execution.bundle
     effective_router_exec = execution.effective_router_exec
+    model_router_registry = getattr(services.app_services, "model_router_registry", None)
 
+    # A small-call rebind changes the model and budget, not the input blocks.
+    input_modalities = message_modalities(body)
+    native_document = has_unreadable_document(body) if input_modalities else None
     reasoning = _MessageReasoning()
     use_lab = constraints.batch_routes_only and (
         bound_bundle.strategy == "fixed"
@@ -4284,7 +4343,7 @@ async def _execute_messages_bound(
         if bound_bundle is not None
         else batch_lab_routes(
             effective_router_exec,
-            getattr(services.app_services, "model_router_registry", None),
+            model_router_registry,
             resolve_anthropic_alias(model_id),
         )
     )
@@ -4303,7 +4362,7 @@ async def _execute_messages_bound(
         )
         if services.dispatch is not None and reasoning.resolved is not None:
             reasoning.resolved, reasoning.scope = services.dispatch.bind_reasoning(
-                reasoning.resolved, message_modalities(body)
+                reasoning.resolved, input_modalities
             )
         return reasoning.scope
 
@@ -4326,7 +4385,9 @@ async def _execute_messages_bound(
             dispatch=services.dispatch,
             effective_required_role=execution.effective_required_role,
             execution=execution,
-            modalities=message_modalities(body),
+            modalities=input_modalities,
+            native_document=bool(native_document),
+            model_router_registry=model_router_registry,
         )
     except (HTTPException, ReasoningRefusal) as exc:
         if isinstance(exc, ReasoningRefusal):
@@ -4347,6 +4408,8 @@ async def _execute_messages_bound(
                 if isinstance(exc.__cause__, NotAChatModel)
                 else "unsupported_modality"
                 if isinstance(exc.__cause__, UnsupportedInputModalityError)
+                else "invalid_request"
+                if isinstance(exc.__cause__, UntranslatableRequest)
                 else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),
@@ -4422,6 +4485,9 @@ async def _execute_messages_bound(
             # reroute would take is not sampled (``may_reroute_small_call``).
             pin_model=constraints.pin_model or services.dispatch is not None,
             execution=execution,
+            model_router_registry=model_router_registry,
+            modalities=input_modalities,
+            native_document=bool(native_document),
             reasoning=reasoning,
             intent=intent,
         )
@@ -5244,7 +5310,7 @@ async def _execute_messages_bound(
     if (
         owns_endpoint_lifecycle
         and adapter.native_format == "openai"
-        and has_unreadable_document(body)
+        and (native_document if native_document is not None else has_unreadable_document(body))
     ):
         # Before the claim, as the refusals below, so a streamed request gets a 400 too.
         unreadable = _unreadable_document_message(asked_model_for_gate)

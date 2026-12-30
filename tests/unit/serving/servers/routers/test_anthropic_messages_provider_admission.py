@@ -152,6 +152,16 @@ def _capture_upstream(monkeypatch) -> list[str]:
 
     async def fake_post(self, url, json=None, headers=None, timeout=None):
         urls.append(url)
+        if url.endswith("/messages"):
+            return {
+                "id": "msg_native",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-test",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            }
         return upstream_resp
 
     monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
@@ -350,12 +360,13 @@ async def test_count_tokens_still_answers_during_a_full_outage(
     assert r.json()["input_tokens"] > 0
 
 
-def _image_body() -> dict:
+def _image_body(*, with_pdf: bool = False) -> dict:
     source = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
-    return {
-        **_body(),
-        "messages": [{"role": "user", "content": [{"type": "image", "source": source}]}],
-    }
+    content = [{"type": "image", "source": source}]
+    if with_pdf:
+        pdf = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}
+        content.append({"type": "document", "source": pdf})
+    return {**_body(), "messages": [{"role": "user", "content": content}]}
 
 
 @pytest.mark.asyncio
@@ -387,6 +398,95 @@ async def test_a_native_route_that_declares_no_image_still_takes_one(
     await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
 
     assert urls and urls[0].startswith(BACKUP_URL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("min_role", "with_pdf", "expected_url"),
+    [
+        pytest.param("free", False, BACKUP_URL, id="declared-image-route"),
+        pytest.param("admin", False, PRIMARY_URL, id="reserved-image-route"),
+        pytest.param("free", True, PRIMARY_URL, id="image-and-pdf"),
+    ],
+)
+async def test_a_declared_image_route_must_be_able_to_serve_the_request(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, min_role, with_pdf, expected_url
+):
+    """The native route can forward the whole body even though it declares no image."""
+    from serving.utils import context as req_ctx
+
+    native = _native_adapter("anthropic", PRIMARY_URL)
+    translated = _tiered_adapter("zai", BACKUP_URL, {"image-key": min_role})
+    translated.config.input_modalities = ["text", "image"]
+    anthropic_compat_router.register_route(DUAL_MODEL, [(native, 0.9), (translated, 0.1)])
+    urls = _capture_upstream(monkeypatch)
+    body = _image_body(with_pdf=with_pdf)
+
+    # Publish the test app's caller role to the key pool as real authentication does.
+    with req_ctx.push(**{req_ctx.USER_ROLE: "internal"}):
+        r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 200, r.text
+    assert len(urls) == 1 and urls[0].startswith(expected_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_state", ["open", "disabled", "absent"])
+async def test_an_image_route_cannot_stand_in_for_a_native_route_for_a_pdf(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, native_state
+):
+    translated = _adapter("zai", PRIMARY_URL)
+    translated.config.input_modalities = ["text", "image"]
+    native = _native_adapter("other", BACKUP_URL)
+    routes = [(translated, 1.0)]
+    if native_state != "absent":
+        routes.append((native, 1.0))
+    anthropic_compat_router.register_route(DUAL_MODEL, routes)
+    if native_state == "open":
+        _open_circuit(anthropic_compat_router, native)
+    elif native_state == "disabled":
+        anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"other"})
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post(
+        "/v1/messages", json=_image_body(with_pdf=True), headers=_auth()
+    )
+
+    if native_state == "open":
+        assert r.status_code == 503, r.text
+        error_type = "overloaded_error"
+        message = f"No provider is currently available for model '{DUAL_MODEL}'"
+    else:
+        assert r.status_code == 400, r.text
+        error_type = "invalid_request_error"
+        message = (
+            f"Model '{DUAL_MODEL}' reads documents as text only, not from a PDF, URL or file "
+            "source: send the document's text instead"
+        )
+    assert r.json() == {"type": "error", "error": {"type": error_type, "message": message}}
+    assert urls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_pdf", [False, True], ids=["image-only", "image-and-pdf"])
+async def test_a_small_call_reroutes_only_if_the_target_can_read_the_whole_request(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, with_pdf
+):
+    reasoner = _native_adapter("anthropic", PRIMARY_URL)
+    reasoner.config.supported_params = ["max_tokens", "thinking"]
+    anthropic_compat_router.register_route(DUAL_MODEL, [(reasoner, 1.0)])
+    target = anthropic_compat_router.routes[SINGLE_MODEL].adapters[0][0]
+    target.config.input_modalities = ["text", "image"]
+    monkeypatch.setattr(anthropic_messages, "_SMALL_MAXTOK_REROUTE_TARGET", SINGLE_MODEL)
+    monkeypatch.setattr(anthropic_messages, "_reroute_enabled", AsyncMock(return_value=True))
+    urls = _capture_upstream(monkeypatch)
+
+    body = _image_body(with_pdf=with_pdf)
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 200, r.text
+    expected_url = PRIMARY_URL if with_pdf else target.config.base_url
+    assert len(urls) == 1 and urls[0].startswith(expected_url)
 
 
 @pytest.mark.asyncio
@@ -424,6 +524,27 @@ async def test_an_image_no_route_can_take_is_refused_before_dispatch(
     assert r.status_code == status, r.text
     assert r.json()["error"]["type"] == error_type
     assert message in r.json()["error"]["message"]
+    assert urls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled_by", ["provider", "weight"])
+async def test_a_disabled_native_route_does_not_make_an_image_retryable(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, disabled_by
+):
+    native = _native_adapter("other", BACKUP_URL)
+    weight = 0.0 if disabled_by == "weight" else 0.1
+    anthropic_compat_router.register_route(
+        DUAL_MODEL, [(_adapter("zai", PRIMARY_URL), 0.9), (native, weight)]
+    )
+    if disabled_by == "provider":
+        anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"other"})
+    urls = _capture_upstream(monkeypatch)
+
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(), headers=_auth())
+
+    assert r.status_code == 400, r.text
+    assert "no enabled route that accepts image input" in r.json()["error"]["message"]
     assert urls == []
 
 
