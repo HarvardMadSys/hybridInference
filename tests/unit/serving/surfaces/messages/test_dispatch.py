@@ -285,9 +285,8 @@ def test_dispatch_binding_prefill_health_and_security_gate_methods() -> None:
     assert "messages" not in gate_calls[1]
     assert gate_calls[2]["selected_api_key"] == "sk-2"
     assert "messages" not in gate_calls[2]
-
-    binding.release_unstarted_stream()
-    assert ended == ["claim-1"]
+    # Unstarted-stream claim release is owned by MessagesStreamHandle.release_unstarted.
+    assert ended == []
 
 
 @pytest.mark.asyncio

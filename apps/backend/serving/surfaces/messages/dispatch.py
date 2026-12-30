@@ -1087,11 +1087,6 @@ class MessagesDispatchBinding:
             anchor=self.prefill_anchor,
         )
 
-    def release_unstarted_stream(self) -> None:
-        """Release the endpoint health claim for a stream that never started."""
-        if self.owns_endpoint_lifecycle:
-            self.health_registry.end_dispatch(self.dispatch_claim)
-
     def check_initial_security_gate(self) -> None:
         """Run the pre-send security gate check against the bound prompt and tools."""
         if not self.enforces_security_gate:
