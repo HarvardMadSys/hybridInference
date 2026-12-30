@@ -180,7 +180,6 @@ def test_normalize_usage_openrouter_emits_one_warning_per_bad_cost(caplog) -> No
     [
         ({"choices": []}, "no choices"),
         ({"choices": None}, "no choices"),
-        ({"error": {"message": "upstream exploded"}}, "upstream exploded"),
         ({"choices": ["not-an-object"]}, "non-object choice"),
         ({"choices": [{"finish_reason": "stop"}]}, "no message object"),
     ],
@@ -198,8 +197,9 @@ def test_compat_parse_rejects_a_200_that_carries_no_completion(body, expected) -
 
 def test_openrouter_parse_rejects_a_200_that_carries_no_completion() -> None:
     adapter = OpenRouterAdapter(_make_compat_cfg(provider="openrouter"))
-    with pytest.raises(ValueError, match="no choices"):
-        adapter._parse_completion_response({"choices": [], "error": {"code": 502}})
+    with pytest.raises(UpstreamStreamError, match="no choices") as caught:
+        adapter._parse_completion_response({"choices": [], "error": {"code": 503}})
+    assert caught.value.status == 503
 
 
 @pytest.mark.parametrize("reason", ["error", "abort"])

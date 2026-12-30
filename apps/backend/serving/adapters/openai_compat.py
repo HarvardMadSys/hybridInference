@@ -658,15 +658,20 @@ def unpack_first_choice(
         The first choice and its message object.
 
     Raises:
+        UpstreamStreamError: The body carries an error instead of a choice; with
+            the status it names, as a stream's error frame is raised.
         ValueError: The body carries no usable choice.
     """
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         upstream_error = response.get("error")
-        detail = f": {upstream_error}" if upstream_error else ""
-        raise ValueError(
-            f"{provider} returned a 200 with no choices{detail} (keys: {sorted(response)})"
-        )
+        if upstream_error:
+            raise UpstreamStreamError(
+                f"{provider} returned a 200 with no choices: {upstream_error}",
+                _stream_error_status(upstream_error),
+                refusal_text(upstream_error),
+            )
+        raise ValueError(f"{provider} returned a 200 with no choices (keys: {sorted(response)})")
     choice = choices[0]
     if not isinstance(choice, dict):
         raise ValueError(f"{provider} returned a non-object choice: {type(choice).__name__}")
@@ -2283,7 +2288,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if not choices:
                 return None
 
-            delta = choices[0].get("delta", {})
+            delta = choices[0].get("delta") or {}
 
             # Capture finish_reason FIRST (before any early returns)
             fr = choices[0].get("finish_reason")
