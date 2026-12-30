@@ -243,13 +243,20 @@ class MessagesStreamRequest:
 
 @dataclass(slots=True)
 class MessagesStreamHandle:
-    """Prompt-free, cycle-free owner of stream bundle-lease and admission lifecycle.
+    """Cycle-free owner of a stream's bundle lease and admission lifecycle.
 
     Held strongly by both :class:`MessagesStream` and the outer ``frames``
-    generator (with zero back-reference to either), so a caller that keeps only
-    ``stream.frames`` and drops the ``MessagesStream`` wrapper preserves full
-    bundle-lease protection, clean drain on completion or early ``aclose()``,
-    and Nimbus cloud spillover support without creating any reference cycle.
+    generator, with no reference back to either, so a caller that keeps only
+    ``stream.frames`` still holds the bundle lease until the stream completes,
+    is closed early with ``aclose()``, or spills to the cloud.
+
+    ``req`` (which carries the prompt) is held only before the stream starts:
+    it is cleared to ``None`` as soon as ``_stream_outer_gen`` starts or
+    :meth:`release_unstarted` runs. Never store this handle in pooled
+    connection context; ``_StreamSendValidator`` is the prompt-free validator
+    placed there. Before the first ``anext(frames)`` the generator runs no
+    ``finally``, so unstarted teardown is owned by ``MessagesStream.aclose()``
+    and ``MessagesStream.release_if_unstarted()``.
     """
 
     req: MessagesStreamRequest | None = None
@@ -338,9 +345,6 @@ class MessagesStreamHandle:
         if self._stream_lease is None:
             raise RuntimeError("Cannot fork spillover execution without an active stream lease")
         return self._stream_lease.fork_child_execution()
-
-
-_MessagesStreamHandle = MessagesStreamHandle
 
 
 @dataclass(slots=True, frozen=True)

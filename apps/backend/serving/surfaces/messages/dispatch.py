@@ -1087,11 +1087,6 @@ class MessagesDispatchBinding:
             anchor=self.prefill_anchor,
         )
 
-    def release_unstarted_stream(self) -> None:
-        """Release the endpoint health claim for a stream that never started."""
-        if self.owns_endpoint_lifecycle:
-            self.health_registry.end_dispatch(self.dispatch_claim)
-
     def check_initial_security_gate(self) -> None:
         """Run the pre-send security gate check against the bound prompt and tools."""
         if not self.enforces_security_gate:
@@ -1118,24 +1113,6 @@ class MessagesDispatchBinding:
             prefill_tokens=self.prefill_tokens,
             caller_role_for_gate=self.caller_role_for_gate,
             model_role_exempt=self.model_role_exempt,
-        )
-
-    def validate_upstream_send(
-        self,
-        adapter: Any,
-        selected_api_key: Any = None,
-    ) -> None:
-        """Validate an outbound key/connection send against the bound security gate."""
-        if not self.enforces_security_gate:
-            return
-        self.security_gate.check_attempt(
-            model_id=self.gate_model_id,
-            endpoint_id=self.dispatch_endpoint_id,
-            adapter=adapter,
-            params={"_estimated_input_tokens": self.prefill_tokens},
-            caller_role=self.caller_role_for_gate,
-            model_role_exempt=self.model_role_exempt,
-            selected_api_key=selected_api_key,
         )
 
 
