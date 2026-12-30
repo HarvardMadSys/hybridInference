@@ -857,6 +857,12 @@ class OpenAICompatAdapter(BaseAdapter):
             error.uncharged_policy_refusal = True  # type: ignore[attr-defined]
         return error
 
+    @property
+    def key_pool_empty(self) -> bool:
+        """Whether the configured pool has lost its last key, regardless of tier or cooldown."""
+        pool = self._key_pool
+        return pool is not None and pool.size() == 0
+
     def has_capacity_for_role(self, role: str | None) -> bool:
         """Whether this adapter can serve *role* right now.
 

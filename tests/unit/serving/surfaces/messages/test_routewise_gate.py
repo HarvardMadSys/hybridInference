@@ -475,3 +475,60 @@ def test_mixed_pool_preserve_order_vs_routewise_soft_native_preference(
     assert rw_mode_plan.final_scope == frozenset(
         {"claude-sonnet-4-6:oai-2", "claude-sonnet-4-6:anthropic-1"}
     )
+
+
+def test_failed_translation_does_not_retain_the_locked_request():
+    import weakref
+
+    class Body(dict):
+        pass
+
+    class RefusingAdapter(_StubAdapter):
+        def _anthropic_to_openai(self, probe):
+            raise UntranslatableRequest("unsupported")
+
+    adapter = RefusingAdapter("claude-sonnet-4-6:openai")
+    body = Body(_base_body())
+    ref = weakref.ref(body)
+    plan = validate_and_narrow_for_routewise(
+        pool_enabled=[adapter],
+        pool_eligible=[adapter],
+        base_scope=None,
+        rw_router=None,
+        pool_has_native=False,
+        user_role="free",
+        canonical=body["model"],
+        asked_model_for_gate=body["model"],
+        locked_body=body,
+        request_id="invalid",
+        forwarded_headers={},
+        intent=parse_reasoning(body, "messages"),
+        resolved=None,
+    )
+    assert plan.refusal and plan.refusal.status == 400
+    del body
+    assert ref() is None
+
+
+def test_zero_budget_cache_warmup_keeps_only_the_native_route():
+    native = _StubAdapter("claude-sonnet-4-6:native", native_format="anthropic")
+    translated = _StubAdapter("claude-sonnet-4-6:openai")
+    body = _base_body(max_tokens=0)
+    plan = validate_and_narrow_for_routewise(
+        pool_enabled=[translated, native],
+        pool_eligible=[translated, native],
+        base_scope=None,
+        rw_router=None,
+        pool_has_native=True,
+        user_role="free",
+        canonical=body["model"],
+        asked_model_for_gate=body["model"],
+        locked_body=body,
+        request_id="prewarm",
+        forwarded_headers={},
+        intent=parse_reasoning(body, "messages"),
+        resolved=None,
+    )
+    assert plan.refusal is None
+    assert plan.final_scope == {native.endpoint_id}
+    assert plan.admissible_enabled == [native]
