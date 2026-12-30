@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import gc
 import json
 import re
 import time
@@ -79,12 +78,6 @@ from serving.adapters.dispatch_watch import (
 from serving.adapters.engine_admission import admission_context
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR, UpstreamStreamError
-from serving.adapters.reasoning_effort import (
-    ReasoningEffortRefused,
-    ResolvedReasoning,
-    effort_contract,
-    translate_effort,
-)
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
     UpstreamSaturated,
@@ -100,7 +93,6 @@ from serving.auto_mode import (
     session_key,
     strip_foreign_thinking,
 )
-from serving.batch.admission import MAX_JSON_DEPTH
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
@@ -126,7 +118,6 @@ from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.http import UpstreamPayloadTooLarge
 from serving.model_access import model_access_denial, route_canonical_model_id
-from serving.model_effort_capabilities import model_effort_domain
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
@@ -183,6 +174,21 @@ from serving.servers.surface_http import (
 from serving.storage.utils import json_safe
 from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
+from serving.surfaces.messages.routewise_gate import (
+    NESTED_TOO_DEEPLY as _NESTED_TOO_DEEPLY,
+    RouteWiseGateRefusal,
+    apply_reasoning_effort as _apply_reasoning_effort,
+    copied_containers as _copied_containers,  # noqa: F401
+    copy_messages_body as _copy_of,
+    effective_structured_formats as _effective_structured_formats,
+    openai_response_format_from_output_config as _openai_response_format_from_output_config,  # noqa: F401
+    ordered_candidates_for_role as _ordered_candidates_for_role,
+    prepare_openai_body_for_adapter as _prepare_openai_body_for_adapter,
+    requested_effort as _requested_effort,
+    sanitize_for_openai_backend as _sanitize_for_openai_backend,
+    undeclared_mapped_effort as _undeclared_mapped_effort,
+    validate_and_narrow_for_routewise,
+)
 from serving.utils import context as req_ctx
 from serving.utils.errors import is_caller_error_status
 from serving.utils.logging import get_logger
@@ -214,6 +220,7 @@ if TYPE_CHECKING:
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import StreamingResponse
 
+    from serving.adapters.reasoning_effort import ResolvedReasoning
     from serving.auto_mode import AutoSelection
 
 logger = get_logger(__name__)
@@ -836,85 +843,6 @@ def _enabled_adapters_for(
     return [adapter for adapter, weight in route.adapters if weight > 0]
 
 
-def _openai_response_format_from_output_config(
-    body: Mapping[str, Any],
-) -> dict[str, Any] | None:
-    """Return translated OpenAI ``response_format`` for a valid ``output_config.format``."""
-    output_cfg = body.get("output_config")
-    if not isinstance(output_cfg, dict):
-        return None
-    fmt = output_cfg.get("format")
-    if (
-        isinstance(fmt, dict)
-        and fmt.get("type") == "json_schema"
-        and isinstance(fmt.get("schema"), dict)
-    ):
-        name = fmt.get("name")
-        json_schema: dict[str, Any] = {
-            "name": name if isinstance(name, str) and name else "response",
-            "strict": bool(fmt.get("strict", True)),
-            "schema": fmt["schema"],
-        }
-        return {
-            "type": "json_schema",
-            "json_schema": json_schema,
-        }
-    return None
-
-
-def _effective_structured_formats(
-    body: Mapping[str, Any],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Return ``(openai_output_fmt, native_output_fmt)`` for structured-output sizing/admission."""
-    output_cfg = body.get("output_config")
-    if isinstance(output_cfg, dict) and isinstance(output_cfg.get("format"), dict):
-        return _openai_response_format_from_output_config(body), output_cfg["format"]
-    top_rf = body.get("response_format")
-    if isinstance(top_rf, dict):
-        return top_rf, None
-    return None, None
-
-
-def _translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
-    """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
-    if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
-        return
-    translated = _openai_response_format_from_output_config(attempt_body)
-    if translated is not None:
-        attempt_body["response_format"] = translated
-
-
-def _prepare_openai_body_for_adapter(
-    attempt_body: dict[str, Any],
-    adapter: Any,
-    *,
-    request_id: str,
-    resolved: ResolvedReasoning | None,
-    intent: ReasoningIntent,
-    routes: list[Any],
-) -> dict[str, str] | None:
-    """Mutate *attempt_body* (already a fresh copy) for an OpenAI-backed adapter."""
-    normalized_tool_inputs = _count_non_object_tool_inputs(attempt_body)
-    if normalized_tool_inputs:
-        logger.warning(
-            f"[{request_id}] Normalizing {normalized_tool_inputs} non-object "
-            "Anthropic tool_use.input value(s) before OpenAI-backed dispatch"
-        )
-    lowered_effort: dict[str, str] | None = None
-    if resolved is None:
-        lowered_effort = _apply_reasoning_effort(attempt_body, adapter, request_id, routes=routes)
-    else:
-        attempt_body["reasoning_effort"] = resolved.level
-        attempt_body["_resolved_reasoning"] = resolved
-    _translate_output_config_format(attempt_body, adapter)
-    dropped = _sanitize_for_openai_backend(attempt_body)
-    if intent.mode == "off" and "reasoning_effort" not in attempt_body:
-        attempt_body["thinking"] = {"type": "disabled"}
-    if dropped:
-        logger.debug(f"[{request_id}] Dropped Anthropic-only fields for OpenAI backend: {dropped}")
-    return lowered_effort
-
-
 def _merge_usage_sink(
     usage_sink: dict[str, Any] | None,
     source: Mapping[str, Any] | None,
@@ -1225,34 +1153,6 @@ class _MessagesLeafExecutor:
                 yield {_MESSAGES_SINK_UPDATE_KEY: dict(attempt_sink)}
 
         return _openai_stream()
-
-
-_MIXED_POOL_SELECTION_SETTING = "MESSAGES_MIXED_POOL_SELECTION"
-_MIXED_POOL_PRESERVE_ORDER = "preserve_order"
-_MIXED_POOL_ROUTEWISE = "routewise"
-
-
-def _mixed_pool_selection_mode() -> str:
-    """Return mixed-pool Messages selection mode: ``preserve_order`` (default) or ``routewise``."""
-    raw = (
-        (config_value(_MIXED_POOL_SELECTION_SETTING, _MIXED_POOL_PRESERVE_ORDER) or "")
-        .strip()
-        .lower()
-    )
-    return _MIXED_POOL_ROUTEWISE if raw == _MIXED_POOL_ROUTEWISE else _MIXED_POOL_PRESERVE_ORDER
-
-
-def _ordered_candidates_for_role(candidates: Iterable[Any], user_role: str) -> list[Any]:
-    """Order *candidates* by route declaration order + ``_pick_adapter_for_role`` tier preference."""
-    preferred: list[Any] = []
-    deferred: list[Any] = []
-    for candidate in candidates:
-        has_capacity = getattr(candidate, "has_capacity_for_role", None)
-        if not callable(has_capacity) or has_capacity(user_role):
-            preferred.append(candidate)
-        else:
-            deferred.append(candidate)
-    return [*preferred, *deferred]
 
 
 def _is_pre_io_reservation_refusal(exc: BaseException) -> bool:
@@ -2310,163 +2210,6 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 # client can repeat them on every request.
 
 
-def _requested_effort(body: dict[str, Any]) -> Any:
-    """The level a Messages body asks for: ``output_config.effort``, else ``reasoning_effort``.
-
-    None for an effort beside disabled thinking, which is off (``parse_reasoning``).
-    """
-    requested = body.get("output_config")
-    effort = requested.get("effort") if isinstance(requested, dict) else None
-    if effort is None:
-        return body.get("reasoning_effort")
-    thinking = body.get("thinking")
-    off = isinstance(thinking, dict) and thinking.get("type") == "disabled"
-    return None if off and effort != "none" else effort
-
-
-def _undeclared_mapped_effort_level(effort: Any, adapter) -> ReasoningEffortRefused | None:
-    """The refusal for *effort* on ``adapter``'s mapped route, else ``None``."""
-    contract = effort_contract(getattr(adapter, "config", None))
-    if not contract.mapped or effort is None:
-        return None
-    try:
-        translate_effort(contract, effort)
-    except ReasoningEffortRefused as refused:
-        return refused
-    return None
-
-
-def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortRefused | None:
-    """The refusal for a level ``adapter``'s mapped route does not declare, else ``None``."""
-    return _undeclared_mapped_effort_level(_requested_effort(body), adapter)
-
-
-def _apply_reasoning_effort(
-    body: dict[str, Any], adapter, request_id: str, *, routes: list[Any]
-) -> dict[str, str] | None:
-    """Translate a requested reasoning effort into the OpenAI parameter.
-
-    Reads ``output_config.effort`` (and a directly-supplied top-level
-    ``reasoning_effort``, so both spellings meet the same check). Sets
-    ``body["reasoning_effort"]`` when the resolved model both advertises the
-    parameter and declares the value; otherwise removes it and logs why.
-
-    An undeclared ``xhigh`` becomes ``high`` when every one of ``routes``, the
-    adapters that may serve this request, delivers ``high``. A route with a
-    ``reasoning_effort_map`` that lacks it would answer 400 to a request that
-    runs today, so there the level is dropped like any other. Returns
-    ``{"requested", "sent"}`` for the request log when it lowered the level.
-
-    Postcondition: ``body["reasoning_effort"]`` is either absent or a value this
-    model's own registry entry declared -- except on a route with a
-    ``reasoning_effort_map``, where any requested level is kept for the adapter
-    to translate or refuse (400), never dropped. Called after any reroute, so
-    the check runs against the model that will actually serve the request.
-    """
-    effort = _requested_effort(body)
-    body.pop("reasoning_effort", None)
-    if effort is None:
-        return None
-
-    cfg = getattr(adapter, "config", None)
-    contract = effort_contract(cfg)
-    model_id = getattr(cfg, "id", "?")
-    if contract.mapped:
-        # A route with a reasoning_effort_map is strict: the adapter translates
-        # a level it declares and refuses any other with a 400, so nothing is
-        # dropped here -- except in a heterogeneous RouteWise pool where at
-        # least one sibling route does not refuse this effort (so the up-front
-        # all-refused check admitted the request), in which case dropping an
-        # undeclared level avoids a spurious 400 on a route that runs without it.
-        if (
-            len(routes) > 1
-            and _undeclared_mapped_effort_level(effort, adapter) is not None
-            and any(_undeclared_mapped_effort_level(effort, cand) is None for cand in routes)
-        ):
-            logger.info(
-                f"[{request_id}] Dropped reasoning effort {effort!r}: mapped route "
-                f"{endpoint_id_for_adapter(adapter)!r} in heterogeneous pool does not declare it"
-            )
-            return None
-        body["reasoning_effort"] = effort
-        return None
-    if not contract.forwards:
-        logger.info(
-            f"[{request_id}] Dropped reasoning effort {effort!r}: "
-            f"model {model_id!r} does not support reasoning_effort"
-        )
-        return None
-    declared = contract.levels or ()
-    if effort in declared:
-        body["reasoning_effort"] = effort
-        return None
-    if effort == "xhigh" and "high" in (model_effort_domain(routes) or ()):
-        logger.info(
-            f"[{request_id}] Lowered reasoning effort 'xhigh' to 'high': "
-            f"model {model_id!r} declares {sorted(declared)}"
-        )
-        body["reasoning_effort"] = "high"
-        return {"requested": "xhigh", "sent": "high"}
-    logger.info(
-        f"[{request_id}] Dropped reasoning effort {effort!r}: "
-        f"model {model_id!r} declares {sorted(declared)}"
-    )
-    return None
-
-
-def _sanitize_for_openai_backend(body: dict[str, Any]) -> list[str]:
-    """Strip Anthropic-only fields the OpenAI translator can't represent.
-
-    Removes ``cache_control`` from content blocks and pops top-level fields
-    (``thinking``, ``top_k``, ``container``, ``output_config``) that have no
-    OpenAI equivalent. Also detects unsupported ``metadata`` keys beyond
-    ``user_id``.
-
-    ``output_config`` is popped *after* :func:`_apply_reasoning_effort` has had
-    its chance at the effort inside it; whatever else the field carried (a
-    structured-output ``format``, say) has no representation here and is
-    reported as dropped rather than vanishing.
-
-    Returns sorted list of dropped-field names for warning logging.
-    """
-    dropped: set[str] = set()
-    for msg in body.get("messages", []):
-        content = msg.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and "cache_control" in block:
-                    block.pop("cache_control")
-                    dropped.add("cache_control")
-    for k in ("thinking", "top_k", "container", "output_config"):
-        if k in body:
-            body.pop(k)
-            dropped.add(k)
-    metadata = body.get("metadata") or {}
-    extra_meta = set(metadata.keys()) - {"user_id"}
-    if extra_meta:
-        dropped.add(f"metadata.{','.join(sorted(extra_meta))}")
-    return sorted(dropped)
-
-
-def _count_non_object_tool_inputs(body: dict[str, Any]) -> int:
-    """Count tool-use inputs that the OpenAI translator will normalize."""
-    count = 0
-    for msg in body.get("messages", []):
-        if not isinstance(msg, dict):
-            continue
-        content = msg.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_use"
-                and not isinstance(block.get("input", {}), dict)
-            ):
-                count += 1
-    return count
-
-
 # --- DB logging (fire-and-forget) ------------------------------------------
 
 
@@ -3496,65 +3239,6 @@ def _unreadable_document_message(model_id: str) -> str:
     )
 
 
-#: The answer to a body nested too deeply to copy (:func:`_copy_of`).
-_NESTED_TOO_DEEPLY = "Request body is nested too deeply"
-
-
-def _copy_of(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Return a copy of *body*'s objects and arrays, or None when it is nested too deeply.
-
-    Dispatch may rewrite a body's objects and arrays in place; its text and
-    numbers cannot change, so the copy shares them with *body*, as
-    ``copy.deepcopy`` did, and a body of long text costs it only its
-    containers. Each container is copied in C (``dict``, ``list``) by a walk
-    that keeps its own stacks, as
-    :func:`~serving.batch.admission.nests_too_deeply` does: unlike
-    ``copy.deepcopy``, it does not recurse, call itself for every string and
-    number, or keep a memo of everything it copied. A body nested more than
-    :data:`~serving.batch.admission.MAX_JSON_DEPTH` levels is not copied, as
-    the batch path refuses one at admission, and the caller answers None with
-    a 400.
-
-    The garbage collector is paused while the walk runs. The copy makes no
-    reference cycle, so a collection could free nothing it made, and the
-    collections its containers set off would cost several times the copy: at
-    the value bound, 0.4 s of CPU for a body of lists nested fifty deep
-    instead of 0.15 s, the young collections it leaves for later included.
-    """
-    collecting = gc.isenabled()
-    gc.disable()
-    try:
-        return _copied_containers(body)
-    finally:
-        if collecting:
-            gc.enable()
-
-
-def _copied_containers(body: dict[str, Any]) -> dict[str, Any] | None:
-    """The walk of :func:`_copy_of`, which pauses the collector for it."""
-    root = dict(body)
-    containers: list[Any] = [root]
-    depths = [1]
-    while containers:
-        container = containers.pop()
-        depth = depths.pop()
-        children = container.items() if isinstance(container, dict) else enumerate(container)
-        for place, child in children:
-            if isinstance(child, dict):
-                child = dict(child)
-            elif isinstance(child, list):
-                child = list(child)
-            else:
-                continue
-            if depth >= MAX_JSON_DEPTH:
-                return None
-            # A value replaced in place: the container keeps its size.
-            container[place] = child
-            containers.append(child)
-            depths.append(depth + 1)
-    return root
-
-
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
 
 #: The body of a request that was not valid JSON. ``execute_messages`` answers
@@ -4106,7 +3790,7 @@ async def _execute_messages_entry(
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
     except InvalidReasoning as exc:
-        return _messages_error(400, f"invalid_reasoning: {exc}")
+        return _messages_error(400, exc.messages_detail)
 
     if intent.is_explicit:
         # The fast model for tiny requests need not implement these controls.
@@ -4190,7 +3874,7 @@ async def _execute_messages_entry(
             )
             del prompt_messages, prompt_tools, features
         except ReasoningRefusal as exc:
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         except AutoModelUnavailable as exc:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -4209,7 +3893,7 @@ async def _execute_messages_entry(
                 prompt=body.get("messages") or "",
             )
             if exc.reasoning is not None:
-                return _messages_error(exc.status_code, f"{exc.reasoning.code}: {exc.reasoning}")
+                return _messages_error(exc.status_code, exc.reasoning.messages_detail)
             if exc.status_code == 404:
                 req_ctx.mark_model_not_found()
                 return _messages_error(404, model_not_found_detail(model_id, user_ctx=user_ctx))
@@ -4330,7 +4014,7 @@ async def _execute_messages_bound(
         )
     except (HTTPException, ReasoningRefusal) as exc:
         if isinstance(exc, ReasoningRefusal):
-            return _messages_error(exc.status, f"{exc.code}: {exc}")
+            return _messages_error(exc.status, exc.messages_detail)
         if isinstance(exc.__cause__, BatchRoutesPaused):
             # Not an answer for the caller: the batch worker gives the item
             # back to wait for a lab machine (serving.batch.dispatch).
@@ -4535,281 +4219,10 @@ async def _execute_messages_bound(
         else:
             nimbus = _nimbus_router(services, canonical)
 
-    def _validate_and_narrow_for_routewise(
-        *,
-        pool_enabled: list[Any],
-        pool_eligible: list[Any],
-        base_scope: frozenset[str] | None,
-        rw_router: RouteWiseRouter | None,
-        pool_has_native: bool,
-        user_role: str,
-        prefer_native: bool = False,
-    ) -> tuple[
-        list[Any],
-        list[Any],
-        frozenset[str] | None,
-        tuple[str, ...] | None,
-        frozenset[str] | None,
-        MessagesError | None,
-    ]:
-        """Enforce Invariant A (pre-reservation validation) & Invariant B (mixed-pool ordering).
-
-        Runs strictly BEFORE RouteWise / RouteWiseCloudBackend can select or
-        consume irreversible quota/concurrency reservations:
-        1. Excludes candidates whose mapped ``effort_contract`` refuses the
-           requested effort (returning 400 if zero enabled routes accept it).
-        2. Validates OpenAI translation (``_anthropic_to_openai``) and parameter
-           shape on admissible OpenAI routes (returning 400 if all fail).
-        3. Validates billing legality: ``unbilled_work_refusal``,
-           ``require_source_pricing`` on every admissible route, and
-           ``require_reference_pricing`` on *rw_router*.
-        4. Computes ``ordered_endpoint_ids`` when ``pool_has_native`` and
-           ``MESSAGES_MIXED_POOL_SELECTION == "preserve_order"`` (default), or
-           a soft 2-stage ``preferred_scope`` for native preference in
-           ``routewise`` mode without stripping OpenAI fallbacks.
-        """
-        admissible_enabled = [
-            c
-            for c in pool_enabled
-            if base_scope is None or adapter_in_endpoint_scope(c, base_scope)
-        ]
-        admissible_eligible = [
-            c
-            for c in pool_eligible
-            if base_scope is None or adapter_in_endpoint_scope(c, base_scope)
-        ]
-        narrowed_scope = base_scope
-        narrowed = False
-
-        # (1) Per-candidate mapped effort_contract admissibility.
-        if resolved is None and admissible_enabled:
-            req_effort = _requested_effort(locked_body)
-            if req_effort is not None:
-                # Special xhigh-lowering compatibility: when xhigh is asked on a
-                # pool containing an unmapped OpenAI route that does not declare
-                # xhigh itself, _apply_reasoning_effort drops xhigh to None for
-                # the OpenAI pool so mapped siblings never receive an undeclared
-                # xhigh and do not raise 400.
-                xhigh_dropped_poolwide = req_effort == "xhigh" and any(
-                    getattr(c, "native_format", "openai") == "openai"
-                    and not effort_contract(getattr(c, "config", None)).mapped
-                    and "xhigh" not in (effort_contract(getattr(c, "config", None)).levels or ())
-                    for c in admissible_enabled
-                )
-                if not xhigh_dropped_poolwide:
-                    kept: list[Any] = []
-                    first_refusal: ReasoningEffortRefused | None = None
-                    for cand in admissible_enabled:
-                        refusal = _undeclared_mapped_effort_level(req_effort, cand)
-                        if refusal is None:
-                            kept.append(cand)
-                        elif first_refusal is None:
-                            first_refusal = refusal
-                    if not kept:
-                        msg = (
-                            first_refusal.message
-                            if first_refusal is not None
-                            else f"Unsupported reasoning effort: {req_effort!r}"
-                        )
-                        return (
-                            [],
-                            [],
-                            frozenset(),
-                            None,
-                            None,
-                            _unroutable(400, msg, "invalid_request"),
-                        )
-                    if len(kept) != len(admissible_enabled):
-                        kept_ids = CanonicalEndpointIds(endpoint_id_for_adapter(c) for c in kept)
-                        admissible_enabled = kept
-                        admissible_eligible = [
-                            c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
-                        ]
-                        narrowed_scope = kept_ids
-                        narrowed = True
-                        if not admissible_eligible:
-                            return (
-                                [],
-                                [],
-                                frozenset(),
-                                None,
-                                None,
-                                _unroutable(
-                                    503,
-                                    f"No provider is currently available for model '{asked_model_for_gate}'",
-                                    "no_provider_available",
-                                ),
-                            )
-
-        # (2) Pre-reservation OpenAI translation & parameter validity check.
-        openai_enabled = [
-            c for c in admissible_enabled if getattr(c, "native_format", "openai") == "openai"
-        ]
-        if openai_enabled:
-            validation_cache: dict[tuple[bool, Any], BaseException | None] = {}
-            kept_after_oai: list[Any] = []
-            first_oai_error: BaseException | None = None
-            for cand in admissible_enabled:
-                if getattr(cand, "native_format", "openai") != "openai":
-                    kept_after_oai.append(cand)
-                    continue
-                contract = effort_contract(getattr(cand, "config", None))
-                cache_key = (
-                    type(cand)._anthropic_to_openai,
-                    bool(getattr(cand, "_reads_images", lambda: False)()),
-                    contract.forwards,
-                    contract.levels,
-                    (
-                        json.dumps(contract.upstream, sort_keys=True, default=str)
-                        if contract.upstream is not None
-                        else None
-                    ),
-                )
-                if cache_key not in validation_cache:
-                    probe = _copy_of(locked_body)
-                    if probe is None:
-                        return (
-                            [],
-                            [],
-                            frozenset(),
-                            None,
-                            None,
-                            _messages_error(400, _NESTED_TOO_DEEPLY),
-                        )
-                    try:
-                        _prepare_openai_body_for_adapter(
-                            probe,
-                            cand,
-                            request_id=request_id,
-                            resolved=resolved,
-                            intent=intent,
-                            routes=openai_enabled,
-                        )
-                        cand._anthropic_to_openai(probe)
-                        validation_cache[cache_key] = None
-                    except (UntranslatableRequest, ReasoningEffortRefused, ValueError) as exc:
-                        validation_cache[cache_key] = exc
-                err = validation_cache[cache_key]
-                if err is None:
-                    kept_after_oai.append(cand)
-                elif first_oai_error is None:
-                    first_oai_error = err
-            if not kept_after_oai:
-                msg = (
-                    first_oai_error.message
-                    if isinstance(first_oai_error, aiohttp.ClientResponseError)
-                    else str(first_oai_error or "Invalid request")
-                )
-                return [], [], frozenset(), None, None, _unroutable(400, msg, "invalid_request")
-            if len(kept_after_oai) != len(admissible_enabled):
-                kept_ids = CanonicalEndpointIds(endpoint_id_for_adapter(c) for c in kept_after_oai)
-                admissible_enabled = kept_after_oai
-                admissible_eligible = [
-                    c for c in admissible_eligible if endpoint_id_for_adapter(c) in kept_ids
-                ]
-                narrowed_scope = kept_ids
-                narrowed = True
-                if not admissible_eligible:
-                    return (
-                        [],
-                        [],
-                        frozenset(),
-                        None,
-                        None,
-                        _unroutable(
-                            503,
-                            f"No provider is currently available for model '{asked_model_for_gate}'",
-                            "no_provider_available",
-                        ),
-                    )
-
-        # (3) Billing legality before RouteWise reservation: unbilled_work_refusal,
-        #     require_source_pricing on every admissible route, and unconditional
-        #     require_reference_pricing on the RouteWise router.
-        if any(getattr(c, "native_format", None) == "anthropic" for c in admissible_enabled) and (
-            unbillable := unbilled_work_refusal(locked_body, forwarded_headers)
-        ):
-            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
-            return [], [], frozenset(), None, None, _unroutable(400, unbillable, "invalid_request")
-
-        admissible_ep_ids = CanonicalEndpointIds(
-            endpoint_id_for_adapter(c) for c in admissible_enabled
-        )
-        scope_for_pricing = narrowed_scope if narrowed_scope is not None else admissible_ep_ids
-        try:
-            for cand in admissible_eligible or admissible_enabled:
-                require_source_pricing(cand.config)
-            if rw_router is not None and scope_for_pricing:
-                rw_router.require_reference_pricing(canonical, scope_for_pricing)
-        except HTTPException as exc:
-            return (
-                [],
-                [],
-                frozenset(),
-                None,
-                None,
-                _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code)),
-            )
-        except ValueError as exc:
-            return [], [], frozenset(), None, None, _messages_error(400, str(exc))
-
-        final_scope = narrowed_scope if narrowed else base_scope
-
-        # (4) Invariant B: pure-OpenAI pools keep full RouteWise LP selection;
-        #     mixed-protocol pools (any enabled non-OpenAI route) preserve
-        #     route-declaration + key-tier preference order by default unless
-        #     MESSAGES_MIXED_POOL_SELECTION == "routewise". Soft native
-        #     preferences (e.g. signed thinking) prioritize native routes
-        #     without ever stripping OpenAI fallbacks from final_scope.
-        ordered_ep_ids: tuple[str, ...] | None = None
-        preferred_scope: frozenset[str] | None = None
-        if pool_has_native:
-            if _mixed_pool_selection_mode() != _MIXED_POOL_ROUTEWISE:
-                ordered_cands = _ordered_candidates_for_role(admissible_enabled, user_role)
-                if prefer_native:
-                    native_ordered = [
-                        c
-                        for c in ordered_cands
-                        if getattr(c, "native_format", "openai") != "openai"
-                    ]
-                    openai_ordered = [
-                        c
-                        for c in ordered_cands
-                        if getattr(c, "native_format", "openai") == "openai"
-                    ]
-                    ordered_cands = [*native_ordered, *openai_ordered]
-                ordered_ep_ids = tuple(endpoint_id_for_adapter(c) for c in ordered_cands)
-            elif prefer_native:
-                native_ids = CanonicalEndpointIds(
-                    endpoint_id_for_adapter(c)
-                    for c in admissible_enabled
-                    if getattr(c, "native_format", "openai") != "openai"
-                )
-                has_openai = any(
-                    getattr(c, "native_format", "openai") == "openai" for c in admissible_enabled
-                )
-                if native_ids and has_openai:
-                    candidate_preferred = (
-                        native_ids
-                        if final_scope is None
-                        else CanonicalEndpointIds(
-                            endpoint_id_for_adapter(c)
-                            for c in admissible_enabled
-                            if getattr(c, "native_format", "openai") != "openai"
-                            and adapter_in_endpoint_scope(c, final_scope)
-                        )
-                    )
-                    if candidate_preferred:
-                        preferred_scope = candidate_preferred
-
-        return (
-            admissible_enabled,
-            admissible_eligible,
-            final_scope,
-            ordered_ep_ids,
-            preferred_scope,
-            None,
-        )
+    def _render_routewise_refusal(refusal: RouteWiseGateRefusal) -> MessagesError:
+        if refusal.rejection_error_code is not None:
+            return _unroutable(refusal.status, refusal.detail, refusal.rejection_error_code)
+        return _messages_error(refusal.status, refusal.detail)
 
     if nimbus is not None:
         locked_body = _snapshot_locked_body()
@@ -5001,26 +4414,28 @@ async def _execute_messages_bound(
                     if endpoint_id_for_adapter(a) in all_cloud_scope
                 )
                 if cloud_enabled:
-                    (
-                        admissible_cloud,
-                        eligible_cloud,
-                        final_cloud_scope,
-                        ordered_cloud_eps,
-                        preferred_cloud_scope,
-                        pre_err,
-                    ) = _validate_and_narrow_for_routewise(
+                    cloud_plan = validate_and_narrow_for_routewise(
                         pool_enabled=cloud_enabled,
                         pool_eligible=cloud_eligible,
                         base_scope=cloud_endpoints,
                         rw_router=nimbus.cloud_routewise_router,
                         pool_has_native=cloud_pool_has_native,
                         user_role=user_role,
+                        canonical=canonical,
+                        asked_model_for_gate=asked_model_for_gate,
+                        locked_body=locked_body,
+                        request_id=request_id,
+                        forwarded_headers=forwarded_headers,
+                        intent=intent,
+                        resolved=resolved,
                         prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
+                        copy_body=_copy_of,
                     )
-                    if pre_err is not None:
-                        return pre_err
+                    if cloud_plan.refusal is not None:
+                        return _render_routewise_refusal(cloud_plan.refusal)
                     rep_cloud = _ordered_candidates_for_role(
-                        eligible_cloud or admissible_cloud, user_role
+                        cloud_plan.admissible_eligible or cloud_plan.admissible_enabled,
+                        user_role,
                     )[0]
                     adapter = rep_cloud
                     observation_router = nimbus.cloud_routewise_router
@@ -5029,9 +4444,9 @@ async def _execute_messages_bound(
                         canonical=canonical,
                         representative_adapter=rep_cloud,
                         modalities=modalities,
-                        endpoint_scope=final_cloud_scope,
-                        ordered_endpoint_ids=ordered_cloud_eps,
-                        preferred_endpoint_scope=preferred_cloud_scope,
+                        endpoint_scope=cloud_plan.final_scope,
+                        ordered_endpoint_ids=cloud_plan.ordered_endpoint_ids,
+                        preferred_endpoint_scope=cloud_plan.preferred_scope,
                         session_id=(
                             declared_session.session_id if declared_session is not None else None
                         ),
@@ -5042,7 +4457,9 @@ async def _execute_messages_bound(
                         resolved=resolved,
                         intent=intent,
                         openai_routes=[
-                            cand for cand in admissible_cloud if cand.native_format == "openai"
+                            cand
+                            for cand in cloud_plan.admissible_enabled
+                            if cand.native_format == "openai"
                         ],
                     )
     elif (
@@ -5101,27 +4518,29 @@ async def _execute_messages_bound(
                     getattr(a, "native_format", "openai") != "openai" for a in enabled_adapters
                 )
                 user_role = (user_ctx or {}).get("role", "free")
-                (
-                    admissible_rw,
-                    eligible_rw,
-                    final_rw_scope,
-                    ordered_rw_eps,
-                    preferred_rw_scope,
-                    pre_err,
-                ) = _validate_and_narrow_for_routewise(
+                rw_plan = validate_and_narrow_for_routewise(
                     pool_enabled=route_candidates,
                     pool_eligible=eligible_for_rw,
                     base_scope=gated_scope,
                     rw_router=top_rw,
                     pool_has_native=pool_has_native,
                     user_role=user_role,
+                    canonical=canonical,
+                    asked_model_for_gate=asked_model_for_gate,
+                    locked_body=locked_body,
+                    request_id=request_id,
+                    forwarded_headers=forwarded_headers,
+                    intent=intent,
+                    resolved=resolved,
                     prefer_native="thinking_signature" in cap_decision.requirements.soft_hints,
+                    copy_body=_copy_of,
                 )
-                if pre_err is not None:
-                    return pre_err
-                rep_adapter = _ordered_candidates_for_role(eligible_rw or admissible_rw, user_role)[
-                    0
-                ]
+                if rw_plan.refusal is not None:
+                    return _render_routewise_refusal(rw_plan.refusal)
+                rep_adapter = _ordered_candidates_for_role(
+                    rw_plan.admissible_eligible or rw_plan.admissible_enabled,
+                    user_role,
+                )[0]
                 adapter = rep_adapter
                 observation_router = top_rw
                 dispatcher = _RoutedMessagesDispatcher(
@@ -5129,9 +4548,9 @@ async def _execute_messages_bound(
                     canonical=canonical,
                     representative_adapter=rep_adapter,
                     modalities=modalities,
-                    endpoint_scope=final_rw_scope,
-                    ordered_endpoint_ids=ordered_rw_eps,
-                    preferred_endpoint_scope=preferred_rw_scope,
+                    endpoint_scope=rw_plan.final_scope,
+                    ordered_endpoint_ids=rw_plan.ordered_endpoint_ids,
+                    preferred_endpoint_scope=rw_plan.preferred_scope,
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
                     ),
@@ -5142,7 +4561,9 @@ async def _execute_messages_bound(
                     resolved=resolved,
                     intent=intent,
                     openai_routes=[
-                        cand for cand in admissible_rw if cand.native_format == "openai"
+                        cand
+                        for cand in rw_plan.admissible_enabled
+                        if cand.native_format == "openai"
                     ],
                 )
 
