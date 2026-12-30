@@ -311,7 +311,7 @@ class RoundRobinRouter:
         self.refresh_route_table()
 
     def refresh_route_table(self) -> None:
-        """Rebuild route-derived state after an admin route change."""
+        """Rebuild route-derived state from the bound route table."""
         table = self.route_table
         if table is None:
             return
