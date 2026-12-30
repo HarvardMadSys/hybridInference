@@ -1954,12 +1954,11 @@ class OperationalStore(ABC):
         *,
         current_secret_hash: str,
         new_secret_hash: str,
-        expires_at: datetime | None = None,
     ) -> bool:
         """Replace the cookie hash if it is still *current_secret_hash*.
 
-        Extends the expiry to *expires_at* when that is later. Returns False
-        when another request rotated it first or the session is revoked.
+        Returns False when another request rotated it first or the session is
+        revoked.
         """
 
     @abstractmethod

@@ -3925,16 +3925,13 @@ class PostgresOperationalStore(
         *,
         current_secret_hash: str,
         new_secret_hash: str,
-        expires_at: datetime | None = None,
     ) -> bool:
         """Replace the cookie hash if it is still *current_secret_hash*."""
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                "UPDATE browser_sessions SET secret_hash = $1, last_used_at = NOW(), "
-                "expires_at = GREATEST(expires_at, COALESCE($2, expires_at)) "
-                "WHERE id = $3 AND secret_hash = $4 AND NOT revoked RETURNING id",
+                "UPDATE browser_sessions SET secret_hash = $1, last_used_at = NOW() "
+                "WHERE id = $2 AND secret_hash = $3 AND NOT revoked RETURNING id",
                 new_secret_hash,
-                expires_at,
                 browser_session_id,
                 current_secret_hash,
             )
