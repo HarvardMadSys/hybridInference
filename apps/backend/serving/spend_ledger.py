@@ -1167,9 +1167,12 @@ class SpendLedger:
                 if self._writer is not None:
                     continue
                 if self._retry is not None:
-                    self._retry.cancel()
-                    self._retry = None
+                    # Cancelled only once it is replaced: a flush that ends
+                    # here, out of time or cancelled, leaves it armed.
                     await asyncio.sleep(min(_RETRY_FIRST_SECONDS, remaining))
+                    if self._retry is not None and loop.time() < deadline:
+                        self._retry.cancel()
+                        self._retry_now()
                     continue
                 self._start_write()
         finally:

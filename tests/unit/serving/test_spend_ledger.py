@@ -277,6 +277,18 @@ async def test_a_failed_write_is_retried_and_counted_meanwhile():
     assert store.totals() == {("u1", None, utc_day()): (Decimal("0.500000"), 1)}
 
 
+async def test_a_flush_that_runs_out_of_time_leaves_the_retry_armed():
+    store = _AtomicStore()
+    store.fail_next = [ConnectionError("db down")]
+    ledger = SpendLedger(store)
+    await asyncio.wait({ledger.record("u1", 0.5)})
+
+    assert not await ledger.flush(timeout=0.02)
+
+    assert ledger._retry is not None  # nothing else would write it
+    assert await ledger.flush()
+
+
 async def test_an_unknown_outcome_is_not_written_again_but_still_counted(caplog):
     store = _AtomicStore()
     store.fail_next = [CostWriteOutcomeUnknown(42)]
