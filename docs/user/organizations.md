@@ -87,9 +87,9 @@ You can only take away what the operator allows, never add.
   protected accounts it returns 409.
 - **API keys.** You can revoke a member's key, as its owner can. It stays
   revoked; the member can create another, unless the operator suspended the
-  account's keys or their expiry has passed. `key_id` is the key's `id` in the
-  panel, which lists keys the account had as a member, not keys revoked before
-  it joined.
+  account's keys or their expiry has passed. An application the key was made for
+  is disconnected from the account. `key_id` is the key's `id` in the panel, which
+  lists keys the account had as a member, not keys revoked before it joined.
 
 ### Remove and restore a member
 

@@ -26,14 +26,20 @@ from tests.fixtures.auth_helpers import seed_test_user
 from tests.fixtures.qdrant_upstream import IDE_COLLECTION, FakeQdrant
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from httpx import AsyncClient
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
 
 @pytest.fixture
-async def account(require_db) -> tuple[str, dict[str, str]]:
-    """An ordinary account, and its API key as a Qdrant client sends it."""
+async def account(require_db) -> AsyncIterator[tuple[str, dict[str, str]]]:
+    """An ordinary account, and its API key as a Qdrant client sends it.
+
+    The key is deleted afterwards: the worker's next test file shares the
+    database, and a gateway without its key secret refuses to boot beside one.
+    """
     user = await seed_test_user(require_db, email=f"qdrant_{uuid4().hex[:12]}@signuptest.dev")
     api_key = generate_api_key()
     await require_db.create_key(
@@ -43,7 +49,9 @@ async def account(require_db) -> tuple[str, dict[str, str]]:
         account_id=user["id"],
         quota_daily_cost_usd=Decimal("10.00"),
     )
-    return user["id"], {"api-key": api_key}
+    yield user["id"], {"api-key": api_key}
+    async with require_db.pool.acquire() as conn:
+        await conn.execute("DELETE FROM api_keys WHERE user_id = $1", user["id"])
 
 
 @pytest.fixture

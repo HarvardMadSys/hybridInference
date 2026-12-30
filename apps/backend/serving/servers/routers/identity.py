@@ -330,6 +330,7 @@ async def exchange_authorization_code(
             client_id=claim["client_id"],
             email=user.get("email") if user.get("email_verified") else None,
             scope=claim["scope"],
+            redirect_uri=claim["redirect_uri"],
         )
     except (IdentityNotConfigured, IdentityKeyUnavailable) as exc:
         _log_identity_fault("token", exc)

@@ -406,6 +406,24 @@ async def test_a_requests_media_together_are_bounded(media, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("anthropic", [False, True])
+async def test_a_file_counts_each_time_the_request_names_it(media, monkeypatch, anthropic):
+    """One small request repeating one URL must not become a body of gigabytes."""
+    body = PNG + b"a" * (400 - len(PNG))
+    monkeypatch.setattr(remote_media, "MAX_TOTAL_MEDIA_BYTES", 3 * len(body))
+    media.routes["/a.png"] = _serve_bytes(body, "image/png")
+    url = f"{media.base}/a.png"
+    block = _url_image(url) if anthropic else _image(url)
+    inline = remote_media.inline_remote_anthropic_media if anthropic else inline_remote_media
+
+    sent = await inline([{"role": "user", "content": [block] * 3}])  # exactly the limit
+    assert url not in str(sent)
+
+    with pytest.raises(RemoteMediaRefused, match="each time the request names it"):
+        await inline([{"role": "user", "content": [block]}] * 4)
+
+
+@pytest.mark.asyncio
 async def test_a_slow_fetch_is_refused_in_time(media, monkeypatch):
     monkeypatch.setattr(remote_media, "FETCH_TIMEOUT_S", 0.3)
 

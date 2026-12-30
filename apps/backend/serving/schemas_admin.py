@@ -3294,6 +3294,7 @@ class ExperimentBreakdownRow(BaseModel):
     declined: int
     latency_delta_ms: float | None = None
     ttft_delta_ms: float | None = None
+    decode_tps_delta: float | None = None
 
 
 class ExperimentBucket(BaseModel):
@@ -3310,6 +3311,8 @@ class ExperimentBucket(BaseModel):
     shadow_latency_p50: float | None = None
     primary_ttft_p50: float | None = None
     shadow_ttft_p50: float | None = None
+    primary_decode_tps_p50: float | None = None
+    shadow_decode_tps_p50: float | None = None
 
 
 class ExperimentVersionCount(BaseModel):

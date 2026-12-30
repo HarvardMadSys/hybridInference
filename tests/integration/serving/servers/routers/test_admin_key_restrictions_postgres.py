@@ -432,6 +432,50 @@ async def test_the_owner_cannot_lift_a_key_suspension_and_resuming_does(gateway:
     assert await _serves(gateway, account.first_key)
 
 
+@pytest.mark.parametrize("by", ["organization", "administrator"])
+async def test_a_suspended_account_comes_back_with_its_keys_still_suspended(
+    gateway: Gateway, by: str
+):
+    """An organization administrator must not lift what a platform administrator did."""
+    user, headers = await _signed_in(gateway, f"restrict-return-{by}@signuptest.dev")
+    created = await gateway.client.post("/user/api-keys", headers=headers, json={"name": "one"})
+    assert created.status_code == 201, created.text
+    await _restrict(gateway, user["id"], status="suspended")
+
+    if by == "organization":
+        actor = AuditActor.user("u-restrict-org-admin", "192.0.2.20")
+        organization = f"o-restrict-{secrets.token_hex(4)}"
+        await gateway.store.create_organization(
+            organization_id=organization, name=organization, actor=actor
+        )
+        try:
+            await gateway.pool.execute(
+                "INSERT INTO org_memberships (organization_id, user_id) VALUES ($1, $2)",
+                organization,
+                user["id"],
+            )
+            for change in (
+                gateway.store.remove_organization_member,
+                gateway.store.restore_organization_member,
+            ):
+                assert await change(organization, user["id"], actor=actor) == "updated"
+        finally:
+            await gateway.pool.execute("DELETE FROM orgs WHERE id = $1", organization)
+    else:
+        for status in ("suspended", "active"):
+            changed = await gateway.client.patch(
+                f"/admin/users/{user['id']}", headers=ADMIN, json={"status": status}
+            )
+            assert changed.status_code == 200, changed.text
+
+    headers = await login_and_get_auth_headers(
+        gateway.client, email=user["email"], password=user["password"]
+    )
+    refused = await gateway.client.post("/user/api-keys", headers=headers, json={"name": "two"})
+    assert refused.status_code == 409, refused.text
+    assert _message(refused) == AccountKeysSuspendedError.MESSAGE
+
+
 async def test_archiving_its_project_does_not_lift_a_key_suspension(gateway: Gateway):
     """Archiving revokes a project's keys. With every suspended key in one project, it undid it."""
     from serving.servers.routers.projects import _SUSPENDED_KEY_HELD
@@ -772,36 +816,19 @@ async def test_revoking_every_key_does_not_lift_an_expiry_that_has_passed(
     assert await _keys(gateway, account.user_id) == before
 
 
-# The owner, the archive of a project and an organization's revoke of one key
-# leave suspended keys alone, so only these two revoke them.
-@pytest.mark.parametrize("way", ["organization-removal", "account-suspension"])
-async def test_a_suspended_account_comes_back_with_its_keys_still_suspended(
-    gateway: Gateway, way: str
-):
-    """An organization administrator could lift a platform administrator's suspension this way."""
-    account = await _console_account(gateway)
-    await _restrict(gateway, account.user_id, status="suspended")
-
-    await _REVOCATIONS[way](gateway, account)
-    status, body = await _next_key(gateway, account)
-
-    assert status == 409, body
-    assert body["error"]["message"] == AccountKeysSuspendedError.MESSAGE
-
-
 @pytest.mark.parametrize("lift", ["edit", "revoke", "hard-delete"])
 @pytest.mark.parametrize("hold", ["suspended", "expired"])
-async def test_an_administrator_releases_an_account_that_has_only_revoked_keys(
+async def test_an_administrator_releases_an_account_that_has_no_active_key(
     gateway: Gateway, hold: str, lift: str
 ):
-    """With no key left to write to, the restriction itself is what is lifted."""
+    """An expiry has no key left to write to then: the record itself is what is lifted."""
     account = await _console_account(gateway)
     fields = {"status": "suspended"} if hold == "suspended" else {"expires_at": _passed()}
     await gateway.store.update_key(account.user_id, **fields)
     await _organization_removes_and_restores(gateway, account)
     path = f"/admin/api-keys/{account.user_id}"
     shown = (await gateway.client.get(path, headers=ADMIN)).json()
-    assert shown["status"] == "revoked"
+    assert shown["status"] == ("suspended" if hold == "suspended" else "revoked")
     assert shown["account_keys_suspended"] is (hold == "suspended")
     assert (shown["account_keys_expire_at"] is not None) is (hold == "expired")
 
@@ -821,8 +848,9 @@ async def test_an_administrator_releases_an_account_that_has_only_revoked_keys(
     assert status == 201, body
     assert await _expiry(gateway, body["api_key"]) is None
     assert await _serves(gateway, body["api_key"])
-    # The revoked key stays revoked.
-    assert not await _serves(gateway, account.first_key)
+    # Resuming brings a suspended key back; a revoked one stays revoked.
+    resumed = hold == "suspended" and lift == "edit"
+    assert await _serves(gateway, account.first_key) is resumed
 
 
 async def test_lifting_one_restriction_leaves_the_other(gateway: Gateway):

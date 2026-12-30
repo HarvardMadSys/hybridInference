@@ -46,6 +46,10 @@ from serving.exceptions import (
     SelfDeleteRefused,
 )
 from serving.storage import user_usage_rollup
+from serving.storage.application_bindings import (
+    disconnect_application,
+    lock_application_accounts,
+)
 from serving.storage.audit_schema import (
     SELECT_COLUMNS as AUDIT_SELECT_COLUMNS,
     insert_audit_row,
@@ -948,15 +952,6 @@ _UNOPENED_SQL = (
     "(u.email IS NULL AND u.phone IS NULL "
     "AND NOT EXISTS (SELECT 1 FROM user_identities i WHERE i.user_id = u.id))"
 )
-
-
-async def _lock_application_accounts(conn: Any, application: str) -> None:
-    """Hold *application*'s bindings until the transaction ends."""
-    await conn.execute(
-        "SELECT pg_advisory_xact_lock("
-        "hashtextextended('hybridinference:application-accounts:' || $1, 0))",
-        application,
-    )
 
 
 async def _lock_account_keys(conn: asyncpg.Connection, account_id: str) -> None:
@@ -1954,7 +1949,7 @@ class PostgresOperationalStore(
     async def _suspend_accounts_on(
         self, conn: asyncpg.Connection, user_ids: Sequence[str], **fields: Any
     ) -> None:
-        """Suspend accounts and revoke their keys and sessions, in the caller's transaction.
+        """Suspend accounts and revoke their active keys and sessions, in the caller's transaction.
 
         Three statements however many accounts. The caller holds the key lock:
         of each account (:func:`_lock_account_keys`), or of all
@@ -1968,7 +1963,13 @@ class PostgresOperationalStore(
             ids,
             *columns.values(),
         )
-        await conn.execute(f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[])", ids)
+        # Not a key an administrator suspended: that one serves nothing as it is, and
+        # is what still holds the account's keys suspended once the account is back
+        # (``update_key``). An organization, which can remove a member and restore it,
+        # must not lift that.
+        await conn.execute(
+            f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[]) AND status = 'active'", ids
+        )
         await conn.execute(
             "UPDATE auth_sessions SET revoked = TRUE "
             "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
@@ -3507,7 +3508,13 @@ class PostgresOperationalStore(
                 key_prefix,
             )
             if revoked is not None:
-                return AccountKeyDeleteResult("revoked", revoked["user_id"] or account_id)
+                # The application this key was for would ask for another one.
+                disconnected = await disconnect_application(
+                    conn, user_id=account_id, key_prefix=key_prefix
+                )
+                return AccountKeyDeleteResult(
+                    "revoked", revoked["user_id"] or account_id, disconnected
+                )
 
             status = await conn.fetchval(
                 "SELECT status FROM api_keys WHERE account_id = $1 AND key_prefix = $2",
@@ -4519,7 +4526,7 @@ class PostgresOperationalStore(
         from serving.storage.project_backfill import ensure_default_project
 
         async with self._pool.acquire() as conn, conn.transaction():
-            await _lock_application_accounts(conn, application)
+            await lock_application_accounts(conn, application)
             bound = await conn.fetchval(
                 _APPLICATION_ACCOUNT_SQL,
                 application,
@@ -4572,7 +4579,7 @@ class PostgresOperationalStore(
     ) -> str | None:
         """Bind *application*'s handle to an account its owner linked."""
         async with self._pool.acquire() as conn, conn.transaction():
-            await _lock_application_accounts(conn, application)
+            await lock_application_accounts(conn, application)
             before = await conn.fetchval(_APPLICATION_ACCOUNT_SQL, application, handle_hash)
             await conn.execute(
                 "DELETE FROM application_account_links "
@@ -4599,43 +4606,21 @@ class PostgresOperationalStore(
                 handle_hash,
             )
 
-    async def disconnect_application_account(self, *, user_id: str, key_prefix: str) -> bool:
-        """Undo every binding of the account to the application its key is for."""
-        async with self._pool.acquire() as conn, conn.transaction():
-            application = await conn.fetchval(
-                "SELECT metadata->>'callback_host' FROM api_keys "
-                "WHERE user_id = $1 AND key_prefix = $2 "
-                "AND metadata->>'created_by' = 'api_key_authorization'",
-                user_id,
-                key_prefix,
-            )
-            if application is None:
-                return False
-            await _lock_application_accounts(conn, application)
-            undone = 0
-            for table in ("application_account_links", "application_accounts"):
-                deleted = await conn.execute(
-                    f"DELETE FROM {table} WHERE user_id = $1 AND application = $2",
-                    user_id,
-                    application,
-                )
-                undone += _parse_command_tag_count(deleted)
-        return undone > 0
-
     async def revoke_older_application_keys(
-        self, *, user_id: str, application: str, newer_than: int
+        self, *, user_id: str, application: str, newer_than: int, oldest: int = 0
     ) -> int:
-        """Revoke the account's active keys for *application* older than key *newer_than*."""
+        """Revoke the account's active keys for *application* older than key *newer_than*, back to key *oldest*."""
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             revoked = await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', revoked_at = NOW() "
-                "WHERE user_id = $1 AND status = 'active' AND id < $3 "
+                "WHERE user_id = $1 AND status = 'active' AND id < $3 AND id >= $4 "
                 "AND metadata->>'created_by' = 'api_key_authorization' "
                 "AND metadata->>'callback_host' = $2",
                 user_id,
                 application,
                 newer_than,
+                oldest,
             )
         return _parse_command_tag_count(revoked)
 
