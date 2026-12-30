@@ -12,7 +12,7 @@ from serving.protocols.request_limits import (
     MAX_STOP_CHARS,
     json_chars_over,
 )
-from serving.schemas import ChatCompletionRequest, ChatCompletionResponse
+from serving.schemas import ChatCompletionRequest, ChatCompletionResponse, file_reference_index
 from serving.schemas_admin import UpdateUserRequest
 from serving.utils.errors import summarize_validation_error
 
@@ -34,6 +34,17 @@ def test_developer_message_after_a_turn_is_hoisted_to_the_front():
 
     assert [m.role for m in req.messages] == ["system", "user", "assistant", "user"]
     assert req.messages[0].content == "now be terse"
+
+
+@pytest.mark.unit
+def test_file_reference_index_reports_the_first_outer_part_without_recursion():
+    image = {"type": "input_image", "file_id": "file-abc"}
+    nested: dict[str, Any] = image
+    for _ in range(2_000):
+        nested = {"type": "tool_result", "content": [nested]}
+
+    assert file_reference_index([{"type": "text", "text": "Read"}, nested, image]) == 1
+    assert file_reference_index(nested) == 0
 
 
 @pytest.mark.unit

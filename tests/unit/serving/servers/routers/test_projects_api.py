@@ -19,6 +19,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.routers import projects
+from serving.storage.pools import DatabaseBusyError
 
 _ROW = {
     "id": "proj_eval",
@@ -149,6 +150,7 @@ async def test_another_unique_violation_is_not_a_name_conflict(client, op_store)
 @pytest.mark.asyncio
 async def test_create_project_returns_it(client, op_store):
     op_store.list_projects.return_value = []
+    op_store.get_project_spend.side_effect = DatabaseBusyError("request pool busy")
     with patch.object(
         projects, "_canonical_allowlist", new_callable=AsyncMock, return_value=["m-1"]
     ):
@@ -167,6 +169,8 @@ async def test_create_project_returns_it(client, op_store):
     op_store.log_admin_action.assert_awaited_once()
     assert op_store.log_admin_action.await_args.kwargs["action"] == "create_project"
     assert response.json()["id"] == "proj_eval"
+    assert response.json()["spent_today_usd"] == response.json()["spent_month_usd"] == 0
+    op_store.get_project_spend.assert_not_awaited()
     kwargs = op_store.create_project.call_args.kwargs
     assert kwargs["user_id"] == "user-1"
     assert kwargs["name"] == "Eval"

@@ -519,8 +519,9 @@ database can't keep up the oldest is dropped, never a request's own row.
 The prompt and both answers are kept only when the experiment sets
 `store_text` and the deployment stores full content (`DB_STORE_FULL_CONTENT`),
 bounded as request logs are; otherwise each answer keeps its length and a
-keyed hash, enough to count identical answers. A prompt variant's sample keeps
-the user's prompt as sent. Rows are deleted after
+keyed hash, enough to count identical answers. A declined sample keeps no
+text, since there is no second answer to compare. A prompt variant's sample
+keeps the user's prompt as sent. Rows are deleted after
 `experiments_retention_days`, with the experiment (an hourly job removes
 leftovers an hour later), or when an account they refer to is permanently
 deleted.

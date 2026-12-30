@@ -11,16 +11,17 @@ from argparse import Namespace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from benchmark.cli import main as bench_cli_main, parse_args_to_run_spec
-from benchmark.common import harness
+from benchmark.common import database, harness
 from benchmark.common.cluster import (
     EngineInfo,
     ResourceScope,
     compute_rss_memory_metrics,
+    file_sha256,
     resolve_go_engine,
 )
 from benchmark.common.config import (
@@ -283,6 +284,38 @@ def test_run_spec_conflicts_and_unsupported_modes(tmp_path: Path) -> None:
         validate_run_spec(
             preset_run_spec("smoke", output_dir=used_dir),
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("via_env", [False, True], ids=["flag", "env"])
+def test_relative_prebuilt_engine_works_without_go(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    via_env: bool,
+) -> None:
+    binary = tmp_path / "engine"
+    version = json.dumps({"source_sha256": file_sha256(harness.GO_ENGINE_SRC)})
+    binary.write_text(
+        '#!/bin/sh\n[ "$1" = version ] || exit 2\n' + f"echo '{version}'\n", encoding="utf-8"
+    )
+    binary.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    argv = ["--suite", "smoke", "--plan-only"]
+    if via_env:
+        monkeypatch.setenv("BENCH_ENGINE_BIN", "./engine")
+    else:
+        monkeypatch.delenv("BENCH_ENGINE_BIN", raising=False)
+        argv.extend(["--engine-bin", "./engine"])
+
+    assert bench_cli_main(argv) == 0
+    plan = json.loads(capsys.readouterr().out)["engine"]
+    assert plan["binary_name"] == binary.name and plan["source_matches"] is True
+    spec, _ = parse_args_to_run_spec(argv)
+    engine = resolve_go_engine(tmp_path, engine_bin=spec.deployment.engine_bin)
+    assert engine.binary_path == binary.resolve()
+    assert engine.mode == "prebuilt" and engine.source_matches
 
 
 @pytest.mark.unit
@@ -870,6 +903,22 @@ def test_validity_catches_bad_calibration_window_drift_and_missing_timings(
     assert "missing_paired_timings(1/2)" in missing_pair["verdict"]["reasons"]
 
 
+def _replay_spec(spec: RunSpec) -> RunSpec:
+    repro = build_reproduce_command(spec)
+    assert repro.startswith('make bench ARGS="') and repro.endswith('"')
+    argv = shlex.split(repro.removeprefix('make bench ARGS="').removesuffix('"'))
+    replay, _ = parse_args_to_run_spec(argv)
+    return replay
+
+
+@pytest.mark.unit
+def test_throughput_replay_keeps_acceptance_mode() -> None:
+    spec, _ = parse_args_to_run_spec(["--suite", "throughput-smoke", "--check", "acceptance"])
+    replay = _replay_spec(spec)
+    assert replay.experiment.scenario == "throughput"
+    assert replay.experiment.check_mode == "acceptance"
+
+
 @pytest.mark.unit
 def test_reproduce_cmd_plan_only_bounds_duplicate_rungs_and_startup_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -895,10 +944,7 @@ def test_reproduce_cmd_plan_only_bounds_duplicate_rungs_and_startup_cleanup(
             "--plan-only",
         ]
     )
-    repro = build_reproduce_command(custom_spec)
-    assert repro.startswith('make bench ARGS="') and repro.endswith('"')
-    repro_args = shlex.split(repro.removeprefix('make bench ARGS="').removesuffix('"'))
-    reparsed, _ = parse_args_to_run_spec(repro_args)
+    reparsed = _replay_spec(custom_spec)
     assert reparsed.traffic.concurrencies == (16, 32)
     assert reparsed.traffic.frames == 80
     assert reparsed.traffic.prompt_bytes == 512
@@ -1563,6 +1609,52 @@ def test_unified_throughput_accepts_existing_empty_dir_and_protects_non_empty(
         validate_run_spec(spec_file)
     with pytest.raises(ConfigError, match="must not be reused"):
         throughput_run.run_from_spec(spec_file, alloc_empty)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("selector", "requested"),
+    [
+        (["--suite", "throughput-smoke"], None),
+        (["--suite", "throughput-smoke"], "custom_test_benchmark"),
+        (["--scenario", "throughput", "--rates", "10"], "scenario_test_benchmark"),
+    ],
+    ids=["default", "suite", "scenario"],
+)
+def test_throughput_manifest_names_the_database_prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: list[str], requested: str | None
+) -> None:
+    argv = [*selector, "--output", str(tmp_path)]
+    if requested is not None:
+        argv.extend(["--db-name", requested])
+    spec, _ = parse_args_to_run_spec(argv)
+    expected = requested or harness.default_bench_db_name()
+
+    async def provision_only(args: Namespace, _tmp: Path) -> None:
+        with throughput_run.private_db(args) as name:
+            assert name == expected
+            args._engine_info = _fake_engine_info()
+            args._run_meta = {"database_info": args._db_handle.to_sanitized_dict()}
+
+    # Keep both private_db and managed_database real, up to the migration boundary.
+    monkeypatch.setattr(throughput_run, "run", provision_only)
+    monkeypatch.setattr(harness, "raise_nofile_limit", lambda target: (target, target))
+    with (
+        patch.dict(throughput_run.os.environ),
+        patch.object(database, "shutil") as tools,
+        patch.object(database, "subprocess") as docker,
+        patch.object(database, "_migrate_database") as migrate,
+    ):
+        tools.which.return_value = "docker"
+        docker.check_output.side_effect = ["container", "127.0.0.1:5432", ""]  # run, port, settings
+        docker.run.return_value.returncode = 0
+        throughput_run.run_from_spec(spec, validate_run_spec(spec))
+
+    migrate.assert_called_once()
+    assert migrate.call_args.args[0].db_name == expected
+    manifest, _ = load_run_bundle(tmp_path)
+    assert manifest["run_spec"]["data"]["db_name"] == requested
+    assert manifest["database"]["db_name"] == expected
 
 
 @pytest.mark.unit

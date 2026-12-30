@@ -82,6 +82,7 @@ def test_flags_the_spec_names() -> None:
         "DB_STORE_FULL_CONTENT",
         "ERASURE_FENCE_SECRET",
         "UPSTREAM_CONCURRENCY_ENABLED",
+        "UPSTREAM_CONCURRENCY_FAIR_QUEUE",
         "CIRCUIT_FAILURE_THRESHOLD",
         "ROUTER_HEALTH_EWMA_ALPHA",
     ):

@@ -180,6 +180,10 @@ response = client.responses.create(model="<model-id>", input="Say hello.")
 print(response.output_text)
 ```
 
+An `input_file` or `input_image` part that references a `file_id` returns
+`400` (`unsupported_file_reference`), including in a tool result. Send the
+document's text or use `image_url` for an image.
+
 On a gateway that keeps request content (off by default), the response is
 stored unless you send `"store": false`: pass its `id` as
 `previous_response_id` to continue, `GET /v1/responses/{id}` to fetch it, or

@@ -586,9 +586,6 @@ class ExperimentRunner:
             metadata={"priority": experiment.priority, "upstream_priority": priority},
             created_at=now,
         )
-        keep_text = self._store.keeps_text(sample)
-        if keep_text:
-            sample = dataclasses.replace(sample, prompt_text=_prompt_text(messages))
         wait_s = primary_wait_seconds()
         fork = ExperimentFork(
             experiment_id=experiment.experiment_id,
@@ -616,6 +613,9 @@ class ExperimentRunner:
             self.counts[f"declined:{reason}"] += 1
             return fork
 
+        keep_text = self._store.keeps_text(sample)
+        if keep_text:
+            sample = dataclasses.replace(sample, prompt_text=_prompt_text(messages))
         dispatch: EngineDispatch | MessagesTarget | None = None
         pair_opened = False
         job: _Shadow | None = None

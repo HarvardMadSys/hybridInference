@@ -318,6 +318,7 @@ def _resolve_stream_usage(
     output_floor: int = 0,
     withheld_text: str = "",
     reported_prompt: dict[str, Any] | None = None,
+    reported_output: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts."""
     base: dict[str, Any] = {
@@ -332,36 +333,45 @@ def _resolve_stream_usage(
     if isinstance(openai_usage, dict):
         base[OPENAI_USAGE_SINK_KEY] = dict(openai_usage)
         return base, False
-    if base["input_tokens"] or base["output_tokens"]:
+    if base["input_tokens"] and base["output_tokens"]:
         return base, False
 
     estimated = False
 
     seed = request_usage.get(INPUT_SEED_SINK_KEY)
     acc_usage = response_acc.get("usage") if isinstance(response_acc, dict) else None
+    # The sink starts with two zeroes. Only an actual usage field can
+    # distinguish a measured zero from an absent half of the report.
+    prompt_known = bool(base["input_tokens"])
     if isinstance(acc_usage, dict):
         for key in _PROMPT_COUNTS:
-            value = acc_usage.get(key)
+            count = optional_token_count(acc_usage.get(key))
+            if count is None:
+                continue
             if key == "input_tokens":
-                if (
-                    isinstance(value, int)
-                    and not isinstance(value, bool)
-                    and value > 0
-                    and value != seed
-                ):
-                    base[key] = value
-            else:
-                cache_count = optional_token_count(value)
-                if cache_count is not None:
-                    base[key] = cache_count
+                if seed is not None and count in (0, seed):
+                    continue
+                prompt_known = True
+            if not base.get(key):
+                base[key] = count
     if reported_prompt:
         base.update(_anthropic_prompt_counts(reported_prompt))
+        prompt_known = True
 
-    if not any(base.get(key) for key in _PROMPT_COUNTS):
+    if not prompt_known and not any(base.get(key) for key in _PROMPT_COUNTS):
         est_in = _estimate_request_input_tokens(request_payload)
         if est_in > 0:
             base["input_tokens"] = est_in
             estimated = True
+
+    # message_start.output_tokens is a placeholder. Only message_delta
+    # measures final output, including a genuine zero. A translated stream
+    # can synthesize that event, so retain its existing recovery path.
+    if base["output_tokens"]:
+        return base, estimated
+    if reported_output is not None and seed is None:
+        base["output_tokens"] = reported_output
+        return base, estimated
 
     observed_output = 0
     if isinstance(acc_usage, dict):

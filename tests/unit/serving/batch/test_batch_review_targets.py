@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from serving.batch import targets
+from serving.batch.dispatch import dispatch_item
+from tests.fixtures.batch_targets import MODEL, _owner, _setup
 
 
 @pytest.mark.parametrize(
@@ -88,3 +90,33 @@ async def test_responses_rejects_multimodal_tool_output(monkeypatch, output):
     }
     with pytest.raises(targets.ItemRejected, match="only text tool outputs"):
         await targets._admit_responses(body, None)
+
+
+async def test_responses_rejects_an_image_file_id_even_with_a_url():
+    app, services, upstream, _ = _setup()
+    upstream.config.input_modalities.append("image")
+    ctx = targets.AdmissionContext(
+        user_ctx=_owner(),
+        routes=services.router.routes,
+        services=services,
+        visibility_resolver=None,
+        embedding_adapters=None,
+    )
+    image = {"type": "input_image", "image_url": "https://example.test/image.png"}
+    parts = [{"type": "input_text", "text": "Describe this."}, image]
+    body = {"model": MODEL, "input": [{"role": "user", "content": parts}]}
+    assert await targets.admit_item("responses", body, ctx) == MODEL
+
+    image["file_id"] = "file-private"
+    with pytest.raises(targets.ItemRejected) as refused:
+        await targets.admit_item("responses", body, ctx)
+    assert refused.value.param == "input"
+    assert "input.0.content.1.file_id" in refused.value.message
+
+    # A batch admitted before the check was added may still be waiting to run.
+    result = await dispatch_item(
+        app=app, services=services, user_ctx=_owner(), body=body, batch_id="b", target="responses"
+    )
+    assert result.status_code == 400
+    assert result.error["message"] == refused.value.message
+    assert upstream.calls == []

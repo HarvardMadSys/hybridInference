@@ -236,6 +236,47 @@ async def test_a_claude_message_without_usage_counts_calls_and_tool_definitions(
     assert usage["completion_tokens"] == estimate_text_tokens(_GEMINI_CALL_TEXT)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "vertex"])
+@pytest.mark.parametrize(("prompt", "output"), [(12, 0), (0, None), (None, 0)])
+async def test_a_streamed_tool_call_estimates_only_missing_counts(provider, prompt, output):
+    if provider == "gemini":
+        adapter = _gemini({})
+        counts = {"promptTokenCount": prompt, "candidatesTokenCount": output}
+        reply = {
+            "candidates": [{"content": {"parts": [_GEMINI_CALL]}, "finishReason": "STOP"}],
+            "usageMetadata": {k: v for k, v in counts.items() if v is not None},
+        }
+    else:
+        adapter = ClaudeAdapter(
+            ModelConfig(id="c", name="c", provider="claude", base_url="https://mock", api_key="k")
+        )
+        adapter.http = MagicMock()
+        counts = {"input_tokens": prompt, "output_tokens": output}
+        reply = {
+            "type": "message",
+            "content": [_CLAUDE_BLOCKS[-1]],
+            "stop_reason": "tool_use",
+            "usage": {k: v for k, v in counts.items() if v is not None},
+        }
+
+    async def stream_post(url: str, **_kw: Any):
+        yield json.dumps(reply)
+
+    adapter.http.stream_post = stream_post
+    usage = await _final_usage(adapter)
+
+    if prompt is None:
+        prompt = estimate_prompt_tokens_bounded(AGENT, extra_texts=tool_and_reasoning_texts(AGENT))
+    if output is None:
+        output = estimate_text_tokens(_GEMINI_CALL_TEXT)
+    assert usage == {
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt + output,
+    }
+
+
 _CLAUDE_BLOCKS = [
     {"type": "thinking", "thinking": "I need another file"},
     {"type": "text", "text": "Reading it"},

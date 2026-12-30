@@ -459,12 +459,15 @@ def validate_and_narrow_for_routewise(
         cand for cand in admissible_enabled if getattr(cand, "native_format", "openai") == "openai"
     ]
     if openai_enabled:
-        validation_cache: dict[tuple[Any, ...], BaseException | None] = {}
+        validation_cache: dict[tuple[Any, ...], str | None] = {}
         kept_after_oai: list[Any] = []
-        first_oai_error: BaseException | None = None
+        first_oai_error: str | None = None
         for cand in admissible_enabled:
             if getattr(cand, "native_format", "openai") != "openai":
                 kept_after_oai.append(cand)
+                continue
+            if locked_body.get("max_tokens") == 0:
+                first_oai_error = "max_tokens must be positive for an OpenAI-compatible route"
                 continue
             contract = effort_contract(getattr(cand, "config", None))
             cache_key = (
@@ -494,19 +497,17 @@ def validate_and_narrow_for_routewise(
                     cand._anthropic_to_openai(probe)
                     validation_cache[cache_key] = None
                 except (UntranslatableRequest, ReasoningEffortRefused, ValueError) as exc:
-                    validation_cache[cache_key] = exc
+                    # A cached exception would keep the probe and this frame alive.
+                    validation_cache[cache_key] = (
+                        exc.message if isinstance(exc, aiohttp.ClientResponseError) else str(exc)
+                    )
             err = validation_cache[cache_key]
             if err is None:
                 kept_after_oai.append(cand)
             elif first_oai_error is None:
                 first_oai_error = err
         if not kept_after_oai:
-            msg = (
-                first_oai_error.message
-                if isinstance(first_oai_error, aiohttp.ClientResponseError)
-                else str(first_oai_error or "Invalid request")
-            )
-            return _refused_plan(400, msg, "invalid_request")
+            return _refused_plan(400, first_oai_error or "Invalid request", "invalid_request")
         if len(kept_after_oai) != len(admissible_enabled):
             kept_ids = CanonicalEndpointIds(
                 endpoint_id_for_adapter(cand) for cand in kept_after_oai
@@ -545,6 +546,31 @@ def validate_and_narrow_for_routewise(
     except ValueError as exc:
         logger.warning(f"[{request_id}] RouteWise pricing validation failed: {exc}")
         return _refused_plan(400, scrub_error_for_user(exc, request_id, 400))
+
+    # Tier ordering alone can still reserve a quota route with no usable
+    # key (including a deferred fallback). Filter before creating scopes.
+    blocked = [
+        cand
+        for cand in admissible_enabled
+        if getattr(cand.config, "provider_type", None) == "quota"
+        and callable(check := getattr(cand, "has_capacity_for_role", None))
+        and not check(user_role)
+    ]
+    if blocked:
+        excluded = {endpoint_id_for_adapter(cand) for cand in blocked}
+        narrowed_scope = CanonicalEndpointIds(admissible_ep_ids - excluded)
+        narrowed = True
+        admissible_enabled = [
+            a for a in admissible_enabled if endpoint_id_for_adapter(a) not in excluded
+        ]
+        admissible_eligible = [
+            a for a in admissible_eligible if endpoint_id_for_adapter(a) not in excluded
+        ]
+        if not admissible_eligible:
+            status = 503 if all(getattr(a, "key_pool_empty", False) for a in blocked) else 429
+            return _refused_plan(
+                status, scrub_error_for_user(None, request_id, status), "no_provider_available"
+            )
 
     final_scope = narrowed_scope if narrowed else base_scope
 

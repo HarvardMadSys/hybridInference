@@ -28,8 +28,8 @@ vi.mock('@/components/providers/SiteConfigProvider', () => ({
   useBranding: () => ({ appName: 'Console', docsUrl: '' }),
   useSiteConfig: () => ({ features }),
 }));
-vi.mock('@/lib/api/chat', () => ({
-  MAX_TURN_CHARS: 32_000,
+vi.mock('@/lib/api/chat', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api/chat')>()),
   streamRagChat: (options: StreamOptions) =>
     new Promise<void>((resolve) => {
       stream.options = options;
@@ -44,6 +44,7 @@ vi.mock('@/components/ui/Markdown', () => ({
   },
 }));
 
+import { MAX_TURN_CHARS } from '@/lib/api/chat';
 import ChatPage from './page';
 
 let frames: FrameRequestCallback[];
@@ -106,6 +107,11 @@ describe('the docs assistant', () => {
     render(<ChatPage />);
     expect(screen.getByText('sign-in')).toBeInTheDocument();
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+  });
+
+  it('limits the question to the maximum turn length before sending', () => {
+    render(<ChatPage />);
+    expect(screen.getByRole('textbox')).toHaveAttribute('maxlength', String(MAX_TURN_CHARS));
   });
 
   // Drawing on every token parsed the whole reply again for each one.

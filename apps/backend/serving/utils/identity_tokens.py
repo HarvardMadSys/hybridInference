@@ -100,6 +100,8 @@ ENV_ALLOWED_REDIRECTS = "IDENTITY_ALLOWED_REDIRECTS"
 _clients = {CLOUD_AGENT_CLIENT_ID: ENV_ALLOWED_REDIRECTS}
 IDENTITY_CLIENTS: Mapping[str, str] = MappingProxyType(_clients)
 _labels: dict[str, str] = {}
+#: The clients whose tokens carry the account's verified email: none until a trusted
+#: extension grants it (:func:`register_identity_client`, :func:`grant_email`).
 EMAIL_CLIENTS: frozenset[str] = frozenset()
 
 
@@ -107,7 +109,6 @@ def register_identity_client(
     *, client_id: str, label: str, redirects_key: str, include_email: bool = False
 ) -> None:
     """Register an additional audience and its own guarded callback setting."""
-    global EMAIL_CLIENTS
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", client_id) or client_id in _clients:
         raise ValueError("Invalid or duplicate identity client")
     if not label.strip() or not re.fullmatch(r"IDENTITY_[A-Z0-9_]+_REDIRECTS", redirects_key):
@@ -128,12 +129,30 @@ def register_identity_client(
     _clients[client_id] = redirects_key
     _labels[client_id] = label.strip()
     if include_email:
-        EMAIL_CLIENTS = EMAIL_CLIENTS | {client_id}
+        grant_email(client_id)
+
+
+def grant_email(client_id: str) -> None:
+    """Let a registered client's tokens carry the account's verified email.
+
+    For a trusted extension, once at startup, and for a client it did not register
+    itself: the cloud agent, whose administrators may approve each account and need
+    to know whose it is. The console then tells the user before they sign in.
+    """
+    global EMAIL_CLIENTS
+    if client_id not in _clients:
+        raise ValueError(f"unknown identity client {client_id!r}")
+    EMAIL_CLIENTS = EMAIL_CLIENTS | {client_id}
 
 
 def public_identity_clients() -> dict[str, str]:
     """Additional application labels for the console, never their callbacks."""
     return {key: label for key, label in _labels.items() if _configured_redirects(_clients[key])}
+
+
+def public_email_clients() -> list[str]:
+    """The configured clients whose tokens carry an email, so the console can say so."""
+    return sorted(key for key in EMAIL_CLIENTS if _configured_redirects(_clients[key]))
 
 
 class IdentityNotConfigured(Exception):
@@ -380,7 +399,9 @@ def mint_identity_token(
         "exp": now + timedelta(seconds=TOKEN_TTL_SECONDS),
     }
     if email and client_id in EMAIL_CLIENTS:
+        # As an OpenID Connect ID token says it: a consumer may require the second claim.
         claims["email"] = email
+        claims["email_verified"] = True
     if scope:
         claims["scope"] = scope
         claims[KEY_APPLICATION_CLAIM] = list(_applications_at(redirect_uri or ""))

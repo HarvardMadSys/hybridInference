@@ -724,12 +724,12 @@ class GeminiAdapter(BaseAdapter):
         total_content = ""
         # Tool-call names and arguments, for the usage estimate alone.
         tool_text = ""
-        prompt_tokens = 0
+        prompt_tokens: int | None = None
         reasoning_tokens = 0
         reasoning_reported = False
         cached_tokens = 0
         cache_read_reported = False
-        completion_tokens_upstream = 0
+        completion_tokens_upstream: int | None = None
         total_tokens_upstream = 0
         finish_reason_raw = "STOP"
         has_function_call = False
@@ -793,8 +793,7 @@ class GeminiAdapter(BaseAdapter):
                     # stream the client leaves after this frame is billed these
                     # counts (dispatch_watch.report_usage); the final usage
                     # chunk below carries the last of them.
-                    if "usageMetadata" in data:
-                        usage_meta = data["usageMetadata"]
+                    if isinstance(usage_meta := data.get("usageMetadata"), dict):
                         prompt_tokens = usage_meta.get("promptTokenCount", prompt_tokens)
                         reasoning_tokens = usage_meta.get("thoughtsTokenCount", reasoning_tokens)
                         reasoning_reported = (
@@ -943,15 +942,13 @@ class GeminiAdapter(BaseAdapter):
             # so it comes back on every exit path this ``finally`` covers.
             slot.release(status_code=upstream_outcome)
 
-        # Prefer upstream precise values, fall back to estimation: bounded, as
-        # this runs on the event loop and the prompt is the caller's size.
-        final_prompt_tokens = prompt_tokens or estimate_request_prompt_tokens(
-            messages, params.get("tools")
-        )
+        # A reported zero is authoritative, even for a tool-only answer.
+        final_prompt_tokens = optional_token_count(prompt_tokens)
+        if final_prompt_tokens is None:
+            final_prompt_tokens = estimate_request_prompt_tokens(messages, params.get("tools"))
 
-        if completion_tokens_upstream > 0:
-            final_completion_tokens = completion_tokens_upstream
-        else:
+        final_completion_tokens = optional_token_count(completion_tokens_upstream)
+        if final_completion_tokens is None:
             final_completion_tokens = estimate_text_tokens(total_content + tool_text)
 
         if total_tokens_upstream > 0:

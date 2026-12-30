@@ -25,6 +25,7 @@ from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import UpstreamSaturated
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import AsyncHTTPClient
+from serving.utils.tokens import estimate_text_tokens
 
 pytestmark = pytest.mark.asyncio
 
@@ -624,6 +625,25 @@ async def test_a_reply_without_usage_is_estimated_as_its_stream_is(upstream, usa
     assert out["usage"]["total_tokens"] == sum(
         out["usage"][name] for name in ("prompt_tokens", "completion_tokens")
     )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+async def test_an_estimated_reply_counts_custom_tool_output(upstream, stream):
+    tools = [{"type": "custom", "custom": {"name": "edit"}}]
+    call = {"id": "c", "type": "custom", "custom": {"name": "edit", "input": "replace line 5"}}
+    adapter = _adapter(upstream)
+    if stream:
+        upstream.frames = [
+            _chunk({"tool_calls": [{"index": 0, **call}]}, "tool_calls"),
+            "[DONE]",
+        ]
+        reply = (await _stream(adapter, tools=tools))[-2]
+    else:
+        del upstream.reply["usage"]
+        upstream.reply["choices"][0]["message"] = {"content": None, "tool_calls": [call]}
+        reply = await adapter.chat_completion(USER, tools=tools)
+
+    assert reply["usage"]["completion_tokens"] == estimate_text_tokens("editreplace line 5")
 
 
 async def test_an_estimated_reply_counts_the_thinking_its_processor_removes(upstream):

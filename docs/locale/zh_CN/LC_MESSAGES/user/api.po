@@ -571,3 +571,13 @@ msgid ""
 "The console's **Requests** page shows what you've sent, and the "
 "[Glossary](../glossary.md) explains the gateway's terms."
 msgstr "控制台的 **Requests** 页面显示你发送过的内容，[术语表](../glossary.md)解释了网关使用的术语。"
+
+#: ../user/api.md:179
+msgid ""
+"An `input_file` or `input_image` part that references a `file_id` returns "
+"`400` (`unsupported_file_reference`), including in a tool result. Send the "
+"document's text or use `image_url` for an image."
+msgstr ""
+"如果 `input_file` 或 `input_image` 内容块引用了 `file_id`，网关会返回 "
+"`400`（`unsupported_file_reference`）。工具结果里的内容块也遵循这一规则。"
+"请直接发送文档正文，或用 `image_url` 发送图片。"

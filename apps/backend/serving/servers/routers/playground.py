@@ -74,7 +74,12 @@ from serving.servers.routers.responses import (
     render_responses_http,
 )
 from serving.servers.streaming_response import close_body
-from serving.servers.surface_http import client_origin, timeout_probe
+from serving.servers.surface_http import (
+    ClientDisconnectedError,
+    await_while_connected,
+    client_origin,
+    timeout_probe,
+)
 from serving.spend_ledger import SPEND_CHECK_KEY, spend_check_of
 from serving.surfaces.context import (
     ExecutionContext,
@@ -722,7 +727,10 @@ async def playground_responses(
     )
     # As on /v1/responses: the call holds the body, and this frame does not.
     del body
-    result = await executing
+    try:
+        result = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     return await render_responses_http(
         result, request, streams=_streams, headers=_RESPONSES_SSE_HEADERS
     )
@@ -754,7 +762,7 @@ async def playground_messages(
         body = MALFORMED_BODY
     caller = _authenticated_caller(caller)
     publish_caller_role(caller)
-    outcome = await execute_messages(
+    executing = execute_messages(
         body,
         ExecutionContext(
             user_ctx=read_only(caller),
@@ -774,4 +782,8 @@ async def playground_messages(
         ),
         MessagesConstraints.online(),
     )
+    try:
+        outcome = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return JSONResponse(status_code=499, content=None)
     return await serve_messages_http(request, outcome, _streams)

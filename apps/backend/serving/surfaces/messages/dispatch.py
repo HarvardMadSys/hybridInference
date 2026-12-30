@@ -85,6 +85,7 @@ from serving.surfaces.messages import (
     routewise_gate as _routewise_gate_mod,
 )
 from serving.surfaces.messages.preparation import (
+    _enabled_adapters_for,
     _pick_adapter_for_role,
     _prompt_tokens,
 )
@@ -222,16 +223,6 @@ def _routewise_router(services: Any, canonical: str) -> RouteWiseRouter | None:
     return router if isinstance(router, RouteWiseRouter) else None
 
 
-def _enabled_adapters_for(
-    router_exec: Any, canonical: str, route: Any, *, batch: bool = False
-) -> list[Any]:
-    """Return enabled adapters (runtime weight > 0), ignoring circuit state."""
-    get_eff = getattr(router_exec, "_get_effective_adapters", None)
-    if callable(get_eff):
-        return [adapter for adapter, weight in get_eff(canonical, route, batch=batch) if weight > 0]
-    return [adapter for adapter, weight in route.adapters if weight > 0]
-
-
 def _merge_usage_sink(
     usage_sink: dict[str, Any] | None,
     source: Mapping[str, Any] | None,
@@ -277,6 +268,12 @@ def _inspect_leaf_sse_events(events: list[tuple[str, str]]) -> tuple[bool, bool]
         if isinstance(payload, dict) and "error" in (event_type, payload.get("type")):
             raise stream_error(payload.get("error"))
     return well_formed, saw_end
+
+
+class IncompleteNativeTail(bytes):
+    """A complete last event from a native leaf that already saw a premature EOF."""
+
+    __slots__ = ()
 
 
 class _MessagesLeafExecutor:
@@ -492,7 +489,9 @@ class _MessagesLeafExecutor:
                 b"\n\n" if complete and not _ends_with_sse_blank_line(residue) else b""
             )
             if out:
-                yield out
+                # Let the router see the same bytes and commit the same attempt.
+                # The consumer must record the following failure before yielding them.
+                yield out if message_ended else IncompleteNativeTail(out)
         if not message_ended:
             raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
         if attempt_sink:

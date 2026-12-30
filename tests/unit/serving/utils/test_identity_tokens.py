@@ -456,7 +456,8 @@ def test_exchange_refuses_a_vanished_account(
 def extra_client(monkeypatch):
     from serving.config import app_config_registry as registry
 
-    monkeypatch.setattr(identity_tokens, "EMAIL_CLIENTS", frozenset())
+    # Registering rebinds the global: setting it to itself has the teardown restore it.
+    monkeypatch.setattr(identity_tokens, "EMAIL_CLIENTS", identity_tokens.EMAIL_CLIENTS)
     monkeypatch.setattr(registry, "_EXTENSION_ENTRIES", dict(registry._EXTENSION_ENTRIES))
     try:
         identity_tokens.register_identity_client(
@@ -504,6 +505,13 @@ def test_an_extension_declares_its_own_client(extra_client, monkeypatch) -> None
     assert identity_tokens.public_identity_clients() == {}
     monkeypatch.setenv(ENV_EXAMPLE_REDIRECTS, EXAMPLE_REDIRECT)
     assert identity_tokens.public_identity_clients() == {EXAMPLE_CLIENT_ID: "Example"}
+    assert identity_tokens.public_email_clients() == [EXAMPLE_CLIENT_ID]
+    monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, REDIRECT)
+    assert identity_tokens.public_email_clients() == [EXAMPLE_CLIENT_ID]
+    identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
+    assert identity_tokens.public_email_clients() == [CLOUD_AGENT_CLIENT_ID, EXAMPLE_CLIENT_ID]
+    with pytest.raises(ValueError, match="unknown identity client"):
+        identity_tokens.grant_email("somebody-else")
     with pytest.raises(ValueError, match="duplicate"):
         identity_tokens.register_identity_client(
             client_id=CLOUD_AGENT_CLIENT_ID, label="Other", redirects_key="IDENTITY_OTHER_REDIRECTS"
@@ -562,27 +570,36 @@ def test_one_clients_callback_is_never_anothers(both_clients, client_id, redirec
         )
 
 
-def test_only_the_research_platform_s_token_carries_an_email(both_clients) -> None:
-    research = identity_tokens.mint_identity_token(
-        user_id="user_1", client_id=EXAMPLE_CLIENT_ID, email="a@b.test"
-    )
-    agent = identity_tokens.mint_identity_token(
-        user_id="user_1", client_id=CLOUD_AGENT_CLIENT_ID, email="a@b.test"
-    )
-    research_without = identity_tokens.mint_identity_token(
-        user_id="user_1", client_id=EXAMPLE_CLIENT_ID
-    )
+def test_only_a_client_granted_emails_gets_one(both_clients) -> None:
+    def claims(client_id: str, email: str | None = "a@b.test") -> dict[str, Any]:
+        token = identity_tokens.mint_identity_token(
+            user_id="user_1", client_id=client_id, email=email
+        )
+        return _claims(token, client_id)
 
-    assert _claims(research, EXAMPLE_CLIENT_ID)["email"] == "a@b.test"
-    assert set(_claims(agent, CLOUD_AGENT_CLIENT_ID)) == {"iss", "aud", "sub", "iat", "exp"}
-    assert "email" not in _claims(research_without, EXAMPLE_CLIENT_ID)
+    bare = {"iss", "aud", "sub", "iat", "exp"}
+    assert claims(EXAMPLE_CLIENT_ID)["email"] == "a@b.test"
+    assert set(claims(CLOUD_AGENT_CLIENT_ID)) == bare
+
+    identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
+    assert claims(CLOUD_AGENT_CLIENT_ID)["email"] == "a@b.test"
+    assert claims(CLOUD_AGENT_CLIENT_ID)["email_verified"] is True
+    assert set(claims(CLOUD_AGENT_CLIENT_ID, email=None)) == bare
 
 
+@pytest.mark.parametrize("granted", [True, False])
 @pytest.mark.parametrize("verified", [True, False])
-def test_a_sign_in_tells_the_research_platform_a_verified_email_alone(
-    client: TestClient, store: FakeStore, both_clients, verified: bool
+async def test_a_sign_in_tells_each_granted_client_a_verified_email_alone(
+    client: TestClient, store: FakeStore, both_clients, verified: bool, granted: bool
 ) -> None:
+    from serving.servers.routers.site_config import get_site_config
+
     store.users["user_1"]["email_verified"] = verified
+    if granted:
+        identity_tokens.grant_email(CLOUD_AGENT_CLIENT_ID)
+    # What the console's notice goes by, so it never disagrees with the token.
+    noticed = (await get_site_config())["identity_email_clients"]
+    assert (CLOUD_AGENT_CLIENT_ID in noticed) is granted
     research_code = _request_code(
         client, client_id=EXAMPLE_CLIENT_ID, redirect_uri=EXAMPLE_REDIRECT
     ).json()["code"]
@@ -595,7 +612,8 @@ def test_a_sign_in_tells_the_research_platform_a_verified_email_alone(
 
     research_claims = _claims(research.json()["access_token"], EXAMPLE_CLIENT_ID)
     assert research_claims.get("email") == ("a@b.test" if verified else None)
-    assert "email" not in _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
+    agent_claims = _claims(agent.json()["access_token"], CLOUD_AGENT_CLIENT_ID)
+    assert agent_claims.get("email") == ("a@b.test" if verified and granted else None)
 
 
 @pytest.mark.parametrize(

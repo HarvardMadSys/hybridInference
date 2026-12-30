@@ -79,6 +79,7 @@ jobs:
     outputs:
       backend: ${{ steps.validate.outputs.backend }}
       frontend: ${{ steps.validate.outputs.frontend }}
+      frontend_benchmark: ${{ steps.validate.outputs.frontend_benchmark }}
       docker_shared: ${{ steps.validate.outputs.docker_shared }}
       python_tests: ${{ steps.validate.outputs.python_tests }}
       docs: ${{ steps.validate.outputs.docs }}
@@ -118,6 +119,7 @@ jobs:
           CLASSIFICATION_JSON: >-
             {"backend":${{ toJSON(steps.classify.outputs.backend) }},
             "frontend":${{ toJSON(steps.classify.outputs.frontend) }},
+            "frontend_benchmark":${{ toJSON(steps.classify.outputs.frontend_benchmark) }},
             "docker_shared":${{ toJSON(steps.classify.outputs.docker_shared) }},
             "python_tests":${{ toJSON(steps.classify.outputs.python_tests) }},
             "docs":${{ toJSON(steps.classify.outputs.docs) }},
@@ -217,6 +219,7 @@ jobs:
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
+      needs.changes.outputs.frontend_benchmark == 'true' ||
       needs.changes.outputs.frontend == 'true')
     runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     defaults:
@@ -1493,6 +1496,7 @@ jobs:
           CLASSIFICATION_JSON: >-
             {"backend":${{ toJSON(needs.changes.outputs.backend) }},
             "frontend":${{ toJSON(needs.changes.outputs.frontend) }},
+            "frontend_benchmark":${{ toJSON(needs.changes.outputs.frontend_benchmark) }},
             "docker_shared":${{ toJSON(needs.changes.outputs.docker_shared) }},
             "python_tests":${{ toJSON(needs.changes.outputs.python_tests) }},
             "docs":${{ toJSON(needs.changes.outputs.docs) }},

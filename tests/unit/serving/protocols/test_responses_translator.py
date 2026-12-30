@@ -28,6 +28,15 @@ from serving.protocols.responses_translator import (
 # --- request: input -> messages -------------------------------------------
 
 
+@pytest.mark.parametrize("file_id", [None, ""])
+def test_an_empty_file_id_is_not_a_file_reference(file_id):
+    parts = [
+        {"type": "input_image", "image_url": "https://example.org/a.png", "file_id": file_id},
+        {"type": "input_file", "file_data": "data:text/plain;base64,YQ==", "file_id": file_id},
+    ]
+    assert responses_translator.file_reference_problem([{"role": "user", "content": parts}]) is None
+
+
 def test_input_image_url_object_with_detail():
     msgs = responses_input_to_messages(
         [

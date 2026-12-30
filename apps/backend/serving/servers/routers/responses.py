@@ -36,6 +36,7 @@ from serving.protocols.responses_translator import (
     assistant_message_from_chat,
     chat_response_to_responses,
     echo_problem,
+    file_reference_problem,
     new_response_id,
     now_ts,
     request_echo,
@@ -106,12 +107,13 @@ _SSE_HEADERS = {
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 
-def _schedule(coro: Any) -> None:
+def _schedule(coro: Any) -> asyncio.Task[Any]:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     # Counted until saved, so a process is not finished while it saves.
     detached_tasks.track(task, name="responses_save")
+    return task
 
 
 #: Dropped from what the chat execution sees. The Responses surface never
@@ -270,7 +272,10 @@ async def create_response(
     # what it serves the request from: this frame keeps none of it while the
     # answer is awaited, which an upstream can take minutes to start.
     del body
-    result = await executing
+    try:
+        result = await await_while_connected(request, executing)
+    except ClientDisconnectedError:
+        return Response(status_code=499)
     return await render_responses_http(result, request, streams=_streams)
 
 
@@ -335,6 +340,12 @@ async def execute_responses(
     echo_refusal = echo_problem(body)
     if echo_refusal is not None:
         raise HTTPException(400, echo_refusal)
+    # Refuse references before translation drops them, including in already queued items.
+    file_problem = file_reference_problem(body.get("input"))
+    if file_problem is not None:
+        raise RoutingRefusal(
+            400, file_problem, "invalid_request_error", "unsupported_file_reference"
+        ).http_exception()
 
     try:
         intent = parse_reasoning(body, "responses")
@@ -370,11 +381,12 @@ async def execute_responses(
     input_messages = responses_input_to_messages(body.get("input"))
     params, dropped_tools = responses_request_to_chat_params(body)
     if dropped_tools:
-        # Each is a short name (_dropped_tool_name), and the warning names a few:
-        # a request may send any number of hosted tools.
+        # Each is a short name (_dropped_tool_name), and the line names a few: a
+        # request may send any number of hosted tools. Not a warning: some clients
+        # send the same hosted tools with every request.
         names = sorted(set(dropped_tools))
         unnamed = len(names) - _LOGGED_DROPPED_TOOL_TYPES
-        logger.warning(
+        logger.info(
             "Dropped unsupported hosted tool types for Responses request: %s%s",
             names[:_LOGGED_DROPPED_TOOL_TYPES],
             f" and {unnamed} more" if unnamed > 0 else "",
@@ -474,14 +486,20 @@ async def execute_responses(
 
     if store and response_store is not None:
         assistant_msg = assistant_message_from_chat(chat_result)
-        await _persist(
-            response_store,
-            response_id=response_id,
-            user_id=user_id or "anonymous",
-            response=responses_obj,
-            messages=[*conversation, assistant_msg],
-            previous_response_id=previous_response_id,
-            model=model,
+        # The answer is already billed: a client that leaves now, or the
+        # timeout, ends the request and not the save.
+        await asyncio.shield(
+            _schedule(
+                _persist(
+                    response_store,
+                    response_id=response_id,
+                    user_id=user_id or "anonymous",
+                    response=responses_obj,
+                    messages=[*conversation, assistant_msg],
+                    previous_response_id=previous_response_id,
+                    model=model,
+                )
+            )
         )
 
     return ResponsesResult(responses_obj)

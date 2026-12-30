@@ -25,6 +25,7 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import responses
 from serving.stream import done_sentinel, make_final_usage_chunk
+from tests.fixtures.playground import INTERNAL, _client, _Deployment
 
 RESPONSES_TEST_API_KEY = "hyi-responses-test"
 OTHER_USER_API_KEY = "hyi-responses-other"
@@ -333,6 +334,79 @@ async def test_input_over_an_element_limit_returns_400_before_translation(respon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("part_type", ["input_file", "input_image"])
+@pytest.mark.parametrize("field", ["content", "output"])
+async def test_a_file_reference_is_refused_before_chat(
+    responses_client, responses_store, field, part_type, stream
+):
+    parts = [
+        {"type": "input_text", "text": "Describe this."},
+        {"type": part_type, "file_id": "file-private"},
+    ]
+    if field == "content":
+        items = [
+            {"role": "user", "content": "Hello"},
+            {"type": "message", "role": "user", "content": parts},
+        ]
+    else:
+        items = [
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": parts},
+        ]
+    TextAdapter.last_messages = []
+    r = await responses_client.post(
+        "/v1/responses",
+        json={"model": TEXT_MODEL, "input": items, "stream": stream},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert (error["type"], error["code"]) == ("invalid_request_error", "unsupported_file_reference")
+    assert f"input.1.{field}.1.file_id" in error["message"]
+    assert part_type in error["message"]
+    assert "file-private" not in r.text
+    assert TextAdapter.last_messages == []
+    assert responses_store.data == {}
+
+
+@pytest.mark.asyncio
+async def test_playground_responses_refuses_a_file_reference_before_streaming():
+    deployment = _Deployment()
+    parts = [{"type": "input_text", "text": "Read"}, {"type": "input_file", "file_id": "file-a"}]
+    items = [{"role": "user", "content": parts}]
+    async with _client(deployment, INTERNAL) as client:
+        r = await client.post(
+            "/internal/playground/responses",
+            json={"model": "open-model", "input": items, "stream": True},
+        )
+
+    assert r.status_code == 400
+    assert "input.0.content.1.file_id" in r.json()["detail"]["error"]["message"]
+    assert deployment.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_file_id_in_text_tool_arguments_and_tool_data_reaches_chat(responses_client):
+    data = {"type": "input_file", "file_id": "file-a"}
+    text = json.dumps(data)
+    items = [
+        {"role": "user", "content": [{"type": "input_text", "text": text}]},
+        {"type": "function_call", "call_id": "c", "name": "read", "arguments": text},
+        {"type": "function_call_output", "call_id": "c", "output": data},
+    ]
+    r = await responses_client.post(
+        "/v1/responses", json={"model": TEXT_MODEL, "input": items}, headers=_auth()
+    )
+
+    assert r.status_code == 200, r.text
+    user, call, result = TextAdapter.last_messages
+    assert user["content"] == result["content"] == text
+    assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == data
+
+
+@pytest.mark.asyncio
 async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_counted(
     responses_client,
 ):
@@ -359,24 +433,25 @@ async def test_tool_calls_of_too_many_values_return_413_with_the_stored_turns_co
 
 
 @pytest.mark.asyncio
-async def test_the_dropped_tools_warning_names_a_few_short_types(responses_client, caplog):
-    """A request may send any number of hosted tools, of any type: the warning stays short."""
+async def test_the_dropped_tools_line_names_a_few_short_types(responses_client, caplog):
+    """A request may send any number of hosted tools, of any type: the line stays short."""
     tools = [{"type": f"hosted_{i}"} for i in range(20)]
     tools += [{"type": "x" * 100_000}, {"type": [0] * 10_000}]
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.INFO):
         r = await responses_client.post(
             "/v1/responses",
             json={"model": TEXT_MODEL, "input": "hello", "tools": tools},
             headers=_auth(),
         )
     assert r.status_code == 200
-    [warning] = [
-        record.getMessage()
+    [line] = [
+        record
         for record in caplog.records
         if record.getMessage().startswith("Dropped unsupported hosted tool types")
     ]
     # 22 names: the 20 hosted_<i>, <string> and <array>; the first 8 sorted.
-    assert warning == (
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == (
         "Dropped unsupported hosted tool types for Responses request: "
         "['<array>', '<string>', 'hosted_0', 'hosted_1', 'hosted_10', 'hosted_11', "
         "'hosted_12', 'hosted_13'] and 14 more"

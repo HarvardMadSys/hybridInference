@@ -25,6 +25,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.routers import projects
+from serving.storage.pools import DatabaseBusyError
 
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")
 
@@ -96,6 +97,10 @@ async def test_a_native_budget_is_stored_exactly_with_its_usd_equivalent(client,
         "/user/projects", json={"name": "Fresh", "budget_daily": "20", "currency": "CNY"}
     )
     assert response.status_code == 201, response.text
+    body = response.json()
+    assert Decimal(body["spent_today"]) == Decimal(body["spent_month"]) == 0
+    op_store.get_project_spend.assert_not_awaited()
+    op_store.get_project_spend_amount.assert_not_awaited()
     kwargs = op_store.create_project.await_args.kwargs
     assert kwargs["budget_daily_amount"] == Decimal("20")
     assert kwargs["budget_daily_usd"] == Decimal("2.9771")
@@ -123,6 +128,39 @@ async def test_an_update_sends_the_native_budget_to_the_store(client, op_store):
     _user, _project, changes = op_store.update_project.await_args.args
     assert changes["budget_monthly_amount"] == Decimal("300.5")
     assert changes["budget_monthly_usd"] == Decimal("44.7306")
+
+
+@pytest.mark.asyncio
+async def test_a_committed_update_needs_no_further_spend_read(client, op_store):
+    async def update(user_id, project_id, changes):
+        op_store.get_project_spend.side_effect = DatabaseBusyError("request pool busy")
+        op_store.get_project_spend_amount.side_effect = DatabaseBusyError("request pool busy")
+        return {**_ROW, **changes}
+
+    op_store.update_project.side_effect = update
+    op_store.get_project_spend.return_value = (1.5, 2.0)
+    amounts = (Decimal("10.077000000123"), Decimal("13.436000000456"))
+    op_store.get_project_spend_amount.return_value = amounts
+
+    response = await client.patch("/user/projects/proj_eval", json={"name": "Renamed"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["name"] == "Renamed"
+    assert (body["spent_today_usd"], body["spent_month_usd"]) == (1.5, 2.0)
+    assert (Decimal(body["spent_today"]), Decimal(body["spent_month"])) == amounts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["get_project_spend", "get_project_spend_amount"])
+async def test_unavailable_spend_fails_before_a_project_update(client, op_store, read):
+    getattr(op_store, read).side_effect = DatabaseBusyError("request pool busy")
+
+    with pytest.raises(DatabaseBusyError):
+        await client.patch("/user/projects/proj_eval", json={"name": "Renamed"})
+
+    op_store.update_project.assert_not_awaited()
+    op_store.log_admin_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio

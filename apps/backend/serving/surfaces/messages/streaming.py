@@ -45,6 +45,7 @@ from serving.servers.sse import WholeEvents
 from serving.servers.streaming_response import await_cancelled_reader
 from serving.stream import ReusableTimeout, StreamQueue, pump_stream
 from serving.surfaces.messages import settlement as _settlement_mod
+from serving.surfaces.messages.dispatch import IncompleteNativeTail
 from serving.surfaces.messages.settlement import (
     _ERROR_TYPE_BY_STATUS,
     MessagesSettlementContext,
@@ -56,6 +57,7 @@ from serving.surfaces.messages.settlement import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
+from serving.utils.token_utils import optional_token_count
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -205,7 +207,7 @@ class MessagesStreamLedger:
 
     whole_events: WholeEvents = field(default_factory=WholeEvents)
     response_acc: dict[str, Any] | None = None
-    usage_reported: bool = False
+    reported_output: int | None = None
     sent_frames: bool = False
     message_ended: bool = False
     health_success_recorded: bool = False
@@ -395,15 +397,19 @@ def account_messages_sse_events(
             well_formed = False
             ledger.message_ended = ledger.message_ended or "[DONE]" in data.split("\n")
             continue
+        # Some compatible native servers put the event name only in data.
+        if not event_type and isinstance(payload, dict) and isinstance(payload.get("type"), str):
+            event_type = payload["type"]
         ledger.message_ended = ledger.message_ended or _is_message_end(event_type, payload)
         ledger.response_acc = _apply_sse_payload(ledger.response_acc, event_type, payload)
         if (
             event_type == "message_delta"
             and isinstance(payload, dict)
             and isinstance(payload.get("usage"), dict)
-            and "output_tokens" in payload["usage"]
         ):
-            ledger.usage_reported = True
+            count = optional_token_count(payload["usage"].get("output_tokens"))
+            if count is not None and (count or ledger.reported_output is None):
+                ledger.reported_output = count
         if not ledger.health_success_recorded and _is_content_delta(event_type, payload):
             ledger.health_success_recorded = True
             ledger.send_gate_state.committed = True
@@ -496,7 +502,7 @@ def settle_messages_stream_finally(
     if (
         stream_cancelled
         and upstream_dispatch.sent
-        and not (ledger.stream_failed or ledger.usage_reported or reported_usage)
+        and not (ledger.stream_failed or ledger.reported_output is not None or reported_usage)
     ):
         try:
             output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
@@ -525,6 +531,7 @@ def settle_messages_stream_finally(
                 output_floor=output_floor.tokens,
                 withheld_text=withheld_text,
                 reported_prompt=reported_prompt,
+                reported_output=ledger.reported_output,
             )
             usage_estimated = usage_estimated or relayed_estimate_billed
     except Exception:
@@ -645,6 +652,7 @@ async def run_messages_stream_gen(
     ttft_ms: int | None = None
     ttft_buffer = b""
     sse_parser = _MessagesSSEParser()
+    eof_residue = b""
     last_sent = time.monotonic()
 
     try:
@@ -746,7 +754,11 @@ async def run_messages_stream_gen(
                         residue = ledger.whole_events.flush() + (b"\n\n" if complete else b"")
                         if renamer is not None:
                             residue = renamer.feed(residue)
-                        if residue:
+                        if not ended:
+                            # A close at this yield must see the known upstream failure.
+                            # Let the error handler record it before releasing the delta.
+                            eof_residue = residue
+                        elif residue:
                             yield residue
                     if not ended:
                         raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
@@ -782,6 +794,11 @@ async def run_messages_stream_gen(
                     if ledger.whole_events.in_passthrough:
                         raise UpstreamPayloadTooLarge("Upstream SSE frame exceeded maximum size")
                     chunk = renamer.feed(chunk)
+                if isinstance(item, IncompleteNativeTail):
+                    # The leaf raises immediately after its tail. Drain that
+                    # failure through the router before exposing the last event.
+                    eof_residue = chunk
+                    continue
                 if chunk:
                     ledger.sent_frames = True
                     ledger.send_gate_state.committed = True
@@ -899,7 +916,9 @@ async def run_messages_stream_gen(
         )
         yield _error_frame("overloaded_error", ledger.stream_error_message)
     except Exception as exc:
-        pending_ready = drain_completed_before_error(ledger, sse_parser, renamer, req)
+        pending_ready = eof_residue or drain_completed_before_error(
+            ledger, sse_parser, renamer, req
+        )
         if ledger.stream_failed:
             if pending_ready:
                 yield pending_ready + b"\n\n"

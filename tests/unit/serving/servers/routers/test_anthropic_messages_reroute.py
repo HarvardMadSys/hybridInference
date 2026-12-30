@@ -450,3 +450,79 @@ async def test_a_small_call_with_an_untyped_system_block_is_no_server_error(
     r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
 
     assert r.status_code in (200, 400), r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["fixed", "routewise"])
+@pytest.mark.parametrize("supported", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_small_call_keeps_its_schema_across_optional_reroute(
+    reroute_client, monkeypatch, strategy, supported, mixed
+):
+    from routing.model_router_registry import ModelRouterRegistry
+
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    services = reroute_client._transport.app.state.services
+    source = services.router.routes[REASONING_MODEL].adapters[0][0]
+    target = services.router.routes[FAST_MODEL].adapters[0][0]
+    source.config.supports_structured_output = True
+    target.config.supports_structured_output = supported
+    if mixed:
+        from dataclasses import replace
+
+        sibling = OpenAICompatAdapter(
+            replace(
+                target.config,
+                endpoint_id=f"{FAST_MODEL}:sibling",
+                provider="sibling",
+                base_url="https://example-sibling.test",
+                supports_structured_output=True,
+            )
+        )
+        services.router.register_route(FAST_MODEL, [(target, 1.0), (sibling, 1.0)])
+    services.model_router_registry = ModelRouterRegistry(
+        {FAST_MODEL: {"router": strategy}}, shared_fixed_router=services.router
+    )
+    schema = {"type": "object", "properties": {}}
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Return an object"}],
+        "output_config": {"format": {"type": "json_schema", "schema": schema}},
+    }
+    response = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert response.status_code == 200, response.text
+    sent = captured["json"]
+    assert sent["model"] == (FAST_MODEL if supported or mixed else REASONING_MODEL)
+    assert sent["max_tokens"] == (512 if supported or mixed else 32)
+    if mixed and not supported:
+        assert "example-sibling.test" in captured["url"]
+    assert sent["response_format"]["json_schema"]["schema"] == schema
+
+
+@pytest.mark.asyncio
+async def test_disabled_native_route_cannot_veto_a_small_call(reroute_client, monkeypatch):
+    from dataclasses import replace
+
+    from serving.adapters import AnthropicAdapter
+
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    router = reroute_client._transport.app.state.services.router
+    target = router.routes[FAST_MODEL].adapters[0][0]
+    target.config.supports_structured_output = True
+    disabled = AnthropicAdapter(
+        replace(target.config, provider="anthropic", endpoint_id="disabled")
+    )
+    router.register_route(FAST_MODEL, [(target, 1.0), (disabled, 0.0)])
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Return an object"}],
+        "response_format": {"type": "json_object"},
+    }
+    response = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert response.status_code == 200, response.text
+    assert captured["json"]["model"] == FAST_MODEL
+    assert captured["json"]["response_format"] == body["response_format"]
