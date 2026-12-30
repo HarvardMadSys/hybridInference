@@ -227,9 +227,12 @@ before sending it, so RouteWise re-solves over the other candidates.
 
 Optionally, implement `refresh_route_table()` (`RouteTableRefreshable`) if your
 router derives state from the route table;
-`ModelRouterRegistry.refresh_route_tables()` calls it after an admin route
-change. Implement `async start()` / `async stop()` (`ManagedRouter`,
-`routers.py`) if it owns background tasks, and bootstrap drives them.
+`ModelRouterRegistry.refresh_route_tables()` calls it at startup, once stored
+weights and disabled providers are loaded. An admin route change does not call
+it: the gateway publishes the model's routes as a new table, and a router built
+over the old one is replaced. Implement `async start()` / `async stop()`
+(`ManagedRouter`, `routers.py`) if it owns background tasks, and bootstrap
+drives them.
 
 ### 2. Get the routes
 
