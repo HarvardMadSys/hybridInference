@@ -598,8 +598,9 @@ class _Bucket:
         self.last_change = now
         old = self.limit
         self.limit = min(self.max_limit, self.limit + 1)
-        self.probing = True
-        if old != self.limit:
+        # At max_limit there is no headroom to probe for: a 429 then takes nothing back.
+        self.probing = self.limit > old
+        if self.probing:
             self._log_limit_change(old, "probe")
 
     def _log_limit_change(self, old_limit: int, reason: str) -> None:
