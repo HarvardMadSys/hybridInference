@@ -119,7 +119,12 @@ def test_a_translated_stream_with_such_arguments_finishes():
     ) + b"".join(translator.finalize())
 
     assert b"answer" in out
-    assert b'"name": "f1"' in out
+    parsed_events = [
+        json.loads(line[6:])
+        for line in out.decode("utf-8").splitlines()
+        if line.startswith("data: ")
+    ]
+    assert any(ev.get("content_block", {}).get("name") == "f1" for ev in parsed_events)
     assert b"message_stop" in out
 
 

@@ -523,21 +523,21 @@ async def _stream_text(gateway: _Gateway, path: str, body: dict[str, Any]) -> tu
     return response.status_code, _normalized(response.text), response.headers
 
 
-# The streams as the handlers wrote them before the extraction, ids and
-# timestamps normalised. Byte-for-byte otherwise: spacing, key order, frames.
+# The streams as the handlers emit them (ids and timestamps normalised;
+# compact msgspec JSON on Chat/Messages SSE). Byte-for-byte otherwise: key order, frames.
 _CHAT_SSE = (
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
-    'data: {"id":"<id>", "object": "chat.completion.chunk", "created":"<created>", "model": "mid-b", "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n'
+    'data: {"id":"<id>","object":"chat.completion.chunk","created":"<created>","model":"mid-b","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
     "data: [DONE]\n\n"
 )
 
 _MESSAGES_SSE = (
-    'event: message_start\ndata: {"type": "message_start", "message": {"id":"<id>", "type": "message", "role": "assistant", "model": "mid-b", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 9, "output_tokens": 0}}}\n\n'
-    'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}\n\n'
-    'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}\n\n'
-    'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
-    'event: message_delta\ndata: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 9, "output_tokens": 0}}\n\n'
-    'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"<id>","type":"message","role":"assistant","model":"mid-b","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"output_tokens":0}}}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":0}}\n\n'
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n'
 )
 
 _RESPONSES_SSE = (
