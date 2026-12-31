@@ -136,6 +136,21 @@ def test_server_tests_without_a_configured_database_stay_off_the_default_port(
     assert gateway == ("localhost", "1")  # nothing listens there
 
 
+@pytest.mark.parametrize("exported", [None, "hybridinference"])
+def test_the_real_app_without_a_configured_database_is_a_skip(monkeypatch, connections, exported):
+    """Not a refusal of whatever ``DB_NAME`` holds: no database is about to be used."""
+    from tests.fixtures.server_app import auth_app
+
+    monkeypatch.delenv("DB_NAME", raising=False)
+    if exported is not None:
+        monkeypatch.setenv("DB_NAME", exported)
+
+    with pytest.raises(pytest.skip.Exception, match="TEST_DB_HOST and TEST_DB_PORT"):
+        asyncio.run(anext(inspect.unwrap(auth_app)(None, monkeypatch)))
+
+    assert connections == []
+
+
 @pytest.fixture
 def start_of_a_run(monkeypatch):
     """Run ``tests/conftest.py``'s step before collection, with no ``DB_*`` set."""

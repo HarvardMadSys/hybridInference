@@ -334,8 +334,9 @@ async def auth_app(auth_test_env, monkeypatch):
     """
     # Layer 2a: pre-flight check BEFORE create_app() / lifespan can run
     # DB init (CREATE TABLE, ALTER, admin seed) to prevent schema side-effects.
-    assert_test_db_name(os.environ.get("DB_NAME", ""), context="auth_app pre-flight DB_NAME")
+    # The connection first: with no test database, DB_NAME is not one's name.
     await _skip_if_test_db_unavailable(context="auth_app pre-flight connection")
+    assert_test_db_name(os.environ.get("DB_NAME", ""), context="auth_app pre-flight DB_NAME")
 
     # Clear settings cache to pick up test environment variables
     from serving.config import settings as settings_module
