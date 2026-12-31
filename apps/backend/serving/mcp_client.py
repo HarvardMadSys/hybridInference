@@ -15,11 +15,13 @@ the connection therefore cannot redirect the request.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import re
 import socket
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -46,6 +48,14 @@ _MAX_TOTAL_BYTES = 2 * _MAX_BODY_BYTES
 _MAX_TOOL_PAGES = 100
 _MAX_TOOLS = 5000
 _SESSION_TTL_S = 600.0
+# Sessions kept for reuse. A user needs one for each server in each playground session or
+# comparison column in use: 32 is eight servers in four of them. The total has room for 32
+# users who are all at their limit.
+_MAX_SESSIONS_PER_USER = 32
+_MAX_SESSIONS = 1024
+# The server chooses the session id and the protocol version; a longer pair is used but not
+# kept. An id is a UUID or a token of up to a few KiB.
+_MAX_SESSION_CHARS = 4096
 _CALL_TIMEOUT_S = 60.0
 _CLOSE_TIMEOUT_S = 2.0
 _FORBIDDEN_HEADERS = frozenset(
@@ -358,28 +368,47 @@ class _CachedSession:
     last_used: float
 
 
-_SessionKey = tuple[str, tuple[tuple[str, str], ...]]
-_session_cache: dict[_SessionKey, _CachedSession] = {}
+# The user, and a digest of everything else a session belongs to.
+_SessionKey = tuple[str, bytes]
+# Least recently used first, so the expired entries are at the front.
+_session_cache: OrderedDict[_SessionKey, _CachedSession] = OrderedDict()
 _init_lock = asyncio.Lock()
 
 
-def _session_key(scope: str, target: _Target, headers: dict[str, str]) -> _SessionKey:
-    return (scope, target.identity or target.url, tuple(sorted(headers.items())))
+def _session_key(user: str, scope: str, target: _Target, headers: dict[str, str]) -> _SessionKey:
+    """The cache key: a digest, because the URL and the headers can be long and hold credentials."""
+    parts = json.dumps([scope, target.identity or target.url, sorted(headers.items())])
+    return (user, hashlib.sha256(parts.encode()).digest())
 
 
 def _cached_session(key: _SessionKey) -> _CachedSession | None:
-    """The live cache entry for *key*, pruning expired ones on the way."""
+    """The live cache entry for *key*, dropping expired ones on the way."""
     now = time.monotonic()
-    for stale in [
-        cached_key
-        for cached_key, cached in _session_cache.items()
-        if now - cached.last_used > _SESSION_TTL_S
-    ]:
-        _session_cache.pop(stale, None)
+    while _session_cache:
+        oldest = next(iter(_session_cache.values()))
+        if now - oldest.last_used <= _SESSION_TTL_S:
+            break
+        _session_cache.popitem(last=False)
     cached = _session_cache.get(key)
     if cached is not None:
         cached.last_used = now
+        _session_cache.move_to_end(key)
     return cached
+
+
+def _remember_session(key: _SessionKey, session_id: str, protocol_version: str) -> None:
+    """Cache a new session, in place of the least recently used one if a limit is reached.
+
+    The server is not told about the one dropped, as another request may be using it.
+    """
+    if len(session_id) + len(protocol_version) > _MAX_SESSION_CHARS:
+        return
+    of_user = [cached_key for cached_key in _session_cache if cached_key[0] == key[0]]
+    if len(of_user) >= _MAX_SESSIONS_PER_USER:
+        del _session_cache[of_user[0]]
+    elif len(_session_cache) >= _MAX_SESSIONS:
+        _session_cache.popitem(last=False)
+    _session_cache[key] = _CachedSession(session_id, protocol_version, time.monotonic())
 
 
 async def _open_session(
@@ -387,10 +416,11 @@ async def _open_session(
     target: _Target,
     headers: dict[str, str],
     *,
+    user: str = "",
     scope: str = "",
 ) -> _Session:
     """Reuse a server's session, or initialize one and remember it."""
-    key = _session_key(scope, target, headers)
+    key = _session_key(user, scope, target, headers)
     async with _init_lock:
         cached = _cached_session(key)
     if cached is not None:
@@ -407,9 +437,7 @@ async def _open_session(
     async with _init_lock:
         raced = _cached_session(key)
         if raced is None and session.session_id:
-            _session_cache[key] = _CachedSession(
-                session.session_id, session.protocol_version, time.monotonic()
-            )
+            _remember_session(key, session.session_id, session.protocol_version)
     if raced is not None:
         await session.close()
         return _Session(
@@ -428,11 +456,12 @@ async def _with_session(
     headers: dict[str, str],
     action: Callable[[_Session], Awaitable[Any]],
     *,
+    user: str = "",
     scope: str = "",
 ) -> Any:
     """Run *action* on a cached session, retrying once if the server forgot it."""
-    key = _session_key(scope, target, headers)
-    session = await _open_session(client, target, headers, scope=scope)
+    key = _session_key(user, scope, target, headers)
+    session = await _open_session(client, target, headers, user=user, scope=scope)
     try:
         return await action(session)
     except McpError as exc:
@@ -441,14 +470,18 @@ async def _with_session(
         cached = _session_cache.get(key)
         if cached is not None and cached.session_id == session.session_id:
             _session_cache.pop(key, None)
-        session = await _open_session(client, target, headers, scope=scope)
+        session = await _open_session(client, target, headers, user=user, scope=scope)
         return await action(session)
 
 
 async def list_tools(
-    url: str, headers: dict[str, str] | None = None, *, scope: str = ""
+    url: str, headers: dict[str, str] | None = None, *, user: str = "", scope: str = ""
 ) -> list[dict[str, Any]]:
-    """Return every tool definition a paginated MCP server publishes."""
+    """Return every tool definition a paginated MCP server publishes.
+
+    The server's session is reused only for the same *user*, whose share of the kept
+    sessions is limited, and the same *scope*, URL and headers.
+    """
     target = await _resolve_target(url)
     clean = _clean_headers(headers)
     async with httpx.AsyncClient(
@@ -456,7 +489,9 @@ async def list_tools(
     ) as client:
         try:
             async with asyncio.timeout(_CALL_TIMEOUT_S):
-                return await _with_session(client, target, clean, _list_all_tools, scope=scope)
+                return await _with_session(
+                    client, target, clean, _list_all_tools, user=user, scope=scope
+                )
         except TimeoutError as exc:
             raise McpError("The MCP server took too long to answer.") from exc
 
@@ -492,6 +527,7 @@ async def call_tool(
     arguments: dict[str, Any],
     headers: dict[str, str] | None = None,
     *,
+    user: str = "",
     scope: str = "",
 ) -> dict[str, Any]:
     """Invoke one MCP tool and flatten its result into text for the transcript."""
@@ -506,7 +542,7 @@ async def call_tool(
     ) as client:
         try:
             async with asyncio.timeout(_CALL_TIMEOUT_S):
-                result = await _with_session(client, target, clean, _call, scope=scope)
+                result = await _with_session(client, target, clean, _call, user=user, scope=scope)
         except TimeoutError as exc:
             raise McpError("The MCP server took too long to answer.") from exc
     return {

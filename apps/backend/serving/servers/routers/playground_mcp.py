@@ -56,9 +56,10 @@ async def list_tools(
     body: McpServerBody = Depends(_tools_body),
 ) -> dict[str, Any]:
     """Return the tools an existing MCP server publishes."""
-    scope = f"{caller.get('user_id', '')}:{body.connection_id}"
+    user = str(caller.get("user_id", ""))
+    scope = f"{user}:{body.connection_id}"
     try:
-        tools = await mcp_client.list_tools(body.url, body.headers, scope=scope)
+        tools = await mcp_client.list_tools(body.url, body.headers, user=user, scope=scope)
     except mcp_client.McpError as exc:
         raise _refuse(exc) from exc
     return {
@@ -83,10 +84,11 @@ async def call_tool(
     body: McpCallBody = Depends(_call_body),
 ) -> dict[str, Any]:
     """Invoke one tool on an existing MCP server."""
-    scope = f"{caller.get('user_id', '')}:{body.connection_id}"
+    user = str(caller.get("user_id", ""))
+    scope = f"{user}:{body.connection_id}"
     try:
         return await mcp_client.call_tool(
-            body.url, body.name, body.arguments, body.headers, scope=scope
+            body.url, body.name, body.arguments, body.headers, user=user, scope=scope
         )
     except mcp_client.McpError as exc:
         raise _refuse(exc) from exc

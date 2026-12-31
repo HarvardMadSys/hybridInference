@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -110,6 +111,174 @@ async def test_cached_sessions_use_the_original_host_identity() -> None:
     await mcp_client._open_session(server, second, {})  # type: ignore[arg-type]
 
     assert [request["method"] for request in server.requests].count("initialize") == 2
+
+
+class _SessionServer:
+    """An MCP server that counts the sessions it opens; the endpoints reach it over HTTP."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, protocol_version: str = "2025-06-18"):
+        self.opened = 0
+        self.session_id = "s-{}"
+        self.protocol_version = protocol_version
+        self.forgotten: set[str] = set()
+        self.used: list[str] = []
+        real_client = httpx.AsyncClient
+
+        async def resolve(_url: str) -> mcp_client._Target:
+            return TARGET
+
+        monkeypatch.setattr(mcp_client, "_resolve_target", resolve)
+        monkeypatch.setattr(
+            mcp_client,
+            "httpx",
+            SimpleNamespace(
+                AsyncClient=lambda **_kwargs: real_client(
+                    transport=httpx.MockTransport(self._answer)
+                ),
+                HTTPError=httpx.HTTPError,
+                InvalidURL=httpx.InvalidURL,
+            ),
+        )
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if "id" not in payload:
+            return httpx.Response(202)
+        headers = {}
+        if payload["method"] == "initialize":
+            self.opened += 1
+            headers["mcp-session-id"] = self.session_id.format(self.opened)
+            result: dict[str, Any] = {"protocolVersion": self.protocol_version}
+        else:
+            session_id = request.headers["mcp-session-id"]
+            if session_id in self.forgotten:
+                return httpx.Response(404)
+            self.used.append(session_id)
+            result = {"tools": []}
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result}, headers=headers
+        )
+
+    async def list_tools(self, *, user: str = "u-1", key: str = "k", connection: str = "c") -> str:
+        """List the tools as *user* and return the session the server saw."""
+        return await self._ask("tools", user, key, connection)
+
+    async def call_tool(self, *, user: str = "u-1", key: str = "k", connection: str = "c") -> str:
+        """Call a tool as *user* and return the session the server saw."""
+        return await self._ask("call", user, key, connection, name="search")
+
+    async def _ask(self, endpoint: str, user: str, key: str, connection: str, **body: str) -> str:
+        async with _client({**INTERNAL, "user_id": user}) as client:
+            response = await client.post(
+                f"/internal/playground/mcp/{endpoint}",
+                json={
+                    "url": "https://mcp.example/rpc",
+                    "connection_id": connection,
+                    "headers": {"x-key": key},
+                    **body,
+                },
+            )
+        assert response.status_code == 200, response.text
+        return self.used[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_session_is_reused_by_its_user_with_its_headers_only(monkeypatch) -> None:
+    server = _SessionServer(monkeypatch)
+
+    assert await server.list_tools(user="u-1", key="a") == "s-1"
+    assert await server.list_tools(user="u-1", key="a") == "s-1"
+    assert await server.call_tool(user="u-1", key="a") == "s-1"
+    assert await server.list_tools(user="u-1", key="b") == "s-2"
+    assert await server.list_tools(user="u-2", key="a") == "s-3"
+
+
+@pytest.mark.asyncio
+async def test_one_user_keeps_a_bounded_number_of_sessions(monkeypatch) -> None:
+    """Whatever varies between the calls, and without touching another user's sessions."""
+    monkeypatch.setattr(mcp_client, "_MAX_SESSIONS_PER_USER", 3, raising=False)
+    server = _SessionServer(monkeypatch)
+    other = await server.list_tools(user="u-2")
+
+    for i in range(10):
+        await server.list_tools(key=f"k-{i}", connection=f"c-{i % 2}")
+
+    assert len(mcp_client._session_cache) == 3 + 1
+    assert await server.list_tools(user="u-2") == other
+
+
+@pytest.mark.asyncio
+async def test_the_least_recently_used_session_makes_room(monkeypatch) -> None:
+    monkeypatch.setattr(mcp_client, "_MAX_SESSIONS_PER_USER", 2, raising=False)
+    server = _SessionServer(monkeypatch)
+    first = await server.list_tools(key="a")
+    second = await server.list_tools(key="b")
+    assert await server.list_tools(key="a") == first
+
+    await server.list_tools(key="c")
+
+    assert await server.list_tools(key="a") == first
+    assert await server.list_tools(key="b") != second
+
+
+@pytest.mark.asyncio
+async def test_all_users_together_keep_a_bounded_number_of_sessions(monkeypatch) -> None:
+    monkeypatch.setattr(mcp_client, "_MAX_SESSIONS", 3, raising=False)
+    server = _SessionServer(monkeypatch)
+    sessions = [await server.list_tools(user=f"u-{i}") for i in range(5)]
+
+    assert len(mcp_client._session_cache) == 3
+    assert [await server.list_tools(user=f"u-{i}") for i in (2, 3, 4)] == sessions[2:]
+
+
+@pytest.mark.asyncio
+async def test_the_cache_does_not_hold_the_headers(monkeypatch) -> None:
+    server = _SessionServer(monkeypatch)
+    await server.list_tools(key="made-up-secret")
+
+    assert len(mcp_client._session_cache) == 1
+    assert "made-up-secret" not in repr(mcp_client._session_cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized", ["session_id", "protocol_version"])
+async def test_a_session_the_server_describes_at_length_is_not_kept(
+    monkeypatch, oversized: str
+) -> None:
+    server = _SessionServer(monkeypatch)
+    setattr(server, oversized, "{}" + "x" * 5000)
+
+    await server.list_tools()
+    await server.list_tools()
+
+    assert server.opened == 2
+    assert not mcp_client._session_cache
+
+
+@pytest.mark.asyncio
+async def test_only_expired_sessions_are_dropped(monkeypatch) -> None:
+    """Including one opened after a session that is still in use."""
+    now = 0.0
+    monkeypatch.setattr(mcp_client, "time", SimpleNamespace(monotonic=lambda: now))
+    server = _SessionServer(monkeypatch)
+    in_use = await server.list_tools(key="a")
+    await server.list_tools(key="b")
+    now = 500.0
+    assert await server.list_tools(key="a") == in_use
+
+    now = 700.0
+    assert await server.list_tools(key="a") == in_use
+
+    assert [cached.session_id for cached in mcp_client._session_cache.values()] == [in_use]
+
+
+@pytest.mark.asyncio
+async def test_a_session_the_server_forgot_is_opened_again(monkeypatch) -> None:
+    server = _SessionServer(monkeypatch)
+    server.forgotten.add(await server.list_tools())
+
+    assert await server.list_tools() == "s-2"
+    assert await server.list_tools() == "s-2"
 
 
 @pytest.mark.asyncio
