@@ -863,6 +863,30 @@ async def test_a_free_user_cannot_use_the_proxy() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["tools", "call"])
+async def test_a_request_names_a_bounded_number_of_headers(monkeypatch, endpoint: str) -> None:
+    server = _SessionServer(monkeypatch)
+
+    async def ask(count: int) -> httpx.Response:
+        body = {
+            "url": "https://mcp.example/rpc",
+            "connection_id": "conn-1",
+            "headers": {f"x-{i}": "v" for i in range(count)},
+            "name": "search",
+        }
+        async with _client(INTERNAL) as client:
+            return await client.post(f"/internal/playground/mcp/{endpoint}", json=body)
+
+    refused = await ask(65)
+    assert refused.status_code == 422
+    assert [error["loc"] for error in refused.json()["detail"]] == [["body", "headers"]]
+    assert server.opened == 0
+
+    assert (await ask(64)).status_code == 200
+    assert server.opened == 1
+
+
+@pytest.mark.asyncio
 async def test_a_tool_call_returns_the_flattened_result() -> None:
     async def _call(
         _url: str,

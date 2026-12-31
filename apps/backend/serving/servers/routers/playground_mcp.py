@@ -20,12 +20,15 @@ router = APIRouter(prefix="/internal/playground/mcp", tags=["Playground"])
 # from the gateway's own address, to a server the caller names.
 _require_internal = require_role("internal")
 
+# Every request to the server carries them all. A server needs a few: credentials, a tenant.
+_MAX_HEADERS = 64
+
 
 class McpServerBody(BaseModel):
     """Connection details for one user-supplied MCP server."""
 
     url: str = Field(min_length=1, max_length=2048)
-    headers: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=_MAX_HEADERS)
     connection_id: str = Field(min_length=1, max_length=128)
 
 
