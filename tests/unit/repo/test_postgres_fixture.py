@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import inspect
+import os
 import sys
 import tomllib
 
@@ -29,7 +33,28 @@ def _clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_worker_suffix_is_applied_once_and_base_name_is_kept(monkeypatch):
+@pytest.fixture
+def located(monkeypatch):
+    """An environment that says where the test database is."""
+    monkeypatch.setenv("TEST_DB_HOST", "db.test")
+    monkeypatch.setenv("TEST_DB_PORT", "55432")
+
+
+@pytest.fixture
+def connections(monkeypatch):
+    """Let no connection be made; return the ones that were tried."""
+    tried: list[dict] = []
+
+    async def refuse(*args, **kwargs):
+        tried.append(kwargs)
+        raise ConnectionRefusedError("this test makes no connection")
+
+    monkeypatch.setattr(asyncpg, "connect", refuse)
+    monkeypatch.setattr(asyncpg, "create_pool", refuse)
+    return tried
+
+
+def test_worker_suffix_is_applied_once_and_base_name_is_kept(monkeypatch, located):
     monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw3")
 
     db = postgres.target()
@@ -37,6 +62,77 @@ def test_worker_suffix_is_applied_once_and_base_name_is_kept(monkeypatch):
     assert db.base_name == "hybridinference_test_db"
     assert db.name == "hybridinference_test_db_gw3"
     assert postgres.target(worker="master").name == "hybridinference_test_db"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        postgres.target,
+        postgres.worker_dsn,
+        lambda: asyncio.run(postgres.worker_connect_kwargs()),
+        lambda: asyncio.run(postgres.connect()),
+        lambda: asyncio.run(postgres.connect_maintenance()),
+        lambda: asyncio.run(postgres.create_pool()),
+        lambda: asyncio.run(postgres.ensure_database("x_test_db")),
+    ],
+    ids=[
+        "target",
+        "worker_dsn",
+        "worker_connect_kwargs",
+        "connect",
+        "connect_maintenance",
+        "create_pool",
+        "ensure_database",
+    ],
+)
+def test_without_a_configured_database_a_test_skips_and_nothing_is_tried(connections, use):
+    """``localhost:5432`` may be a real deployment's database."""
+    with pytest.raises(pytest.skip.Exception, match="TEST_DB_HOST and TEST_DB_PORT"):
+        use()
+
+    assert connections == []
+
+
+def test_required_mode_refuses_an_unset_database(monkeypatch, connections):
+    monkeypatch.setenv("TEST_DB_REQUIRED", "1")
+
+    with pytest.raises(postgres.TestDatabaseConfigError, match="TEST_DB_HOST and TEST_DB_PORT"):
+        postgres.target()
+
+    assert connections == []
+
+
+def test_a_run_without_database_tests_needs_no_configured_database():
+    """``make test`` sets none; a problem here would end it before its first test."""
+    assert postgres.configuration_problem() is None
+
+
+@pytest.mark.parametrize("missing", ["TEST_DB_HOST", "TEST_DB_PORT"])
+def test_half_an_address_is_refused_not_completed(monkeypatch, located, missing):
+    monkeypatch.delenv(missing)
+
+    problem = postgres.configuration_problem()
+
+    assert problem is not None and problem.startswith(f"{missing} is not set")
+    with pytest.raises(postgres.TestDatabaseConfigError):
+        postgres.target()
+
+
+@pytest.mark.parametrize("worker", [None, "gw3"])
+def test_server_tests_without_a_configured_database_stay_off_the_default_port(
+    monkeypatch, connections, worker
+):
+    """``make test`` runs the server suite's session fixture, under xdist, with nothing set."""
+    from tests.fixtures.server_app import auth_test_env
+
+    if worker is not None:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+
+    with contextlib.contextmanager(inspect.unwrap(auth_test_env))():
+        gateway = os.environ["DB_HOST"], os.environ["DB_PORT"]
+
+    assert connections == []
+    assert gateway == ("localhost", "1")  # nothing listens there
 
 
 @pytest.mark.parametrize("retired", ["TEST_PG_DSN", "PG_TEST_DSN"])
@@ -70,7 +166,7 @@ def test_required_mode_does_not_fall_back_to_localhost(monkeypatch, missing):
         ("TEST_DB_NAME", "hybridinference_prod", "_test_"),
     ],
 )
-def test_unsafe_values_are_refused(monkeypatch, name, value, fragment):
+def test_unsafe_values_are_refused(monkeypatch, located, name, value, fragment):
     monkeypatch.setenv(name, value)
 
     problem = postgres.configuration_problem()
@@ -137,6 +233,15 @@ def test_cli_refuses_a_bad_environment(monkeypatch, capsys):
 
     assert postgres._main(["prepare"]) == 2
     assert "_test_" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["prepare", "clean"])
+def test_cli_refuses_an_unset_database(monkeypatch, capsys, connections, command):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    assert postgres._main([command]) == 2
+    assert "TEST_DB_HOST and TEST_DB_PORT" in capsys.readouterr().err
+    assert connections == []
 
 
 def test_cli_pythonpath_is_pytests():

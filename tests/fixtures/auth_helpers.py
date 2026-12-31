@@ -11,7 +11,7 @@ from tests.fixtures.postgres import (
     ALLOWED_TEST_DB_PATTERN,
     assert_test_db_from_pool,
     assert_test_db_name,
-    target,
+    gateway_env,
 )
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ def build_auth_test_env_defaults(overrides: Mapping[str, str] | None = None) -> 
     env = {
         "DB_ENABLED": "true",
         # The database this worker uses, from TEST_DB_* (tests/fixtures/postgres.py).
-        **target().app_env(),
+        **gateway_env(),
         "JWT_SECRET_KEY": "test-secret-key-for-testing-only-do-not-use-in-production",
         "JWT_ALGORITHM": "HS256",
         "JWT_ACCESS_TOKEN_EXPIRE_MINUTES": "15",

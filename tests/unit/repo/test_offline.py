@@ -126,6 +126,16 @@ def test_the_rule_is_back_once_the_last_one_that_lifted_it_is_done():
     assert "this machine" in refusal()
 
 
+def test_a_run_without_a_configured_test_database_stays_here_too():
+    script = (
+        "from tests.fixtures import offline; offline.install()\n"
+        f"print(offline.stays_here('localhost'), offline.stays_here('{ADDRESS}'))"
+    )
+    env = {k: v for k, v in subprocess_env().items() if not k.startswith("TEST_DB_")}
+    run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert run.stdout.split() == ["True", "False"], run.stderr
+
+
 def test_a_proxy_is_no_way_out_and_the_test_database_stays_in_reach():
     """A proxy may listen on loopback, where a connection is let through."""
     script = (
@@ -135,6 +145,6 @@ def test_a_proxy_is_no_way_out_and_the_test_database_stays_in_reach():
         "    with offline.lifted(): pass\n"
         "    print(os.environ['HTTPS_PROXY'])"
     )
-    env = subprocess_env(HTTPS_PROXY="http://127.0.0.1:9", TEST_DB_HOST=ADDRESS)
+    env = subprocess_env(HTTPS_PROXY="http://127.0.0.1:9", TEST_DB_HOST=ADDRESS, TEST_DB_PORT="1")
     run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert run.stdout.split() == ["None", "True", "http://127.0.0.1:9"], run.stderr

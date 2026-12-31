@@ -37,10 +37,11 @@ def install() -> None:
     """Block what would leave this machine, for the rest of the process."""
     global _lifts
     # A setting that cannot be used ends the run in ``pytest_sessionstart``.
-    with contextlib.suppress(postgres.TestDatabaseConfigError, OSError):
-        database = postgres.target().host
-        _in_reach.add(database)
-        _in_reach.update(info[4][0] for info in socket.getaddrinfo(database, None))
+    if postgres.database_configured():
+        with contextlib.suppress(postgres.TestDatabaseConfigError, OSError):
+            database = postgres.target().host
+            _in_reach.add(database)
+            _in_reach.update(info[4][0] for info in socket.getaddrinfo(database, None))
     # A proxy may listen on loopback, and would carry a request out from there.
     for name in [n for n in os.environ if n.lower() in ("http_proxy", "https_proxy", "all_proxy")]:
         _proxies[name] = os.environ.pop(name)

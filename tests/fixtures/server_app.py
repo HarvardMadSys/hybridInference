@@ -69,16 +69,17 @@ def auth_test_env():
     override any .env / inherited env regardless of load order.
     Original values are restored when the session ends.
     """
-    db = postgres.target()
-    if db.name != db.base_name:
-        # Only xdist needs a per-worker database. The base one is provisioned
-        # by the postgres service in CI, or by `make test-db` locally.
-        _ensure_worker_database(db.name)
+    if postgres.database_configured():
+        db = postgres.target()
+        if db.name != db.base_name:
+            # Only xdist needs a per-worker database. The base one is provisioned
+            # by the postgres service in CI, or by `make test-db` locally.
+            _ensure_worker_database(db.name)
     shared_defaults = build_auth_test_env_defaults(
         {
             # TEST_DB_* stay as given; DB_* point the gateway at this worker's
             # database (tests/fixtures/postgres.py).
-            **db.app_env(),
+            **postgres.gateway_env(),
             "COOKIE_SECURE": "0",
             "API_KEY_SECRET": "test-api-key-secret",
             "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",

@@ -226,14 +226,19 @@ make test-db-local-clean                               # drop removed worktrees'
 make test-db-local-down                                # remove the container: every checkout's databases
 ```
 
-Otherwise `tests/fixtures/postgres.py` reads `TEST_DB_HOST`, `TEST_DB_PORT`,
-`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` (defaults
-`localhost:5432`, `postgres`/`postgres`, `hybridinference_test_db`), and the
-Compose database is enough:
+Otherwise, say which PostgreSQL to use: `tests/fixtures/postgres.py` reads
+`TEST_DB_HOST` and `TEST_DB_PORT`. They have no default, because
+`localhost:5432` may be a real deployment's database. With neither set, the
+database tests skip; with only one, the run stops with an error. The Compose
+database is enough:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d postgres
+export TEST_DB_HOST=localhost TEST_DB_PORT=5432  # the port is DB_PORT in .env
 ```
+
+`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` default to `postgres`,
+`postgres` and `hybridinference_test_db`.
 
 Each test process creates and migrates its own database on first use;
 `uv run python -m tests.fixtures.postgres prepare --workers N` does it up front
