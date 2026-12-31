@@ -26,7 +26,6 @@ from serving.servers.deps import AppServices
 from serving.servers.routers import qdrant_proxy
 from serving.servers.routers.qdrant_proxy import (
     STRICT_MODE,
-    _filter_collections_response,
     _is_allowed,
     _normalize_path,
     _rewrite_path,
@@ -248,14 +247,6 @@ class TestRewritePath:
         assert _rewrite_path(path, TEST_USER_ID) == rewritten
 
 
-class TestFilterCollectionsResponse:
-    """Tests for collection list response filtering."""
-
-    def test_invalid_json_returns_unchanged(self):
-        body = b"not json"
-        assert _filter_collections_response(body, TEST_USER_ID) == body
-
-
 # ============================================================================
 # Category 2 — Auth
 # ============================================================================
@@ -461,6 +452,57 @@ class TestNamespaceResponses:
         resp = await client.get("/v1/qdrant/collections/my_col")
         data = resp.json()
         assert data["result"]["name"] == "my_col"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "template",
+        [
+            pytest.param("%s, not JSON", id="not-json"),
+            pytest.param('["%s"]', id="a-list"),
+            pytest.param('{"result": ["%s"]}', id="result-a-list"),
+            pytest.param('{"result": null, "names": ["%s"]}', id="result-null"),
+            pytest.param('{"names": ["%s"]}', id="no-result"),
+            pytest.param('{"result": {"names": ["%s"]}}', id="no-collections"),
+            pytest.param('{"result": {"collections": {"%s": {}}}}', id="collections-an-object"),
+            pytest.param('{"result": {"collections": ["%s"]}}', id="an-entry-not-an-object"),
+            pytest.param('{"result": {"collections": [{"id": "%s"}]}}', id="an-entry-not-named"),
+            pytest.param('{"result": {"collections": [{"name": ["%s"]}]}}', id="a-name-a-list"),
+        ],
+    )
+    async def test_a_listing_that_cannot_be_filtered_is_not_passed_on(
+        self, client: AsyncClient, mock_upstream, caplog, template: str
+    ):
+        alien = _scoped("alien", OTHER_USER_ID)
+        mock_upstream.listing = (template % alien).encode()
+
+        with caplog.at_level("INFO"):
+            resp = await client.get("/v1/qdrant/collections")
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert resp.json() == {"detail": "Qdrant backend unavailable"}
+        [record] = [r for r in caplog.records if r.message == "qdrant_proxy unexpected_response"]
+        assert record.user_id == TEST_USER_ID
+        assert not any(alien in str(vars(r)) for r in caplog.records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param(b"not json", id="not-json"),
+            pytest.param(b"[]", id="a-list"),
+            pytest.param(b'{"result": []}', id="result-a-list"),
+            pytest.param(b'{"result": {"name": 1}}', id="a-name-a-number"),
+        ],
+    )
+    async def test_collection_info_of_another_shape_is_not_passed_on(
+        self, client: AsyncClient, mock_upstream, body: bytes
+    ):
+        mock_upstream.set_response(200, body)
+
+        resp = await client.get("/v1/qdrant/collections/my_col")
+
+        assert resp.status_code == status.HTTP_502_BAD_GATEWAY
+        assert resp.json() == {"detail": "Qdrant backend unavailable"}
 
 
 # ============================================================================
@@ -722,6 +764,7 @@ class TestTenantLimits:
         entered = 0
         answer = mock_upstream.request
         mock_upstream.add_collection(_scoped("x"), strict_mode=STRICT_MODE)
+        mock_upstream.set_response(200, b'{"result":{}}')
 
         async def stalled(method, url, **kwargs):
             nonlocal entered
