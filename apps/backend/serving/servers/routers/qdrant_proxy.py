@@ -904,21 +904,36 @@ def _rewrite_path(path: str, user_id: str) -> str:
     return path
 
 
-def _filter_collections_response(body: bytes, user_id: str) -> bytes:
-    """For GET /collections, filter to only this user's collections and de-scope names."""
+class _UnexpectedAnswer(Exception):
+    """A 2xx answer whose shape the proxy does not know; it holds no part of the body."""
+
+
+def _read_answer(body: bytes) -> dict[str, Any]:
+    """Qdrant's answer, a JSON object whose ``result`` is one too."""
     try:
         data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
+    except ValueError:
+        raise _UnexpectedAnswer("not JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+        raise _UnexpectedAnswer("no result object")
+    return data
 
-    collections = data.get("result", {}).get("collections")
-    if collections is None:
-        return body
+
+def _filter_collections_response(body: bytes, user_id: str) -> bytes:
+    """For GET /collections, filter to only this user's collections and de-scope names.
+
+    An answer it cannot read may name other tenants' collections: :class:`_UnexpectedAnswer`.
+    """
+    data = _read_answer(body)
+    collections = data["result"].get("collections")
+    if not isinstance(collections, list):
+        raise _UnexpectedAnswer("no list of collections")
 
     filtered = []
     for col in collections:
-        name = col.get("name", "")
-        unscoped = _unscope_collection(name, user_id)
+        if not isinstance(col, dict) or not isinstance(col.get("name"), str):
+            raise _UnexpectedAnswer("a collection without a name")
+        unscoped = _unscope_collection(col["name"], user_id)
         if unscoped is not None:
             col["name"] = unscoped
             filtered.append(col)
@@ -928,14 +943,12 @@ def _filter_collections_response(body: bytes, user_id: str) -> bytes:
 
 
 def _unscope_collection_info(body: bytes, user_id: str) -> bytes:
-    """For GET /collections/{name}, strip the namespace prefix from result.name."""
-    try:
-        data = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
-
-    name = data.get("result", {}).get("name")
+    """For GET /collections/{name}, strip the namespace prefix from result.name, if it has one."""
+    data = _read_answer(body)
+    name = data["result"].get("name")
     if name:
+        if not isinstance(name, str):
+            raise _UnexpectedAnswer("a name that is not a string")
         unscoped = _unscope_collection(name, user_id)
         if unscoped:
             data["result"]["name"] = unscoped
@@ -1916,6 +1929,18 @@ async def _forward(
             f"Qdrant response exceeds the proxy's {MAX_RESPONSE_BYTES // _MIB} MiB "
             "limit; ask for fewer points, or leave out their vectors",
         ) from exc
+    except _UnexpectedAnswer as exc:
+        logger.error(
+            "qdrant_proxy unexpected_response",
+            extra={
+                "request_id": request_id,
+                "method": method,
+                "path": path,
+                "user_id": user_id,
+                "detail": str(exc),
+            },
+        )
+        raise HTTPException(502, "Qdrant backend unavailable") from None
     except (aiohttp.ClientError, TimeoutError) as exc:
         latency_ms = int((time.perf_counter() - start) * 1000)
         logger.error(
