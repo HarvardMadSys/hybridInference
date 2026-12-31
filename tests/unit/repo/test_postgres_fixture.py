@@ -171,22 +171,25 @@ def test_a_gateway_booted_by_any_test_stays_off_its_own_default_port(monkeypatch
     assert _alert_history_address() == ("localhost", 1)
 
 
-def test_a_gateway_booted_by_any_test_gets_the_configured_test_database(
+def test_a_gateway_booted_by_accident_writes_to_no_configured_test_database(
     monkeypatch, located, start_of_a_run
 ):
+    """Its rows would stay there between runs. A test that wants the database says so."""
     monkeypatch.delenv("DB_ENABLED", raising=False)
 
     start_of_a_run()
 
-    assert _alert_history_address() == ("db.test", 55432)
+    assert _alert_history_address() == ("localhost", 1)
 
 
-def test_the_start_of_a_run_keeps_the_gateway_settings_of_the_environment(start_of_a_run):
-    os.environ["DB_PORT"] = "6543"
+def test_the_start_of_a_run_overrides_the_database_of_the_environment(monkeypatch, start_of_a_run):
+    """A shell that sourced a deployment's ``.env`` exports that deployment's address."""
+    monkeypatch.delenv("DB_ENABLED", raising=False)
+    os.environ.update(DB_HOST="db.internal", DB_PORT="5432")
 
     start_of_a_run()
 
-    assert os.environ["DB_PORT"] == "6543"
+    assert _alert_history_address() == ("localhost", 1)
 
 
 @pytest.mark.parametrize("retired", ["TEST_PG_DSN", "PG_TEST_DSN"])

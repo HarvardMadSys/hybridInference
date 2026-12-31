@@ -50,6 +50,9 @@ if TYPE_CHECKING:
 ALLOWED_TEST_DB_PATTERN = "_test_"
 #: Where the test database is. There is no default for either.
 ADDRESS_ENV = ("TEST_DB_HOST", "TEST_DB_PORT")
+#: Points the gateway at a port where nothing listens. ``tests/conftest.py`` starts
+#: every run with it: left unset, the gateway uses its own default, ``localhost:5432``.
+NO_DATABASE_ENV = {"DB_HOST": "localhost", "DB_PORT": "1"}
 DEFAULT_USER = "postgres"
 DEFAULT_PASSWORD = "postgres"
 DEFAULT_NAME = "hybridinference_test_db"
@@ -236,20 +239,8 @@ def target(*, worker: str | None = None) -> DatabaseTarget:
 
 
 def gateway_env() -> dict[str, str]:
-    """The ``DB_*`` variables for a gateway under test, with or without a test database.
-
-    Without one they name port 1, where nothing listens, as CI's unit shards do:
-    left unset, the gateway would use its own default, ``localhost:5432``.
-    """
-    if database_configured():
-        return target().app_env()
-    return {
-        "DB_HOST": "localhost",
-        "DB_PORT": "1",
-        "DB_NAME": worker_database_name(DEFAULT_NAME),
-        "DB_USER": DEFAULT_USER,
-        "DB_PASSWORD": DEFAULT_PASSWORD,
-    }
+    """The ``DB_*`` variables for a gateway under test, with or without a test database."""
+    return target().app_env() if database_configured() else dict(NO_DATABASE_ENV)
 
 
 def database_unavailable(reason: str) -> NoReturn:
