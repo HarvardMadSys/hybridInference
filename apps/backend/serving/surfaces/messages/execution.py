@@ -22,6 +22,7 @@ import contextlib
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
@@ -36,7 +37,10 @@ from routing.routers import (
     TargetUnavailableError,
     UnsupportedInputModalityError,
 )
-from serving.adapters.anthropic_translator import normalize_inline_system
+from serving.adapters.anthropic_translator import (
+    normalize_inline_system,
+    openai_response_format_from_output_config,
+)
 from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined, UpstreamSaturated
 from serving.auto_mode import (
@@ -558,7 +562,11 @@ async def _execute_messages_entry(
         prompt_messages, prompt_tools = _messages_preparation.prefill_inputs(body)
         features = anthropic_features(
             body,
-            prompt_tokens=estimate_prefill_tokens(prompt_messages, tools=prompt_tools),
+            prompt_tokens=estimate_prefill_tokens(
+                prompt_messages,
+                tools=prompt_tools,
+                response_format=openai_response_format_from_output_config(body),
+            ),
             side_call=_messages_preparation._is_tool_safety_check(body),
         )
         try:
@@ -731,14 +739,27 @@ async def _execute_unary_messages(
             req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch,
             **admission_terms,
         }
-        if dispatch_binding.enforces_security_gate:
+        send_messages = dispatch_target.messages
+        if (
+            owns_endpoint_lifecycle
+            and dispatch_binding.adapter.native_format == "openai"
+            and dispatch_binding.structured_output
+        ):
+            # The leaf validates each translated prompt at dispatch and send.
+            send_messages = partial(
+                send_messages,
+                send_chat=dispatch_binding.fixed_chat_sender(
+                    settlement.prepared.canonical, prefill_lease
+                ),
+            )
+        elif dispatch_binding.enforces_security_gate:
             dispatch_binding.check_initial_security_gate()
             ns_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = (
                 dispatch_binding.make_upstream_send_validator()
             )
         with req_ctx.push(**ns_ctx_entries):
             resp = await _unless_spilled(
-                dispatch_target.messages(
+                send_messages(
                     dispatch_body,
                     request_id=request_id,
                     usage_sink=request_usage,
@@ -967,7 +988,7 @@ async def _execute_messages_bound(
         return prepared_outcome
     prepared, route, adapter = prepared_outcome
 
-    dispatch_outcome = bind_messages_dispatch(
+    dispatch_outcome = await bind_messages_dispatch(
         execution,
         prepared=prepared,
         body=body,

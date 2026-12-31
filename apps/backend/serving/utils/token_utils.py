@@ -414,3 +414,29 @@ def with_completion_at_least(
     if total is not None:
         raised["total_tokens"] = total + completion_tokens - reported
     return raised, True
+
+
+def total_usage(usages: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Add up the normalized usage of several upstream calls, to bill and log them as one.
+
+    The counts are summed. A cache or reasoning count no call reported stays
+    unreported, and ``total_tokens`` is kept only when every call reported one:
+    billing reads it as evidence of whether ``completion_tokens`` already
+    includes reasoning (``billable_output_tokens``), so a sum of some calls'
+    totals would decide that wrongly. None when no call reported usage.
+    """
+    reported = [usage for usage in usages if usage]
+    if not reported:
+        return None
+    total: dict[str, Any] = {
+        field: sum(usage_count(usage.get(field), field=field) for usage in reported)
+        for field in ("prompt_tokens", "completion_tokens")
+    }
+    totals = [optional_token_count(usage.get("total_tokens")) for usage in reported]
+    known_totals = [count for count in totals if count is not None]
+    total["total_tokens"] = sum(known_totals) if len(known_totals) == len(totals) else None
+    for field in ("reasoning_tokens", "cache_read_tokens", "cache_write_tokens"):
+        counts = [optional_token_count(usage.get(field)) for usage in reported]
+        if any(count is not None for count in counts):
+            total[field] = sum(count or 0 for count in counts)
+    return total

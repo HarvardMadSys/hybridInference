@@ -1605,8 +1605,9 @@ async def test_heterogeneous_openai_pool_applies_selected_adapter_reasoning_effo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("native_first", [False, True])
 async def test_mixed_pool_output_config_format_translates_to_openai_response_format(
-    monkeypatch, stream: bool
+    monkeypatch, stream: bool, native_first: bool
 ) -> None:
     """output_config.format JSON schema translates into OpenAI response_format on supports_structured_output route."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
@@ -1616,7 +1617,8 @@ async def test_mixed_pool_output_config_format_translates_to_openai_response_for
     native_ant = _NativeAnthropicStub("ant-native", prompt_price="10", completion_price="20")
 
     table = FixedRouter()
-    table.register_route(MODEL, [(oai_so, 1.0), (native_ant, 1.0)])
+    pool = [(oai_so, 1.0), (native_ant, 1.0)]
+    table.register_route(MODEL, pool[::-1] if native_first else pool)
     registry = ModelRouterRegistry(
         {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
         shared_fixed_router=table,
@@ -1631,6 +1633,21 @@ async def test_mixed_pool_output_config_format_translates_to_openai_response_for
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # Preflight the entire pool even when the representative is native.
+            status, _, raw = await _send_messages(
+                client,
+                stream=stream,
+                extra={
+                    "output_config": {
+                        "format": {"type": "json_schema", "schema": {"$ref": "#/missing"}}
+                    }
+                },
+            )
+            assert status == 400 and "$ref" in raw
+            assert oai_so.calls == native_ant.calls == 0
+            if native_first:
+                return
+
             status, body, raw = await _send_messages(
                 client,
                 stream=stream,
@@ -1642,7 +1659,10 @@ async def test_mixed_pool_output_config_format_translates_to_openai_response_for
         await logger.stop()
         await rw.stop()
 
-    assert oai_so.calls == 1
+    # The stub replies with plain text. Re-asks must stay in the translated scope.
+    assert oai_so.calls == (1 if stream else 3)
+    if not stream:
+        assert "JSON Schema" in oai_so.captured_chat_calls[1][0][-1]["content"]
     assert native_ant.calls == 0
     _msgs, sent_params = oai_so.captured_chat_calls[0]
     assert sent_params["response_format"] == {
@@ -2300,7 +2320,69 @@ async def test_invariant_b_preserve_order_enforces_quota_spills_and_stops_on_ups
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["format_unsupported", "oversize_schema"])
+@pytest.mark.parametrize("fits", [False, True])
+async def test_nimbus_rechecks_enlarged_schema_retry(monkeypatch, fits: bool) -> None:
+    """Re-ask only if the larger prompt fits, with fresh admission terms."""
+    from serving.utils import context as req_ctx
+
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    local = _ObservedLocal()
+    local.config.supports_structured_output = True
+    local.config.admission_json_formats = True
+    local.config.context_length = 8192 if fits else 2048
+    local.config.max_input_length = 8192 if fits else 2048
+    local.config.max_output_length = 128
+    terms = []
+
+    async def respond(messages, **params):
+        terms.append(req_ctx.get()[req_ctx.UPSTREAM_ADMISSION])
+        return local.format_response(
+            content="wrong" if len(terms) == 1 else "{}",
+            model=MODEL,
+            usage=UsageInfo(prompt_tokens=20, completion_tokens=1, total_tokens=21),
+        )
+
+    monkeypatch.setattr(local, "chat_completion", respond)
+    cloud = _CloudStub("cloud-so", supports_structured_output=True)
+    table = FixedRouter()
+    table.register_route(MODEL, [(local, 1.0), (cloud, 1.0)])
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {
+                    "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
+                },
+            }
+        },
+        shared_fixed_router=table,
+    )
+    nimbus = registry.get_router(MODEL)
+    app, logger, _ = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+    app.state.services.routing_reconciler.seed_from_services()
+    await nimbus.start()
+    fmt = {"type": "json_schema", "schema": {"type": "object", "description": "abc " * 1400}}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            status, body, raw = await _send_messages(
+                client, stream=False, extra={"output_config": {"format": fmt}}
+            )
+            assert status == 200, raw
+            assert body == ("{}" if fits else "wrong")
+    finally:
+        await logger.stop()
+        await nimbus.stop()
+    assert cloud.calls == 0
+    assert len(terms) == (2 if fits else 1)
+    if fits:
+        assert terms[1].prompt_tokens > terms[0].prompt_tokens
+        assert terms[1].remote_ttft_ms > terms[0].remote_ttft_ms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["format_unsupported", "oversize_schema", "local_prefill"])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_nimbus_structured_output_admission_checks_json_formats_and_schema_budget(
     monkeypatch, case: str, stream: bool
@@ -2309,7 +2391,7 @@ async def test_nimbus_structured_output_admission_checks_json_formats_and_schema
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     local = _ObservedLocal()
     local.config.supports_structured_output = True
-    local.config.admission_json_formats = case == "oversize_schema"
+    local.config.admission_json_formats = case != "format_unsupported"
     if case == "oversize_schema":
         local.config.context_length = 2048
         local.config.max_input_length = 1024
@@ -2336,6 +2418,17 @@ async def test_nimbus_structured_output_admission_checks_json_formats_and_schema
     app.state.services.routing_reconciler.seed_from_services()
     await nimbus.start()
 
+    from routing.prefill_load import PrefillLoadTracker
+
+    prefill = []
+    acquire = PrefillLoadTracker.acquire
+
+    def track_load(tracker, endpoint_id, tokens, **kwargs):
+        if endpoint_id == local.config.endpoint_id:
+            prefill.append(tokens)
+        return acquire(tracker, endpoint_id, tokens, **kwargs)
+
+    monkeypatch.setattr(PrefillLoadTracker, "acquire", track_load)
     schema = {
         "type": "object",
         "properties": {
@@ -2358,8 +2451,19 @@ async def test_nimbus_structured_output_admission_checks_json_formats_and_schema
         await logger.stop()
         await nimbus.stop()
 
-    assert local.calls == 0
-    assert cloud.calls == 1
+    if case == "local_prefill":
+        # The local test engine declines at cutoff, after reserving prefill.
+        assert local.calls == 1
+        assert prefill == [
+            anthropic_messages.estimate_prefill_tokens(
+                [{"role": "user", "content": "hello"}],
+                response_format=cloud.captured_chat_calls[0][1]["response_format"],
+            )
+        ]
+    else:
+        assert local.calls == 0
+        assert not prefill
+    assert cloud.calls == (1 if stream else 3)
     assert cloud.captured_chat_calls[0][1].get("response_format", {}).get("type") == "json_schema"
 
 

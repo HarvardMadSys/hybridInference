@@ -48,6 +48,7 @@ from serving.surfaces.messages.models import PreparedMessagesRequest
 from serving.surfaces.messages.routewise_gate import (
     NESTED_TOO_DEEPLY,
     copy_messages_body,
+    effective_structured_formats,
     requested_effort,
 )
 from serving.utils import context as req_ctx
@@ -85,18 +86,10 @@ def prefill_inputs(body: dict[str, Any]) -> tuple[list[dict[str, Any]], Any]:
 
 
 def _prompt_tokens(body: dict[str, Any], adapter: Any) -> int:
-    """Return the estimated prompt tokens ``adapter`` would be sent for an Anthropic body.
-
-    The inputs prefill accounting sizes (``prefill_inputs``), plus the
-    structured-output schema in ``output_config.format`` for a native Anthropic
-    adapter, which is forwarded the body as it is. An OpenAI-backed one never
-    sees the schema: ``_sanitize_for_openai_backend`` drops ``output_config``.
-    """
+    """Use the same provider-specific schema as Nimbus, before or after translation."""
     messages, tools = prefill_inputs(body)
-    output_format = None
-    output_config = body.get("output_config")
-    if adapter.native_format != "openai" and isinstance(output_config, dict):
-        output_format = output_config.get("format")
+    openai_format, native_format = effective_structured_formats(body)
+    output_format = openai_format if adapter.native_format == "openai" else native_format
     return estimate_prefill_tokens(messages, tools=tools, response_format=output_format)
 
 

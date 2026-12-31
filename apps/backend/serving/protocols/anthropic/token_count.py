@@ -35,7 +35,9 @@ def _bounded_text_tokens(text: str) -> int:
     return estimate_text_tokens(text)
 
 
-def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> int:
+def _estimate_request_input_tokens(
+    request_payload: dict[str, Any] | None, *, chat: bool = False
+) -> int:
     """Estimate prompt tokens from a stored Anthropic request payload.
 
     Folds the top-level ``system`` prompt into the message list (Anthropic keeps
@@ -62,6 +64,14 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     if isinstance(tools, list) and tools:
         with contextlib.suppress(TypeError, ValueError):
             tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    if chat:
+        response_format = request_payload.get("response_format")
+    else:
+        from serving.adapters.anthropic_translator import openai_response_format_from_output_config
+
+        response_format = openai_response_format_from_output_config(request_payload)
+    if response_format:
+        tool_texts += (json.dumps(response_format, ensure_ascii=False),)
     # Multimodal-safe: image/audio blocks are flat-counted, never tokenized as
     # base64 text.
     return estimate_prompt_tokens_bounded(
@@ -92,7 +102,11 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
         max_chars=COUNT_TOKENS_MAX_CHARS,
         extra_texts=(
             *tool_and_reasoning_texts(oai_messages),
-            *([json.dumps(tools, ensure_ascii=False)] if tools else []),
+            *(
+                json.dumps(value, ensure_ascii=False)
+                for value in (tools, oai_params.get("response_format"))
+                if value
+            ),
         ),
     )
 

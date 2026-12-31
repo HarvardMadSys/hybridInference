@@ -27,7 +27,10 @@ from fastapi import HTTPException
 from routing.endpoints import endpoint_id_for_adapter
 from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from serving.adapters.anthropic import unbilled_work_refusal
-from serving.adapters.anthropic_translator import UntranslatableRequest
+from serving.adapters.anthropic_translator import (
+    UntranslatableRequest,
+    openai_response_format_from_output_config,
+)
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     ResolvedReasoning,
@@ -236,32 +239,6 @@ def apply_reasoning_effort(
     return None
 
 
-def openai_response_format_from_output_config(
-    body: Mapping[str, Any],
-) -> dict[str, Any] | None:
-    """Return translated OpenAI ``response_format`` for a valid ``output_config.format``."""
-    output_cfg = body.get("output_config")
-    if not isinstance(output_cfg, dict):
-        return None
-    fmt = output_cfg.get("format")
-    if (
-        isinstance(fmt, dict)
-        and fmt.get("type") == "json_schema"
-        and isinstance(fmt.get("schema"), dict)
-    ):
-        name = fmt.get("name")
-        json_schema: dict[str, Any] = {
-            "name": name if isinstance(name, str) and name else "response",
-            "strict": bool(fmt.get("strict", True)),
-            "schema": fmt["schema"],
-        }
-        return {
-            "type": "json_schema",
-            "json_schema": json_schema,
-        }
-    return None
-
-
 def effective_structured_formats(
     body: Mapping[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -275,10 +252,8 @@ def effective_structured_formats(
     return None, None
 
 
-def translate_output_config_format(attempt_body: dict[str, Any], adapter: Any) -> None:
-    """Translate ``output_config.format`` JSON schema into ``response_format`` when supported."""
-    if not getattr(getattr(adapter, "config", None), "supports_structured_output", False):
-        return
+def translate_output_config_format(attempt_body: dict[str, Any]) -> None:
+    """Translate ``output_config.format`` JSON schema into ``response_format`` for the adapter to forward or describe in the prompt."""
     translated = openai_response_format_from_output_config(attempt_body)
     if translated is not None:
         attempt_body["response_format"] = translated
@@ -346,7 +321,7 @@ def prepare_openai_body_for_adapter(
     else:
         attempt_body["reasoning_effort"] = resolved.level
         attempt_body["_resolved_reasoning"] = resolved
-    translate_output_config_format(attempt_body, adapter)
+    translate_output_config_format(attempt_body)
     dropped = sanitize_for_openai_backend(attempt_body)
     if intent.mode == "off" and "reasoning_effort" not in attempt_body:
         attempt_body["thinking"] = {"type": "disabled"}

@@ -24,7 +24,7 @@ from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_rout
 from serving.storage.utils import json_safe
 from serving.utils.errors import is_caller_error_status
 from serving.utils.logging import get_logger
-from serving.utils.token_utils import optional_token_count, usage_count
+from serving.utils.token_utils import optional_token_count, total_usage, usage_count
 
 if TYPE_CHECKING:
     import aiohttp
@@ -328,6 +328,8 @@ def _log_failure(
 
 def _finalize_cancelled_message(
     *,
+    completed_usage: dict[str, Any] | None = None,
+    retry_prompt: dict[str, Any] | None = None,
     sent: bool,
     timed_out: bool,
     adapter: Any,
@@ -362,18 +364,32 @@ def _finalize_cancelled_message(
             if pricing_override is not None
             else (effective_pricing(adapter.config) or {})
         )
+        # Completed generations are charged even when the next call was
+        # cancelled before acquiring an upstream slot.
+        estimated = None
         if sent:
-            input_tokens = _estimate_request_input_tokens(request_payload)
+            # The retry's chat messages already include the system turn and
+            # schema instruction. Keep the original request for the log only.
+            input_tokens = (
+                _estimate_request_input_tokens(retry_prompt, chat=True)
+                if retry_prompt is not None
+                else _estimate_request_input_tokens(request_payload)
+            )
+            estimated = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": 0,
+                "total_tokens": input_tokens,
+            }
             usage = {"input_tokens": input_tokens, "output_tokens": 0}
             log_metadata["usage_estimated"] = True
+        billed = total_usage([completed_usage, estimated]) if completed_usage else estimated
+        if billed:
+            if completed_usage:
+                usage[OPENAI_USAGE_SINK_KEY] = billed
             spend_ledger.charge(
                 op_store,
                 user_id,
-                {
-                    "prompt_tokens": input_tokens,
-                    "completion_tokens": 0,
-                    "total_tokens": input_tokens,
-                },
+                billed,
                 pricing,
                 api_key_id=metadata.get("api_key_id"),
             )
@@ -541,6 +557,8 @@ class MessagesSettlementContext:
         """Bill and log a cancelled non-streaming request."""
         prep = self.prepared
         bind = self.binding
+        if "retry_sent" in request_usage:
+            self.metadata["structured_output"] = {"cancelled_retry": True}
         (
             cancel_provider,
             cancel_pricing,
@@ -549,7 +567,7 @@ class MessagesSettlementContext:
             _unused_routing,
         ) = _resolve_messages_log_routing(
             base_metadata=self.metadata,
-            raw_routing=request_usage.get(ROUTING_SINK_KEY),
+            raw_routing=request_usage.get("completed_routing", request_usage.get(ROUTING_SINK_KEY)),
             fallback_adapter=bind.adapter,
             router_exec=bind.execution.effective_router_exec,
             canonical=prep.canonical,
@@ -557,7 +575,9 @@ class MessagesSettlementContext:
             router_dispatched=bind.dispatcher is not None,
         )
         _finalize_cancelled_message(
-            sent=sent,
+            sent=request_usage.get("retry_sent", sent),
+            completed_usage=request_usage.get("billing_usage"),
+            retry_prompt=request_usage.get("retry_prompt"),
             timed_out=timed_out,
             adapter=bind.adapter,
             canonical=prep.canonical,
@@ -597,9 +617,20 @@ class MessagesSettlementContext:
             cache_count = optional_token_count(usage.get(key))
             if cache_count is not None:
                 usage_for_log[key] = cache_count
-        if isinstance(request_usage.get(OPENAI_USAGE_SINK_KEY), dict):
-            usage_for_log[OPENAI_USAGE_SINK_KEY] = request_usage[OPENAI_USAGE_SINK_KEY]
+        returned_usage = request_usage.get(OPENAI_USAGE_SINK_KEY)
+        billing_usage = request_usage.get("billing_usage", returned_usage)
+        if isinstance(billing_usage, dict):
+            usage_for_log[OPENAI_USAGE_SINK_KEY] = billing_usage
         latency_ms = int((time.time() - prep.start) * 1000)
+        if "structured_output" in request_usage:
+            summary = request_usage["structured_output"]
+            # Replay the same per-attempt sample RouteWise learned live.
+            if summary["attempts"] > 1 and returned_usage:
+                summary["returned_usage"] = {
+                    "prompt_tokens": returned_usage["prompt_tokens"],
+                    "completion_tokens": returned_usage["completion_tokens"],
+                }
+            self.metadata["structured_output"] = summary
         raw_routing = request_usage.get(ROUTING_SINK_KEY)
         (
             provider,
@@ -636,6 +667,14 @@ class MessagesSettlementContext:
                 user_id=self.user_id,
                 completions_logger=self.completions_logger,
             )
+        elif "structured_output" in request_usage and billing_usage:
+            spend_ledger.charge(
+                self.op_store,
+                self.user_id,
+                billing_usage,
+                served_pricing,
+                api_key_id=self.metadata.get("api_key_id"),
+            )
         if (
             bind.observation_router is not None
             and not prep.is_synthetic_probe
@@ -649,6 +688,6 @@ class MessagesSettlementContext:
                 request_id=prep.request_id,
                 ttft_ms=None,
                 total_latency_ms=(time.time() - prep.start) * 1000,
-                usage_source=usage_for_log,
+                usage_source=request_usage if returned_usage else usage,
                 success=True,
             )

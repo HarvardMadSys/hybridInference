@@ -6,7 +6,7 @@ import time
 import traceback
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, ParamSpec, TypeVar, cast
@@ -61,17 +61,22 @@ def converts_client_body(convert: Callable[_P, _R]) -> Callable[_P, _R]:
     return converted
 
 
-def estimate_request_prompt_tokens(messages: list[dict[str, Any]], tools: Any = None) -> int:
+def estimate_request_prompt_tokens(
+    messages: list[dict[str, Any]], tools: Any = None, response_format: Any = None
+) -> int:
     """Estimate the prompt a request is charged for when the upstream reports none.
 
     All of its text, as for a cut-off request: the messages, the tool calls,
-    results and reasoning in them, and *tools*, the definitions sent along.
+    results and reasoning in them, plus the tool definitions and response format.
     Bounded, so it may run on the event loop.
     """
     tool_texts: tuple[str, ...] = ()
     if isinstance(tools, list) and tools:
         with suppress(TypeError, ValueError, RecursionError):
             tool_texts = (json.dumps(tools, ensure_ascii=False),)
+    if response_format:
+        with suppress(TypeError, ValueError, RecursionError):
+            tool_texts += (json.dumps(response_format, ensure_ascii=False),)
     return estimate_prompt_tokens_bounded(
         messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(messages))
     )
@@ -581,6 +586,12 @@ class BaseAdapter(ABC):
             )
             raise
 
+    def forwarded_response_format(
+        self, response_format: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Return the format the endpoint takes in addition to the prompt."""
+        return response_format if self.config.supports_structured_output else None
+
     async def messages(
         self,
         body: dict[str, Any],
@@ -588,18 +599,25 @@ class BaseAdapter(ABC):
         request_id: str,
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        send_chat: Callable[..., Awaitable[Any]] | None = None,
     ) -> dict[str, Any]:
         """Anthropic Messages API non-streaming. Returns Anthropic-format dict.
 
-        Default impl translates Anthropic -> OpenAI, calls self.chat_completion,
-        translates OpenAI -> Anthropic. ``extra_headers`` is accepted for interface
+        Translate to chat and back. A caller that owns dispatch supplies
+        ``send_chat`` to admit each attempt. ``extra_headers`` is accepted for interface
         compatibility but ignored by OpenAI-backed adapters.
         """
         from serving.adapters.anthropic_translator import messages_from_chat
+        from serving.adapters.messages_chat import finish_messages_from_chat
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
-        oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        return messages_from_chat(oai_resp, body, usage_sink)
+        send = send_chat or self.chat_completion
+        reply = await send(oai_messages, **oai_params)
+        if send_chat is None:
+            return messages_from_chat(reply, body, usage_sink)
+        return await finish_messages_from_chat(
+            reply, send, oai_messages, oai_params, body, usage_sink
+        )
 
     async def stream_messages(
         self,

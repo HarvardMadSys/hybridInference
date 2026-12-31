@@ -241,7 +241,7 @@ def test_snapshot_locked_body_restores_or_removes_injected_reasoning_effort() ->
 
 
 def test_prefill_inputs_and_prompt_tokens_respect_native_vs_openai_format() -> None:
-    """prefill_inputs prepends system turn; _prompt_tokens includes schema only for native format."""
+    """Size the schema in the same wire format before and after OpenAI translation."""
     body: dict[str, Any] = {
         "system": "System instructions.",
         "messages": [{"role": "user", "content": "Hello"}],
@@ -260,7 +260,25 @@ def test_prefill_inputs_and_prompt_tokens_respect_native_vs_openai_format() -> N
 
     oai_adapter = _make_adapter(native_format="openai")
     native_adapter = _make_adapter(native_format="anthropic")
-    assert _prompt_tokens(body, native_adapter) > _prompt_tokens(body, oai_adapter)
+    from routing.prefill_load import estimate_prefill_tokens
+
+    fmt = body["output_config"]["format"]
+    translated = {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "response",
+            "strict": True,
+            "schema": fmt["schema"],
+        },
+    }
+    assert _prompt_tokens(body, native_adapter) == estimate_prefill_tokens(
+        msgs, tools=tools, response_format=fmt
+    )
+    expected = estimate_prefill_tokens(msgs, tools=tools, response_format=translated)
+    assert _prompt_tokens(body, oai_adapter) == expected
+    del body["output_config"]
+    body["response_format"] = translated
+    assert _prompt_tokens(body, oai_adapter) == expected
 
 
 def test_pick_adapter_for_role_and_header_forwarding_and_safety_checks() -> None:

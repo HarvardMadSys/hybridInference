@@ -518,7 +518,8 @@ async def test_serve_messages_spill_on_cloud_logs_undispatched_error_and_release
     _log_offload("glm-5", "manual", "req-offload")
 
 
-def test_bind_messages_dispatch_claims_direct_endpoint_and_sanitizes_openai_body() -> None:
+@pytest.mark.asyncio
+async def test_bind_messages_dispatch_claims_direct_endpoint_and_sanitizes_openai_body() -> None:
     """bind_messages_dispatch claims endpoint health, strips cache_control, and sizes prefill."""
     adapter = _StubAdapter("glm-5:oai-1", native_format="openai")
     ensured: list[str] = []
@@ -604,7 +605,7 @@ def test_bind_messages_dispatch_claims_direct_endpoint_and_sanitizes_openai_body
         had_reasoning_effort=False,
     )
     carry = _SpillCarry(request_id="req-bind-1", start=1.0, offload="kv_cache_high")
-    result = dispatch_mod.bind_messages_dispatch(
+    result = await dispatch_mod.bind_messages_dispatch(
         _Exec(),  # type: ignore[arg-type]
         prepared=prepared,
         body=body,

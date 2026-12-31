@@ -21,15 +21,16 @@ import contextlib
 import json
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from fastapi import HTTPException
 
-from routing.backends import CloudBackend
+from routing.backends import CloudBackend, LeafBackend
 from routing.backends_leaf import LEAF_EXECUTOR_PARAM
 from routing.endpoint_health import failure_may_lose_prefix_cache
-from routing.endpoints import endpoint_id_for_adapter
+from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.nimbus import NimbusRouter
 from routing.offload import OFFLOAD_LAST_RESORT
 from routing.prefill_load import (
@@ -59,6 +60,7 @@ from serving.adapters.anthropic_translator import (
 )
 from serving.adapters.claude_format import stream_error
 from serving.adapters.engine_admission import admission_context
+from serving.adapters.messages_chat import finish_messages_from_chat
 from serving.adapters.openai_compat import _INCOMPLETE_STREAM_ERROR
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import strip_foreign_thinking
@@ -74,6 +76,7 @@ from serving.protocols.anthropic.sse_parser import (
 from serving.protocols.anthropic.token_count import _unreadable_document_message
 from serving.protocols.capabilities import ProtocolCapabilityGate
 from serving.protocols.reasoning import ReasoningIntent
+from serving.protocols.structured_output import requested_format, schema_refusal, with_instruction
 from serving.routing_runtime.reasoning import unavailable
 from serving.schemas import message_modalities
 from serving.servers import sse as sse_mod
@@ -94,6 +97,7 @@ from serving.surfaces.messages.routewise_gate import (
     RouteWiseGateRefusal,
     apply_reasoning_effort,
     effective_structured_formats,
+    openai_response_format_from_output_config,
     ordered_candidates_for_role,
     prepare_openai_body_for_adapter,
     sanitize_for_openai_backend,
@@ -113,6 +117,7 @@ if TYPE_CHECKING:
         Mapping,
     )
 
+    from routing.nimbus import AdmissionSurfacePlan
     from serving.adapters.reasoning_effort import ResolvedReasoning
     from serving.auto_mode import AutoSelection
     from serving.routing_runtime.checkout import BoundRequestExecution
@@ -297,6 +302,7 @@ class _MessagesLeafExecutor:
         "_raw_body",
         "_request_id",
         "_resolved",
+        "_schema_retry",
         "_session_id",
     )
 
@@ -324,6 +330,7 @@ class _MessagesLeafExecutor:
         self._session_id = session_id
         self._copy_body = _routewise_gate_mod.copy_messages_body if copy_body is None else copy_body
         self._max_frame_chars = max_frame_chars
+        self._schema_retry = False
         self._attempt_sinks: dict[str, dict[str, Any]] = {}
         self._last_endpoint_id: str | None = None
 
@@ -399,6 +406,12 @@ class _MessagesLeafExecutor:
             return envelope
 
         attempt_body, oai_messages, oai_params = self._prepare_openai_hop(adapter, stream=False)
+        if openai_response_format_from_output_config(self._raw_body) is not None:
+            # Check only the winning reply. Each re-ask must pass through
+            # router selection and reservation again, never loop inside a leaf.
+            if self._schema_retry and (wanted := requested_format(oai_params)) is not None:
+                oai_messages = with_instruction(oai_messages, wanted)
+            return await adapter.chat_completion(oai_messages, **oai_params)
         oai_resp = await adapter.chat_completion(oai_messages, **oai_params)
         ant_resp = messages_from_chat(oai_resp, attempt_body, attempt_sink)
         envelope = {
@@ -538,6 +551,61 @@ def _is_pre_io_reservation_refusal(exc: BaseException) -> bool:
     )
 
 
+def _retry_size(messages: list[dict[str, Any]], params: dict[str, Any], candidate: Any) -> int:
+    return estimate_prefill_tokens(
+        messages,
+        tools=params.get("tools"),
+        response_format=candidate.forwarded_response_format(params.get("response_format")),
+    )
+
+
+@dataclass(slots=True)
+class _FixedChatSender:
+    """Keep every re-ask on the original claimed leaf, subject to fresh admission."""
+
+    leaf: LeafBackend
+    router: Any
+    canonical: str
+    batch: bool
+    plan_retry: Callable[[int], AdmissionSurfacePlan] | None
+    prefill_load: Any
+    initial_lease: Any
+    first: bool = True
+
+    async def __call__(self, messages: list[dict[str, Any]], **params: Any) -> Any:
+        if self.first:
+            self.first = False
+            return await self.leaf.chat_completion(messages, **params)
+
+        # The first generation completed. A retry has its own prompt and
+        # admission terms, but keeps the request's endpoint health claim.
+        if self.initial_lease is not None:
+            self.prefill_load.release(self.initial_lease, prefill_confirmed=True)
+            self.initial_lease = None
+        tokens = _retry_size(messages, params, self.leaf.adapter)
+        if self.router is not None:
+            eligible = self.router.eligible_adapters(
+                self.canonical,
+                endpoint_scope=CanonicalEndpointIds((self.leaf.endpoint_id,)),
+                size_prompt=partial(_retry_size, messages, params),
+                batch=self.batch,
+            )
+            if not any(candidate is self.leaf.adapter for candidate, _ in eligible):
+                raise TargetUnavailableError("Messages endpoint cannot take the retry prompt")
+        terms = {}
+        if self.plan_retry is not None:
+            plan = self.plan_retry(tokens)
+            if self.leaf.endpoint_id not in plan.local:
+                raise TargetUnavailableError("Messages retry no longer fits the local window")
+            terms = admission_context(plan.terms)
+        lease = self.prefill_load.acquire(self.leaf.endpoint_id, tokens)
+        try:
+            with req_ctx.push(**terms):
+                return await self.leaf.chat_completion(messages, **params)
+        finally:
+            self.prefill_load.release(lease)
+
+
 class _RoutedMessagesDispatcher:
     """Dispatch Messages across a RouteWise model or Nimbus cloud pool (OpenAI or mixed).
 
@@ -618,6 +686,8 @@ class _RoutedMessagesDispatcher:
                 routes=self._openai_routes,
             )
         else:
+            if fmt := openai_response_format_from_output_config(est_body):
+                est_body["response_format"] = fmt
             sanitize_for_openai_backend(est_body)
         return est_body
 
@@ -677,6 +747,21 @@ class _RoutedMessagesDispatcher:
             copy_body=self._copy_body,
             max_frame_chars=self._max_frame_chars,
         )
+
+    async def _retry_schema(
+        self,
+        body: dict[str, Any],
+        extra_headers: dict[str, str] | None,
+        prompt: list[dict[str, Any]],
+        **params: Any,
+    ) -> Any:
+        retry = self._build_leaf_executor(
+            body, request_id=params["request_id"], extra_headers=extra_headers
+        )
+        retry._schema_retry = True
+        params[LEAF_EXECUTOR_PARAM] = retry
+        with self._lease_ctx():
+            return await self.router.chat_completion(self.canonical, prompt, **params)
 
     def _scopes_to_try(self) -> list[frozenset[str] | None]:
         if self._ordered_endpoint_ids is not None:
@@ -752,6 +837,22 @@ class _RoutedMessagesDispatcher:
                 if usage_sink is not None:
                     usage_sink[ROUTING_SINK_KEY] = dict(merged_routing)
             return oai_resp[_MESSAGES_RESPONSE_KEY]
+        if openai_response_format_from_output_config(body) is not None:
+            # Keep the winning scope and lease. A native sibling needs no
+            # chat retry and cannot consume a translated chat prompt.
+            if self._openai_routes:
+                openai_ids = CanonicalEndpointIds(
+                    endpoint_id_for_adapter(a) for a in self._openai_routes
+                )
+                options = oai_params["routing_options"]
+                retry_scope = (
+                    openai_ids if scope is None else CanonicalEndpointIds(openai_ids & scope)
+                )
+                oai_params["routing_options"] = replace(options, endpoint_scope=retry_scope)
+            resend = partial(self._retry_schema, body, extra_headers)
+            return await finish_messages_from_chat(
+                oai_resp, resend, oai_messages, oai_params, body, usage_sink
+            )
         return messages_from_chat(oai_resp, body, usage_sink)
 
     async def stream_messages(
@@ -906,8 +1007,8 @@ def _admission_asks(body: dict[str, Any]) -> dict[str, Any]:
     The tools and the tool choice, as the translator sends them to an
     OpenAI-backed route, which is what the nimbus router judges
     (``routing.nimbus.unsupported_locally``): a call the request forces or
-    keeps single is one the process refuses. The structured-output schema is
-    not here: this surface sends an OpenAI-backed route none.
+    keeps single is one the process refuses. The caller adds the schema in
+    the format appropriate for the selected route.
     """
     asks: dict[str, Any] = {}
     if body.get("tools"):
@@ -1028,6 +1129,9 @@ class MessagesDispatchBinding:
     caller_role_for_gate: str
     model_role_exempt: bool
     gate_model_id: str
+    structured_output: bool = False
+    plan_retry: Callable[[int], AdmissionSurfacePlan] | None = None
+    batch: bool = False
     is_shadow_dispatch: bool = False
     nimbus: NimbusRouter | None = None
     offload_reason: str | None = None
@@ -1041,6 +1145,29 @@ class MessagesDispatchBinding:
             self.owns_endpoint_lifecycle
             and self.security_gate is not None
             and not self.is_shadow_dispatch
+        )
+
+    def fixed_chat_sender(
+        self, canonical: str, initial_lease: Any
+    ) -> Callable[..., Awaitable[Any]]:
+        """Keep Fixed retries on the original leased endpoint and recheck each prompt."""
+        leaf = LeafBackend(
+            self.adapter,
+            endpoint_id=self.dispatch_endpoint_id,
+            model_id=self.gate_model_id,
+            dispatch_gate=self.security_gate if self.enforces_security_gate else None,
+            caller_role=self.caller_role_for_gate,
+            model_role_exempt=self.model_role_exempt,
+        )
+        router = None if self.is_shadow_dispatch else self.execution.effective_router_exec
+        return _FixedChatSender(
+            leaf,
+            router,
+            canonical,
+            batch=self.batch,
+            plan_retry=self.plan_retry,
+            prefill_load=self.prefill_load,
+            initial_lease=initial_lease,
         )
 
     def record_dispatch_failure(
@@ -1115,7 +1242,7 @@ class MessagesDispatchBinding:
         )
 
 
-def bind_messages_dispatch(
+async def bind_messages_dispatch(
     execution: BoundRequestExecution,
     *,
     prepared: PreparedMessagesRequest,
@@ -1153,6 +1280,7 @@ def bind_messages_dispatch(
     offload_reason = carry.offload if carry is not None else None
     admission_spill: _Spill | None = None
     admission_terms: dict[str, Any] = {}
+    plan_retry = None
     if is_shadow_dispatch and getattr(adapter.config, "admission", None) is not None:
         plan_messages, plan_tools = _preparation_mod.prefill_inputs(body)
         shadow_oai_fmt, shadow_native_fmt = effective_structured_formats(body)
@@ -1341,6 +1469,17 @@ def bind_messages_dispatch(
         if local is not None:
             admission_spill = _Spill(offload=OFFLOAD_LAST_RESORT)
             admission_terms = admission_context(asked.terms)
+            if openai_output_fmt is not None and not body.get("stream"):
+                plan_retry = partial(
+                    nimbus.surface_plan,
+                    canonical,
+                    imposed=gated_scope,
+                    asks=plan_asks,
+                    required_modalities=modalities,
+                    session_id=asked.terms.session_id,
+                    request_id=request_id,
+                    caller_role=plan_caller_role,
+                )
         else:
             if offload_reason is None:
                 offload_reason = asked.offload
@@ -1543,6 +1682,27 @@ def bind_messages_dispatch(
             detail=unreadable,
             rejection_error_code="invalid_request",
         )
+    # The representative can be native even when a translated sibling wins.
+    # Check the final pool before claiming health or reserving quota.
+    translated = (
+        bool(dispatcher._openai_routes) if dispatcher else adapter.native_format == "openai"
+    )
+    config = body.get("output_config")
+    structured_output = False
+    if translated and config is not None:
+        if not isinstance(config, dict):
+            return RouteWiseGateRefusal(status=400, detail="output_config must be an object")
+        if "format" in config:
+            fmt = openai_response_format_from_output_config(body)
+            reason = (
+                await schema_refusal(fmt["json_schema"]["schema"])
+                if fmt is not None
+                else "expected type json_schema and an object schema"
+            )
+            if reason:
+                return RouteWiseGateRefusal(status=400, detail=f"output_config.format: {reason}")
+            structured_output = True
+
     dispatch_target: Any = dispatcher if dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
     dispatch_claim: Any = None
@@ -1641,6 +1801,9 @@ def bind_messages_dispatch(
         caller_role_for_gate=caller_role_for_gate,
         model_role_exempt=model_role_exempt,
         gate_model_id=gate_model_id,
+        structured_output=structured_output,
+        plan_retry=plan_retry,
+        batch=constraints.batch_routes_only and is_lab_route(adapter),
         is_shadow_dispatch=is_shadow_dispatch,
         nimbus=nimbus,
         offload_reason=offload_reason,

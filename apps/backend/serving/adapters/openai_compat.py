@@ -56,7 +56,12 @@ from .base import (
     estimate_request_prompt_tokens,
     key_pool_provider_label as _key_pool_provider_label,
 )
-from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
+from .dispatch_watch import (
+    DispatchRecord,
+    report_first_token,
+    report_hidden_reasoning,
+    report_withheld_output,
+)
 from .engine_admission import SESSION_HEADER, admission_session
 from .key_pool import (
     KeyPool,
@@ -1918,6 +1923,14 @@ class OpenAICompatAdapter(BaseAdapter):
         if isinstance(priority, int) and not isinstance(priority, bool):
             payload["priority"] = priority
 
+    def forwarded_response_format(
+        self, response_format: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Apply the same provider filter for admission and the outgoing body."""
+        return filter_response_format(
+            self._usage_profile, super().forwarded_response_format(response_format)
+        )
+
     def _apply_response_format(
         self, payload: dict[str, Any], params: dict[str, Any], *, stream: bool
     ) -> None:
@@ -1936,8 +1949,8 @@ class OpenAICompatAdapter(BaseAdapter):
         field ignores it.
         """
         wanted = requested_format(params)
-        filtered_rf = filter_response_format(self._usage_profile, params.get("response_format"))
-        if filtered_rf and self.config.supports_structured_output:
+        filtered_rf = self.forwarded_response_format(params.get("response_format"))
+        if filtered_rf:
             payload["response_format"] = filtered_rf
             if self.config.vllm_structured_outputs and wanted is not None:
                 if wanted.schema is not None:
@@ -2072,12 +2085,20 @@ class OpenAICompatAdapter(BaseAdapter):
 
         # Passed only when an adapter has some: the other kinds' call is unchanged.
         extra = self._request_headers(messages)
-        response = await self._post_with_pool(
-            url, payload, **({"request_headers": extra} if extra else {})
-        )
+        try:
+            response = await self._post_with_pool(
+                url, payload, **({"request_headers": extra} if extra else {})
+            )
+        except asyncio.CancelledError:
+            record = req_ctx.get().get(req_ctx.UPSTREAM_DISPATCH_RECORD)
+            if isinstance(record, DispatchRecord) and params.get("response_format"):
+                record.on_cancelled_prompt(payload)
+            raise
 
         # Before the processor, which may drop text the upstream generated.
-        self._estimate_missing_usage(response, cleaned_messages, payload.get("tools"))
+        self._estimate_missing_usage(
+            response, payload["messages"], payload.get("tools"), payload.get("response_format")
+        )
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -2167,7 +2188,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 self._stream_prepared(
                     url,
                     payload,
-                    cleaned_messages,
+                    payload["messages"],
                     reasoning_asked,
                     grant,
                     stream_timeout,
@@ -2175,8 +2196,15 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
             ) as stream,
         ):
-            async for chunk in stream:
-                yield chunk
+            try:
+                async for chunk in stream:
+                    yield chunk
+            except asyncio.CancelledError:
+                # Nimbus also buffers non-streaming replies from this path.
+                record = req_ctx.get().get(req_ctx.UPSTREAM_DISPATCH_RECORD)
+                if isinstance(record, DispatchRecord) and params.get("response_format"):
+                    record.on_cancelled_prompt(payload)
+                raise
 
     # -- Text completions (``/v1/completions``, serving.protocols.text_completions) --
 
@@ -2725,6 +2753,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 prompt_tokens_override=prompt_tokens_override,
                 tool_text=tool_text.text,
                 tools=payload.get("tools"),
+                response_format=payload.get("response_format"),
             )
         final_chunk = self._build_final_chunk(
             usage=final_usage,
@@ -2879,7 +2908,11 @@ class OpenAICompatAdapter(BaseAdapter):
         return self._usage_normalizer(usage_data or {})
 
     def _estimate_missing_usage(
-        self, response: dict[str, Any], messages: list[dict[str, Any]], tools: Any = None
+        self,
+        response: dict[str, Any],
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        response_format: Any = None,
     ) -> None:
         """Give a reply without ``usage`` the estimate a stream without it gets.
 
@@ -2900,6 +2933,7 @@ class OpenAICompatAdapter(BaseAdapter):
             prompt_tokens_override=None,
             tool_text="".join(_tool_call_texts(message.get("tool_calls"))),
             tools=tools,
+            response_format=response_format,
         )
 
     def _build_fallback_usage(
@@ -2910,13 +2944,14 @@ class OpenAICompatAdapter(BaseAdapter):
         prompt_tokens_override: int | None,
         tool_text: str = "",
         tools: Any = None,
+        response_format: Any = None,
     ) -> dict[str, int]:
         # Bounded: this runs on the event loop at the end of the stream, and the
         # prompt is the caller's size. Exact up to the inline bound, sampled past it.
         prompt_tokens = (
             int(prompt_tokens_override)
             if prompt_tokens_override is not None and prompt_tokens_override > 0
-            else estimate_request_prompt_tokens(messages, tools)
+            else estimate_request_prompt_tokens(messages, tools, response_format)
         )
         # The tool-text estimate intentionally skews low: it counts only the
         # tool name + input text, not the per-call function-calling

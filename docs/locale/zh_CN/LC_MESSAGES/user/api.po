@@ -355,7 +355,36 @@ msgstr ""
 "请使用 `/v1/models` 中的网关模型 id。这里的错误采用 Anthropic 的格式。Claude Code 的用法见 [Claude"
 " Code 配置](claude-code-setup.md)。"
 
-#: ../user/api.md:219
+#: ../user/api.md:215
+msgid "JSON output in Messages"
+msgstr "Messages 中的 JSON 输出"
+
+#: ../user/api.md:217
+msgid ""
+"Pass a JSON Schema in `output_config.format`. For example, add this field "
+"to a Messages request to ask for an integer answer in an object."
+msgstr "在 `output_config.format` 中传入 JSON Schema。例如，在 Messages 请求中加入以下字段，就可以要求模型返回一个 JSON 对象，其中的答案为整数。"
+
+#: ../user/api.md:235
+msgid ""
+"Native Anthropic routes receive `output_config` unchanged. On "
+"OpenAI-compatible routes the gateway sends the schema as `response_format` "
+"or describes it in the prompt when the endpoint cannot accept it. An "
+"invalid format or a schema outside the gateway's validation limits returns "
+"HTTP 400 before generation."
+msgstr "对于原生 Anthropic 路由，网关会原样转发 `output_config`。对于兼容 OpenAI 的路由，网关通过 `response_format` 发送 Schema。如果端点不支持这种格式，网关就把 Schema 写入提示词。格式无效或 Schema 超出网关的校验限制时，网关会在生成开始前返回 HTTP 400。"
+
+#: ../user/api.md:240
+msgid ""
+"For non-streaming replies the gateway unwraps fenced JSON and checks the "
+"answer within the same limits as Chat Completions. It may ask again up to "
+"twice. Each generation counts toward your bill, while response `usage` "
+"covers only the returned reply. Validate the result in your application. "
+"The last available answer can still miss the schema, and streams pass "
+"through without checking or retrying the output."
+msgstr "对于非流式响应，网关会去掉 JSON 外层的代码块标记，按与 Chat Completions 相同的限制校验结果，最多重试两次。每次生成都会计费，但响应中的 `usage` 只统计最终返回的那次生成。请在应用中自行校验结果，因为最后一次回复仍可能不符合 Schema。网关会直接转发流式输出，不做校验，也不重试。"
+
+#: ../user/api.md:251
 msgid "What the gateway adds to a response"
 msgstr "网关在响应中附加的信息"
 

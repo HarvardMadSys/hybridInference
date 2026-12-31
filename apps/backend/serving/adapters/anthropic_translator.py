@@ -34,7 +34,7 @@ from serving.utils.tokens import estimate_prompt_tokens_bounded
 from serving.utils.tool_json import loads_tool_json
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterator
+    from collections.abc import AsyncGenerator, Iterator, Mapping
 
     from serving.stream import StreamChunk
 
@@ -630,8 +630,36 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
     return ""
 
 
+def openai_response_format_from_output_config(
+    body: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Return translated OpenAI ``response_format`` for a valid ``output_config.format``."""
+    output_cfg = body.get("output_config")
+    if not isinstance(output_cfg, dict):
+        return None
+    fmt = output_cfg.get("format")
+    if (
+        isinstance(fmt, dict)
+        and fmt.get("type") == "json_schema"
+        and isinstance(fmt.get("schema"), dict)
+    ):
+        name = fmt.get("name")
+        json_schema: dict[str, Any] = {
+            "name": name if isinstance(name, str) and name else "response",
+            "strict": bool(fmt.get("strict", True)),
+            "schema": fmt["schema"],
+        }
+        return {
+            "type": "json_schema",
+            "json_schema": json_schema,
+        }
+    return None
+
+
 def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
     params: dict[str, Any] = {}
+    if response_format := openai_response_format_from_output_config(body):
+        params["response_format"] = response_format
     # A null field is an unset one, as on the chat surface: passed on as None,
     # the adapter's clamps raise TypeError before any upstream call.
     if body.get("max_tokens") is not None:
@@ -1793,7 +1821,12 @@ async def stream_messages_from_chat(
     tools = oai_params.get("tools")
     try:
         input_estimate = estimate_prompt_tokens_bounded(
-            oai_messages, extra_texts=(json.dumps(tools, ensure_ascii=False),) if tools else ()
+            oai_messages,
+            extra_texts=tuple(
+                json.dumps(value, ensure_ascii=False)
+                for value in (tools, oai_params.get("response_format"))
+                if value
+            ),
         )
     except Exception:
         input_estimate = 0
