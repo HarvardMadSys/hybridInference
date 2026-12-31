@@ -237,8 +237,10 @@ docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d postgre
 export TEST_DB_HOST=localhost TEST_DB_PORT=5432  # the port is DB_PORT in .env
 ```
 
-`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` default to `postgres`,
-`postgres` and `hybridinference_test_db`.
+`TEST_DB_USER` and `TEST_DB_PASSWORD` both default to `postgres`. For the
+Compose database, set them to the `DB_USER` and `DB_PASSWORD` that `.env` had
+when the database was created: with any other login, the tests skip.
+`TEST_DB_NAME` defaults to `hybridinference_test_db`.
 
 Each test process creates and migrates its own database on first use;
 `uv run python -m tests.fixtures.postgres prepare --workers N` does it up front

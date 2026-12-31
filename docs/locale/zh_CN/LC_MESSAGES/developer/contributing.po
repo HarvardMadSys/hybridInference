@@ -414,11 +414,14 @@ msgstr ""
 
 #: ../developer/contributing.md:240
 msgid ""
-"`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` default to `postgres`, "
-"`postgres` and `hybridinference_test_db`."
+"`TEST_DB_USER` and `TEST_DB_PASSWORD` both default to `postgres`. For the "
+"Compose database, set them to the `DB_USER` and `DB_PASSWORD` that `.env` "
+"had when the database was created: with any other login, the tests skip. "
+"`TEST_DB_NAME` defaults to `hybridinference_test_db`."
 msgstr ""
-"`TEST_DB_USER`、`TEST_DB_PASSWORD` 和 `TEST_DB_NAME` 的默认值分别为 "
-"`postgres`、`postgres` 和 `hybridinference_test_db`。"
+"`TEST_DB_USER` 和 `TEST_DB_PASSWORD` 的默认值都是 `postgres`。使用 Compose "
+"中的数据库时，请把它们设为创建该数据库时 `.env` 中的 `DB_USER` 和 "
+"`DB_PASSWORD`：使用其他登录信息时，测试会跳过。`TEST_DB_NAME` 的默认值为 `hybridinference_test_db`。"
 
 #: ../developer/contributing.md:237
 msgid ""

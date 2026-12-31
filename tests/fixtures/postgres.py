@@ -194,9 +194,10 @@ def configuration_problem() -> str | None:
             "(see tests/fixtures/postgres.py)."
         )
     if database_configured() or database_required():
-        for name in ADDRESS_ENV:
-            if not os.environ.get(name):
-                return f"{name} is not set, and has no default. {HOW_TO_CONFIGURE}"
+        missing = [name for name in ADDRESS_ENV if not os.environ.get(name)]
+        if missing:
+            verb = "is" if len(missing) == 1 else "are"
+            return f"{' and '.join(missing)} {verb} not set, with no default. {HOW_TO_CONFIGURE}"
     port = os.environ.get("TEST_DB_PORT")
     if port and not port.isdigit():
         return f"TEST_DB_PORT must be a port number, got {port!r}."

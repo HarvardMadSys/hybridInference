@@ -915,7 +915,6 @@ async def test_null_aliases_and_nullable_collections_on_model_config_boot_and_sn
     assert configured_source_models(router, None) == {"deepseek-flash"}
 
     # Full bootstrap.initialize() with aliases=None on a real ModelConfig must not crash.
-    # The pools are patched out below, but alert history would connect to the default port.
     monkeypatch.setenv("DB_ENABLED", "false")
     monkeypatch.setenv("JWT_SECRET_KEY", "test-jwt-secret-boot-null-aliases")
     monkeypatch.setenv("API_KEY_SECRET", "test-api-key-secret-boot-null-aliases")

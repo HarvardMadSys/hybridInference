@@ -8,6 +8,7 @@ import inspect
 import os
 import sys
 import tomllib
+from unittest import mock
 
 import asyncpg
 import pytest
@@ -96,7 +97,7 @@ def test_without_a_configured_database_a_test_skips_and_nothing_is_tried(connect
 def test_required_mode_refuses_an_unset_database(monkeypatch, connections):
     monkeypatch.setenv("TEST_DB_REQUIRED", "1")
 
-    with pytest.raises(postgres.TestDatabaseConfigError, match="TEST_DB_HOST and TEST_DB_PORT"):
+    with pytest.raises(postgres.TestDatabaseConfigError, match=r"^TEST_DB_HOST and TEST_DB_PORT"):
         postgres.target()
 
     assert connections == []
@@ -133,6 +134,59 @@ def test_server_tests_without_a_configured_database_stay_off_the_default_port(
 
     assert connections == []
     assert gateway == ("localhost", "1")  # nothing listens there
+
+
+@pytest.fixture
+def start_of_a_run(monkeypatch):
+    """Run ``tests/conftest.py``'s step before collection, with no ``DB_*`` set."""
+    from tests import conftest
+    from tests.fixtures import offline
+
+    monkeypatch.setattr(offline, "install", lambda: None)  # done for this process already
+    with mock.patch.dict(os.environ):
+        for name in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+            os.environ.pop(name, None)
+        yield conftest.pytest_collection
+
+
+def _alert_history_address() -> tuple[str, int]:
+    """Where a gateway that a test boots writes its alert history."""
+    from serving.config.settings import get_settings
+    from serving.servers import bootstrap
+
+    get_settings.cache_clear()
+    config = bootstrap._alert_history_db_config()
+    return config["host"], config["port"]
+
+
+def test_a_gateway_booted_by_any_test_stays_off_its_own_default_port(monkeypatch, start_of_a_run):
+    """A test outside the server suites may boot one without ``DB_ENABLED=false``.
+
+    Its alert history then connects in the background, and only logs a refusal.
+    """
+    monkeypatch.delenv("DB_ENABLED", raising=False)
+
+    start_of_a_run()
+
+    assert _alert_history_address() == ("localhost", 1)
+
+
+def test_a_gateway_booted_by_any_test_gets_the_configured_test_database(
+    monkeypatch, located, start_of_a_run
+):
+    monkeypatch.delenv("DB_ENABLED", raising=False)
+
+    start_of_a_run()
+
+    assert _alert_history_address() == ("db.test", 55432)
+
+
+def test_the_start_of_a_run_keeps_the_gateway_settings_of_the_environment(start_of_a_run):
+    os.environ["DB_PORT"] = "6543"
+
+    start_of_a_run()
+
+    assert os.environ["DB_PORT"] == "6543"
 
 
 @pytest.mark.parametrize("retired", ["TEST_PG_DSN", "PG_TEST_DSN"])

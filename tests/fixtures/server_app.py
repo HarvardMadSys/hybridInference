@@ -77,9 +77,6 @@ def auth_test_env():
             _ensure_worker_database(db.name)
     shared_defaults = build_auth_test_env_defaults(
         {
-            # TEST_DB_* stay as given; DB_* point the gateway at this worker's
-            # database (tests/fixtures/postgres.py).
-            **postgres.gateway_env(),
             "COOKIE_SECURE": "0",
             "API_KEY_SECRET": "test-api-key-secret",
             "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",
