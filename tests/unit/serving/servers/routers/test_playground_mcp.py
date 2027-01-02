@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import logging
+import socket
 from types import SimpleNamespace
 from typing import Any
 
@@ -135,6 +136,7 @@ class _SessionServer:
                 AsyncClient=lambda **_kwargs: real_client(
                     transport=httpx.MockTransport(self._answer)
                 ),
+                ConnectError=httpx.ConnectError,
                 HTTPError=httpx.HTTPError,
                 InvalidURL=httpx.InvalidURL,
             ),
@@ -554,6 +556,20 @@ def test_an_sse_answer_keeps_separators_that_do_not_end_a_line(
     assert mcp_client._parse_sse(body) == [frame]
 
 
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        pytest.param("{}", "application/json", id="json"),
+        pytest.param("data: {}\n\n", "text/event-stream", id="sse"),
+        pytest.param("data: {}", "text/event-stream", id="sse-without-a-last-blank-line"),
+    ],
+)
+def test_json_nested_too_deeply_is_an_mcp_error(body: str, content_type: str) -> None:
+    with pytest.raises(mcp_client.McpError):
+        frames = mcp_client._parse_frames(body.format("[" * 200_000), content_type)
+        mcp_client._result_for(frames, "1")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url", "headers"),
@@ -597,6 +613,39 @@ async def test_an_error_frame_becomes_an_mcp_error() -> None:
         await session.initialize()
 
 
+def test_a_long_error_message_of_the_server_is_cut() -> None:
+    frame = {"id": "1", "error": {"message": "bad arguments " + "x" * 100_000}}
+    with pytest.raises(mcp_client.McpError, match="bad arguments") as caught:
+        mcp_client._result_for([frame], "1")
+    assert len(str(caught.value)) == mcp_client._MAX_ERROR_CHARS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "protocol_version"),
+    [
+        pytest.param("s-\u00e9", "2025-06-18", id="session-id"),
+        pytest.param("s-1", "2025-06-18\u00e9", id="protocol-version"),
+    ],
+)
+async def test_a_session_no_header_can_carry_is_an_mcp_error(
+    session_id: str, protocol_version: str
+) -> None:
+    def _answer(request: httpx.Request) -> httpx.Response:
+        result = {"protocolVersion": protocol_version}
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": json.loads(request.content)["id"], "result": result},
+            headers={b"mcp-session-id": session_id.encode("latin-1")},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_answer)) as client:
+        session = mcp_client._Session(client, TARGET, {})
+        with pytest.raises(mcp_client.McpError, match="UnicodeEncodeError"):
+            await session.initialize()
+        await session.close()
+
+
 @pytest.mark.asyncio
 async def test_a_public_address_is_rewritten_to_the_checked_ip(
     monkeypatch: pytest.MonkeyPatch,
@@ -613,6 +662,22 @@ async def test_a_public_address_is_rewritten_to_the_checked_ip(
     assert target.url == "https://93.184.216.34:8443/rpc?x=1"
     assert target.host_header == "mcp.example:8443"
     assert target.sni_hostname == "mcp.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("authority", "url"),
+    [
+        ("[2606:4700:4700::1111]", "http://[2606:4700:4700::1111]/rpc"),
+        ("[2606:4700:4700::1111]:8443", "https://[2606:4700:4700::1111]:8443/rpc"),
+    ],
+)
+async def test_an_ipv6_address_keeps_its_brackets_in_the_host_header(
+    authority: str, url: str
+) -> None:
+    target = await mcp_client._resolve_target(url)
+    assert target.url == url
+    assert target.host_header == authority
 
 
 @pytest.mark.asyncio
@@ -967,6 +1032,74 @@ async def test_the_log_never_quotes_a_header_http_does_not_allow(
     assert response.status_code == 502
     assert "Playground MCP request failed" in caplog.text
     assert "made-up" not in caplog.text + response.text
+
+
+@pytest.mark.asyncio
+async def test_the_log_never_quotes_a_request_the_server_echoes(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    async def _echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        writer.write(head.replace(b"\r\n", b" ") + b"\r\n\r\n")
+        writer.close()
+
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"127.0.0.1"})
+    server = await asyncio.start_server(_echo, "127.0.0.1", 0)
+    async with server, _client(INTERNAL) as client:
+        port = server.sockets[0].getsockname()[1]
+        with caplog.at_level(logging.INFO):
+            response = await client.post(
+                "/internal/playground/mcp/tools",
+                json={
+                    "url": f"http://127.0.0.1:{port}/rpc?key=made-up",
+                    "connection_id": "conn-1",
+                    "headers": {"Authorization": "Bearer made-up"},
+                },
+            )
+
+    assert response.status_code == 502
+    assert "made-up" not in caplog.text
+    assert "Could not reach the MCP server: RemoteProtocolError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://u:made-up/x@mcp.example/", id="password-read-as-the-port"),
+        pytest.param("http://u:made-up@ex\u2100mple.com/", id="host-that-normalizes-to-a-slash"),
+    ],
+)
+async def test_the_log_never_quotes_a_url_that_cannot_be_read(caplog, url: str) -> None:
+    async with _client(INTERNAL) as client:
+        response = await client.post(
+            "/internal/playground/mcp/tools", json={"url": url, "connection_id": "conn-1"}
+        )
+
+    assert response.status_code == 502
+    assert "The MCP server URL is not valid." in caplog.text
+    assert "made-up" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_log_says_why_a_connection_failed(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"127.0.0.1"})
+    with socket.socket() as unused:  # bound but not listening, so a connection is refused
+        unused.bind(("127.0.0.1", 0))
+        async with _client(INTERNAL) as client:
+            response = await client.post(
+                "/internal/playground/mcp/tools",
+                json={
+                    "url": f"http://127.0.0.1:{unused.getsockname()[1]}/rpc?key=made-up",
+                    "connection_id": "conn-1",
+                },
+            )
+
+    assert response.status_code == 502
+    assert "ConnectError: All connection attempts failed" in caplog.text
+    assert "made-up" not in caplog.text
 
 
 @pytest.mark.asyncio
