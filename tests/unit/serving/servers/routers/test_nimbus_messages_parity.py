@@ -1408,6 +1408,33 @@ def test_protocol_capability_gate_sends_an_image_from_a_file_to_native_routes_on
         assert message in decision.refusal.message
 
 
+@pytest.mark.parametrize(
+    "native_only",
+    [
+        {"citations": {"enabled": True}},
+        {"tools": [{"type": "web_search_20250305", "name": "web_search"}]},
+    ],
+    ids=["citations", "server-tool"],
+)
+def test_protocol_capability_gate_names_the_image_first_on_a_text_only_pool(native_only) -> None:
+    """Without the native-only feature the image would still be refused."""
+    text = _CloudStub("text")
+    source = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    image = {"type": "image", "source": source}
+
+    decision = ProtocolCapabilityGate().evaluate(
+        {"model": MODEL, "messages": [{"role": "user", "content": [image]}], **native_only},
+        model_id=MODEL,
+        enabled_adapters=[text],
+        eligible_adapters=[text],
+    )
+
+    assert decision.requirements.requires_native
+    assert decision.refusal.status == 400
+    assert decision.refusal.error_code == "unsupported_modality"
+    assert "no enabled route that accepts image input" in decision.refusal.message
+
+
 def test_has_non_empty_content_anthropic_sse_edge_cases() -> None:
     """event: error, empty deltas, and framing events must NOT count as generated content."""
     from routing.streaming import has_non_empty_content
