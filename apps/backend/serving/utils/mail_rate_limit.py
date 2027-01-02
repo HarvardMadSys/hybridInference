@@ -56,9 +56,10 @@ What is kept is bounded the way the login windows are, by the same code
 50,000 keys in the order they were last used, and past that a new key replaces
 the one with the fewest requests among the eight used longest ago. A replaced
 key is forgotten before its hour is over and starts again with a whole
-allowance, so an address may then be mailed up to three more times in that
-hour. That needs some 50,000 other keys used since it was, and a full window is
-the last of the eight to go. Forgetting a key never refuses anyone.
+allowance. An address may then be mailed up to three more times, and again
+each time it is forgotten: past the cap the per-address limit has no fixed
+ceiling, and the per-client window is what bounds it. A full window goes only
+when all eight are full. Forgetting a key never refuses anyone.
 """
 
 from __future__ import annotations

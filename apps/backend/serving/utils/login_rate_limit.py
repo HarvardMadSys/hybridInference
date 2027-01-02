@@ -116,6 +116,7 @@ SETUP_ATTEMPTS_PER_15MIN = 10
 #: :data:`_EVICTION_SAMPLE` used longest ago, the one counting the fewest
 #: attempts: a flood of fresh names or addresses, an attempt or two each,
 #: displaces its own buckets, not the full one of an account under attack.
+#: The mail limiter's windows use both too (:mod:`serving.utils.mail_rate_limit`).
 _MAX_BUCKETS = 50_000
 _EVICTION_SAMPLE = 8
 
