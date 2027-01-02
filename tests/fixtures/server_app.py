@@ -69,16 +69,14 @@ def auth_test_env():
     override any .env / inherited env regardless of load order.
     Original values are restored when the session ends.
     """
-    db = postgres.target()
-    if db.name != db.base_name:
-        # Only xdist needs a per-worker database. The base one is provisioned
-        # by the postgres service in CI, or by `make test-db` locally.
-        _ensure_worker_database(db.name)
+    if postgres.database_configured():
+        db = postgres.target()
+        if db.name != db.base_name:
+            # Only xdist needs a per-worker database. The base one is provisioned
+            # by the postgres service in CI, or by `make test-db` locally.
+            _ensure_worker_database(db.name)
     shared_defaults = build_auth_test_env_defaults(
         {
-            # TEST_DB_* stay as given; DB_* point the gateway at this worker's
-            # database (tests/fixtures/postgres.py).
-            **db.app_env(),
             "COOKIE_SECURE": "0",
             "API_KEY_SECRET": "test-api-key-secret",
             "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",
@@ -336,8 +334,9 @@ async def auth_app(auth_test_env, monkeypatch):
     """
     # Layer 2a: pre-flight check BEFORE create_app() / lifespan can run
     # DB init (CREATE TABLE, ALTER, admin seed) to prevent schema side-effects.
-    assert_test_db_name(os.environ.get("DB_NAME", ""), context="auth_app pre-flight DB_NAME")
+    # The connection first: with no test database, DB_NAME is not one's name.
     await _skip_if_test_db_unavailable(context="auth_app pre-flight connection")
+    assert_test_db_name(os.environ.get("DB_NAME", ""), context="auth_app pre-flight DB_NAME")
 
     # Clear settings cache to pick up test environment variables
     from serving.config import settings as settings_module

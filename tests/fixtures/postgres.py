@@ -10,11 +10,15 @@ way round. Before this module, about thirty files each read their own mix of
 the connection failed -- which is how CI stayed green for months while ~300
 database tests never ran.
 
+``TEST_DB_HOST`` and ``TEST_DB_PORT`` have no default: PostgreSQL's own,
+``localhost:5432``, may be a real deployment's database. With neither set,
+:func:`target` skips the test and no connection is tried. One without the other
+is an error.
+
 ``TEST_DB_REQUIRED=1`` marks an environment that must have a database (CI, and
 ``make test-db``). There, :func:`database_unavailable` fails the test instead of
-skipping it, and an unset ``TEST_DB_HOST`` / ``TEST_DB_PORT`` is an error rather
-than a silent ``localhost:5432``. Without it, a machine with no database skips
-these tests as before.
+skipping it, and leaving both unset is an error too. Without it, a machine with
+no database skips these tests.
 
 The schema is prepared here too (:func:`prepare_schema`), by the same code in CI
 and locally: ``python -m tests.fixtures.postgres prepare --workers N``. That is
@@ -44,8 +48,11 @@ if TYPE_CHECKING:
     import asyncpg
 
 ALLOWED_TEST_DB_PATTERN = "_test_"
-DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 5432
+#: Where the test database is. There is no default for either.
+ADDRESS_ENV = ("TEST_DB_HOST", "TEST_DB_PORT")
+#: Points the gateway at a port where nothing listens. ``tests/conftest.py`` starts
+#: every run with it: left unset, the gateway uses its own default, ``localhost:5432``.
+NO_DATABASE_ENV = {"DB_HOST": "localhost", "DB_PORT": "1"}
 DEFAULT_USER = "postgres"
 DEFAULT_PASSWORD = "postgres"
 DEFAULT_NAME = "hybridinference_test_db"
@@ -60,9 +67,14 @@ REQUIRED_ENV = "TEST_DB_REQUIRED"
 #: ran second. ``tests/conftest.py`` exports it as ``ERASURE_FENCE_SECRET``; a
 #: test that constructs a store passes ``fence_secret=postgres.FENCE_SECRET``.
 FENCE_SECRET = "test-fence-secret-not-for-production"
-#: Read by nothing any more; setting one alone would silently fall back to the
-#: defaults, so :func:`configuration_problem` refuses it instead.
+#: Read by nothing any more; setting one alone would silently skip the database
+#: tests, so :func:`configuration_problem` refuses it instead.
 RETIRED_ENV = ("TEST_PG_DSN", "PG_TEST_DSN")
+
+HOW_TO_CONFIGURE = (
+    "Set TEST_DB_HOST and TEST_DB_PORT, or use `make test-db-local` "
+    "(see docs/developer/contributing.md, Tests)."
+)
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_]+")
 _TRUE = {"1", "true", "yes", "on"}
@@ -131,6 +143,14 @@ def database_required() -> bool:
     return os.environ.get(REQUIRED_ENV, "").strip().lower() in _TRUE
 
 
+def database_configured() -> bool:
+    """Whether the environment says where the test database is.
+
+    Half an address counts: :func:`configuration_problem` refuses that one.
+    """
+    return any(os.environ.get(name) for name in ADDRESS_ENV)
+
+
 def worker_id() -> str:
     """The xdist worker id, or ``master`` when running serially."""
     return os.environ.get("PYTEST_XDIST_WORKER", "master")
@@ -164,7 +184,11 @@ async def assert_test_db_from_connection(conn: Any, context: str = "") -> None:
 
 
 def configuration_problem() -> str | None:
-    """Why the environment cannot be used, or ``None``. Tries no connection."""
+    """Why the environment cannot be used, or ``None``. Tries no connection.
+
+    No database configured at all is not a problem unless one is required: most
+    tests need none, and :func:`target` skips those that do.
+    """
     retired = [name for name in RETIRED_ENV if os.environ.get(name)]
     if retired and not os.environ.get("TEST_DB_HOST"):
         return (
@@ -172,13 +196,11 @@ def configuration_problem() -> str | None:
             "TEST_DB_PORT, TEST_DB_USER, TEST_DB_PASSWORD and TEST_DB_NAME instead "
             "(see tests/fixtures/postgres.py)."
         )
-    if database_required():
-        missing = [name for name in ("TEST_DB_HOST", "TEST_DB_PORT") if not os.environ.get(name)]
+    if database_configured() or database_required():
+        missing = [name for name in ADDRESS_ENV if not os.environ.get(name)]
         if missing:
-            return (
-                f"{REQUIRED_ENV} is set but {', '.join(missing)} is not; refusing to fall back "
-                f"to {DEFAULT_HOST}:{DEFAULT_PORT}, which may be a different PostgreSQL."
-            )
+            verb = "is" if len(missing) == 1 else "are"
+            return f"{' and '.join(missing)} {verb} not set, with no default. {HOW_TO_CONFIGURE}"
     port = os.environ.get("TEST_DB_PORT")
     if port and not port.isdigit():
         return f"TEST_DB_PORT must be a port number, got {port!r}."
@@ -194,19 +216,31 @@ def configuration_problem() -> str | None:
 
 
 def target(*, worker: str | None = None) -> DatabaseTarget:
-    """Resolve the test database for this worker from ``TEST_DB_*``."""
+    """Resolve the test database for this worker from ``TEST_DB_*``.
+
+    With none configured this skips the calling test. Code that runs without a
+    database too asks :func:`database_configured` first, or takes
+    :func:`gateway_env`.
+    """
     problem = configuration_problem()
     if problem:
         raise TestDatabaseConfigError(problem)
+    if not database_configured():
+        database_unavailable(f"No test database is configured. {HOW_TO_CONFIGURE}")
     base_name = os.environ.get("TEST_DB_NAME") or DEFAULT_NAME
     return DatabaseTarget(
-        host=os.environ.get("TEST_DB_HOST") or DEFAULT_HOST,
-        port=int(os.environ.get("TEST_DB_PORT") or DEFAULT_PORT),
+        host=os.environ["TEST_DB_HOST"],
+        port=int(os.environ["TEST_DB_PORT"]),
         user=os.environ.get("TEST_DB_USER") or DEFAULT_USER,
         password=os.environ.get("TEST_DB_PASSWORD") or DEFAULT_PASSWORD,
         base_name=base_name,
         name=worker_database_name(base_name, worker),
     )
+
+
+def gateway_env() -> dict[str, str]:
+    """The ``DB_*`` variables for a gateway under test, with or without a test database."""
+    return target().app_env() if database_configured() else dict(NO_DATABASE_ENV)
 
 
 def database_unavailable(reason: str) -> NoReturn:
@@ -528,9 +562,11 @@ def _main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     _use_this_checkout()
-    problem = configuration_problem() or (
-        _gateway_source_problem() if args.command == "prepare" else None
-    )
+    problem = configuration_problem()
+    if not problem and not database_configured():
+        problem = f"No test database is configured. {HOW_TO_CONFIGURE}"
+    if not problem and args.command == "prepare":
+        problem = _gateway_source_problem()
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return 2

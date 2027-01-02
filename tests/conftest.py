@@ -196,12 +196,17 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 def pytest_collection() -> None:
-    """From here on, before any test module is imported, nothing leaves this machine."""
+    """Before any test module is imported, hold the run to this machine and off its databases."""
     # Not in pytest_configure: xdist's workers start after it, and must still find
     # the proxy variables, which ``install`` takes out of the environment.
-    from tests.fixtures import offline
+    from tests.fixtures import offline, postgres
 
     offline.install()
+    # A gateway that a test boots connects by itself, and may only log a refusal.
+    # Its default, localhost:5432, may be a real deployment's database, and so may
+    # an address this shell exports; in the test database its rows would stay. A
+    # test that wants the test database sets DB_* itself, as the server suites do.
+    os.environ.update(postgres.NO_DATABASE_ENV)
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:

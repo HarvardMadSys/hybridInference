@@ -402,15 +402,26 @@ msgstr "`dbtest` 层需要 PostgreSQL。有 Docker 的话，`make test-db-local`
 
 #: ../developer/contributing.md:228
 msgid ""
-"Otherwise `tests/fixtures/postgres.py` reads `TEST_DB_HOST`, "
-"`TEST_DB_PORT`, `TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` "
-"(defaults `localhost:5432`, `postgres`/`postgres`, "
-"`hybridinference_test_db`), and the Compose database is enough:"
+"Otherwise, say which PostgreSQL to use: `tests/fixtures/postgres.py` reads "
+"`TEST_DB_HOST` and `TEST_DB_PORT`. They have no default, because "
+"`localhost:5432` may be a real deployment's database. With neither set, the "
+"database tests skip; with only one, the run stops with an error. The Compose"
+" database is enough:"
 msgstr ""
-"否则，`tests/fixtures/postgres.py` 会读取 "
-"`TEST_DB_HOST`、`TEST_DB_PORT`、`TEST_DB_USER`、`TEST_DB_PASSWORD` 和 "
-"`TEST_DB_NAME`（默认分别为 `localhost:5432`、`postgres`/`postgres` 和 "
-"`hybridinference_test_db`），启动 Compose 中的数据库就够了："
+"否则，请指明使用哪个 PostgreSQL：`tests/fixtures/postgres.py` 会读取 `TEST_DB_HOST` 和 "
+"`TEST_DB_PORT`。这两个变量没有默认值，因为 `localhost:5432` "
+"可能是某个真实部署的数据库。两个都不设置时，数据库测试会跳过；只设置其中一个时，运行会报错并停止。启动 Compose 中的数据库就够了："
+
+#: ../developer/contributing.md:240
+msgid ""
+"`TEST_DB_USER` and `TEST_DB_PASSWORD` both default to `postgres`. For the "
+"Compose database, set them to the `DB_USER` and `DB_PASSWORD` that `.env` "
+"had when the database was created: with any other login, the tests skip. "
+"`TEST_DB_NAME` defaults to `hybridinference_test_db`."
+msgstr ""
+"`TEST_DB_USER` 和 `TEST_DB_PASSWORD` 的默认值都是 `postgres`。使用 Compose "
+"中的数据库时，请把它们设为创建该数据库时 `.env` 中的 `DB_USER` 和 "
+"`DB_PASSWORD`：使用其他登录信息时，测试会跳过。`TEST_DB_NAME` 的默认值为 `hybridinference_test_db`。"
 
 #: ../developer/contributing.md:237
 msgid ""
