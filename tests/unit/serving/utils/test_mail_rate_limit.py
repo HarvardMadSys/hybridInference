@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from serving.utils import mail_rate_limit
+from serving.utils import login_rate_limit, mail_rate_limit
 from serving.utils.mail_rate_limit import (
     MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR,
     MAIL_REQUESTS_PER_ADDRESS_PER_HOUR,
@@ -226,10 +226,9 @@ async def test_windows_slide(monkeypatch):
     )
 
 
-async def test_sweep_drops_expired_windows(monkeypatch):
+async def test_a_new_window_drops_expired_ones(monkeypatch):
     now = [1_000_000.0]
     monkeypatch.setattr(mail_rate_limit, "_now", lambda: now[0])
-    monkeypatch.setattr(mail_rate_limit, "_SWEEP_EVERY", 2)
     await check_and_record_mail_request("password_reset", "old@example.com", ATTACKER)
 
     now[0] += 3600 + 1
@@ -301,13 +300,40 @@ async def test_binds_and_verification_mail_keep_windows_of_their_own():
     ) == (True, None)
 
 
-async def test_sweep_drops_expired_account_windows(monkeypatch):
+async def test_a_new_account_window_drops_expired_ones(monkeypatch):
     now = [1_000_000.0]
     monkeypatch.setattr(mail_rate_limit, "_now", lambda: now[0])
-    monkeypatch.setattr(mail_rate_limit, "_SWEEP_EVERY", 2)
     await check_and_record_mail_request("bind_email", "old@example.com", None, account="old")
 
     now[0] += 3600 + 1
     await check_and_record_mail_request("bind_email", "new@example.com", None, account="new")
 
     assert set(mail_rate_limit._account_requests) == {"new"}
+
+
+async def test_each_kind_of_window_is_kept_for_a_bounded_number_of_keys(monkeypatch):
+    monkeypatch.setattr(login_rate_limit, "_MAX_BUCKETS", 10)
+
+    for n in range(300):
+        assert await check_and_record_mail_request(
+            "bind_email", f"user{n}@example.com", f"203.0.{n // 250}.{n % 250}", account=f"u-{n}"
+        ) == (True, None)
+
+    assert len(mail_rate_limit._address_requests) == 10
+    assert len(mail_rate_limit._ip_requests) == 10
+    assert len(mail_rate_limit._account_requests) == 10
+
+
+async def test_a_full_address_window_outlasts_newer_ones_with_fewer_requests(monkeypatch):
+    """Eviction takes the emptiest of the oldest windows, not the oldest outright."""
+    monkeypatch.setattr(login_rate_limit, "_MAX_BUCKETS", 10)
+    for _ in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        await check_and_record_mail_request("password_reset", "user@example.com", None)
+
+    for n in range(500):
+        await check_and_record_mail_request("password_reset", f"other{n}@example.com", None)
+
+    assert await check_and_record_mail_request("password_reset", "user@example.com", None) == (
+        False,
+        "address",
+    )
