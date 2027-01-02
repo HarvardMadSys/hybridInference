@@ -1,0 +1,13 @@
+workload,worker,metric,batches,total,size_1,size_2,size_3,size_4,size_5,size_6,size_7,size_8
+short,0,settle_member_batch_sizes,2966,2997,2948,11,3,2,2,0,0,0
+short,0,settle_distinct_users_per_batch,2966,2997,2948,11,3,2,2,0,0,0
+short,0,log_batch_sizes,1113,2997,0,355,750,4,3,1,0,0
+short,1,settle_member_batch_sizes,2974,2998,2959,12,1,1,0,0,0,1
+short,1,settle_distinct_users_per_batch,2974,2998,2959,12,1,1,0,0,0,1
+short,1,log_batch_sizes,1114,2998,0,354,753,6,0,0,1,0
+mixed,0,settle_member_batch_sizes,3054,3294,2832,208,11,2,1,0,0,0
+mixed,0,settle_distinct_users_per_batch,3054,3294,2832,208,11,2,1,0,0,0
+mixed,0,log_batch_sizes,1146,3293,0,268,758,117,3,0,0,0
+mixed,1,settle_member_batch_sizes,3038,3296,2803,213,21,1,0,0,0,0
+mixed,1,settle_distinct_users_per_batch,3038,3296,2803,213,21,1,0,0,0,0
+mixed,1,log_batch_sizes,1136,3288,0,250,758,126,2,0,0,0

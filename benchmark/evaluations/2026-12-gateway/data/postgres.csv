@@ -1,0 +1,3 @@
+workload,commits,rollbacks,statement_calls,execution_ms,wal_bytes
+short,28867,0,161669,9058.89,32834528
+mixed,30604,0,170302,10097.06,35838555
