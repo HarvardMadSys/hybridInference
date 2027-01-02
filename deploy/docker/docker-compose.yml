@@ -169,7 +169,7 @@ services:
   # Start independently of the backend so a gateway rollout keeps active leases.
   nimbus-manager:
     profiles: ["nimbus"]
-    image: ${NIMBUS_MANAGER_IMAGE:-ghcr.io/harvardmadsys/nimbus:v0.4.0}
+    image: ${NIMBUS_MANAGER_IMAGE:-ghcr.io/harvardmadsys/nimbus:v0.4.1}
     command: ["manager", "--runtime-dir", "/run/nimbus"]
     healthcheck:
       test: ["CMD", "python", "-m", "llm_nimbus.manager.health"]
