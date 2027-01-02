@@ -445,23 +445,29 @@ _DOCUMENT_BLOCKS = ("document", "search_result")
 
 
 def has_unreadable_document(body: dict[str, Any]) -> bool:
-    """Whether a message of ``body`` holds a document the translation has no text of.
+    """Whether a message of ``body`` holds a document or image the translation cannot carry.
 
-    A PDF, or a URL or Files API source, which an OpenAI-compatible route
-    cannot be sent. The surface refuses such a request before dispatch. One
-    inside a ``tool_result`` does not count: it stays a ``[document]``
-    placeholder, as an image there does for a text-only route, so a
-    conversation in which a tool once returned a PDF goes on.
+    A document that is a PDF, or has a URL or Files API source, or an image
+    with a Files API source: an OpenAI-compatible route cannot be sent it. The
+    surface refuses such a request before dispatch. One inside a
+    ``tool_result`` does not count: it stays a ``[document]`` or ``[image]``
+    placeholder, so a conversation in which a tool once returned a PDF goes on.
     """
     messages = body.get("messages")
     return any(
         isinstance(block, dict)
-        and block.get("type") == "document"
-        and _document_source_text(block.get("source")) is None
+        and (
+            (block.get("type") == "document" and _document_source_text(block.get("source")) is None)
+            or (block.get("type") == "image" and _is_file_source(block.get("source")))
+        )
         for message in (messages if isinstance(messages, list) else ())
         if isinstance(message, dict) and isinstance(message.get("content"), list)
         for block in message["content"]
     )
+
+
+def _is_file_source(source: Any) -> bool:
+    return isinstance(source, dict) and source.get("type") == "file"
 
 
 def _document_source_text(source: Any) -> str | None:

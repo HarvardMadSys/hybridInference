@@ -16,7 +16,8 @@ that require a native Anthropic upstream:
   translation that keeps thinking text and drops signatures, while mixed pools
   prefer eligible native Anthropic routes when available).
 - **Tier 3 — Native-Only Hard Gate**: unreadable ``document`` blocks
-  (PDF/URL/Files API via :func:`has_unreadable_document`), ``citations``,
+  (PDF/URL/Files API) and ``image`` blocks (Files API), both via
+  :func:`has_unreadable_document`, ``citations``,
   and Anthropic built-in server tools (``tool.type`` not in ``(None, "custom")``).
   Restricts ``endpoint_scope`` to ``native_format != "openai"`` routes;
   returns 400 when zero enabled routes can serve it, or 503 when enabled native
@@ -100,8 +101,8 @@ def _unsupported_modality_message(model_id: str, modalities: Iterable[str]) -> s
 
 def _unreadable_document_message(model_id: str) -> str:
     return (
-        f"Model '{model_id}' reads documents as text only, not from a PDF, URL or file source: "
-        "send the document's text instead"
+        f"Model '{model_id}' cannot read a document from a PDF, URL or file source, or an image "
+        "from a file source: send the document's text, or the image as base64 or a URL"
     )
 
 
@@ -331,13 +332,21 @@ class ProtocolCapabilityGate:
                 a for a in enabled_pool if getattr(a, "native_format", "openai") != "openai"
             ]
             if not enabled_native:
+                # No other source would help an image no route accepts.
+                no_media_route = bool(reqs.modalities) and not any(
+                    adapter_supports_modalities(a, reqs.modalities) for a in enabled_pool
+                )
                 return CapabilityDecision(
                     requirements=reqs,
                     endpoint_scope=CanonicalEndpointIds(),
                     refusal=CapabilityRefusal(
                         status=400,
-                        message=_native_only_message(model_id, reqs),
-                        error_code="invalid_request",
+                        message=(
+                            _unsupported_modality_message(model_id, reqs.modalities)
+                            if no_media_route
+                            else _native_only_message(model_id, reqs)
+                        ),
+                        error_code="unsupported_modality" if no_media_route else "invalid_request",
                     ),
                 )
             # Check unbilled work up front before route claim so paid server tools
