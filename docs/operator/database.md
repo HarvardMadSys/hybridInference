@@ -172,6 +172,14 @@ users' expectations), capped at:
 
 `metadata.payload_truncated` marks a row that was cut.
 
+An image, audio clip or file sent inline is stored once, in the row of the turn
+that sent it. Clients send it again with every later turn; those rows keep a
+marker instead, such as `data:image/png;base64,[omitted: 183204 chars, …]`, and
+`metadata.media_omitted` counts them. No row holds the media of an earlier turn
+that this gateway never served, refused or did not log, or whose row was deleted
+since. To compare a message across rows, or to look for the original of a
+marker, use `media_marker` in `serving/storage/repeated_media.py`.
+
 ### Which session a request belongs to
 
 `api_logs.session_id` groups one conversation's requests, from the first of
