@@ -784,8 +784,10 @@ async def test_a_responses_stream_left_by_its_client_finishes_its_chat_stream_fi
     call = asyncio.create_task(
         HandoffMiddleware(app)({**SCOPE, "path": "/v1/responses"}, receive, send)
     )
-    await asyncio.sleep(0.02)
-    assert len(sent) > 2  # streaming, and the client has stopped reading
+    # A fixed wait is too short when this test is the first to import the route.
+    async with asyncio.timeout(10):
+        while len(sent) <= 2:  # until it streams and the client stops reading
+            await asyncio.sleep(0.001)
     hang_up.set()
     await asyncio.sleep(0.02)
 
