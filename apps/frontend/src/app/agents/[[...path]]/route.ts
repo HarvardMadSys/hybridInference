@@ -73,7 +73,7 @@ function joinTarget(base: URL, pathname: string, search: string): URL {
  * that edge asks the control plane before it takes a large body.
  */
 const INTERNAL_API_PATH =
-  /^\/v1\/(?:(?:host|agent\/(?:worker|host|hosts))(?:\/|$)|(?:session\/file-save-access|admin\/compute-deployment-profiles\/access)$)/;
+  /^\/v1\/(?:(?:host|agent\/(?:worker|host|hosts))(?:\/|$)|(?:session\/file-save-access|admin\/compute-deployment-profiles\/access)\n?$)/;
 
 /**
  * Whether the control plane would route this path to one of those routes.

@@ -92,6 +92,9 @@ describe('/agents runtime proxy', () => {
     '/agents/api/v1/session/file%2Dsave-access',
     '/agents/api/v1/admin/compute-deployment-profiles/access',
     '/agents/api/v1/admin/compute-deployment-profiles%2Faccess',
+    // The control plane's router ignores one line feed at the end of a path.
+    '/agents/api/v1/session/file-save-access%0A',
+    '/agents/api/v1/admin/compute-deployment-profiles/access%0A',
   ])('refuses %s, which no browser calls', async (path) => {
     const upstream = stubFetch();
 
