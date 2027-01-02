@@ -156,8 +156,8 @@ def _shape_error(body: dict[str, Any]) -> str | None:
 
 
 def _unreadable_document_message(model_id: str) -> str:
-    """The 400 for a document an OpenAI-compatible model has no text of."""
+    """The 400 for a document or image an OpenAI-compatible model cannot be sent."""
     return (
-        f"Model '{model_id}' reads documents as text only, not from a PDF, URL or file source: "
-        "send the document's text instead"
+        f"Model '{model_id}' cannot read a document from a PDF, URL or file source, or an image "
+        "from a file source: send the document's text, or the image as base64 or a URL"
     )

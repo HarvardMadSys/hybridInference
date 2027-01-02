@@ -361,8 +361,10 @@ async def test_count_tokens_still_answers_during_a_full_outage(
     assert r.json()["input_tokens"] > 0
 
 
-def _image_body(*, with_pdf: bool = False) -> dict:
+def _image_body(*, with_pdf: bool = False, from_file: bool = False) -> dict:
     source = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+    if from_file:
+        source = {"type": "file", "file_id": "file_abc"}
     content = [{"type": "image", "source": source}]
     if with_pdf:
         pdf = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}
@@ -403,15 +405,16 @@ async def test_a_native_route_that_declares_no_image_still_takes_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("min_role", "with_pdf", "expected_url"),
+    ("min_role", "media", "expected_url"),
     [
-        pytest.param("free", False, BACKUP_URL, id="declared-image-route"),
-        pytest.param("admin", False, PRIMARY_URL, id="reserved-image-route"),
-        pytest.param("free", True, PRIMARY_URL, id="image-and-pdf"),
+        pytest.param("free", {}, BACKUP_URL, id="declared-image-route"),
+        pytest.param("admin", {}, PRIMARY_URL, id="reserved-image-route"),
+        pytest.param("free", {"with_pdf": True}, PRIMARY_URL, id="image-and-pdf"),
+        pytest.param("free", {"from_file": True}, PRIMARY_URL, id="image-from-a-file"),
     ],
 )
 async def test_a_declared_image_route_must_be_able_to_serve_the_request(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, min_role, with_pdf, expected_url
+    anthropic_test_client, anthropic_compat_router, monkeypatch, min_role, media, expected_url
 ):
     """The native route can forward the whole body even though it declares no image."""
     from serving.utils import context as req_ctx
@@ -421,7 +424,7 @@ async def test_a_declared_image_route_must_be_able_to_serve_the_request(
     translated.config.input_modalities = ["text", "image"]
     anthropic_compat_router.register_route(DUAL_MODEL, [(native, 0.9), (translated, 0.1)])
     urls = _capture_upstream(monkeypatch)
-    body = _image_body(with_pdf=with_pdf)
+    body = _image_body(**media)
 
     # Publish the test app's caller role to the key pool as real authentication does.
     with req_ctx.push(**{req_ctx.USER_ROLE: "internal"}):
@@ -432,9 +435,12 @@ async def test_a_declared_image_route_must_be_able_to_serve_the_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media", [{"with_pdf": True}, {"from_file": True}], ids=["pdf", "image-from-a-file"]
+)
 @pytest.mark.parametrize("native_state", ["open", "disabled", "absent"])
-async def test_an_image_route_cannot_stand_in_for_a_native_route_for_a_pdf(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, native_state
+async def test_an_image_route_cannot_stand_in_for_a_native_route(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, native_state, media
 ):
     translated = _adapter("zai", PRIMARY_URL)
     translated.config.input_modalities = ["text", "image"]
@@ -449,9 +455,7 @@ async def test_an_image_route_cannot_stand_in_for_a_native_route_for_a_pdf(
         anthropic_compat_router.disabled_provider_resolver = _StaticDisabledResolver({"other"})
     urls = _capture_upstream(monkeypatch)
 
-    r = await anthropic_test_client.post(
-        "/v1/messages", json=_image_body(with_pdf=True), headers=_auth()
-    )
+    r = await anthropic_test_client.post("/v1/messages", json=_image_body(**media), headers=_auth())
 
     if native_state == "open":
         assert r.status_code == 503, r.text
@@ -461,8 +465,8 @@ async def test_an_image_route_cannot_stand_in_for_a_native_route_for_a_pdf(
         assert r.status_code == 400, r.text
         error_type = "invalid_request_error"
         message = (
-            f"Model '{DUAL_MODEL}' reads documents as text only, not from a PDF, URL or file "
-            "source: send the document's text instead"
+            f"Model '{DUAL_MODEL}' cannot read a document from a PDF, URL or file source, or an "
+            "image from a file source: send the document's text, or the image as base64 or a URL"
         )
     assert r.json() == {"type": "error", "error": {"type": error_type, "message": message}}
     assert urls == []

@@ -185,7 +185,7 @@ def test_shape_error_and_text_block_problem(body: dict[str, Any], expected: str 
 
 
 def test_unreadable_document_message_names_requested_model() -> None:
-    """Unreadable document error names the model and instructs sending text instead."""
+    """The refusal names the model and says how to send a document or an image."""
     msg = _unreadable_document_message("glm-4.7")
     assert "Model 'glm-4.7'" in msg
-    assert "send the document's text instead" in msg
+    assert "send the document's text, or the image as base64 or a URL" in msg

@@ -567,9 +567,11 @@ _PDF = {
     "type": "document",
     "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
 }
+_FILE_IMAGE = {"type": "image", "source": {"type": "file", "file_id": "file_abc"}}
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("block", [_PDF, _FILE_IMAGE], ids=["pdf", "image-from-a-file"])
 @pytest.mark.parametrize(
     ("path", "stream"),
     [
@@ -579,20 +581,22 @@ _PDF = {
     ],
     ids=["json", "stream", "count-tokens"],
 )
-async def test_a_pdf_is_refused_where_only_text_can_be_sent(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, path, stream
+async def test_media_a_translated_route_cannot_be_sent_is_refused(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, path, stream, block
 ):
     """An OpenAI-compatible route dropped it and answered as if it had never been sent.
 
     Refused before dispatch, so a streamed request gets a 400 as well, and a
-    native route still gets the document as it is.
+    native route still gets the block as it is.
     """
     sent = record_upstream(monkeypatch)
+    translated = anthropic_compat_router.routes[OPENAI_MODEL].adapters[0][0]
+    translated.config.input_modalities = ["text", "image"]
     body = {
         "model": OPENAI_MODEL,
         "max_tokens": 5,
         "stream": stream,
-        "messages": [{"role": "user", "content": [_PDF, {"type": "text", "text": "Sum it up"}]}],
+        "messages": [{"role": "user", "content": [block, {"type": "text", "text": "Sum it up"}]}],
     }
 
     refused = await anthropic_test_client.post(path, json=body, headers=_auth())
@@ -606,8 +610,9 @@ async def test_a_pdf_is_refused_where_only_text_can_be_sent(
         "error": {
             "type": "invalid_request_error",
             "message": (
-                "Model 'glm-4.7' reads documents as text only, not from a PDF, URL or file "
-                "source: send the document's text instead"
+                "Model 'glm-4.7' cannot read a document from a PDF, URL or file source, or an "
+                "image from a file source: send the document's text, or the image as base64 or "
+                "a URL"
             ),
         },
     }
@@ -615,6 +620,25 @@ async def test_a_pdf_is_refused_where_only_text_can_be_sent(
     if path == "/v1/messages":
         (request,) = sent
         assert request["json"]["messages"] == body["messages"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_only_model_refuses_an_image_from_a_file_as_any_image(
+    anthropic_test_client, monkeypatch
+):
+    """Sending it as base64, which the file refusal asks for, would not help."""
+    sent = record_upstream(monkeypatch)
+    body = {
+        "model": OPENAI_MODEL,
+        "max_tokens": 5,
+        "messages": [{"role": "user", "content": [_FILE_IMAGE]}],
+    }
+
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 400
+    assert r.json()["error"]["message"] == "Model 'glm-4.7' does not support image input"
+    assert sent == []
 
 
 def _nested(depth: int) -> list:

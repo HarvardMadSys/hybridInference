@@ -976,7 +976,7 @@ async def test_native_only_pdf_returns_400_when_no_enabled_native_and_503_when_c
     else:
         assert status == 400, raw
         assert "invalid_request_error" in body
-        assert "reads documents as text only" in body
+        assert "cannot read a document from a PDF" in body
     assert cheap_oai.calls == 0
     assert native_ant.calls == 0
 
@@ -1368,6 +1368,44 @@ def test_protocol_capability_gate_three_tiers() -> None:
 # 7. Audit regression checks: native SSE framing/errors, heterogeneous effort,
 #    structured-output translation, top-level reasoning_effort, and alias_input
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pool", "scope", "error_code", "message"),
+    [
+        (("vision", "native"), {"native"}, None, None),
+        (("vision",), set(), "invalid_request", "cannot read a document from a PDF"),
+        (("text",), set(), "unsupported_modality", "no enabled route that accepts image input"),
+    ],
+    ids=["native-sibling", "translated-only", "text-only"],
+)
+def test_protocol_capability_gate_sends_an_image_from_a_file_to_native_routes_only(
+    pool, scope, error_code, message
+) -> None:
+    stubs = {
+        "vision": _CloudStub("vision"),
+        "text": _CloudStub("text"),
+        "native": _NativeAnthropicStub("native"),
+    }
+    for name in ("vision", "native"):
+        stubs[name].config.input_modalities = ["text", "image"]
+    adapters = [stubs[name] for name in pool]
+    image = {"type": "image", "source": {"type": "file", "file_id": "file_abc"}}
+
+    decision = ProtocolCapabilityGate().evaluate(
+        {"model": MODEL, "messages": [{"role": "user", "content": [image]}]},
+        model_id=MODEL,
+        enabled_adapters=adapters,
+        eligible_adapters=adapters,
+    )
+
+    assert decision.endpoint_scope == {endpoint_id_for_adapter(stubs[name]) for name in scope}
+    if message is None:
+        assert decision.refusal is None
+    else:
+        assert decision.refusal.status == 400
+        assert decision.refusal.error_code == error_code
+        assert message in decision.refusal.message
 
 
 def test_has_non_empty_content_anthropic_sse_edge_cases() -> None:

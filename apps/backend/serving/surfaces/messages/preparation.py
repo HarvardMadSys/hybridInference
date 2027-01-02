@@ -252,13 +252,7 @@ def _pick_dispatch_adapter(
         # Keep native fallbacks through the tier check on fixed models: none
         # of the declaring routes may have a key the caller can use.
         eligible = declared + native_fallback if fixed else declared or native_fallback
-        if not eligible and native_document:
-            enabled = _enabled_adapters_for(router_exec, canonical, router_exec.routes[canonical])
-            if not any(a.native_format != "openai" for a in enabled):
-                message = _unreadable_document_message(model_id)
-                raise HTTPException(400, message) from UntranslatableRequest(message)
-            # The native route is enabled but unavailable: the usual 503 below.
-        elif not eligible:
+        if not eligible:
             problem = _modality_problem(
                 model_id, canonical, router_exec, modalities, batch=batch_routes_only, fixed=fixed
             )
@@ -266,6 +260,12 @@ def _pick_dispatch_adapter(
                 raise HTTPException(400, problem) from UnsupportedInputModalityError(
                     problem, model_id=canonical, modalities=modalities
                 )
+        if not eligible and native_document:
+            enabled = _enabled_adapters_for(router_exec, canonical, router_exec.routes[canonical])
+            if not any(a.native_format != "openai" for a in enabled):
+                message = _unreadable_document_message(model_id)
+                raise HTTPException(400, message) from UntranslatableRequest(message)
+            # The native route is enabled but unavailable: the usual 503 below.
     if not eligible:
         # Every provider for this model is admin-disabled, has an open circuit,
         # or is already being probed. Same disposition the chat path gives

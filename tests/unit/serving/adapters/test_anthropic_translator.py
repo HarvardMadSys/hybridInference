@@ -1278,6 +1278,26 @@ def test_only_a_message_s_own_document_without_text_is_unreadable():
     assert not has_unreadable_document({"messages": None})
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ({"type": "file", "file_id": "f_1"}, True),
+        ({"type": "url", "url": "https://x/a.png"}, False),
+        ({"type": "base64", "media_type": "image/png", "data": "AAAA"}, False),
+    ],
+    ids=["file", "url", "base64"],
+)
+def test_only_a_message_s_own_image_from_a_file_is_unreadable(source, expected):
+    image = {"type": "image", "source": source}
+    in_tool_result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": [image]}
+
+    def unreadable(block) -> bool:
+        return has_unreadable_document({"messages": [{"role": "user", "content": [block]}]})
+
+    assert unreadable(image) is expected
+    assert not unreadable(in_tool_result)
+
+
 def test_request_tool_images_follow_every_tool_message_and_join_the_turn_text():
     """Tool messages stay contiguous; the turn keeps one user message, images first."""
     body = _tool_result_body(
