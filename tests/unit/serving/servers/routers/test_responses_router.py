@@ -372,6 +372,65 @@ async def test_a_file_reference_is_refused_before_chat(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "input_file", "filename": "a.pdf", "file_data": "data:application/pdf;base64,QQ"},
+        {"type": "input_file", "file_url": "https://example.org/private.pdf"},
+        {"type": "file", "file": {"filename": "a.pdf", "file_data": "QQ"}},
+        {"type": "file", "file_id": "file-private"},
+    ],
+)
+@pytest.mark.parametrize("field", ["content", "output"])
+async def test_a_file_part_is_refused_before_chat(
+    responses_client, responses_store, field, part, stream
+):
+    parts = [{"type": "input_text", "text": "Summarize this."}, part]
+    if field == "content":
+        items = [
+            {"role": "user", "content": "Hello"},
+            {"type": "message", "role": "user", "content": parts},
+        ]
+    else:
+        items = [
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": parts},
+        ]
+    TextAdapter.last_messages = []
+    r = await responses_client.post(
+        "/v1/responses",
+        json={"model": TEXT_MODEL, "input": items, "stream": stream},
+        headers=_auth(),
+    )
+
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert (error["type"], error["code"]) == ("invalid_request_error", "unsupported_file_input")
+    assert error["message"].startswith(f"input.1.{field}.1: {part['type']} is not supported")
+    assert "private" not in r.text
+    assert TextAdapter.last_messages == []
+    assert responses_store.data == {}
+
+
+@pytest.mark.asyncio
+async def test_a_file_reference_keeps_its_answer_beside_another_file_part(responses_client):
+    parts = [
+        {"type": "input_file", "file_url": "https://example.org/a.pdf"},
+        {"type": "input_file", "file_id": "file-a"},
+    ]
+    items = [{"role": "user", "content": parts}]
+    r = await responses_client.post(
+        "/v1/responses", json={"model": TEXT_MODEL, "input": items}, headers=_auth()
+    )
+
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert error["code"] == "unsupported_file_reference"
+    assert "input.0.content.1.file_id" in error["message"]
+
+
+@pytest.mark.asyncio
 async def test_playground_responses_refuses_a_file_reference_before_streaming():
     deployment = _Deployment()
     parts = [{"type": "input_text", "text": "Read"}, {"type": "input_file", "file_id": "file-a"}]

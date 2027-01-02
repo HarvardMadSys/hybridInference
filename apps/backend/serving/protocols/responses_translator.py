@@ -47,6 +47,7 @@ __all__ = [
     "assistant_message_from_chat",
     "chat_response_to_responses",
     "echo_problem",
+    "file_input_problem",
     "file_reference_problem",
     "file_reference_problem_for_part",
     "merge_leading_system_messages",
@@ -94,14 +95,14 @@ def file_reference_problem_for_part(
     )
 
 
-def file_reference_problem(input_value: Any) -> str | None:
-    """Locate the first file reference before translation drops it.
+def _translated_parts(input_value: Any) -> Iterator[tuple[int, str, int, Any]]:
+    """Yield ``(item index, field, part index, part)`` of each part translation reads.
 
-    Only inspect the part lists translated by :func:`_content_parts_to_text_or_blocks`.
-    A ``file_id`` in function arguments, a result object or text is the caller's data.
+    Only the part lists translated by :func:`_content_parts_to_text_or_blocks`.
+    A file in function arguments, a result object or text is the caller's data.
     """
     if not isinstance(input_value, list):
-        return None
+        return
     for index, item in enumerate(input_value):
         if not isinstance(item, dict):
             continue
@@ -116,8 +117,25 @@ def file_reference_problem(input_value: Any) -> str | None:
         if not isinstance(parts, list):
             continue
         for part_index, part in enumerate(parts):
-            if problem := file_reference_problem_for_part(part, index, field, part_index):
-                return problem
+            yield index, field, part_index, part
+
+
+def file_reference_problem(input_value: Any) -> str | None:
+    """Locate the first file reference before translation drops it."""
+    for index, field, part_index, part in _translated_parts(input_value):
+        if problem := file_reference_problem_for_part(part, index, field, part_index):
+            return problem
+    return None
+
+
+def file_input_problem(input_value: Any) -> str | None:
+    """Locate the first file part, however it gives the file, before translation drops it."""
+    for index, field, part_index, part in _translated_parts(input_value):
+        if isinstance(part, dict) and part.get("type") in ("input_file", "file"):
+            return (
+                f"input.{index}.{field}.{part_index}: {part['type']} is not supported; "
+                "send the document's text as input_text"
+            )
     return None
 
 
@@ -163,7 +181,7 @@ def _content_parts_to_text_or_blocks(content: Any) -> Any:
             if detail and "detail" not in url_obj:
                 url_obj["detail"] = detail
             blocks.append({"type": "image_url", "image_url": url_obj})
-        # input_file / other part types have no chat-completions equivalent.
+        # Other part types are dropped; the route refuses files (file_input_problem).
 
     if not blocks:
         return ""
