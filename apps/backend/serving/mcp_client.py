@@ -104,8 +104,9 @@ def _validate_url(url: str) -> None:
     try:
         parsed = urlparse(url)
         parsed.port  # noqa: B018 -- raises for a port that is not a number up to 65535
-    except ValueError as exc:
-        raise McpError("The MCP server URL is not valid.") from exc
+    except ValueError:
+        # Its text quotes the URL, which can hold a password.
+        raise McpError("The MCP server URL is not valid.") from None
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise McpError("The MCP server URL must be an http or https address.")
     if parsed.username or parsed.password:
@@ -199,7 +200,7 @@ def _parse_frames(body: str, content_type: str) -> list[dict[str, Any]]:
         return _parse_sse(body)
     try:
         payload = json.loads(body)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise McpError("The MCP server returned an unreadable response.") from exc
     return [payload] if isinstance(payload, dict) else []
 
@@ -218,7 +219,7 @@ def _parse_sse(text: str) -> list[dict[str, Any]]:
             continue
         try:
             frame = json.loads("\n".join(data))
-        except ValueError:
+        except (ValueError, RecursionError):
             frame = None
         data = []
         if isinstance(frame, dict):
@@ -226,7 +227,7 @@ def _parse_sse(text: str) -> list[dict[str, Any]]:
     if data:
         try:
             frame = json.loads("\n".join(data))
-        except ValueError:
+        except (ValueError, RecursionError):
             frame = None
         if isinstance(frame, dict):
             frames.append(frame)
@@ -334,7 +335,8 @@ class _Session:
                 text = body.decode("utf-8", errors="replace")
                 return _parse_frames(text, response.headers.get("content-type", ""))
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as exc:
-            # UnicodeEncodeError: the server chose a session id or a version no header can carry.
+            # UnicodeEncodeError: text no request can carry. The caller's host name or tool
+            # arguments hold it, or the session id or protocol version the server chose.
             reason = type(exc).__name__
             if isinstance(exc, httpx.ConnectError):
                 # The request was not sent yet. A later error can quote it, and with it a key.

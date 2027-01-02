@@ -556,6 +556,20 @@ def test_an_sse_answer_keeps_separators_that_do_not_end_a_line(
     assert mcp_client._parse_sse(body) == [frame]
 
 
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        pytest.param("{}", "application/json", id="json"),
+        pytest.param("data: {}\n\n", "text/event-stream", id="sse"),
+        pytest.param("data: {}", "text/event-stream", id="sse-without-a-last-blank-line"),
+    ],
+)
+def test_json_nested_too_deeply_is_an_mcp_error(body: str, content_type: str) -> None:
+    with pytest.raises(mcp_client.McpError):
+        frames = mcp_client._parse_frames(body.format("[" * 200_000), content_type)
+        mcp_client._result_for(frames, "1")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url", "headers"),
@@ -1046,6 +1060,25 @@ async def test_the_log_never_quotes_a_request_the_server_echoes(
     assert response.status_code == 502
     assert "made-up" not in caplog.text
     assert "Could not reach the MCP server: RemoteProtocolError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://u:made-up/x@mcp.example/", id="password-read-as-the-port"),
+        pytest.param("http://u:made-up@ex\u2100mple.com/", id="host-that-normalizes-to-a-slash"),
+    ],
+)
+async def test_the_log_never_quotes_a_url_that_cannot_be_read(caplog, url: str) -> None:
+    async with _client(INTERNAL) as client:
+        response = await client.post(
+            "/internal/playground/mcp/tools", json={"url": url, "connection_id": "conn-1"}
+        )
+
+    assert response.status_code == 502
+    assert "The MCP server URL is not valid." in caplog.text
+    assert "made-up" not in caplog.text
 
 
 @pytest.mark.asyncio
