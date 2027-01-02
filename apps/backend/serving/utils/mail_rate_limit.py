@@ -50,15 +50,26 @@ so does the per-account window, so an account still sends at most its few.
 State is per-process and lost on restart; with several uvicorn workers the
 limits multiply by the worker count. Mirrors
 :mod:`serving.utils.signup_rate_limit`.
+
+What is kept is bounded the way the login windows are, by the same code
+(:mod:`serving.utils.login_rate_limit`): each of the three tables holds at most
+50,000 keys in the order they were last used, and past that a new key replaces
+the one with the fewest requests among the eight used longest ago. A replaced
+key is forgotten before its hour is over and starts again with a whole
+allowance. An address may then be mailed up to three more times, and again
+each time it is forgotten: past the cap the per-address limit has no fixed
+ceiling, and the per-client window is what bounds it. A full window goes only
+when all eight are full. Forgetting a key never refuses anyone.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
+from collections import OrderedDict
 from typing import Literal
 
+from serving.utils.login_rate_limit import _window
 from serving.utils.request_ip import normalize_ip_bucket
 
 MailKind = Literal["password_reset", "verification", "bind_email"]
@@ -71,26 +82,15 @@ MAIL_REQUESTS_PER_IP_PER_HOUR = 10
 MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR = 5
 
 _HOUR_SECONDS = 3600
-_SWEEP_EVERY = 1024
 
-_address_requests: dict[tuple[str, str], deque[float]] = {}
-_ip_requests: dict[str, deque[float]] = {}
-_account_requests: dict[str, deque[float]] = {}
+_address_requests: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+_ip_requests: OrderedDict[str, list[float]] = OrderedDict()
+_account_requests: OrderedDict[str, list[float]] = OrderedDict()
 _lock = asyncio.Lock()
-_sweep_counter = 0
 
 
 def _now() -> float:
     return time.time()
-
-
-def _sweep_inactive(buckets: dict, cutoff: float) -> None:
-    for key in list(buckets):
-        bucket = buckets[key]
-        while bucket and bucket[0] < cutoff:
-            bucket.popleft()
-        if not bucket:
-            del buckets[key]
 
 
 #: Domains whose mailboxes ignore dots in the local part, and the one they share.
@@ -130,14 +130,6 @@ def address_key(kind: MailKind, email: str) -> str:
     return email.strip().lower()
 
 
-def _window(buckets: dict, key: object, cutoff: float) -> deque[float]:
-    """Return *key*'s bucket, created if new, without the requests before *cutoff*."""
-    bucket = buckets.setdefault(key, deque())
-    while bucket and bucket[0] < cutoff:
-        bucket.popleft()
-    return bucket
-
-
 async def check_and_record_mail_request(
     kind: MailKind, email: str, ip: str | None, *, account: str | None = None
 ) -> tuple[bool, str | None]:
@@ -152,21 +144,12 @@ async def check_and_record_mail_request(
     address asked about. The check runs before the account the address names
     is looked up, so the answer is the same whether one exists.
     """
-    global _sweep_counter
-
     now = _now()
     cutoff = now - _HOUR_SECONDS
     window_key = (kind, address_key(kind, email))
     ip_key = normalize_ip_bucket(ip) if ip is not None else None
 
     async with _lock:
-        _sweep_counter += 1
-        if _sweep_counter >= _SWEEP_EVERY:
-            _sweep_counter = 0
-            _sweep_inactive(_address_requests, cutoff)
-            _sweep_inactive(_ip_requests, cutoff)
-            _sweep_inactive(_account_requests, cutoff)
-
         ip_bucket = _window(_ip_requests, ip_key, cutoff) if ip_key is not None else None
         if ip_bucket is not None and len(ip_bucket) >= MAIL_REQUESTS_PER_IP_PER_HOUR:
             return False, "ip"
@@ -189,8 +172,6 @@ async def check_and_record_mail_request(
 
 def reset_mail_rate_limit_state() -> None:
     """Wipe all recorded requests. Test-only helper."""
-    global _sweep_counter
     _address_requests.clear()
     _ip_requests.clear()
     _account_requests.clear()
-    _sweep_counter = 0
