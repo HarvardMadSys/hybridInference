@@ -56,6 +56,8 @@ _MAX_SESSIONS = 1024
 # The server chooses the session id and the protocol version; a longer pair is used but not
 # kept. An id is a UUID or a token of up to a few KiB.
 _MAX_SESSION_CHARS = 4096
+# What is kept of the message in a server's JSON-RPC error, which goes to the log.
+_MAX_ERROR_CHARS = 500
 _CALL_TIMEOUT_S = 60.0
 _CLOSE_TIMEOUT_S = 2.0
 _FORBIDDEN_HEADERS = frozenset(
@@ -150,12 +152,14 @@ async def _resolve_target(url: str) -> _Target:
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
-    host_header = f"{host}:{parsed.port}" if parsed.port else host
+    host_header = f"[{host}]" if ":" in host else host
+    if parsed.port:
+        host_header = f"{host_header}:{parsed.port}"
     return _Target(
         url=f"{parsed.scheme}://{netloc}{path}",
         host_header=host_header,
         sni_hostname=host if parsed.scheme == "https" else None,
-        identity=f"{parsed.scheme}://{host}{f':{parsed.port}' if parsed.port else ''}{path}",
+        identity=f"{parsed.scheme}://{host_header}{path}",
     )
 
 
@@ -236,7 +240,7 @@ def _result_for(frames: list[dict[str, Any]], request_id: str) -> Any:
         error = frame.get("error")
         if isinstance(error, dict):
             message = error.get("message") or "The MCP server reported an error."
-            raise McpError(str(message))
+            raise McpError(str(message)[:_MAX_ERROR_CHARS])
         if "result" in frame:
             return frame["result"]
     raise McpError("The MCP server did not answer the request.")
@@ -300,7 +304,7 @@ class _Session:
             async with asyncio.timeout(_CLOSE_TIMEOUT_S):
                 async with self._stream("DELETE", headers=self._request_headers()):
                     pass
-        except (httpx.HTTPError, TimeoutError):
+        except (httpx.HTTPError, UnicodeEncodeError, TimeoutError):
             pass
 
     async def _post(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -329,8 +333,13 @@ class _Session:
                     raise McpError("The MCP server's answers were too large in total.")
                 text = body.decode("utf-8", errors="replace")
                 return _parse_frames(text, response.headers.get("content-type", ""))
-        except (httpx.HTTPError, httpx.InvalidURL) as exc:
-            raise McpError(f"Could not reach the MCP server: {exc}") from exc
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as exc:
+            # UnicodeEncodeError: the server chose a session id or a version no header can carry.
+            reason = type(exc).__name__
+            if isinstance(exc, httpx.ConnectError):
+                # The request was not sent yet. A later error can quote it, and with it a key.
+                reason = f"{reason}: {exc}"
+            raise McpError(f"Could not reach the MCP server: {reason}") from None
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
         request_id = uuid4().hex
