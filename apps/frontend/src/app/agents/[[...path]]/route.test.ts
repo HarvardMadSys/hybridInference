@@ -66,10 +66,13 @@ describe('/agents runtime proxy', () => {
   });
 
   it.each([
+    '/agents/api/v1/host/claim',
     '/agents/api/v1/agent/worker/claim',
     '/agents/api/v1/agent/host/register',
     '/agents/api/v1/agent/hosts/profiling-policy',
     // The control plane decodes escapes before it routes.
+    '/agents/api/v1/%68ost/claim',
+    '/agents/api/v1/host%2Fclaim',
     '/agents/api/v1/agent/%77orker/claim',
     '/agents/api/v1/agent/worker%2Fclaim',
     '/agents/api/v1/agent/%68ost%73/profiling-policy',
@@ -84,7 +87,12 @@ describe('/agents runtime proxy', () => {
     '/agents/api/v1/agent/x%3F%2F..%2Fworker/claim',
     '/agents/api/%5Cv1/agent/worker/claim',
     '/agents/api/v1%5Cagent%5Cworker%5Cclaim',
-  ])('refuses %s, which only a Cloud Agent server calls', async (path) => {
+    // What Cloud Agent's edge asks the control plane before it takes a large body.
+    '/agents/api/v1/session/file-save-access',
+    '/agents/api/v1/session/file%2Dsave-access',
+    '/agents/api/v1/admin/compute-deployment-profiles/access',
+    '/agents/api/v1/admin/compute-deployment-profiles%2Faccess',
+  ])('refuses %s, which no browser calls', async (path) => {
     const upstream = stubFetch();
 
     const response = await POST(request(path, { method: 'POST', body: '{}' }));
@@ -96,6 +104,17 @@ describe('/agents runtime proxy', () => {
 
   it.each([
     ['/agents/api/v1/agent/workers', 'http://agent-control-plane:8000/v1/agent/workers'],
+    ['/agents/api/v1/hosts', 'http://agent-control-plane:8000/v1/hosts'],
+    ['/agents/api/v1/admin/hosts', 'http://agent-control-plane:8000/v1/admin/hosts'],
+    ['/agents/api/v1/session/me', 'http://agent-control-plane:8000/v1/session/me'],
+    [
+      '/agents/api/v1/admin/compute-deployment-profiles',
+      'http://agent-control-plane:8000/v1/admin/compute-deployment-profiles',
+    ],
+    [
+      '/agents/api/v1/admin/compute-deployment-profiles/automatic',
+      'http://agent-control-plane:8000/v1/admin/compute-deployment-profiles/automatic',
+    ],
     ['/agents/worker/claim', 'http://agent-web:3000/agents/worker/claim'],
   ])('still forwards %s', async (path, expected) => {
     const upstream = stubFetch();

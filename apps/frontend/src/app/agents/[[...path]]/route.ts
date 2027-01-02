@@ -64,15 +64,19 @@ function joinTarget(base: URL, pathname: string, search: string): URL {
 }
 
 /**
- * Control-plane routes that only a Cloud Agent server (a Host) calls:
- * registration, heartbeats, claims and each job's calls. A Host reaches them
- * through its own tunnel to the control plane, never through this proxy, so
- * the console refuses them as Cloud Agent's own edge does.
+ * Control-plane routes that no browser calls, which the console refuses as
+ * Cloud Agent's own edge (`deploy/control-plane/edge.nginx.conf` there) does.
+ *
+ * The prefixes are for a Cloud Agent server (a Host): registration, heartbeats,
+ * claims and each job's calls. A Host reaches them through its own tunnel to
+ * the control plane, never through this proxy. The two whole paths are what
+ * that edge asks the control plane before it takes a large body.
  */
-const HOST_ONLY_API_PATH = /^\/v1\/agent\/(?:worker|host|hosts)(?:\/|$)/;
+const INTERNAL_API_PATH =
+  /^\/v1\/(?:(?:host|agent\/(?:worker|host|hosts))(?:\/|$)|(?:session\/file-save-access|admin\/compute-deployment-profiles\/access)$)/;
 
 /**
- * Whether the control plane would route this path to a Host-only route.
+ * Whether the control plane would route this path to one of those routes.
  *
  * `nextUrl.pathname` keeps percent-escapes, and the control plane decodes the
  * path once before it routes, so `%77orker` or `worker%2Fclaim` would reach a
@@ -82,7 +86,7 @@ const HOST_ONLY_API_PATH = /^\/v1\/agent\/(?:worker|host|hosts)(?:\/|$)/;
  * is done by hand: parsed as a URL, a decoded `?` or `#` would end the path
  * and a leading `\` would turn it into a host.
  */
-function isHostOnlyApiPath(apiPath: string): boolean {
+function isInternalApiPath(apiPath: string): boolean {
   const decoded = apiPath.replace(/%([0-9a-f]{2})/gi, (_, hex: string) =>
     String.fromCharCode(Number.parseInt(hex, 16)),
   );
@@ -93,7 +97,7 @@ function isHostOnlyApiPath(apiPath: string): boolean {
     else segments.push(segment);
   }
   const normalized = `/${segments.join('/')}`;
-  return [decoded, normalized].some((path) => HOST_ONLY_API_PATH.test(path));
+  return [decoded, normalized].some((path) => INTERNAL_API_PATH.test(path));
 }
 
 function routeTarget(request: NextRequest, targets: RuntimeTargets): RouteTarget | null {
@@ -101,7 +105,7 @@ function routeTarget(request: NextRequest, targets: RuntimeTargets): RouteTarget
 
   if (pathname === API_PREFIX || pathname.startsWith(`${API_PREFIX}/`)) {
     const suffix = pathname.slice(API_PREFIX.length) || '/';
-    if (isHostOnlyApiPath(suffix)) return null;
+    if (isInternalApiPath(suffix)) return null;
     return {
       base: targets.api,
       publicPrefix: API_PREFIX,
