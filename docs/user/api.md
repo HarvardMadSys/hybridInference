@@ -181,8 +181,10 @@ print(response.output_text)
 ```
 
 An `input_file` or `input_image` part that references a `file_id` returns
-`400` (`unsupported_file_reference`), including in a tool result. Send the
-document's text or use `image_url` for an image.
+`400` (`unsupported_file_reference`), including in a tool result. Any other
+`input_file` or `file` part, such as one with `file_data` or `file_url`, returns
+`400` (`unsupported_file_input`). Send the document's text or use `image_url`
+for an image.
 
 On a gateway that keeps request content (off by default), the response is
 stored unless you send `"store": false`: pass its `id` as

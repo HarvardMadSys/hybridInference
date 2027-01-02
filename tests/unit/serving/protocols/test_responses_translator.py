@@ -37,6 +37,21 @@ def test_an_empty_file_id_is_not_a_file_reference(file_id):
     assert responses_translator.file_reference_problem([{"role": "user", "content": parts}]) is None
 
 
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "function_call_output", "call_id": "c", "output": {"type": "input_file"}},
+        {"type": "function_call_output", "call_id": "c", "output": '[{"type": "input_file"}]'},
+        {"type": "function_call", "call_id": "c", "arguments": '{"type": "input_file"}'},
+        {"role": "user", "content": [{"type": "input_text", "text": '{"type": "input_file"}'}]},
+        {"role": "user", "content": [{"type": "input_image", "image_url": "u", "file_id": "f"}]},
+        {"role": "user", "content": ["input_file"]},
+    ],
+)
+def test_only_a_file_part_that_translation_drops_is_a_file_input(item):
+    assert responses_translator.file_input_problem([item]) is None
+
+
 def test_input_image_url_object_with_detail():
     msgs = responses_input_to_messages(
         [
