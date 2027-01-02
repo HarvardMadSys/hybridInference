@@ -60,6 +60,7 @@ from serving.storage.batch_store import (
     TARGET_EMBEDDINGS,
     BatchDeleteInProgress,
 )
+from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -550,7 +551,8 @@ async def _save_webhook(
         )
     url, problem = url_problem(settings.url, allow_private=config.webhook_allow_private)
     if problem is None and url is not None:
-        problem = await check_resolves_public(url, allow_private=config.webhook_allow_private)
+        with req_ctx.push(user_id=user_id):
+            problem = await check_resolves_public(url, allow_private=config.webhook_allow_private)
     if problem is not None or url is None:
         raise HTTPException(400, f"url: {problem or 'The webhook URL is not allowed.'}")
     existing = await webhook_store.get_webhook(user_id)

@@ -46,6 +46,7 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 
 from serving.adapters.remote_media import CALLER_HOST_RESOLVER
+from serving.utils import context as req_ctx
 from serving.utils.ip_classification import is_public_unicast, parse_ip, reachable_addresses
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_address, is_metadata_hostname
@@ -491,13 +492,15 @@ async def _send_event(
         )
         return
     started = time.monotonic()
-    delivered, status, error = await deliver(
-        url=event["url"],
-        secret=secret,
-        event_id=event["id"],
-        payload=payload,
-        allow_private=allow_private,
-    )
+    # The lookup of the receiver's host counts as its owner's.
+    with req_ctx.push(user_id=str(event["user_id"])):
+        delivered, status, error = await deliver(
+            url=event["url"],
+            secret=secret,
+            event_id=event["id"],
+            payload=payload,
+            allow_private=allow_private,
+        )
     finished = time.monotonic()
     receivers.record(
         str(event["user_id"]),

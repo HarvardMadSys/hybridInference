@@ -173,8 +173,6 @@ _DNS_TIMEOUT_S = 5.0
 #: admin configured: apart from the media fetches', so callers' lookups never
 #: delay a verdict.
 _ROUTE_HOST_DNS_THREADS = 4
-#: Threads for the host names callers give other features (:data:`CALLER_HOST_RESOLVER`).
-_CALLER_HOST_DNS_THREADS = 8
 
 #: Bytes of media base64-encoded between two turns of the event loop: a
 #: multiple of 3, so the pieces' encodings join into the whole one's.
@@ -293,8 +291,8 @@ class _MediaResolver(AbstractResolver):
     :data:`_DNS_ANONYMOUS_LOOKUPS`, counted until the thread is done with a
     lookup -- also one whose fetch has given up on it. Names that never resolve
     hold no more than that many threads: the caller's next lookups wait
-    instead. The media fetches' pool has :data:`_DNS_THREADS`, so everyone
-    else's lookups still run until sixteen callers hold all of theirs.
+    instead. Such a pool has :data:`_DNS_THREADS`, so everyone else's lookups
+    still run until sixteen callers hold all of theirs.
 
     Results are those of ``ThreadedResolver``, less scoped (link-local) IPv6
     addresses, which the connect-time guard refuses anyway.
@@ -405,8 +403,9 @@ _RESOLVER = _MediaResolver(_DNS_THREADS, "media-dns")
 _ROUTE_HOST_RESOLVER = _MediaResolver(_ROUTE_HOST_DNS_THREADS, "route-host-dns", per_caller=False)
 #: The resolver of the names callers give other features: a batch webhook's
 #: host, an MCP server's. Apart from the default executor, which looks up the
-#: model providers.
-CALLER_HOST_RESOLVER = _MediaResolver(_CALLER_HOST_DNS_THREADS, "caller-host-dns", per_caller=False)
+#: model providers. Each caller's lookups are counted, so a feature pushes the
+#: ``user_id`` it looks a name up for onto the request context.
+CALLER_HOST_RESOLVER = _MediaResolver(_DNS_THREADS, "caller-host-dns")
 
 
 class _FetchSlots:

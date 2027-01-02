@@ -32,6 +32,7 @@ import httpx
 
 from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.config.settings import get_settings
+from serving.utils import context as req_ctx
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.metadata_addresses import METADATA_HOSTNAMES, is_metadata_address
 from serving.utils.secret_urls import posting_to
@@ -493,7 +494,8 @@ async def list_tools(
     The server's session is reused only for the same *user*, whose share of the kept
     sessions is limited, and the same *scope*, URL and headers.
     """
-    target = await _resolve_target(url)
+    with req_ctx.push(user_id=user):
+        target = await _resolve_target(url)
     clean = _clean_headers(headers)
     async with httpx.AsyncClient(
         timeout=_TIMEOUT_S, follow_redirects=False, trust_env=False
@@ -542,7 +544,8 @@ async def call_tool(
     scope: str = "",
 ) -> dict[str, Any]:
     """Invoke one MCP tool and flatten its result into text for the transcript."""
-    target = await _resolve_target(url)
+    with req_ctx.push(user_id=user):
+        target = await _resolve_target(url)
     clean = _clean_headers(headers)
 
     async def _call(session: _Session) -> Any:
